@@ -602,7 +602,14 @@ and the RAM address table), the packed path now round-trips:
 MAGNETAR_PACKED_MOSAIC=1, 2^16, statement-only verify: ACCEPTED
 proof 1,236,033 B (baseline 1,239,048 B), verify 24.5 ms
 2^18: proof 1,435,517 B, verify 15.2 ms, peak footprint 2.88 GiB
+2^20: proof 1,637,807 B, verify 17.3 ms, peak footprint 9.80 GiB
+      (unpacked baseline: 1,638,259 B, 14.8-16.7 ms, 9.93 GiB)
 ```
+
+At `2^20` the packed path saves about 0.13 GiB and costs about 1 ms of verify
+time; the ROM table is not the dominant term at this shape, so packing only the
+two wired tables is essentially memory-neutral. The remaining tables need their
+own ring-switch wiring before packing them pays off.
 
 Workspace gate: exit 0.
 
