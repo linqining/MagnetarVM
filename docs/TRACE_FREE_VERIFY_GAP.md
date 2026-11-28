@@ -582,3 +582,32 @@ committed register initial table's columns `[initial, final]` evaluate to
 columns, so the register Initial/Final claims do not match the committed table.
 The next step is to align the endpoints with the table columns (swap the
 Initial/Final claim values or the table columns).
+
+
+## 26. Packed mosaic verifies end to end (ROM + RAM address tables)
+
+The blocker in §25 was the exclusion mechanism, not the claim wiring:
+`plan_with_exclusions` un-packed a table by writing the original columns into
+the *packed* table slot while leaving the stale *scalar* table in place, so the
+plan carried both a full copy and a column subset and the claims landed on the
+wrong table with the wrong column order.
+
+`packed_mosaic::plan_with_packable(tables, packable)` builds the plan from
+scratch with an explicit predicate: a non-packable table stays one untouched
+table (same columns, same order), so claims on it need no remapping. With the
+predicate restricted to the two tables whose ring-switch is wired (the ROM table
+and the RAM address table), the packed path now round-trips:
+
+```
+MAGNETAR_PACKED_MOSAIC=1, 2^16, statement-only verify: ACCEPTED
+proof 1,236,033 B (baseline 1,239,048 B), verify 24.5 ms
+2^18: proof 1,435,517 B, verify 15.2 ms, peak footprint 2.88 GiB
+```
+
+Workspace gate: exit 0.
+
+Scope note: the 70 % cell reduction measured earlier needs *every* bit table
+packed, including the trace word-pair packing, which is not
+evaluation-preserving (§11). The honest reading of the numbers above is that
+this milestone makes the machinery correct and testable, not that it is yet a
+memory win at these sizes.

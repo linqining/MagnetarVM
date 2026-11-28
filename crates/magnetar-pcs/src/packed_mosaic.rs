@@ -82,6 +82,104 @@ pub fn pack_word_pairs(values: &[F2_128]) -> Vec<F2_128> {
         .collect()
 }
 
+/// Build the packed plan with an explicit packable predicate.
+///
+/// Tables whose flag is `false` stay exactly as they are (one table, original
+/// columns and order), so a claim on them needs no remapping. This is the
+/// correct exclusion mechanism: `plan_with_exclusions` keeps a stale scalar
+/// table around when it un-packs a table, which scrambles the column order.
+pub fn plan_with_packable(tables: &[P3MosaicTable], packable: &[bool]) -> PackedMosaicPlan {
+    let mut packed_tables = Vec::with_capacity(tables.len());
+    let mut mapping = Vec::with_capacity(tables.len());
+    let mut unpacked_cells = 0usize;
+    let mut packed_cells = 0usize;
+    for (index, table) in tables.iter().enumerate() {
+        let rows = table.columns.first().map_or(0, |column| column.len());
+        unpacked_cells += rows * table.columns.len();
+        let allow = packable.get(index).copied().unwrap_or(false);
+        let mut bit_columns = Vec::new();
+        let mut packed_columns = Vec::new();
+        let mut scalar_columns = Vec::new();
+        let mut scalar_indices = Vec::new();
+        if allow {
+            for (column_index, column) in table.columns.iter().enumerate() {
+                if is_bit_column(column) {
+                    bit_columns.push(column_index);
+                    packed_columns.push(pack_bit_column(column));
+                } else {
+                    scalar_columns.push(column.clone());
+                    scalar_indices.push(column_index);
+                }
+            }
+            // Tiny bit tables stay unpacked: the PCS needs two cells.
+            if !packed_columns.is_empty() && packed_columns[0].len() < 2 {
+                for (column_index, column) in table.columns.iter().enumerate() {
+                    if bit_columns.contains(&column_index) {
+                        scalar_columns.push(column.clone());
+                        scalar_indices.push(column_index);
+                    }
+                }
+                bit_columns.clear();
+                packed_columns.clear();
+            }
+        }
+        if !allow || (packed_columns.is_empty() && scalar_columns.is_empty()) {
+            // Keep the table untouched.
+            packed_cells += rows * table.columns.len();
+            packed_tables.push(PackedTable {
+                table: table.clone(),
+                bit_columns: Vec::new(),
+                rows,
+            });
+            mapping.push(TableMapping {
+                packed_table: None,
+                scalar_table: Some(packed_tables.len() - 1),
+                bit_columns: Vec::new(),
+                scalar_columns: (0..table.columns.len()).collect(),
+                word_pairs: false,
+            });
+            continue;
+        }
+        let mut packed_table = None;
+        let mut scalar_table = None;
+        if !packed_columns.is_empty() {
+            packed_cells += packed_columns[0].len() * packed_columns.len();
+            packed_table = Some(packed_tables.len());
+            packed_tables.push(PackedTable {
+                table: P3MosaicTable {
+                    columns: packed_columns,
+                },
+                bit_columns: bit_columns.clone(),
+                rows,
+            });
+        }
+        if !scalar_columns.is_empty() {
+            packed_cells += rows * scalar_columns.len();
+            scalar_table = Some(packed_tables.len());
+            packed_tables.push(PackedTable {
+                table: P3MosaicTable {
+                    columns: scalar_columns,
+                },
+                bit_columns: Vec::new(),
+                rows,
+            });
+        }
+        mapping.push(TableMapping {
+            packed_table,
+            scalar_table,
+            bit_columns,
+            scalar_columns: scalar_indices,
+            word_pairs: false,
+        });
+    }
+    PackedMosaicPlan {
+        tables: packed_tables,
+        mapping,
+        unpacked_cells,
+        packed_cells,
+    }
+}
+
 /// Build the packed plan, keeping the `excluded` tables unpacked.
 ///
 /// The CPU witness table and the gated tables carry claims whose reductions are

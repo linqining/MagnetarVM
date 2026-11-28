@@ -2289,19 +2289,17 @@ impl<'a> UnifiedProveContext<'a> {
             // docs/TRACE_FREE_VERIFY_GAP.md §11).
             // The CPU witness table and the gated tables keep their claims on
             // the unpacked layout until their ring-switch is wired.
-            let mut excluded = vec![0usize];
-            if let Some(index) = self.component_index {
-                excluded.push(index);
-            }
-            if let Some(index) = self.shift_index {
-                excluded.push(index);
-            }
-            if let Some(index) = self.active_index {
-                excluded.push(index);
-            }
-            let plan = magnetar_pcs::packed_mosaic::plan_with_exclusions(
+            // Only the two tables whose ring-switch is wired are packed: the
+            // ROM table and the RAM address table. Every other table keeps the
+            // unpacked layout, because their claims are not ring-switched yet
+            // (an all-zero column would otherwise be packed and the claim would
+            // land on the wrong table — see docs/TRACE_FREE_VERIFY_GAP.md §25).
+            let packable: Vec<bool> = (0..self.mosaic_tables.len())
+                .map(|index| index == self.rom_index || index == self.ram_index)
+                .collect();
+            let plan = magnetar_pcs::packed_mosaic::plan_with_packable(
                 &self.mosaic_tables,
-                &excluded,
+                &packable,
             );
             self.packed_mosaic = Some(plan.descriptor());
             // Keep the ROM table's bit columns for the ring-switch (the packed
