@@ -652,3 +652,31 @@ Packing every packable table would save tens of megabytes of committed cells
 message/codeword transients and the context tables. That is why the
 end-to-end numbers in §26 show the packed path as memory-neutral: the
 lever is the prover's transient schedule, not the cell count.
+
+### 27.1 Where the 2^20 mosaic actually goes (`MAGNETAR_PROFILE_PCS=1`)
+
+Packed mosaic at 2^20 (`MAGNETAR_PACKED_MOSAIC=1`, `MAGNETAR_OOT_PCS=2`):
+
+```
+pcs commit_mosaic: tables 389.5ms commit 24.03s tables=12 cells=16,834,718 stacked_vars=25
+pcs mosaic table 5: rows=8192        cols=7  cells=57,344      bit_cols=4/7   <- ROM, packed
+pcs mosaic table 6: rows=1,048,576   cols=5  cells=5,242,880   bit_cols=0/5   <- ROM scalar
+pcs mosaic table 7: rows=1,048,576   cols=1  cells=1,048,576   bit_cols=0/1
+(stage footprints: Access 4.97 GiB, Opening 6.46 GiB; peak 9.80 GiB)
+```
+
+Two facts follow.
+
+1. **Packing the ROM works and is big.** The ROM table goes from
+   `12 x 1,048,576 = 12.6M` cells to `7 x 8192 = 57,344` cells (a 219x
+   reduction), and that is a verified end-to-end proof (§26), not a projection.
+2. **The trace is what is left, and it is the majority.** At 2^20 the trace
+   table is `8 x 1,048,576 = 8.39M` cells, i.e. half of the 16.8M total. Its
+   word-pair packing is exactly the transformation that has no ring switch
+   (§27), so the mosaic cannot be taken below `2^24` cells (and so the
+   `stacked_vars=25` message/codeword) without a different commitment alphabet
+   for the trace.
+
+That is the honest bottom line for M4b: the memory target needs a
+trace-commitment redesign (bit-sliced or limb-wise alphabet), not more wiring of
+the existing mosaic.
