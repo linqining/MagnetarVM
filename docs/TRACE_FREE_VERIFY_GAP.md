@@ -618,3 +618,37 @@ packed, including the trace word-pair packing, which is not
 evaluation-preserving (§11). The honest reading of the numbers above is that
 this milestone makes the machinery correct and testable, not that it is yet a
 memory win at these sizes.
+
+## 27. M4b (trace word-pair packing) is not implementable with the current primitives
+
+The packed-mosaic work stopped at the point where the trace table would have to
+be packed word pairs (two 64-bit fields per 128-bit cell) to halve the committed
+message. That transformation has no ring-switch, and the reason is concrete:
+
+* pack(a, b) = a + λ·b with λ = X^64 ∈ K, so the packed vector is an F2-linear
+  image of the trace vector — but an evaluation claim on the trace needs the
+  per-field weighting `eq(r_f, 0)·a + eq(r_f, 1)·b`, whose coefficients are
+  *challenges* in K, not constants;
+* recovering a single 64-bit field from a packed cell is the tower decomposition
+  P ↦ (a, b), which is F2-linear but **not K-linear** (masking is not
+  multiplication by a field element), so no ring switch can turn a claim on the
+  weighted combination into a claim on the packed cell;
+* the base-field route (commit the trace over F2^64 with an 8-byte alphabet) has
+  the same problem from the other side: the evaluation point is a random K
+  point, and it does not lie in the subfield.
+
+The existing test `trace_word_pair_packing_is_not_evaluation_preserving` pins
+this for a concrete vector, so this is a property of the scheme, not a missing
+implementation detail. Getting the message halving at 2^22 needs a different
+commitment alphabet or a new argument (bit-sliced commitment, or a limb-wise
+opening argument), not more wiring.
+
+### And the message is not the current memory bottleneck
+
+At 2^20 the measured peak with the packed mosaic is 9.80 GiB, split as
+`unified Access` 4.97 GiB footprint and `unified Opening` 6.46 GiB footprint.
+Packing every packable table would save tens of megabytes of committed cells
+(the mosaic is ~100 MB of cells at 2^18); the peak is dominated by the PCS
+message/codeword transients and the context tables. That is why the
+end-to-end numbers in §26 show the packed path as memory-neutral: the
+lever is the prover's transient schedule, not the cell count.
