@@ -11249,5 +11249,6 @@ mod m4a_probe;
 pub(crate) mod m4a_tables;
 
 pub mod m4a_binding;
+mod m4b_trace_bits;
 
 pub mod trace_free;

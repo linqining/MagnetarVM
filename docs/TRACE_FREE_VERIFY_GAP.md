@@ -680,3 +680,52 @@ Two facts follow.
 That is the honest bottom line for M4b: the memory target needs a
 trace-commitment redesign (bit-sliced or limb-wise alphabet), not more wiring of
 the existing mosaic.
+
+## 28. M4b design that works: bit-sliced trace commitment
+
+The word-pair route is dead (§27), but the same 2x is reachable soundly by
+committing the trace **bit-sliced**, because `F2_128`'s tower representation is
+linear:
+
+```
+v = sum_{k<64} bit_k(v) * b_k,        b_k = F2_128::from(1u128 << k)
+=>  ev_trace(r) = sum_{k<64} b_k * ev_{bitplane_k}(r)
+```
+
+Every `ev_{bitplane_k}(r)` is a claim on a **bit** vector at the *same* point
+`r`, so the existing batched ring switch (`BatchedRingSwitch::open_claims`, one
+call with 64 columns) reduces the whole batch to one packed-column claim. No new
+proof system, no new assumption.
+
+Cost: `64 * cells/128 = cells/2` committed cells instead of `cells`.
+
+`crates/magnetar-runtime/src/m4b_trace_bits.rs` implements the slicing, the
+weighted recombination and three tests that pin the design:
+
+* `trace_claim_equals_the_weighted_bit_plane_claims` — the identity above holds
+  numerically for 512- and 4096-entry trace-shaped vectors (this is the
+  soundness-critical step);
+* `batched_ring_switch_returns_the_bit_plane_claims` — the batched ring switch
+  returns exactly the 64 bit-plane MLEs, and their weighted recombination equals
+  the unpacked trace evaluation;
+* `slicing_rejects_non_64_bit_fields` — the 64-bit pre-condition is enforced.
+
+### Projected effect on the mosaic (not yet measured end to end)
+
+Trace cells are `8 * C`; sliced they become `4 * C`, so the mosaic total falls by
+half the trace share:
+
+| size | trace cells now | sliced | mosaic totals | stacked vars |
+| --- | ---: | ---: | --- | --- |
+| 2^20 | 8.39M | 4.19M | 16.83M -> 12.64M | 25 -> **24** |
+| 2^22 | 33.55M | 16.78M | ~67M -> ~50M | 27 -> **26** |
+
+The `2^20` total crossing below `2^24` is the actual prize: the stacked message
+halves (`512 -> 256 MiB`) and the rate-3 codeword halves (`4 -> 2 GiB`), which is
+the `6.46 GiB` Opening footprint, not the cell bytes. At `2^22` the same effect
+gives the original M4b goal, message `2 GiB -> 1 GiB`.
+
+Remaining work to land it: emit the 64 bit planes as one mosaic table (64 columns
+x `8C/128` rows), carry the ring-switch proof for that batch in the proof,
+replace the trace claim's mosaic point with the ring-switch's `ry`, and call
+`finish_claims` after the mosaic opening.
