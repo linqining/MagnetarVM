@@ -874,3 +874,71 @@ is designed for and that our implementation approximates with four commitments;
 Scheduling work (streaming the folded codewords, chunked message feeding) can
 recover a few hundred MiB each and is worth doing for its own sake, but it cannot
 close a 6x per-cycle gap.
+
+## 31. Feasibility: one commitment for every polynomial (the 4x lever)
+
+### 31.1 The instances, measured at 2^20
+
+`MAGNETAR_PROFILE_PCS=1` enumerates every commit/opening the prover makes:
+
+| instance | rate / fold | vars | values | note |
+| --- | --- | ---: | ---: | --- |
+| mosaic (all direct segments) | 2 / 2 | 24 | 12.6M | one commitment, 12 tables |
+| Access batch (packed bits) | 3 / 3 | 22 | 4.19M | own instance |
+| Access batch #2 | 3 / 3 | 22 | 4.19M | own instance |
+| linear twist batch | 3 / 3 | 22 | 4.19M | own instance |
+| **selected CPU witness** | **1 / 3** | **26** | **67.1M** | **4x the mosaic's own cells** |
+| claim table | 3 / 3 | 17 | — | own instance |
+| e5 / field / endpoints | 2 / 2 | small | — | several more |
+
+Two observations matter.
+
+1. **The selected CPU witness is the biggest polynomial in the whole prover**
+   (`2^26` values, `8.7 s` to commit) and it is *outside* the mosaic, committed
+   at rate 1/2 with fold 3 while the mosaic uses rate 1/4. Its codeword is
+   `2^27` cells = 2 GiB.
+2. The four rate-3 instances each materialise their own message at 4.19M values
+   (64 MiB) and their own folded codewords; the mosaic materialises
+   `2^24` cells (256 MiB) + `2^26` codeword (4 GiB).
+
+### 31.2 What merging can and cannot do
+
+**Can merge (no binding conflict):** the four rate-3 batches (Access bits, linear
+twist, committed Shout, claim table). They are all "bit-valued vector, ring
+switched, opened at a challenge point", they share the same rate and folding, and
+their commitments are each hashed into the statement root independently — merging
+does not change what the root binds as long as the merged table's shape is
+binding, which `P3MosaicCommitment.tables` already provides.
+
+**Cannot merge as-is:** the selected CPU witness. Two reasons:
+
+1. **Shape**: `P3MosaicCommitment` stacks tables by `(num_variables,
+   num_columns)` and requires every table to be a power-of-two rectangle; the
+   selected witness is a single `2^26`-value column at a *different* rate/fold
+   (1/2, 3) than the mosaic (1/4, 2). A mosaic has one `log_inv_rate` and one
+   `log_folding_factor` for all its tables, so the selected witness can only join
+   if the whole mosaic moves to its parameters — which changes every other
+   table's codeword size.
+2. **Timing**: the selected witness is committed *after* the CPU reductions on a
+   worker thread that overlaps the mosaic opening (that overlap is worth seconds
+   of wall time, `selected commit` is profiled separately). Merging would put it
+   back on the mosaic's critical path.
+
+### 31.3 Estimated per-cycle effect
+
+If the four rate-3 batches merge into the mosaic: total values go from
+`12.6M + 4.19M*3 = 25.2M` to one commitment of ~`2^25`, so one message (512 MiB)
+and one codeword (`2^27` = 4 GiB) instead of four messages + four codewords.
+Because the mosaic already dominates, the saving is the *smaller* instances'
+transients: roughly `3 x (64 MiB message + 512 MiB codeword) =~ 1.7 GiB`, but
+only if the merge does not push the merged total over the next power of two
+(it currently would not: 25.2M < 2^25).
+
+That is ~1.7 GiB of 10.07 GiB, i.e. the peak would go to ~8.4 GiB. To reach the
+paper's `1.6 KiB/cycle` one would additionally have to (a) bring the selected
+witness into the same commitment and (b) move to a bit-level witness alphabet —
+both are protocol redesigns, not merges.
+
+**Verdict:** worth doing as a bounded project (one merged rate-3 super-batch,
+selected witness left alone), expected ~1.5-2 GiB at `2^20`, with the main risk
+being the statement-root/binding rewrite rather than the PCS.
