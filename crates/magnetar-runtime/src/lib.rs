@@ -4015,6 +4015,7 @@ pub(crate) fn verify_core_statement_with_access_claims(
     // bit-plane table; check it and then reuse the mosaic opening for the
     // ring-switch's packed values.
     if let Some(slice) = &proof.trace_slice {
+        let started = std::time::Instant::now();
         let backend = magnetar_pcs::P3BatchColumnPcs::new(
             magnetar_pcs::P3BinaryPcs::with_params(100, 2, 21, 2),
         );
@@ -4033,6 +4034,9 @@ pub(crate) fn verify_core_statement_with_access_claims(
             next_columns: Vec::new(),
         });
         values.push(claims.packed_values.clone());
+        if std::env::var_os("MAGNETAR_PROFILE_VERIFY").is_some() {
+            eprintln!("verify profile m4b trace ring switch: wall={:?}", started.elapsed());
+        }
     }
     if let Some(packed) = &proof.packed_shout {
         crate::packed_shout::verify_packed_shout(packed)?;

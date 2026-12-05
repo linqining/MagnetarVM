@@ -765,3 +765,28 @@ opening points, and the overall peak barely moves (`9.80 -> 10.07 GiB` at 2^20)
 because the Access/Opening transients outside the mosaic still dominate. Turning
 the trace slice into a whole-machine win needs the ring-switch batching and the
 Opening transient schedule optimised together.
+
+### 28.2 The verify regression is inherent to the 64-plane switch
+
+Timing the M4b ring switch on its own (`MAGNETAR_PROFILE_VERIFY=1`, `2^18`):
+**≈3.0–3.6 ms per verification**.
+
+Two consequences.
+
+1. Merging it with the other ring switches is not possible: the ROM and address
+   switches run at *their own* points and column sets, so the batches cannot be
+   shared; only the fixed per-call overhead could be saved.
+2. The rest of the `2^18` gap (`15.2 -> 20.9 ms`) is consistent with this number
+   plus the extra opening point and the larger proof
+   (`1,435,517 -> 1,548,102 B`), so there is no hidden hotspot left to recover.
+
+The cost is inherent: 64 planes are the minimum a bit-sliced representation
+needs (`bits 64..128` of every field are zero, so 64 planes carry exactly the
+information), and each plane's `s_hat` construction is
+`128 x 2^(log cells - 7)` field operations.
+
+So the trade is explicit: the bit-sliced trace halves the committed trace cells
+and the Opening codeword (the `2^20` measurement: `16.83M -> 12.64M` mosaic
+cells, `6.46 -> 5.82 GiB` Opening footprint) at the price of one 64-plane ring
+switch in the verifier. That is a prover-memory win with a verifier-latency
+cost, and it should stay an explicit opt-in until the verifier budget is decided.
