@@ -790,3 +790,31 @@ and the Opening codeword (the `2^20` measurement: `16.83M -> 12.64M` mosaic
 cells, `6.46 -> 5.82 GiB` Opening footprint) at the price of one 64-plane ring
 switch in the verifier. That is a prover-memory win with a verifier-latency
 cost, and it should stay an explicit opt-in until the verifier budget is decided.
+
+## 29. Where the 2^20 peak actually is, and the levers that remain
+
+Peak at `2^20` (sliced trace + packed mosaic, `MAGNETAR_OOT_PCS=2`): **10.07 GiB
+footprint**, of which
+
+| stage | footprint | share |
+| --- | ---: | ---: |
+| `unified Access` | 4.92 GiB | 49 % |
+| `unified Opening` | 5.82 GiB | 58 % (overlaps on the way up) |
+
+and the committed mosaic itself is only ~0.2 GiB (12.64M cells x 16 B). So the
+remaining levers are inside the two stages, not in the tables:
+
+1. **Access (4.92 GiB)** — the RAM/register twist witnesses plus their Access
+   proofs. The mosaic already owns the committed copies, so the live set during
+   Access is the witness + the packed-bit commitments + the e5/field transients.
+   Route (d) already drops the inputs after Access; the next cut is the Access
+   proof's own ring-switch transients.
+2. **Opening (5.82 GiB)** — the stacked message (`2^24 x 16 B = 256 MiB` after
+   the slice) plus the rate-3 codeword (`2 GiB`) plus the retained round
+   commitments. `MAGNETAR_OOT_PCS=2` already spills the base codeword; the folded
+   round codewords are still resident (an earlier attempt to spill them made the
+   peak *worse* because the query phase re-commits them — see §5).
+
+Both are transient-schedule problems, so any further win is bounded by how much
+of the codeword/message can be streamed per pass. The honest expectation is a few
+hundred MiB, not the 4x gap to the paper's envelope.
