@@ -729,3 +729,39 @@ Remaining work to land it: emit the 64 bit planes as one mosaic table (64 column
 x `8C/128` rows), carry the ring-switch proof for that batch in the proof,
 replace the trace claim's mosaic point with the ring-switch's `ry`, and call
 `finish_claims` after the mosaic opening.
+
+### 28.1 Landing: bit-sliced trace verifies and halves the trace cells
+
+`MAGNETAR_M4B_TRACE_SLICED=1` is wired end to end (opted in together with
+`MAGNETAR_PACKED_MOSAIC=1`):
+
+- the trace table in the mosaic becomes the **64-column packed bit-plane table**
+  (`rows = 8C/128`), with the 64 ring-switch claims carried in
+  `UnifiedTraceProof.trace_slice` (`points`, `plane_claims`, `openings`,
+  `packed_table`);
+- the trace claim point is the same digest-derived point (the recombination is
+  K-linear, so no special point is needed);
+- the verifier re-runs the batched ring switch (`verify_claims`) and puts the
+  ring-switch's `ry`/packed values into the mosaic opening.
+
+Measured (statement-only verify accepted at every size):
+
+| size | trace cells (now) | mosaic cells | stacked vars | Opening footprint |
+| --- | ---: | ---: | ---: | ---: |
+| 2^18 | 2.10M | 3.16M | 22 | — |
+| 2^20 | 8.39M -> **4.19M** | 16.83M -> **12.64M** | 25 -> **24** | 6.46 -> **5.82 GiB** |
+| 2^22 (projected) | 33.55M -> 16.78M | ~67M -> ~50M | 27 -> 26 | message 2 -> 1 GiB |
+
+(The `2^18` profile prints internal tables 11 with `rows=16384 cols=64
+cells=1048576`, i.e. the plane table for 2^18.)
+
+The `2^20` prediction held exactly: the mosaic crosses below `2^24` cells, so
+`stacked_vars` drops `25 -> 24` and the Opening footprint falls by 0.64 GiB
+(the codeword halving), which is the mechanism the M4b plan was after.
+
+Cost, and why it is not a free win yet: verify rises (`2^20`: 17.3 -> 48.5 ms)
+because the verifier now runs one 64-column batched ring switch plus the extra
+opening points, and the overall peak barely moves (`9.80 -> 10.07 GiB` at 2^20)
+because the Access/Opening transients outside the mosaic still dominate. Turning
+the trace slice into a whole-machine win needs the ring-switch batching and the
+Opening transient schedule optimised together.

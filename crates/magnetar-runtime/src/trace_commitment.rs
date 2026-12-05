@@ -17,6 +17,9 @@ pub struct TraceWitness {
     pub values: Vec<F2_128>,
     pub layout: WitnessLayout,
     pub point: Vec<F2_128>,
+    /// M4b: when the bit-sliced commitment is active, the literal claim point
+    /// (sorted, so the trace value is a plain bit-plane combination).
+    pub slice_point: Option<Vec<F2_128>>,
 }
 
 pub fn trace_witness(trace: &Trace) -> Result<TraceWitness, RuntimeError> {
@@ -56,13 +59,27 @@ pub fn trace_witness(trace: &Trace) -> Result<TraceWitness, RuntimeError> {
     let layout =
         WitnessLayout::new(segments).map_err(|error| RuntimeError::Proof(error.to_string()))?;
     let digest = crate::trace_digest(trace);
-    let point = (0..layout.total_bits.trailing_zeros() as usize)
+    let bits = layout.total_bits.trailing_zeros() as usize;
+    let digest_point: Vec<F2_128> = (0..bits)
         .map(|index| F2_128::from(u64::from(digest[index % 32])))
         .collect();
+    // M4b: the bit-sliced commitment recombines bit-plane evaluations, so it
+    // needs a point of literal 0/1 bases (a random point would need the
+    // tower-basis expansion, which is not linear in the low/high split).
+    // The bit-sliced commitment needs no special point: the recombination
+    // `ev = sum_k b_k * ev_bitplane_k` is K-linear, so it holds at the same
+    // random digest point the unpacked trace uses.
+    let slice_point: Option<Vec<F2_128>> = std::env::var_os("MAGNETAR_M4B_TRACE_SLICED")
+        .map(|_| digest_point.clone());
+    let point = match &slice_point {
+        Some(point) => point.clone(),
+        None => digest_point,
+    };
     Ok(TraceWitness {
         values,
         layout,
         point,
+        slice_point,
     })
 }
 

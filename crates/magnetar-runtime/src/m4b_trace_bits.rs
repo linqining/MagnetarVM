@@ -24,6 +24,44 @@
 use magnetar_constraint::F2_128;
 use magnetar_proof::PackedBits;
 
+/// Proof half of the bit-sliced trace commitment.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TraceSliceProof {
+    /// Lifted points the ring switches were made at, in trace-claim order.
+    pub points: Vec<Vec<F2_128>>,
+    /// `SLICE_BITS` bit-plane claims per point, as the prover computed them.
+    pub plane_claims: Vec<Vec<F2_128>>,
+    /// One batched ring-switch opening per point.
+    pub openings: Vec<magnetar_proof::RingSwitchClaimsProof>,
+    /// Mosaic index of the packed bit-plane table.
+    pub packed_table: usize,
+}
+
+/// Pack the 64 bit planes 128:1 into one mosaic table (64 columns).
+pub(crate) fn packed_plane_table(planes: &[PackedBits]) -> Result<magnetar_pcs::P3MosaicTable, String> {
+    if planes.len() != SLICE_BITS {
+        return Err("expected 64 bit planes".into());
+    }
+    let fields = planes[0].fields_128();
+    if planes.iter().any(|plane| plane.fields_128() != fields) {
+        return Err("bit planes must have equal length".into());
+    }
+    let columns = planes
+        .iter()
+        .map(|plane| {
+            (0..fields)
+                .map(|field| F2_128::from(plane.field_128(field)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    Ok(magnetar_pcs::P3MosaicTable { columns })
+}
+
+/// Committed cells the bit-sliced trace table costs for `cells` trace entries.
+pub(crate) fn sliced_cells(cells: usize) -> usize {
+    SLICE_BITS * (cells / 128)
+}
+
 /// Number of bit planes in a 64-bit field slice.
 pub(crate) const SLICE_BITS: usize = 64;
 

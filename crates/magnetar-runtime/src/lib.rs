@@ -1276,6 +1276,9 @@ pub struct UnifiedTraceProof {
     /// Ring-switch proof for the packed address bit claims.
     #[serde(default)]
     pub address_ring_switch: Option<magnetar_proof::RingSwitchClaimsProof>,
+    /// M4b bit-sliced trace commitment proof.
+    #[serde(default)]
+    pub trace_slice: Option<crate::m4b_trace_bits::TraceSliceProof>,
     pub table_batches: Vec<TableBatchProof>,
     pub width: usize,
     pub commitment: P3MosaicCommitment,
@@ -4007,6 +4010,29 @@ pub(crate) fn verify_core_statement_with_access_claims(
     for (point, value) in &proof.trace_claims {
         points.push(point.clone());
         values.push(value.clone());
+    }
+    // M4b: the bit-sliced trace claim is one ring-switch batch over the packed
+    // bit-plane table; check it and then reuse the mosaic opening for the
+    // ring-switch's packed values.
+    if let Some(slice) = &proof.trace_slice {
+        let backend = magnetar_pcs::P3BatchColumnPcs::new(
+            magnetar_pcs::P3BinaryPcs::with_params(100, 2, 21, 2),
+        );
+        let switch = magnetar_proof::BatchedRingSwitch::new(backend);
+        if slice.openings.len() != 1 || slice.points.len() != 1 || slice.plane_claims.len() != 1 {
+            return Err(RuntimeError::Proof("M4b slice proof shape mismatch".into()));
+        }
+        let claims = switch
+            .verify_claims(&slice.points[0], &slice.plane_claims[0], &slice.openings[0])
+            .map_err(|error| RuntimeError::Proof(error.to_string()))?
+            .ok_or_else(|| RuntimeError::Proof("M4b trace ring-switch rejected".into()))?;
+        points.push(magnetar_pcs::P3MosaicPoint {
+            table: slice.packed_table,
+            point: claims.ry.clone(),
+            columns: (0..claims.packed_values.len()).collect(),
+            next_columns: Vec::new(),
+        });
+        values.push(claims.packed_values.clone());
     }
     if let Some(packed) = &proof.packed_shout {
         crate::packed_shout::verify_packed_shout(packed)?;

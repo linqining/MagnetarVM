@@ -348,6 +348,8 @@ pub struct ProofBundle {
     pub rom_ring_switch: Option<magnetar_proof::RingSwitchClaimsProof>,
     /// Ring-switch proof for the packed address bit claims.
     pub address_ring_switch: Option<magnetar_proof::RingSwitchClaimsProof>,
+    /// M4b bit-sliced trace commitment proof.
+    pub trace_slice: Option<crate::m4b_trace_bits::TraceSliceProof>,
     pub table_batches: Vec<crate::TableBatchProof>,
     pub width: usize,
     pub commitment: P3MosaicCommitment,
@@ -404,6 +406,7 @@ impl ProofBundle {
             packed_mosaic: proof.packed_mosaic.clone(),
             rom_ring_switch: proof.rom_ring_switch.clone(),
             address_ring_switch: proof.address_ring_switch.clone(),
+            trace_slice: proof.trace_slice.clone(),
             table_batches: proof.table_batches.clone(),
             width: proof.width,
             commitment: proof.commitment.clone(),
@@ -464,6 +467,7 @@ impl ProofBundle {
             packed_mosaic: self.packed_mosaic,
             rom_ring_switch: self.rom_ring_switch,
             address_ring_switch: self.address_ring_switch,
+            trace_slice: self.trace_slice,
             table_batches: self.table_batches,
             width: self.width,
             commitment: self.commitment,
@@ -1413,6 +1417,10 @@ pub(crate) struct UnifiedProveContext<'a> {
     packed_plan: Option<magnetar_pcs::packed_mosaic::PackedMosaicPlan>,
     /// Ring-switch proof for the packed ROM bit claims.
     rom_ring_switch: Option<magnetar_proof::RingSwitchClaimsProof>,
+    /// M4b: bit-sliced trace commitment state.
+    trace_slice_proof: Option<crate::m4b_trace_bits::TraceSliceProof>,
+    trace_slice_point: Option<Vec<F2_128>>,
+    trace_slice_planes: Option<Vec<magnetar_proof::PackedBits>>,
     /// The ROM table's bit columns as packed bits (prover side, packed path).
     rom_bit_columns: Option<Vec<magnetar_proof::PackedBits>>,
     /// The RAM address table's bit columns as packed bits (packed path).
@@ -2093,12 +2101,29 @@ impl<'a> UnifiedProveContext<'a> {
             values: trace_values,
             layout: trace_layout,
             point: trace_point,
+            slice_point: trace_slice_point,
         } = trace_witness;
         // The values are owned by the mosaic trace table from here on; the
         // context keeps only the layout/point (memory route (d)).
-        mosaic_tables.push(P3MosaicTable {
-            columns: vec![trace_values],
-        });
+        //
+        // M4b: when the bit-sliced trace is active the mosaic gets the 64 packed
+        // bit-plane columns instead of the 8C-cell trace column, which halves
+        // the committed trace cells (see `m4b_trace_bits`).
+        let sliced_trace = if trace_slice_point.is_some() {
+            let planes = crate::m4b_trace_bits::bit_planes(&trace_values)
+                .map_err(RuntimeError::Proof)?;
+            let table = crate::m4b_trace_bits::packed_plane_table(&planes)
+                .map_err(RuntimeError::Proof)?;
+            Some((planes, table))
+        } else {
+            None
+        };
+        match &sliced_trace {
+            Some((_, table)) => mosaic_tables.push(table.clone()),
+            None => mosaic_tables.push(P3MosaicTable {
+                columns: vec![trace_values],
+            }),
+        }
 
         let gated_input = if !cpu_columns {
             None
@@ -2263,6 +2288,9 @@ impl<'a> UnifiedProveContext<'a> {
             packed_mosaic: None,
             packed_plan: None,
             rom_ring_switch: None,
+            trace_slice_proof: None,
+            trace_slice_point: trace_slice_point.clone(),
+            trace_slice_planes: sliced_trace.as_ref().map(|(planes, _)| planes.clone()),
             rom_bit_columns: None,
             address_bit_columns: None,
             address_ring_switch: None,
@@ -2666,7 +2694,12 @@ impl<'a> UnifiedProveContext<'a> {
         self.points.extend(register_points);
         self.values.extend(register_values);
 
-        let trace_claims = {
+        // M4b: with the bit-sliced trace the claims are produced after the
+        // ring switch (they live on the packed plane table), so this branch
+        // keeps the layout but skips the unpacked split.
+        let trace_claims = if self.trace_slice_point.is_some() {
+            Vec::new()
+        } else {
             let values = &self.mosaic_tables[self.trace_index].columns[0];
             magnetar_proof::virtual_spartan::split_segment_claims(
                 &self.trace_layout,
@@ -2690,6 +2723,35 @@ impl<'a> UnifiedProveContext<'a> {
                 next_columns: Vec::new(),
             });
             self.values.push(vec![claim.value]);
+        }
+        // M4b: produce the bit-sliced trace claims (packed table + ring switch).
+        if let (Some(planes), Some(point)) = (
+            self.trace_slice_planes.as_ref(),
+            self.trace_slice_point.as_ref(),
+        ) {
+            let backend = magnetar_pcs::P3BatchColumnPcs::new(
+                magnetar_pcs::P3BinaryPcs::with_params(100, 2, 21, 2),
+            );
+            let switch = magnetar_proof::BatchedRingSwitch::new(backend);
+            let (claims, lifted, proof) = switch
+                .open_claims(planes, point)
+                .map_err(|error| RuntimeError::Proof(error.to_string()))?;
+            self.trace_slice_proof = Some(crate::m4b_trace_bits::TraceSliceProof {
+                // The verifier must re-derive the ring switch at the *trace*
+                // point; `lifted` is the ring-switch's own `ry` and is only used
+                // for the mosaic claim below.
+                points: vec![point.clone()],
+                plane_claims: vec![claims.clone()],
+                openings: vec![proof.clone()],
+                packed_table: self.trace_index,
+            });
+            self.points.push(P3MosaicPoint {
+                table: self.trace_index,
+                point: lifted,
+                columns: (0..proof.packed_values.len()).collect(),
+                next_columns: Vec::new(),
+            });
+            self.values.push(proof.packed_values.clone());
         }
         if let (Some(index), Some(ry), Some(gated)) = (
             self.component_index,
@@ -3187,14 +3249,21 @@ impl<'a> UnifiedProveContext<'a> {
         } else {
             None
         };
-        let (trace_points, trace_values) =
-            crate::trace_commitment::trace_claim_points_from_parts(
-                &self.trace_layout,
-                &self.mosaic_tables[self.trace_index].columns[0],
-                &self.trace_point,
-                self.trace_index,
-            )?;
-        let trace_claims = trace_points.into_iter().zip(trace_values).collect();
+        let trace_claims = match (&self.trace_slice_proof, &self.trace_slice_point) {
+            // M4b: the sliced path already recorded its claims (packed-point
+            // claims plus the ring-switch proofs) in `prove_register_and_trace`.
+            (Some(_), Some(_)) => Vec::new(),
+            _ => {
+                let (trace_points, trace_values) =
+                    crate::trace_commitment::trace_claim_points_from_parts(
+                        &self.trace_layout,
+                        &self.mosaic_tables[self.trace_index].columns[0],
+                        &self.trace_point,
+                        self.trace_index,
+                    )?;
+                trace_points.into_iter().zip(trace_values).collect()
+            }
+        };
         let packed_shout = self.packed_shout;
         let claim_tree = crate::trace_claims::TraceClaimTree::build(self.trace);
         Ok(UnifiedTraceProof {
@@ -3220,6 +3289,7 @@ impl<'a> UnifiedProveContext<'a> {
             packed_mosaic: self.packed_mosaic,
             rom_ring_switch: self.rom_ring_switch,
             address_ring_switch: self.address_ring_switch,
+            trace_slice: self.trace_slice_proof,
             commitment: self
                 .commitment
                 .clone()
