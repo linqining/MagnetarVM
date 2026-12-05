@@ -976,3 +976,37 @@ The measurement plan for this branch:
 Nothing in this change touches a binding or a transcript domain (the PCS is
 self-describing through `commitment.tables`), so it is reversible and
 A/B-able per instance.
+
+### 32.1 Measured: rate 1/4 is a net negative, keep rate 1/8
+
+A/B on the four side batches (`log_inv_rate 3 -> 2`, `pow 20 -> 21`, same fold):
+
+**2^16**
+
+| | peak | proof | verify CPU/iter |
+| --- | ---: | ---: | ---: |
+| rate 1/8 | 1.46 GiB | 1,239,049 B | 33.0 ms |
+| rate 1/4 | 1.43 GiB | 1,303,577 B | 41.5 ms |
+
+**2^18**
+
+| | peak | Commit | Access | Opening | proof | verify CPU/iter |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| rate 1/8 | 2.65 GiB | 2.38 | 1.25 | **1.90** | 1,437,589 B | 50.6 ms |
+| rate 1/4 | 2.65 GiB | 2.17 | 1.19 | **1.54** | 1,508,357 B | 51.4 ms |
+
+Reading:
+
+* the rate change **does** cut the Opening-stage footprint (`1.90 -> 1.54 GiB`,
+  -19 %) at `2^18`, which is the mechanism it was supposed to exploit;
+* but the **overall peak does not move** (2.65 GiB in both), because at these
+  sizes the peak is set by the Commit/Access side, not the Opening;
+* the proof grows ~5 % (the query count at rate 1/4 is higher: 118 vs 98), and
+  verify CPU is 26 % worse at `2^16` (the extra queries dominate there).
+
+So the trade is: -0.36 GiB of *Opening* footprint for +5 % proof and +26 % verify
+at small sizes, with **no peak benefit**. Reverted; rate 1/8 stays.
+
+This also sharpens the §31 conclusion: merging the batches would not help through
+the rate at all — the win would have to come from the shared message/codeword,
+and the peak is not there. Any further memory work has to attack Commit/Access.
