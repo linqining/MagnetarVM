@@ -942,3 +942,37 @@ both are protocol redesigns, not merges.
 **Verdict:** worth doing as a bounded project (one merged rate-3 super-batch,
 selected witness left alone), expected ~1.5-2 GiB at `2^20`, with the main risk
 being the statement-root/binding rewrite rather than the PCS.
+
+## 32. Why rate 1/8 was chosen for the four side batches (and why it is not obviously wrong)
+
+Before changing it, record what the code says. All four rate-3 instances
+(`linear_twist::linear_pcs`, `claim_table::claim_table_backend`,
+`claim_shout::shout_backend`, `logup_shout::committed_pcs`) share one comment
+justification:
+
+* `linear_pcs`: the register-twist proof opens this PCS **three times**, so the
+  `2^pow` grinding dominates the wall time — rate 1/16 with 24 grinding bits cost
+  `41.6 s` against `12.1 s` per opening at RV64 `2^16`, and both keep 100-bit
+  security.
+* `claim_table`: a rate-1/8 code cuts the opening to roughly a third of the
+  rate-1/2 proof at the same security target, and verification cost is unchanged
+  within noise.
+
+So the rate was picked for **opening cost and proof size**, not for memory. What
+the analysis in §31 adds is that at `2^20` these four instances each materialise
+a `4.19M`-value message and a `2^22`-cell codeword, and three of them are purely
+redundant copies of the same kind of data (bit vectors opened at a challenge
+point).
+
+The measurement plan for this branch:
+
+1. flip the four instances to `log_inv_rate = 2` (rate 1/4) with the query count
+   the library derives for 100 bits at that rate, and the same `pow`/fold;
+2. measure `2^16` and `2^18`: peak footprint, commit time, opening time, proof
+   size, verify CPU per iteration;
+3. keep the change only if peak drops without the opening/proof regressing past
+   the point where it stops being a net win.
+
+Nothing in this change touches a binding or a transcript domain (the PCS is
+self-describing through `commitment.tables`), so it is reversible and
+A/B-able per instance.
