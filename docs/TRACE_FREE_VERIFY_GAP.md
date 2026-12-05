@@ -818,3 +818,59 @@ remaining levers are inside the two stages, not in the tables:
 Both are transient-schedule problems, so any further win is bounded by how much
 of the codeword/message can be streamed per pass. The honest expectation is a few
 hundred MiB, not the 4x gap to the paper's envelope.
+
+## 30. Why the memory is still ~4x the paper (analysis, no re-measure)
+
+### 30.1 Normalise by cycles, not by trace size
+
+The comparison only makes sense per cycle, because the paper's `6.4 GiB` is at
+`2^22` and our measured points are at `2^18..2^20`:
+
+| point | peak | KiB/cycle |
+| --- | ---: | ---: |
+| paper, 2^22 | 6.4 GiB | **1,638** |
+| paper (opt), 2^22 | 4.0 GiB | **1,024** |
+| ours, 2^18 | 2.78 GiB | **11,120** |
+| ours, 2^19 | 5.93 GiB | **11,860** |
+| ours, 2^20 | 10.07 GiB | **10,070** |
+
+Our footprint grows sub-linearly in cycles (11.1 -> 11.9 -> 10.1 KiB/cycle), so
+the ratio is not a scaling artefact: we spend about 6-10x the paper's per-cycle
+budget. The 4x figure at 2^22 is the *combination* of that per-cycle gap and our
+larger extrapolated constant.
+
+### 30.2 The four structural differences, largest first
+
+1. **Three separate PCS instances over the same witness.** The mosaic opening is
+   one commitment, but the Access proof commits its own batch
+   (`local_shared.rs:889`), the committed Shout commits another
+   (`logup_shout.rs:1286`), the claim table a third (`claim_table.rs:196`), and
+   the selected CPU a fourth (`simd_dual.rs:5625`). Each carries its own
+   `stacked_variables`, so each materialises its own message and (in the
+   retained path) its own codeword. MosaicPCS in the paper is *one* commitment
+   for everything; our "one commitment" only covers the direct segments.
+2. **Rate 1/4 codewords everywhere.** `opening_pcs_from_bits` fixes
+   `log_inv_rate = 2`, so a `2^24`-cell message becomes a `2^26`-cell codeword.
+   The comment in the code records that rate 1/2 was measured and rejected for
+   the *retained* path because it grew the peak; with the streamed/OOT path the
+   trade is different and has not been re-measured.
+3. **The trace is committed as full 128-bit cells.** Even bit-sliced (§28) the
+   trace is 4C cells of 16 B = 64 B/cycle; the paper's witness is the shared
+   *bit* matrix, so a cycle costs bits, not cells. This is the gap that M4b
+   narrowed but did not close.
+4. **Witnesses stay live through Access.** Route (d) drops the twist witnesses
+   after Access, but during Access both the witness and the mosaic copies exist;
+   the paper streams trace contributions across sum-check rounds instead of
+   keeping the witness.
+
+### 30.3 What that implies for reaching 6.4 GiB
+
+Getting to `1.6 KiB/cycle` needs (1) and (3), not better scheduling: one
+commitment for every polynomial and a bit-level witness alphabet. Both are
+protocol-level changes — (1) is exactly the "one commitment" property MosaicPCS
+is designed for and that our implementation approximates with four commitments;
+(3) is the shared bit-matrix witness of the paper's SIMD R1CS.
+
+Scheduling work (streaming the folded codewords, chunked message feeding) can
+recover a few hundred MiB each and is worth doing for its own sake, but it cannot
+close a 6x per-cycle gap.
