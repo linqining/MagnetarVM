@@ -1723,7 +1723,15 @@ pub fn selected_backend() -> RingSwitchPackedBitPcs<P3BinaryPcs> {
     // witness, so this halves them again; the proof grows 15 % against rate
     // 1/4 and verification time is unchanged within noise (rate 1/4 measured
     // 78 vs 147 ms CPU/iteration for rate 1/8 at `2^14`).
-    RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 1, 20, 3))
+    // `MAGNETAR_SELECTED_RATE_LOG` overrides the rate for the compression A/B;
+    // the grinding bits follow the rate so the security target stays 100.
+    let rate_log = std::env::var("MAGNETAR_SELECTED_RATE_LOG")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value <= 3)
+        .unwrap_or(1);
+    let pow_bits = 21usize.saturating_sub(rate_log).max(4);
+    RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, rate_log, pow_bits, 3))
 }
 
 type E5Layout = (

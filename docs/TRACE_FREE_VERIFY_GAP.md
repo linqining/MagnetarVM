@@ -1080,11 +1080,12 @@ allocator retention across the parallel fill.
    part of the 1.76 GiB with no protocol change. **Lowest risk, first thing to
    try.**
 2. **Raise `log_inv_rate` for the selected commitment only.** It is currently
-   rate 1/2 (the *smallest* codeword of any instance, `2^27` cells at 2^20); it
-   cannot go lower without changing the alphabet. Note this is the opposite of
-   the §32 experiment: for the selected witness the codeword transient is the cost,
-   so rate 1/4 would *halve* the 0.82 GiB commit bump, at the price of more
-   queries. Worth an A/B.
+   `log_inv_rate = 1` (rate 1/2, codeword `2x` the message) — already the
+   **smallest** codeword any instance uses, chosen as the memory-first dial.
+   *Correction:* the first version of this note said rate 1/4 would halve the
+   codeword. That was backwards — `log_inv_rate` is `log(1/rate)`, so raising it
+   *grows* the codeword (`2x -> 4x -> 8x`). Measured in §34.2: the current
+   setting is already the memory optimum and the A/B confirms it.
 3. **Bit-slice the selected witness the way the trace was sliced (§28).** The
    witness already is a bit vector, so nothing to slice; the win would be to stop
    padding the stacked table to `2^26` -- the padded field copy is what doubles
@@ -1127,3 +1128,33 @@ avoids the pages ever being touched again), but do not count it as a memory
 compression — candidate 2 (the selected codeword rate) is the only one of the
 three that can move `ri_phys_footprint`, because it changes how many bytes are
 actually written.
+
+### 34.2 Candidate 2 measured: the selected rate is already at the memory optimum
+
+`MAGNETAR_SELECTED_RATE_LOG` knob added to `selected_backend` (`log_inv_rate`,
+with the grinding bits following so the target stays 100), A/B at `2^18` with
+`MAGNETAR_SERIALIZE_ACCESS=1`:
+
+| selected `log_inv_rate` | rate | peak | proof | prove wall | verify CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **1 (current)** | **1/2** | **2.63 GiB** | 1,437,589 B | 306.8 s | 35.1 ms |
+| 2 | 1/4 | 2.73 GiB | 1,289,173 B | 154.9 s | 35.2 ms |
+| 3 | 1/8 | 2.71 GiB | 1,251,973 B | 175.4 s | 32.8 ms |
+
+Reading:
+
+* the current `log_inv_rate = 1` (rate 1/2) is the **lowest peak**, because a
+  rate-1/2 codeword is `2x` the message while 1/4 and 1/8 are `4x` and `8x`. The
+  backend comment already said "memory-first dial" and this confirms it;
+* the smaller rates trade peak for **proof size** (`-10 %` at 1/4, `-13 %` at
+  1/8) and for **prove wall** (grinding drops from 20 to 19/18 bits);
+* verify is flat across the three (35.1 / 35.2 / 32.8 ms CPU per iteration).
+
+So candidate 2 is **not available**: the selected commitment is already
+memory-optimal in its rate dimension, and any move away from rate 1/2 costs peak.
+The knob stays in the code as an env override for future A/Bs (it changes no
+transcript when unset).
+
+That leaves candidate 3 (stop padding the stacked table to the next power of two,
+which is what makes the commit transient write a `2^-26`-valued padded copy) as
+the only remaining lever on this witness.
