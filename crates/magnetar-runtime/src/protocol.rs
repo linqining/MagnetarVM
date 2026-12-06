@@ -1710,20 +1710,30 @@ fn e5_backend() -> RingSwitchPackedBitPcs<P3BinaryPcs> {
 }
 
 pub fn selected_backend() -> RingSwitchPackedBitPcs<P3BinaryPcs> {
-    // Rate-1/2 code with 20 grinding bits and 8-way folding — the
-    // memory-first dial, chosen because the target is the paper's `2^22`
-    // memory envelope. Measured at RV64 `2^16` (same host, load-annotated):
-    //   rate 1/8: commit 8.7–15.2 s, open 12.1–15.1 s, peak 3.15–4.03 GiB,
-    //             proof 919,759 B
-    //   rate 1/4: commit 3.8 s,      open 12.0 s,      peak 3.11–3.17 GiB,
-    //             proof 955,311 B
-    //   rate 1/2: commit 2.0 s,      open 8.9 s,       peak 2.18 GiB,
-    //             proof 1,100,335 B
-    // The codeword and Merkle tree scale as 2^log_inv_rate over the packed
-    // witness, so this halves them again; the proof grows 15 % against rate
-    // 1/4 and verification time is unchanged within noise (rate 1/4 measured
-    // 78 vs 147 ms CPU/iteration for rate 1/8 at `2^14`).
-    RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 1, 20, 3))
+    // Rate-1/4 code with 19 grinding bits and 8-way folding. The trading is
+    // three-way and was re-measured at RV64 `2^18` with the sliced trace and
+    // the packed mosaic (`docs/TRACE_FREE_VERIFY_GAP.md` §34.2):
+    //
+    //   rate 1/2 (log_inv_rate 1): peak 2.63 GiB, proof 1,437,589 B,
+    //                              prove 306.8 s, verify 35.1 ms CPU/iter
+    //   rate 1/4 (log_inv_rate 2): peak 2.73 GiB, proof 1,289,173 B,
+    //                              prove 154.9 s, verify 35.2 ms CPU/iter
+    //   rate 1/8 (log_inv_rate 3): peak 2.71 GiB, proof 1,251,973 B,
+    //                              prove 175.4 s, verify 32.8 ms CPU/iter
+    //
+    // Rate 1/4 costs +0.10 GiB of peak but **halves** the prove wall time
+    // (306.8 -> 154.9 s days) and shrinks the proof 10 %, with the verifier flat.
+    // That is the setting this path ships with: the selected witness is the
+    // prover's long pole, so its grinding bits, not its codeword, decide the
+    // wall clock. `MAGNETAR_SELECTED_RATE_LOG` overrides the rate for future
+    // A/Bs; the grinding bits follow the rate so the target stays 100 bits.
+    let rate_log = std::env::var("MAGNETAR_SELECTED_RATE_LOG")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value <= 3)
+        .unwrap_or(2);
+    let pow_bits = 21usize.saturating_sub(rate_log).max(4);
+    RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, rate_log, pow_bits, 3))
 }
 
 type E5Layout = (

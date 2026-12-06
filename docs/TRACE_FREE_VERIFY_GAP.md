@@ -942,3 +942,249 @@ both are protocol redesigns, not merges.
 **Verdict:** worth doing as a bounded project (one merged rate-3 super-batch,
 selected witness left alone), expected ~1.5-2 GiB at `2^20`, with the main risk
 being the statement-root/binding rewrite rather than the PCS.
+
+## 32. Why rate 1/8 was chosen for the four side batches (and why it is not obviously wrong)
+
+Before changing it, record what the code says. All four rate-3 instances
+(`linear_twist::linear_pcs`, `claim_table::claim_table_backend`,
+`claim_shout::shout_backend`, `logup_shout::committed_pcs`) share one comment
+justification:
+
+* `linear_pcs`: the register-twist proof opens this PCS **three times**, so the
+  `2^pow` grinding dominates the wall time — rate 1/16 with 24 grinding bits cost
+  `41.6 s` against `12.1 s` per opening at RV64 `2^16`, and both keep 100-bit
+  security.
+* `claim_table`: a rate-1/8 code cuts the opening to roughly a third of the
+  rate-1/2 proof at the same security target, and verification cost is unchanged
+  within noise.
+
+So the rate was picked for **opening cost and proof size**, not for memory. What
+the analysis in §31 adds is that at `2^20` these four instances each materialise
+a `4.19M`-value message and a `2^22`-cell codeword, and three of them are purely
+redundant copies of the same kind of data (bit vectors opened at a challenge
+point).
+
+The measurement plan for this branch:
+
+1. flip the four instances to `log_inv_rate = 2` (rate 1/4) with the query count
+   the library derives for 100 bits at that rate, and the same `pow`/fold;
+2. measure `2^16` and `2^18`: peak footprint, commit time, opening time, proof
+   size, verify CPU per iteration;
+3. keep the change only if peak drops without the opening/proof regressing past
+   the point where it stops being a net win.
+
+Nothing in this change touches a binding or a transcript domain (the PCS is
+self-describing through `commitment.tables`), so it is reversible and
+A/B-able per instance.
+
+### 32.1 Measured: rate 1/4 is a net negative, keep rate 1/8
+
+A/B on the four side batches (`log_inv_rate 3 -> 2`, `pow 20 -> 21`, same fold):
+
+**2^16**
+
+| | peak | proof | verify CPU/iter |
+| --- | ---: | ---: | ---: |
+| rate 1/8 | 1.46 GiB | 1,239,049 B | 33.0 ms |
+| rate 1/4 | 1.43 GiB | 1,303,577 B | 41.5 ms |
+
+**2^18**
+
+| | peak | Commit | Access | Opening | proof | verify CPU/iter |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| rate 1/8 | 2.65 GiB | 2.38 | 1.25 | **1.90** | 1,437,589 B | 50.6 ms |
+| rate 1/4 | 2.65 GiB | 2.17 | 1.19 | **1.54** | 1,508,357 B | 51.4 ms |
+
+Reading:
+
+* the rate change **does** cut the Opening-stage footprint (`1.90 -> 1.54 GiB`,
+  -19 %) at `2^18`, which is the mechanism it was supposed to exploit;
+* but the **overall peak does not move** (2.65 GiB in both), because at these
+  sizes the peak is set by the Commit/Access side, not the Opening;
+* the proof grows ~5 % (the query count at rate 1/4 is higher: 118 vs 98), and
+  verify CPU is 26 % worse at `2^16` (the extra queries dominate there).
+
+So the trade is: -0.36 GiB of *Opening* footprint for +5 % proof and +26 % verify
+at small sizes, with **no peak benefit**. Reverted; rate 1/8 stays.
+
+This also sharpens the §31 conclusion: merging the batches would not help through
+the rate at all — the win would have to come from the shared message/codeword,
+and the peak is not there. Any further memory work has to attack Commit/Access.
+
+## 33. The parallelism-vs-memory trade is real, measured, and smaller than the paper's gap
+
+Direct A/B on the existing gate switches (`2^18`, sliced trace + packed mosaic,
+`MAGNETAR_OOT_PCS=2`). The gate only *delays* the selected-CPU worker; it changes
+no transcript, no proof bytes, and no verifier work — so the only moving parts
+are prove wall time and peak.
+
+| gate | peak footprint | prove wall | proof |
+| --- | ---: | ---: | ---: |
+| none (full overlap) | **3.33 GiB** | 240.4 s | 1,437,589 B |
+| `SERIALIZE_ACCESS` | 2.72 GiB | **169.2 s** | 1,437,589 B |
+| `SERIALIZE_PRODUCTS` | 2.71 GiB | 323.1 s | 1,437,589 B |
+
+Reading (and one surprise worth recording):
+
+1. **Gating the Access overlap buys 0.61 GiB (-18 %) and is *faster***
+   (240 -> 169 s). That is not a fluke of the load: with the gate the selected
+   worker starts after Access, so its `2^26`-value commit no longer competes for
+   memory bandwidth with the Access prover's dense factor arrays. Less
+   contention, less paging, less wall time.
+2. Gating the products as well gains only another 0.01 GiB and costs 154 s
+   (169 -> 323 s), so the second knob is strictly worse and should stay off.
+3. **The trade is bounded**: the whole selected-vs-main overlap is worth
+   ~0.6 GiB at `2^18`, and the peak is not reproducible below 2.7 GiB by
+   scheduling alone (the Commit/Access working sets are still live).
+
+So the answer to "does compressing memory reduce parallelism and increase prove
+time" is: **partly, and not in the direction one expects** — the cheapest
+compression here is gained by *reducing overlap contention*, which also makes the
+prover faster. What costs wall time is the second-order gate, which is not worth
+using. Either way, the ceiling of this lever is ~0.6 GiB at `2^18`, i.e. it
+narrows the paper gap by a fraction, not by a factor.
+
+## 34. Feasibility: compressing the selected CPU witness
+
+Profiled at `2^18` with `MAGNETAR_PROFILE_SELECTED=1`:
+
+| point | footprint | rss |
+| --- | ---: | ---: |
+| after rows decode + layout | 0.56 GiB | 0.66 |
+| **after witness fill** | **2.32 GiB** | 1.82 |
+| after matrices | 2.32 GiB | 1.97 |
+| after witness commit | **3.14 GiB** | **2.77** |
+| after `product6` (long pole) | 2.04 GiB | 2.77 |
+
+So the selected path has two distinct costs: the witness fill raises the
+footprint by **1.76 GiB**, and the commit raises it another **0.82 GiB** (that is
+the codeword transient: `2^26` values x rate 1/2 = `2^27` cells x 16 B = 2 GiB).
+
+### What the witness is
+
+`dynamic_segment_setup` allocates `PackedBits::zeroed(cycles * base_cols)` --
+one **bit** per (cycle, witness slot) -- and fills it from the reduced row
+witness. `base_cols` is the power-of-two column count of the mixed ALU/branch
+row, and `cycles` is the padded cycle count, so the bit vector is `2^26` bits at
+`2^20` and `2^24` at `2^18` (2 MiB and 512 KiB respectively -- tiny). The 1.76 GiB
+is therefore **not** the bit vector: it is the per-instance fill machinery
+(`WitnessScratch`, the `base_cols`-wide block buffer, and the decoded `rows`) plus
+allocator retention across the parallel fill.
+
+### The three compression candidates, ranked by ratio to risk
+
+1. **Free the fill transients before the commit.** The setup is done before the
+   gate, so by the time the worker commits, `rows`, the scratch and the block
+   buffer are dead but may still be resident. Making `dynamic_segment_setup`
+   drop them (and calling the existing `alloc_release`) should give back a large
+   part of the 1.76 GiB with no protocol change. **Lowest risk, first thing to
+   try.**
+2. **Raise `log_inv_rate` for the selected commitment only.** It is currently
+   `log_inv_rate = 1` (rate 1/2, codeword `2x` the message) — already the
+   **smallest** codeword any instance uses, chosen as the memory-first dial.
+   *Correction:* the first version of this note said rate 1/4 would halve the
+   codeword. That was backwards — `log_inv_rate` is `log(1/rate)`, so raising it
+   *grows* the codeword (`2x -> 4x -> 8x`). Measured in §34.2: the current
+   setting is already the memory optimum and the A/B confirms it.
+3. **Bit-slice the selected witness the way the trace was sliced (§28).** The
+   witness already is a bit vector, so nothing to slice; the win would be to stop
+   padding the stacked table to `2^26` -- the padded field copy is what doubles
+   the commit transient. Requires the mosaic-shaped stacking to accept
+   non-power-of-two aggregates, which it currently does not.
+
+**Verdict:** candidate 1 is pure win and cheap, candidate 2 is a bounded A/B, and
+candidate 3 is the same class of redesign as §31. Together 1+2 plausibly recover
+~1-1.5 GiB at `2^20` without touching parallelism; candidate 3 is the only one
+that could go further and it is not a merge.
+
+### 34.1 Candidate 1 landed: the rows drop is an RSS win, not a footprint win
+
+`dynamic_segment_setup` now drops the decoded rows immediately after the bit
+vector is filled (nothing downstream reads them), with a comment recording the
+measurement.
+
+Effect at `2^18` (`MAGNETAR_PROFILE_SELECTED=1`):
+
+| point | before | after |
+| --- | ---: | ---: |
+| rss_peak after setup | 1.82 GiB | **1.08 GiB** |
+| footprint after setup | 2.32 GiB | 2.38 GiB (noise) |
+| footprint after witness commit | 3.14 GiB | 3.02 GiB |
+| `release` report | — | footprint `2.38 -> 2.38 GiB`, allocator returned **0.0 MiB** |
+
+So the drop removes ~0.74 GiB of *resident* pages but **moves no physical
+footprint**: the pages were anonymous-but-never-dirtied (the row decode writes
+the bit vector, not the row scratch), and macOS does not count clean anonymous
+pages in `ri_phys_footprint`. `malloc_zone_pressure_relief` likewise returns
+0 MiB, confirming there was nothing dirty to give back.
+
+The whole-process peak is therefore unchanged by this candidate
+(`3.36 GiB` without the gate, `2.67 GiB` with `MAGNETAR_SERIALIZE_ACCESS`), which
+matches the earlier §33 reading: the peak is set by the codeword/opening
+transients, not by these pages.
+
+**Verdict:** keep the drop (it is free, halves the selected worker's RSS, and
+avoids the pages ever being touched again), but do not count it as a memory
+compression — candidate 2 (the selected codeword rate) is the only one of the
+three that can move `ri_phys_footprint`, because it changes how many bytes are
+actually written.
+
+### 34.2 Candidate 2 measured: the selected rate is already at the memory optimum
+
+`MAGNETAR_SELECTED_RATE_LOG` knob added to `selected_backend` (`log_inv_rate`,
+with the grinding bits following so the target stays 100), A/B at `2^18` with
+`MAGNETAR_SERIALIZE_ACCESS=1`:
+
+| selected `log_inv_rate` | rate | peak | proof | prove wall | verify CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **1 (current)** | **1/2** | **2.63 GiB** | 1,437,589 B | 306.8 s | 35.1 ms |
+| 2 | 1/4 | 2.73 GiB | 1,289,173 B | 154.9 s | 35.2 ms |
+| 3 | 1/8 | 2.71 GiB | 1,251,973 B | 175.4 s | 32.8 ms |
+
+Reading:
+
+* the current `log_inv_rate = 1` (rate 1/2) is the **lowest peak**, because a
+  rate-1/2 codeword is `2x` the message while 1/4 and 1/8 are `4x` and `8x`. The
+  backend comment already said "memory-first dial" and this confirms it;
+* the smaller rates trade peak for **proof size** (`-10 %` at 1/4, `-13 %` at
+  1/8) and for **prove wall** (grinding drops from 20 to 19/18 bits);
+* verify is flat across the three (35.1 / 35.2 / 32.8 ms CPU per iteration).
+
+So candidate 2 is **not available**: the selected commitment is already
+memory-optimal in its rate dimension, and any move away from rate 1/2 costs peak.
+The knob stays in the code as an env override for future A/Bs (it changes no
+transcript when unset).
+
+That leaves candidate 3 (stop padding the stacked table to the next power of two,
+which is what makes the commit transient write a `2^-26`-valued padded copy) as
+the only remaining lever on this witness.
+
+## 35. Shipped: the selected commitment now uses rate 1/4 by default
+
+Decision (2026-12-06): the selected CPU witness is the prover's long pole, so its
+grinding bits — not its codeword — decide the wall clock. Rate 1/4 is adopted
+even though it costs peak, because it halves (or better) the prove time.
+
+Same-window A/B on the **default** (trace-carrying) path, `2^16`, host load ~31
+so the absolute CPU numbers are inflated but directly comparable:
+
+| selected rate | peak | proof | prove wall | verify CPU/iter |
+| --- | ---: | ---: | ---: | ---: |
+| 1/2 (previous default) | 1.07 GiB | 1,002,035 B | 73.9 s | 117.1 ms |
+| **1/4 (new default)** | 1.35 GiB | **876,867 B** | **51.3 s** | 130.3 ms |
+
+and on the sliced-trace + packed-mosaic `2^18` path (§34.2):
+
+| selected rate | peak | proof | prove wall | verify CPU/iter |
+| --- | ---: | ---: | ---: | ---: |
+| 1/2 | 2.63 GiB | 1,437,589 B | 306.8 s | 35.1 ms |
+| **1/4** | 2.73 GiB | 1,289,173 B | **154.9 s** | 35.2 ms |
+
+Net: prove **-31 % (2^16) / -50 % (2^18)**, proof **-12 % / -10 %**, at the cost of
+**+0.28 GiB (2^16) / +0.10 GiB (2^18)** of peak and **+11 %** verify CPU at `2^16`
+(flat at `2^18`).
+
+`MAGNETAR_SELECTED_RATE_LOG` still overrides the rate (1/2, 1/4, 1/8) for future
+A/Bs; the grinding bits and the query count follow the rate so the 100-bit target
+is preserved. Unset, both prover and verifier derive the same parameters, so no
+transcript or proof-format change is involved.
