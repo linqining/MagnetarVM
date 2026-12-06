@@ -1010,3 +1010,36 @@ at small sizes, with **no peak benefit**. Reverted; rate 1/8 stays.
 This also sharpens the §31 conclusion: merging the batches would not help through
 the rate at all — the win would have to come from the shared message/codeword,
 and the peak is not there. Any further memory work has to attack Commit/Access.
+
+## 33. The parallelism-vs-memory trade is real, measured, and smaller than the paper's gap
+
+Direct A/B on the existing gate switches (`2^18`, sliced trace + packed mosaic,
+`MAGNETAR_OOT_PCS=2`). The gate only *delays* the selected-CPU worker; it changes
+no transcript, no proof bytes, and no verifier work — so the only moving parts
+are prove wall time and peak.
+
+| gate | peak footprint | prove wall | proof |
+| --- | ---: | ---: | ---: |
+| none (full overlap) | **3.33 GiB** | 240.4 s | 1,437,589 B |
+| `SERIALIZE_ACCESS` | 2.72 GiB | **169.2 s** | 1,437,589 B |
+| `SERIALIZE_PRODUCTS` | 2.71 GiB | 323.1 s | 1,437,589 B |
+
+Reading (and one surprise worth recording):
+
+1. **Gating the Access overlap buys 0.61 GiB (-18 %) and is *faster***
+   (240 -> 169 s). That is not a fluke of the load: with the gate the selected
+   worker starts after Access, so its `2^26`-value commit no longer competes for
+   memory bandwidth with the Access prover's dense factor arrays. Less
+   contention, less paging, less wall time.
+2. Gating the products as well gains only another 0.01 GiB and costs 154 s
+   (169 -> 323 s), so the second knob is strictly worse and should stay off.
+3. **The trade is bounded**: the whole selected-vs-main overlap is worth
+   ~0.6 GiB at `2^18`, and the peak is not reproducible below 2.7 GiB by
+   scheduling alone (the Commit/Access working sets are still live).
+
+So the answer to "does compressing memory reduce parallelism and increase prove
+time" is: **partly, and not in the direction one expects** — the cheapest
+compression here is gained by *reducing overlap contention*, which also makes the
+prover faster. What costs wall time is the second-order gate, which is not worth
+using. Either way, the ceiling of this lever is ~0.6 GiB at `2^18`, i.e. it
+narrows the paper gap by a fraction, not by a factor.
