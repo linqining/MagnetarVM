@@ -1158,3 +1158,33 @@ transcript when unset).
 That leaves candidate 3 (stop padding the stacked table to the next power of two,
 which is what makes the commit transient write a `2^-26`-valued padded copy) as
 the only remaining lever on this witness.
+
+## 35. Shipped: the selected commitment now uses rate 1/4 by default
+
+Decision (2026-12-06): the selected CPU witness is the prover's long pole, so its
+grinding bits — not its codeword — decide the wall clock. Rate 1/4 is adopted
+even though it costs peak, because it halves (or better) the prove time.
+
+Same-window A/B on the **default** (trace-carrying) path, `2^16`, host load ~31
+so the absolute CPU numbers are inflated but directly comparable:
+
+| selected rate | peak | proof | prove wall | verify CPU/iter |
+| --- | ---: | ---: | ---: | ---: |
+| 1/2 (previous default) | 1.07 GiB | 1,002,035 B | 73.9 s | 117.1 ms |
+| **1/4 (new default)** | 1.35 GiB | **876,867 B** | **51.3 s** | 130.3 ms |
+
+and on the sliced-trace + packed-mosaic `2^18` path (§34.2):
+
+| selected rate | peak | proof | prove wall | verify CPU/iter |
+| --- | ---: | ---: | ---: | ---: |
+| 1/2 | 2.63 GiB | 1,437,589 B | 306.8 s | 35.1 ms |
+| **1/4** | 2.73 GiB | 1,289,173 B | **154.9 s** | 35.2 ms |
+
+Net: prove **-31 % (2^16) / -50 % (2^18)**, proof **-12 % / -10 %**, at the cost of
+**+0.28 GiB (2^16) / +0.10 GiB (2^18)** of peak and **+11 %** verify CPU at `2^16`
+(flat at `2^18`).
+
+`MAGNETAR_SELECTED_RATE_LOG` still overrides the rate (1/2, 1/4, 1/8) for future
+A/Bs; the grinding bits and the query count follow the rate so the 100-bit target
+is preserved. Unset, both prover and verifier derive the same parameters, so no
+transcript or proof-format change is involved.
