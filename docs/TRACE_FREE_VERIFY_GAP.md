@@ -1188,3 +1188,38 @@ Net: prove **-31 % (2^16) / -50 % (2^18)**, proof **-12 % / -10 %**, at the cost
 A/Bs; the grinding bits and the query count follow the rate so the 100-bit target
 is preserved. Unset, both prover and verifier derive the same parameters, so no
 transcript or proof-format change is involved.
+
+## 36. `SERIALIZE_ACCESS` is not a safe default (the §33 win did not reproduce)
+
+§33 measured the access gate at `2^18` **before** the selected rate moved to 1/4,
+and found it both smaller (3.33 -> 2.72 GiB) and faster (240 -> 169 s). Re-measured
+after shipping rate 1/4:
+
+**2^18** (sliced trace + packed mosaic, `OOT_PCS=2`)
+
+| gate | peak | prove wall | proof |
+| --- | ---: | ---: | ---: |
+| off | 3.47 GiB | **161.1 s** | 1,289,173 B |
+| on | **2.72 GiB** | 213.2 s | 1,289,173 B |
+
+**2^16** (same switches)
+
+| gate | peak | prove wall | proof |
+| --- | ---: | ---: | ---: |
+| off | **1.56 GiB** | 36.1 s | 1,111,881 B |
+| on | 1.66 GiB | 36.3 s | 1,111,881 B |
+
+Reading:
+
+* the **memory** effect is stable at `2^18` (-0.75 GiB, -22 %) but **reverses** at
+  `2^16` (+0.10 GiB), so it is not a monotone win;
+* the **wall-time** effect is not stable at all: §33 saw the gate make the prover
+  *faster* under the rate-1/2 selected default (less bandwidth contention), and
+  with rate 1/4 shipped it makes the prover **32 % slower**
+  (161 -> 213 s) because the selected worker is now short enough that delaying it
+  dominates.
+
+So the gate stays **opt-in** as a memory-first switch, with its honest profile
+documented: it trades ~0.75 GiB at `2^18` for ~30 % prove time, and it is not
+worth using at `2^16`. Making it a default would have been a regression for the
+shipped configuration — which is exactly why the A/B was re-run before flipping it.
