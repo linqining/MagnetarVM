@@ -1043,3 +1043,55 @@ compression here is gained by *reducing overlap contention*, which also makes th
 prover faster. What costs wall time is the second-order gate, which is not worth
 using. Either way, the ceiling of this lever is ~0.6 GiB at `2^18`, i.e. it
 narrows the paper gap by a fraction, not by a factor.
+
+## 34. Feasibility: compressing the selected CPU witness
+
+Profiled at `2^18` with `MAGNETAR_PROFILE_SELECTED=1`:
+
+| point | footprint | rss |
+| --- | ---: | ---: |
+| after rows decode + layout | 0.56 GiB | 0.66 |
+| **after witness fill** | **2.32 GiB** | 1.82 |
+| after matrices | 2.32 GiB | 1.97 |
+| after witness commit | **3.14 GiB** | **2.77** |
+| after `product6` (long pole) | 2.04 GiB | 2.77 |
+
+So the selected path has two distinct costs: the witness fill raises the
+footprint by **1.76 GiB**, and the commit raises it another **0.82 GiB** (that is
+the codeword transient: `2^26` values x rate 1/2 = `2^27` cells x 16 B = 2 GiB).
+
+### What the witness is
+
+`dynamic_segment_setup` allocates `PackedBits::zeroed(cycles * base_cols)` --
+one **bit** per (cycle, witness slot) -- and fills it from the reduced row
+witness. `base_cols` is the power-of-two column count of the mixed ALU/branch
+row, and `cycles` is the padded cycle count, so the bit vector is `2^26` bits at
+`2^20` and `2^24` at `2^18` (2 MiB and 512 KiB respectively -- tiny). The 1.76 GiB
+is therefore **not** the bit vector: it is the per-instance fill machinery
+(`WitnessScratch`, the `base_cols`-wide block buffer, and the decoded `rows`) plus
+allocator retention across the parallel fill.
+
+### The three compression candidates, ranked by ratio to risk
+
+1. **Free the fill transients before the commit.** The setup is done before the
+   gate, so by the time the worker commits, `rows`, the scratch and the block
+   buffer are dead but may still be resident. Making `dynamic_segment_setup`
+   drop them (and calling the existing `alloc_release`) should give back a large
+   part of the 1.76 GiB with no protocol change. **Lowest risk, first thing to
+   try.**
+2. **Raise `log_inv_rate` for the selected commitment only.** It is currently
+   rate 1/2 (the *smallest* codeword of any instance, `2^27` cells at 2^20); it
+   cannot go lower without changing the alphabet. Note this is the opposite of
+   the §32 experiment: for the selected witness the codeword transient is the cost,
+   so rate 1/4 would *halve* the 0.82 GiB commit bump, at the price of more
+   queries. Worth an A/B.
+3. **Bit-slice the selected witness the way the trace was sliced (§28).** The
+   witness already is a bit vector, so nothing to slice; the win would be to stop
+   padding the stacked table to `2^26` -- the padded field copy is what doubles
+   the commit transient. Requires the mosaic-shaped stacking to accept
+   non-power-of-two aggregates, which it currently does not.
+
+**Verdict:** candidate 1 is pure win and cheap, candidate 2 is a bounded A/B, and
+candidate 3 is the same class of redesign as §31. Together 1+2 plausibly recover
+~1-1.5 GiB at `2^20` without touching parallelism; candidate 3 is the only one
+that could go further and it is not a merge.
