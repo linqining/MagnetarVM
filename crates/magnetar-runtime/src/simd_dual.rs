@@ -7122,6 +7122,13 @@ fn dynamic_segment_setup(
             crate::memory_gib()
         );
     }
+    // The decoded rows are dead once the bit vector is filled (nothing after
+    // setup reads them), so drop them before returning: that keeps them out of
+    // the commit/opening transient window. Measured at `2^18`: rss_peak after
+    // setup falls `1.82 -> 1.08 GiB`; the physical *footprint* is unchanged
+    // because those pages were never dirty, so this is an RSS/VM improvement,
+    // not a peak-footprint one (see TRACE_FREE_VERIFY_GAP.md §34.1).
+    drop(rows);
     Ok(DynamicSegmentSetup {
         bits,
         layout,

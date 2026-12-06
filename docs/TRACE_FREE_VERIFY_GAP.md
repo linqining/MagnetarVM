@@ -1095,3 +1095,35 @@ allocator retention across the parallel fill.
 candidate 3 is the same class of redesign as §31. Together 1+2 plausibly recover
 ~1-1.5 GiB at `2^20` without touching parallelism; candidate 3 is the only one
 that could go further and it is not a merge.
+
+### 34.1 Candidate 1 landed: the rows drop is an RSS win, not a footprint win
+
+`dynamic_segment_setup` now drops the decoded rows immediately after the bit
+vector is filled (nothing downstream reads them), with a comment recording the
+measurement.
+
+Effect at `2^18` (`MAGNETAR_PROFILE_SELECTED=1`):
+
+| point | before | after |
+| --- | ---: | ---: |
+| rss_peak after setup | 1.82 GiB | **1.08 GiB** |
+| footprint after setup | 2.32 GiB | 2.38 GiB (noise) |
+| footprint after witness commit | 3.14 GiB | 3.02 GiB |
+| `release` report | — | footprint `2.38 -> 2.38 GiB`, allocator returned **0.0 MiB** |
+
+So the drop removes ~0.74 GiB of *resident* pages but **moves no physical
+footprint**: the pages were anonymous-but-never-dirtied (the row decode writes
+the bit vector, not the row scratch), and macOS does not count clean anonymous
+pages in `ri_phys_footprint`. `malloc_zone_pressure_relief` likewise returns
+0 MiB, confirming there was nothing dirty to give back.
+
+The whole-process peak is therefore unchanged by this candidate
+(`3.36 GiB` without the gate, `2.67 GiB` with `MAGNETAR_SERIALIZE_ACCESS`), which
+matches the earlier §33 reading: the peak is set by the codeword/opening
+transients, not by these pages.
+
+**Verdict:** keep the drop (it is free, halves the selected worker's RSS, and
+avoids the pages ever being touched again), but do not count it as a memory
+compression — candidate 2 (the selected codeword rate) is the only one of the
+three that can move `ri_phys_footprint`, because it changes how many bytes are
+actually written.
