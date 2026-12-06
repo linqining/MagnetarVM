@@ -1223,3 +1223,54 @@ So the gate stays **opt-in** as a memory-first switch, with its honest profile
 documented: it trades ~0.75 GiB at `2^18` for ~30 % prove time, and it is not
 worth using at `2^16`. Making it a default would have been a regression for the
 shipped configuration — which is exactly why the A/B was re-run before flipping it.
+
+## 37. Candidate 3 re-examined: there is no padding waste — the cost is `base_cols`
+
+§34 proposed attacking the selected witness by "not padding the stacked table to
+the next power of two". Instrumenting `RingSwitchPackedBitPcs::commit` shows that
+hypothesis is **void**: the witness is exact.
+
+At `2^18` (`MAGNETAR_PROBE_GEOM=1`):
+
+```
+geom: vars=8191  constraints=4516  padded_rows=8192  base_cols=8192
+ring-switch commit: bits=2147483648 (= 2^31)  packed_values=16777216 (= 2^24)
+pcs commit: 3.45 s  values=16777216  pcs_log=24
+```
+
+* `bits = cycles x base_cols = 2^18 x 2^13 = 2^31` — already an exact power of two,
+  so no padding is discarded;
+* `packed = 2^31 / 128 = 2^24` field elements — the 128:1 packing is exact too;
+* at rate 1/4 the codeword is `2^26` cells = **1 GiB**, which is the
+  "`selected witness commit`" bump in §34.
+
+So there is nothing to reclaim from padding. The real number to attack is
+**`base_cols = 8192` bits per cycle**:
+
+| quantity | per cycle |
+| --- | --- |
+| raw witness bits | 8,192 bits = 1 KiB |
+| after 128:1 packing | 64 field elements = 1 KiB of message |
+| codeword at rate 1/4 | 4 KiB |
+
+The `0.28 / 0.10 GiB` peak cost we accepted for rate 1/4 (§35) is exactly this
+codeword, so the rate is already the compression knob available here.
+
+### Why `base_cols` is 8192
+
+`base_cols = (num_vars + 1).next_power_of_two()` of the **mixed** ALU/branch row:
+the row carries the union of every opcode class's variables (`vars = 8191`,
+`constraints = 4516`), while each cycle instantiates only the one opcode it
+executes. The other ~7/8 of the row is structurally zero, and zero bits still cost
+commitment space.
+
+That is the actual selected-witness compression project, and it is the same class
+as §31: split the mixed row into per-opcode-class segments so a cycle commits only
+its own class's columns, or commit the sparse pattern and prove membership with an
+extra sum-check. Both change the row layout that Virtual Spartan's proof is built
+on, i.e. a protocol change, not a tuning knob.
+
+**Verdict:** candidate 3 as written is not available (no padding). The reachable
+version is `base_cols` shrinking, which needs the mixed-row layout redesigned; the
+expected prize is large (the selected codeword is the single biggest transient at
+1 GiB per `2^18`, and 4 GiB per `2^20` at rate 1/4) but so is the risk.
