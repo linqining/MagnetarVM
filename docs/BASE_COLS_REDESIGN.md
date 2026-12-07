@@ -181,3 +181,51 @@ Three findings, and one that changes the design:
 The mechanical risk is therefore retired for the fill stage; what remains is
 wiring (steps 2-3: per-class gated rows, mosaic tables, claim split) plus the
 binding extension for `cycles_c`.
+
+## 8. Projection table (measurement-calibrated)
+
+Probe: `cargo run --release -p magnetar-testkit --example base_cols_projection`.
+It uses the runtime's own `mixed_row_relation_vars` for both the union row and
+each class's row, so the model is not a hand estimate.
+
+### 8.1 Calibration against the real prover
+
+For the `adds` bench the runtime measures `geom: vars=8191 base_cols=8192` and the
+selected witness commit is `values=2^24` at `2^18` (= 1 GiB of message at `2^20`).
+The probe reproduces both: `union_vars=4189 -> union_cols=8192`, and
+`2^20: message 1.00 GiB`. So the projection's column and byte arithmetic matches
+the shipped measurement.
+
+### 8.2 Reachable mixes (the dynamic path only produces ALU/Branch/Memory/Jump)
+
+| mix | union cols | split ratio | 2^20 message | 2^20 codeword (rate 1/4) |
+| --- | ---: | ---: | --- | --- |
+| adds: ALU + 1 Jump cycle | 8,192 | **2.00x** | 1.00 -> **0.50 GiB** | 4.00 -> **2.00 GiB** |
+| arith_memory (ALU 40 / Br 4 / Mem 8) | 16,384 | **2.36x** | 2.00 -> **0.85 GiB** | 8.00 -> **3.38 GiB** |
+| ALU 99.9 / Mem 0.1 | 16,384 | 3.99x | 2.00 -> 0.50 GiB | 8.00 -> 2.00 GiB |
+| ALU 95 / Mem 5 | 16,384 | 3.01x | 2.00 -> 0.66 GiB | 8.00 -> 2.66 GiB |
+| ALU 80 / Br 3 / Mem 17 | 16,384 | 2.33x | 2.00 -> 0.86 GiB | 8.00 -> 3.44 GiB |
+| ALU 60 / Br 10 / Mem 30 | 16,384 | 2.56x | 2.00 -> 0.78 GiB | 8.00 -> 3.13 GiB |
+| ALU 34 / Br 33 / Mem 33 (worst reachable) | 16,384 | **1.07x** | 2.00 -> 1.88 GiB | 8.00 -> 7.50 GiB |
+
+### 8.3 What the table decides
+
+1. **The split never loses** for any mix the dynamic path can produce: the worst
+   case (`ALU 34 / Branch 33 / Memory 33`) is still `1.07x`, and the realistic
+   shapes are `2.3-4x`. The earlier worry — "a uniform workload regresses" —
+   does not apply, because the 131,072-column Multiply/Divide/SDiv classes are
+   **unreachable** on this path (`verify_small_alu_branch_trace` and the dynamic
+   setup both restrict to ALU/Branch/Memory).
+2. **The prize is the single largest transient**: `2.00 GiB` of codeword at
+   `2^20` for the paper-shaped bench (`4.00 -> 2.00 GiB`), and `2.3-3.4x` of it
+   for mixed workloads. At `2^22` that is `16.00 -> 8.00 GiB` for the `adds`
+   shape, i.e. the same order as the whole paper memory target.
+3. **`arith_memory` (a real program in this repo) already gives 2.36x**, so the
+   benefit is not specific to the synthetic bench.
+
+### 8.4 Recommendation
+
+The projection supports doing steps 2-3: no reachable workload loses, the median
+gain is ~2.4x of the selected codeword, and the measured calibration shows the
+model is trustworthy. The cost is the multi-week wiring described in §4-§5, whose
+only real risk is the `cycles_c` binding extension.
