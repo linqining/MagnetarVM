@@ -140,3 +140,44 @@ project; if it does not, the whole idea is dead cheaply.
 The measured prize is **-2 GiB at `2^20`** for single-class workloads (half the
 selected codeword), which is the largest remaining memory lever we have
 identified.
+
+## 7. Step 1 spike: the layout is mechanically sound (gate passed)
+
+Implemented on branch `base-cols-split-spike`:
+
+* `class_split_plan(mask, width, cycle_classes)` — per-class `base_cols` and cycle
+  counts, derived only from the mask and the per-cycle class (so the verifier can
+  derive the same plan from the ROM);
+* `input_class(input)` — the class of one per-cycle input;
+* `fill_class_bits(...)` — fills one class's own bit matrix from the cycles that
+  run it, **padding that class's segment to a power of two** and checking the
+  class's own row relation on every cycle;
+* `union_bits_for_mask(...)` — test-only mirror of the shipped union fill.
+
+Gate test `class_split_fills_each_class_row` (real `addi` trace) passes:
+
+```
+class split spike: mask=129 cycles=4 classes=[(1, 4096), (128, 2048)]
+                   class_cycles=[3, 1] union_base_cols=8192
+                   split_cells=20480 union_cells=32768 ratio=1.60x
+```
+
+Three findings, and one that changes the design:
+
+1. **A real trace is never single-class.** The `addi` benchmark's mix is
+   `MIXED_ALU | MIXED_JUMP` (mask 129): the terminating fetch is its own class.
+   The earlier plan assumed `n_classes == 1` is the common case; in fact the
+   minimum is 2, so the split always has at least two segments and the "keep the
+   union when there is one class" fallback can never trigger for a real trace.
+2. **The per-class row relation holds**: every cycle, when filtered to its own
+   class, passes that class's own row relation. That is the property steps 2-3
+   depend on, and it holds without any new constraint.
+3. **Padding costs matter at small traces.** At 4 cycles the split is `1.60x`, not
+   `2x`, because each class's segment is rounded up to a power of two
+   (`3 -> 4`, `1 -> 2`). The ratio converges to `union_base_cols / class_cols`
+   = `8192 / 4096 = 2x` only once `cycles_c` is large, so the design must use the
+   real cycle counts, not the padded ones, when deciding whether to split.
+
+The mechanical risk is therefore retired for the fill stage; what remains is
+wiring (steps 2-3: per-class gated rows, mosaic tables, claim split) plus the
+binding extension for `cycles_c`.

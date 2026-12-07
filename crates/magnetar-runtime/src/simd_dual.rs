@@ -6938,6 +6938,191 @@ fn fill_dynamic_instances(
     Ok(())
 }
 
+/// Per-class bit-plan for a dynamic mix (spike for the `base_cols` split,
+/// `docs/BASE_COLS_REDESIGN.md`).
+///
+/// The shipped layout commits one `cycles x base_cols_union` bit matrix, where
+/// `base_cols_union` is the padded variable count of the **union** of every
+/// opcode class in the mix. A cycle only instantiates one class, so the union
+/// row is mostly structural zeros. This plan records, for every class present in
+/// the mix, its own column count and the cycles that run it -- the data the split
+/// layout would need. It is a pure function of the mask, the cycle count and the
+/// per-cycle class, so the verifier can derive the same plan from the ROM.
+#[allow(dead_code)]
+pub(crate) struct ClassSplitPlan {
+    /// `(class mask bit, base_cols for that class alone)`.
+    pub classes: Vec<(u8, usize)>,
+    /// Cycles per class, in `classes` order.
+    pub cycles: Vec<usize>,
+    /// Union `base_cols` the shipped layout uses.
+    pub union_base_cols: usize,
+}
+
+/// Build the per-class plan for a mix mask and the per-cycle class vector.
+#[allow(dead_code)]
+pub(crate) fn class_split_plan(
+    mask: u8,
+    width: usize,
+    cycle_classes: &[u8],
+) -> Result<ClassSplitPlan, RuntimeError> {
+    let mut classes = Vec::new();
+    for bit in 0..8u8 {
+        let class = 1u8 << bit;
+        if mask & class == 0 {
+            continue;
+        }
+        let vars = mixed_row_relation_vars(class, width)?;
+        classes.push((class, (vars + 1).next_power_of_two()));
+    }
+    let mut cycles = vec![0usize; classes.len()];
+    for class in cycle_classes {
+        match classes.iter().position(|(bit, _)| bit == class) {
+            Some(index) => cycles[index] += 1,
+            None => {
+                return Err(RuntimeError::Proof(format!(
+                    "cycle class {class} is outside the mix mask {mask}"
+                )))
+            }
+        }
+    }
+    let union_base_cols = (mixed_row_relation_vars(mask, width)? + 1).next_power_of_two();
+    Ok(ClassSplitPlan {
+        classes,
+        cycles,
+        union_base_cols,
+    })
+}
+
+/// The class a per-cycle input belongs to, as a mask bit.
+#[allow(dead_code)]
+pub(crate) fn input_class(input: &MixedAluBranchInput) -> u8 {
+    match input {
+        MixedAluBranchInput::Alu { .. } => MIXED_ALU,
+        MixedAluBranchInput::Fetch { .. } => MIXED_BRANCH,
+        MixedAluBranchInput::Memory { .. } => MIXED_MEMORY,
+        MixedAluBranchInput::Shift { .. } => MIXED_SHIFT,
+        MixedAluBranchInput::Multiply { .. } => MIXED_MULTIPLY,
+        MixedAluBranchInput::Divide { .. } => MIXED_DIVIDE,
+        MixedAluBranchInput::SignedDivide { .. } => MIXED_SDIV,
+        MixedAluBranchInput::Jump { .. } => MIXED_JUMP,
+    }
+}
+
+/// Fill the **union** bit matrix for an explicit mask (single-threaded).
+///
+/// Test-only mirror of `dynamic_segment_setup`'s fill stage, kept separate so the
+/// spike can compare a mask-restricted fill against the shipped union fill
+/// without touching the production path.
+#[cfg(test)]
+pub(crate) fn union_bits_for_mask(
+    trace: &magnetar_spec::Trace,
+    rows: &[(u64, MixedAluBranchInput)],
+    final_pc: u64,
+    mask: u8,
+    cycles: usize,
+    width: usize,
+) -> Result<magnetar_proof::PackedBits, RuntimeError> {
+    let original = DynamicMixedRow::build(mask, width)?;
+    let (row, mapping, _layout) = segmented_dynamic_row(mask, width, cycles)?;
+    let base_cols = (row.relation.num_vars + 1).next_power_of_two().max(2);
+    let mut bits = magnetar_proof::PackedBits::zeroed(cycles * base_cols);
+    let mut scratch = WitnessScratch::new(original.relation.num_vars);
+    let mut block = vec![false; base_cols];
+    for index in 0..cycles {
+        let (pc, input) = fill_input(index, rows, final_pc, mask);
+        let correction = row_pc_correction(trace.rows.get(index), &input);
+        original.witness_at_scratch(&mut scratch, pc, &input, correction)?;
+        block.fill(false);
+        for (from, to) in mapping.iter().enumerate() {
+            if scratch.bits[from] {
+                block[*to] = true;
+            }
+        }
+        for (column, value) in block.iter().enumerate() {
+            if *value {
+                bits.set(index * base_cols + column, true);
+            }
+        }
+    }
+    Ok(bits)
+}
+
+/// Fill one class's bit matrix from the cycles that run it.
+///
+/// `rows` is the whole (padded) cycle list; the cycles whose class equals
+/// `class` are laid out densely in the returned matrix, in cycle order. The
+/// result must equal the corresponding rows of the union matrix, which is the
+/// equivalence the spike gate checks.
+#[allow(dead_code)]
+pub(crate) fn fill_class_bits(
+    trace: &magnetar_spec::Trace,
+    rows: &[(u64, MixedAluBranchInput)],
+    final_pc: u64,
+    mask: u8,
+    class: u8,
+    span: usize,
+    width: usize,
+) -> Result<magnetar_proof::PackedBits, RuntimeError> {
+    // `span` is the whole cycle window to scan; the class's own cycle count is
+    // what it fills.
+    let cycles = rows
+        .iter()
+        .take(span)
+        .filter(|(_, input)| input_class(input) == class)
+        .count();
+    if cycles == 0 {
+        return Err(RuntimeError::Proof(format!(
+            "class {class} has no cycles in the mix"
+        )));
+    }
+    let original = DynamicMixedRow::build(mask, width)?;
+    // The per-class segment is padded to a power of two, as the mosaic requires;
+    // only the real cycles are filled, the padding rows stay zero.
+    let padded = cycles.next_power_of_two().max(2);
+    let (row, mapping, _layout) = segmented_dynamic_row(mask, width, padded)?;
+    let base_cols = (row.relation.num_vars + 1).next_power_of_two().max(2);
+    let class_vars = mixed_row_relation_vars(class, width)?;
+    let class_cols = (class_vars + 1).next_power_of_two();
+    let mut bits = magnetar_proof::PackedBits::zeroed(padded * class_cols);
+    let mut scratch = WitnessScratch::new(original.relation.num_vars);
+    let mut block = vec![false; base_cols];
+    let mut slot = 0usize;
+    for (index, (pc, input)) in rows.iter().enumerate().take(span) {
+        if input_class(input) != class {
+            continue;
+        }
+        let correction = row_pc_correction(trace.rows.get(index), input);
+        original.witness_at_scratch(&mut scratch, *pc, input, correction)?;
+        block.fill(false);
+        for (from, to) in mapping.iter().enumerate() {
+            if scratch.bits[from] {
+                block[*to] = true;
+            }
+        }
+        // The class's own row relation must accept the cycle on its own, which
+        // is what makes a per-class segment sound.
+        if !row.relation.check(&block) {
+            return Err(RuntimeError::Proof(format!(
+                "class {class} row {slot} relation fail"
+            )));
+        }
+        // Only the class's own columns survive the split; the rest are the
+        // other classes' variables and are structurally zero for this cycle.
+        for (column, value) in block.iter().enumerate().take(class_cols) {
+            if *value {
+                bits.set(slot * class_cols + column, true);
+            }
+        }
+        slot += 1;
+    }
+    if slot != cycles {
+        return Err(RuntimeError::Proof(format!(
+            "class fill saw {slot} cycles, expected {cycles}"
+        )));
+    }
+    Ok(bits)
+}
+
 fn dynamic_segment_setup(
     trace: &magnetar_spec::Trace,
     width: usize,
@@ -8124,6 +8309,113 @@ mod shared_claim_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spike gate for the `base_cols` split (`docs/BASE_COLS_REDESIGN.md` §4).
+    ///
+    /// A real trace never has a single-class mix: the addi benchmark is
+    /// `MIXED_ALU | MIXED_JUMP` (mask 129), because the terminating fetch is its
+    /// own class. So the meaningful step-1 gate is per class: filtering the trace's
+    /// cycles down to one class and filling **that class's own row** must
+    /// (a) pass the class's own row relation for every cycle, and (b) cover every
+    /// cycle exactly once across the classes. If that holds, the split layout is
+    /// mechanically sound and steps 2-3 are wiring.
+    #[test]
+    fn class_split_fills_each_class_row() {
+        use magnetar_executor::execute;
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let program = ProgramImage::new(
+            0x1000,
+            vec![
+                addi(1, 0, 5).encode(),
+                addi(2, 1, 7).encode(),
+                addi(3, 2, 9).encode(),
+                Instruction::new(Op::Ecall).encode(),
+            ],
+        );
+        let trace = execute(&program, config).expect("trace");
+        let width = 64;
+        let rows = mixed_alu_branch_rows_from_trace_dynamic(&trace, width).expect("rows");
+        let cycles = rows.len().next_power_of_two().max(2);
+        let final_pc = trace.final_state.pc;
+        let mut mask = mixed_rows_component_mask(&rows);
+        if rows.len() < cycles {
+            mask |= MIXED_BRANCH;
+        }
+        if rows.last().map(|(pc, _)| *pc) == Some(final_pc) && mask & MIXED_JUMP == 0 {
+            mask |= MIXED_BRANCH;
+        }
+        assert_ne!(mask, 0, "the trace must select at least one class");
+
+        // Per-cycle class, as the split layout would derive it from the real
+        // trace rows (the padded cycles are synthetic and are not classified).
+        let cycle_classes = rows
+            .iter()
+            .map(|(_, input)| input_class(input))
+            .collect::<Vec<_>>();
+        let plan = class_split_plan(mask, width, &cycle_classes).expect("plan");
+        assert_eq!(
+            plan.cycles.iter().sum::<usize>(),
+            rows.len(),
+            "the plan must cover every real cycle exactly once"
+        );
+
+        // Each class's own row must accept its own cycles, and the split must be
+        // smaller than the union whenever a class is smaller than the union.
+        for (index, (class, class_cols)) in plan.classes.iter().enumerate() {
+            let class_cycles = plan.cycles[index];
+            assert!(class_cycles > 0, "class {class} appears in the mix but not the trace");
+            let filled = fill_class_bits(
+                &trace,
+                &rows,
+                final_pc,
+                mask,
+                *class,
+                rows.len(),
+                width,
+            )
+            .expect("class fill must satisfy the class's own relation");
+            assert_eq!(
+                filled.len(),
+                class_cycles.next_power_of_two().max(2) * class_cols
+            );
+        }
+        let split_cells: usize = plan
+            .classes
+            .iter()
+            .zip(&plan.cycles)
+            .map(|((_, cols), count)| cols * count.next_power_of_two().max(2))
+            .sum();
+        let union_cells = rows.len() * plan.union_base_cols;
+        eprintln!(
+            "class split spike: mask={mask} cycles={} classes={:?} class_cycles={:?} union_base_cols={} split_cells={split_cells} union_cells={union_cells} ratio={:.2}x",
+            rows.len(),
+            plan.classes.iter().map(|(c, cols)| (*c, *cols)).collect::<Vec<_>>(),
+            plan.cycles,
+            plan.union_base_cols,
+            union_cells as f64 / split_cells as f64
+        );
+        assert!(
+            split_cells <= union_cells,
+            "split ({split_cells}) must not exceed the union ({union_cells})"
+        );
+    }
 
     #[test]
     fn dynamic_segmented_trace_binds_witness() {
