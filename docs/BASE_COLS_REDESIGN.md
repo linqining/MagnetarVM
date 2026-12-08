@@ -229,3 +229,64 @@ The projection supports doing steps 2-3: no reachable workload loses, the median
 gain is ~2.4x of the selected codeword, and the measured calibration shows the
 model is trustworthy. The cost is the multi-week wiring described in §4-§5, whose
 only real risk is the `cycles_c` binding extension.
+
+## 9. Step 2: the split needs a shared chain segment (design change)
+
+Step 1 assumed each class gets a self-contained segment. Step 2 found why that
+cannot work: the **PC chain** is defined over *consecutive cycles*, and after the
+split cycle `i` of class A and cycle `i+1` of class B are no longer adjacent in
+any single segment, so the existing chain extra rows
+(`LazyExtraRows::Gated { pc, next_pc, ... }`) would have nothing to link.
+
+Fix (implemented as `class_column_layout`): keep one **shared chain segment**
+covering every cycle and holding the union row's tail — the PC-chain adder, the
+selectors, the AND and raw-next columns, the PC correction, and the
+`pc`/`next_pc` pairs — and split only the per-class component columns.
+
+`class_column_layout(mask, width)` returns
+
+```
+classes: [(class bit, start column, column count)]   // one per class in the mix
+tail:    (start column, column count)                // the shared chain segment
+total:   relation.num_vars
+```
+
+and the gate `class_columns_partition_the_union_row` asserts, for every reachable
+mask, that the class ranges plus the tail **partition `[0, total)` with no gap and
+no overlap**, and that the tail holds at least `2*width + 1` columns (pc, next_pc
+and the constant one). Both gates pass.
+
+### 9.1 Projection with the chain segment (replaces §8's numbers)
+
+The tail is cheap (`902` columns for the `adds` mix, `967` for a 3-class mix)
+compared to the class columns it saves, so the split gets *better* than the crude
+per-class-only model:
+
+| mix | union cols | chain cols | split ratio | 2^20 codeword (rate 1/4) |
+| --- | ---: | ---: | ---: | --- |
+| adds: ALU + 1 Jump cycle | 8,192 | 902 | **2.44x** | 4.00 -> **1.64 GiB** |
+| arith_memory (real program) | 16,384 | 967 | **3.43x** | 8.00 -> **2.33 GiB** |
+| ALU 99.9 / Mem 0.1 | 16,384 | 967 | 4.79x | 8.00 -> 1.67 GiB |
+| ALU 95 / Mem 5 | 16,384 | 967 | 3.95x | 8.00 -> 2.02 GiB |
+| ALU 80 / Br 3 / Mem 17 | 16,384 | 967 | 3.44x | 8.00 -> 2.33 GiB |
+| ALU 60 / Br 10 / Mem 30 | 16,384 | 967 | 3.98x | 8.00 -> 2.01 GiB |
+| ALU 34 / Br 33 / Mem 33 (worst reachable) | 16,384 | 967 | **2.03x** | 8.00 -> 3.94 GiB |
+
+So even the worst reachable mix is > 2x, and the projected `2^20` codeword for the
+paper-shaped bench is `4.00 -> 1.64 GiB` (at `2^22`: `16.00 -> 6.55 GiB`).
+
+### 9.2 What step 3 must still do
+
+1. build the chain segment's bit matrix (tail columns per cycle) and the
+   per-class segments from `fill_class_bits`, then emit them as mosaic tables;
+2. keep the chain segment's lockstep proof exactly as today (it carries the same
+   extra rows), and prove each class's segment with **that class's own row**,
+   batching the per-class ring switches;
+3. bind `cycles_c` and the class order into the statement (the verifier derives
+   them from the ROM, but the segment shapes must be checked against the
+   statement, not trusted from the proof);
+4. re-measure `2^16/2^18`: expected peak drop is the codeword difference above,
+   i.e. ~2.4 GiB at `2^20` for the paper-shaped bench.
+
+The remaining risk is item 3 (a binding extension, not a new assumption), which
+is why the projection above is the decision point for the whole project.

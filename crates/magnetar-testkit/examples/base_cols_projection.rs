@@ -15,9 +15,20 @@ const BRANCH: u8 = 2;
 const MEMORY: u8 = 4;
 const JUMP: u8 = 128;
 
-fn cols_for(class: u8) -> usize {
-    let vars = simd_dual::mixed_row_relation_vars(class, 64).expect("class vars");
-    (vars + 1).next_power_of_two()
+/// Column counts of the **step-2 shape**: one shared chain segment (the union
+/// row's tail: PC chain, selectors, AND/raw-next columns) plus one segment per
+/// class, each padded to a power of two per cycle.
+fn step2_shape(mix: &[(u8, usize)]) -> (u8, usize, usize) {
+    let mask = mix.iter().fold(0u8, |acc, (class, _)| acc | *class);
+    let layout = simd_dual::class_column_layout(mask, 64).expect("layout");
+    let tail_cols = layout.tail.1;
+    let mut cells = 0usize;
+    for (index, (_, count)) in mix.iter().enumerate() {
+        let (_, _, class_cols) = layout.classes[index];
+        cells += count.next_power_of_two().max(2) * class_cols;
+    }
+    cells += mix.iter().map(|(_, count)| *count).sum::<usize>() * tail_cols;
+    (mask, tail_cols, cells)
 }
 
 fn report(name: &str, mix: &[(u8, usize)]) {
@@ -27,14 +38,10 @@ fn report(name: &str, mix: &[(u8, usize)]) {
     let mask = mix.iter().fold(0u8, |acc, (class, _)| acc | *class);
     let union_vars = simd_dual::mixed_row_relation_vars(mask, 64).expect("union vars");
     let union_cols = (union_vars + 1).next_power_of_two();
-    let mut split_cells = 0usize;
-    for (class, count) in mix {
-        let cols = cols_for(*class);
-        split_cells += count.next_power_of_two().max(2) * cols;
-    }
+    let (_mask2, tail_cols, split_cells) = step2_shape(mix);
     let union_cells = total * union_cols;
     let ratio = union_cells as f64 / split_cells as f64;
-    println!("{name}\n  union_vars={union_vars} union_cols={union_cols} union_cells={union_cells} split_cells={split_cells} ratio={ratio:.2}x");
+    println!("{name}\n  union_vars={union_vars} union_cols={union_cols} chain_cols={tail_cols} union_cells={union_cells} split_cells={split_cells} ratio={ratio:.2}x");
     // Selected witness: bits -> /128 field elements -> x16 B; codeword is 4x at
     // rate 1/4.
     for log_cycles in [20usize, 22] {

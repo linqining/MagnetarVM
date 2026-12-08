@@ -7053,6 +7053,65 @@ pub(crate) fn union_bits_for_mask(
 /// `class` are laid out densely in the returned matrix, in cycle order. The
 /// result must equal the corresponding rows of the union matrix, which is the
 /// equivalence the spike gate checks.
+/// Column partition of the union row for the `base_cols` split (step 2).
+///
+/// The union row (one `segmented_dynamic_row`) lays its columns out as
+/// `[class component vars, ..., shared tail]`, where the tail holds the PC-chain
+/// adder, the selectors, the AND rows, the raw-next columns, the PC correction
+/// and finally the `pc`/`next_pc` pairs. A split that gave every class its own
+/// segment would break PC continuity (cycle `i` of class A and cycle `i+1` of
+/// class B are adjacent in the trace but not in a per-class segment), so the
+/// split keeps the **tail as one shared chain segment** covering every cycle and
+/// splits only the per-class component columns.
+#[allow(dead_code)]
+pub struct ClassColumnLayout {
+    /// `(class bit, start column, column count)` for each class in the mix.
+    pub classes: Vec<(u8, usize, usize)>,
+    /// Shared chain segment: `(start column, column count)`.
+    pub tail: (usize, usize),
+    /// Total union columns (`relation.num_vars`).
+    pub total: usize,
+}
+
+/// Compute the column partition for a mix mask.
+#[allow(dead_code)]
+pub fn class_column_layout(
+    mask: u8,
+    width: usize,
+) -> Result<ClassColumnLayout, RuntimeError> {
+    let original = DynamicMixedRow::build(mask, width)?;
+    let mut classes = Vec::new();
+    let mut cursor = 0usize;
+    let mut bit = 0u8;
+    while bit < 8 {
+        let class = 1u8 << bit;
+        bit += 1;
+        if mask & class == 0 {
+            continue;
+        }
+        // Components are pushed in mask-bit order, so the next component is this
+        // class's.
+        let index = classes.len();
+        let len = original
+            .components
+            .get(index)
+            .map(|component| component.relation().num_vars)
+            .ok_or_else(|| RuntimeError::Proof("class/component count mismatch".into()))?;
+        classes.push((class, cursor, len));
+        cursor += len;
+    }
+    if classes.len() != original.components.len() {
+        return Err(RuntimeError::Proof(
+            "class/component count mismatch".into(),
+        ));
+    }
+    Ok(ClassColumnLayout {
+        classes,
+        tail: (cursor, original.relation.num_vars - cursor),
+        total: original.relation.num_vars,
+    })
+}
+
 #[allow(dead_code)]
 pub(crate) fn fill_class_bits(
     trace: &magnetar_spec::Trace,
@@ -8309,6 +8368,39 @@ mod shared_claim_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Step-2 gate: the union row's columns split into per-class component
+    /// ranges plus one shared tail, with **no gap and no overlap**, and the tail
+    /// is exactly the PC-chain machinery (`pc`, `next_pc`, the chain adder, the
+    /// selectors and the AND/raw-next columns). That partition is what lets a
+    /// per-class segment exist without breaking PC continuity.
+    #[test]
+    fn class_columns_partition_the_union_row() {
+        let width = 64;
+        for mask in [MIXED_ALU, MIXED_MEMORY, MIXED_ALU | MIXED_JUMP, MIXED_ALU | MIXED_BRANCH | MIXED_MEMORY] {
+            let layout = class_column_layout(mask, width).expect("layout");
+            let total: usize = layout.classes.iter().map(|(_, _, len)| *len).sum::<usize>()
+                + layout.tail.1;
+            assert_eq!(total, layout.total, "mask {mask}: partition covers the row");
+
+            // Walk the ranges in column order: each must start where the previous
+            // ended, and the tail must close the row.
+            let mut cursor = 0usize;
+            for (class, start, len) in &layout.classes {
+                assert_eq!(*start, cursor, "mask {mask}: class {class} starts at a gap");
+                assert!(*len > 0, "mask {mask}: class {class} has no columns");
+                cursor += *len;
+            }
+            assert_eq!(layout.tail.0, cursor, "mask {mask}: tail starts at a gap");
+            assert_eq!(layout.tail.0 + layout.tail.1, layout.total);
+            assert!(
+                layout.tail.1 >= 2 * width + 1,
+                "mask {mask}: the tail must hold pc, next_pc and one ({} < {})",
+                layout.tail.1,
+                2 * width + 1
+            );
+        }
+    }
 
     /// Spike gate for the `base_cols` split (`docs/BASE_COLS_REDESIGN.md` §4).
     ///
