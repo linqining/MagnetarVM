@@ -721,8 +721,48 @@ fn gated_shared_matrices_lazy<R: GatedRowLike>(
         );
     }
     let base_cols = (row.relation().num_vars + 1).next_power_of_two();
+    gated_shared_matrices_with_chain(row, cycles, statement, true)
+}
+
+/// As [`gated_shared_matrices_lazy`], but `chain = false` drops the cross-step
+/// PC-chain extra rows. A per-class segment of the `base_cols` split needs this:
+/// its rows are a subsequence of the cycles, so adjacent rows are not adjacent
+/// cycles and the machine chain does not hold there. Continuity is proven once
+/// on the chain segment; the class rows are bound to it by the multiset
+/// argument (`docs/BASE_COLS_REDESIGN.md` §13).
+fn gated_shared_matrices_with_chain<R: GatedRowLike>(
+    row: &R,
+    cycles: usize,
+    statement: Option<(u64, u64)>,
+    chain: bool,
+) -> Result<
+    (
+        usize,
+        [magnetar_proof::SharedBlockMatrix; 3],
+        [magnetar_proof::SharedBlockMatrix; 3],
+    ),
+    RuntimeError,
+> {
+    use magnetar_proof::spartan::MatrixPart;
+    use magnetar_proof::{LazyExtraRows, SharedBlockMatrix};
+
+    let s1_system = row.relation().to_system();
+    let mut s2_system = row.packed_companion_system();
+    for _ in s2_system.constraints.len()..s1_system.constraints.len() {
+        s2_system.add_constraint(
+            magnetar_constraint::Expr::constant(0u64),
+            magnetar_constraint::Expr::constant(1u64),
+            magnetar_constraint::Expr::constant(0u64),
+        );
+    }
+    let base_cols = (row.relation().num_vars + 1).next_power_of_two();
     let statement_rows = if statement.is_some() { 2 * row.width() } else { 0 };
-    let extra_count = cycles.saturating_sub(1) * row.width() + statement_rows;
+    let chain_rows = if chain {
+        cycles.saturating_sub(1) * row.width()
+    } else {
+        0
+    };
+    let extra_count = chain_rows + statement_rows;
     let a0 = SharedBlockMatrix::from_system(&s1_system, MatrixPart::A, cycles)
         .map_err(|error| RuntimeError::Proof(error.to_string()))?
         .with_extra_zero_rows(extra_count);
@@ -741,6 +781,7 @@ fn gated_shared_matrices_lazy<R: GatedRowLike>(
         next_pc: row.next_pc().to_vec(),
         one: row.one(),
         statement,
+        bare: !chain,
     };
     let a1 = SharedBlockMatrix::from_system(&s2_system, MatrixPart::A, cycles)
         .map_err(|error| RuntimeError::Proof(error.to_string()))?
@@ -7268,6 +7309,68 @@ impl GatedRowLike for PcChainRow {
     }
 }
 
+/// A per-class segment's row: the union row's class component, exposed through
+/// `GatedRowLike` so it can be proven with the existing lockstep machinery.
+///
+/// The component's relation uses the component's own local variables, and the
+/// component's `pc`/`next_pc`/`one` come from its own interface. The segment is
+/// proven **without** chain extra rows (`gated_shared_matrices_with_chain(..,
+/// false)`), because its rows are a subsequence of the cycles: continuity is a
+/// property of the chain segment, and the class rows are tied to it by the
+/// multiset binding.
+#[allow(dead_code)]
+pub struct ProjectedClassRow {
+    width: usize,
+    relation: magnetar_proof::dual_field::BitRelation,
+    pc: Vec<magnetar_constraint::VarId>,
+    next_pc: Vec<magnetar_constraint::VarId>,
+    one: magnetar_constraint::VarId,
+}
+
+impl ProjectedClassRow {
+    /// Build the projection for `class` out of the union row for `mask`.
+    #[allow(dead_code)]
+    pub fn new(mask: u8, class: u8, width: usize) -> Result<Self, RuntimeError> {
+        let original = DynamicMixedRow::build(mask, width)?;
+        let index = (0..8u8)
+            .filter(|bit| mask & (1 << bit) != 0)
+            .position(|bit| 1 << bit == class)
+            .ok_or_else(|| RuntimeError::Proof(format!("class {class} is not in the mix")))?;
+        let component = original
+            .components
+            .get(index)
+            .ok_or_else(|| RuntimeError::Proof("class/component count mismatch".into()))?;
+        Ok(Self {
+            width,
+            relation: component.relation().clone(),
+            pc: component.pc().to_vec(),
+            next_pc: component.next_pc().to_vec(),
+            one: component.one(),
+        })
+    }
+}
+
+impl GatedRowLike for ProjectedClassRow {
+    fn relation(&self) -> &magnetar_proof::dual_field::BitRelation {
+        &self.relation
+    }
+    fn packed_companion_system(&self) -> magnetar_constraint::ConstraintSystem {
+        self.relation.to_system()
+    }
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn pc(&self) -> &[magnetar_constraint::VarId] {
+        &self.pc
+    }
+    fn next_pc(&self) -> &[magnetar_constraint::VarId] {
+        &self.next_pc
+    }
+    fn one(&self) -> magnetar_constraint::VarId {
+        self.one
+    }
+}
+
 /// The chain segment's witness: `pc(i) || next_pc(i) || 1` for every cycle.
 #[allow(dead_code)]
 pub(crate) fn chain_row_bits(
@@ -7384,7 +7487,10 @@ pub(crate) fn fill_class_bits(
         .get(index)
         .ok_or_else(|| RuntimeError::Proof("class/component count mismatch".into()))?;
     let padded = cycles.next_power_of_two().max(2);
-    let mut bits = magnetar_proof::PackedBits::zeroed(padded * class_cols);
+    // The lockstep layout requires the witness to be a power-of-two multiple of
+    // the padded row stride, so each cycle pays `base_cols` columns.
+    let stride = (class_cols + 1).next_power_of_two();
+    let mut bits = magnetar_proof::PackedBits::zeroed(padded * stride);
     let mut scratch = WitnessScratch::new(original.relation.num_vars);
     let mut block = vec![false; base_cols];
     let mut slot = 0usize;
@@ -7411,7 +7517,7 @@ pub(crate) fn fill_class_bits(
         }
         for (column, value) in slice.iter().enumerate() {
             if *value {
-                bits.set(slot * class_cols + column, true);
+                bits.set(slot * stride + column, true);
             }
         }
         slot += 1;
@@ -8611,6 +8717,112 @@ mod shared_claim_tests {
 mod tests {
     use super::*;
 
+    /// End-to-end split gate: chain segment + every per-class segment each prove
+    /// and verify, using the dedicated `${chain, projected}` rows and no cross-step
+    /// chain rows on the class segments.
+    #[test]
+    #[ignore = "integration probe: per-class segments hit a matrix-dimension mismatch in the shared-block lockstep path; see docs/BASE_COLS_REDESIGN.md §14"]
+    fn split_segments_each_prove_and_verify() {
+        use magnetar_executor::execute;
+        use magnetar_pcs::P3SharedPcs;
+        use magnetar_proof::{
+            prove_lockstep_bits, verify_lockstep_bits, BitPcs, RingSwitchPackedBitPcs,
+        };
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let program = ProgramImage::new(
+            0x1000,
+            vec![
+                addi(1, 0, 5).encode(),
+                addi(2, 1, 7).encode(),
+                addi(3, 2, 9).encode(),
+                Instruction::new(Op::Ecall).encode(),
+            ],
+        );
+        let trace = execute(&program, config).expect("trace");
+        let width = 64;
+        let rows = mixed_alu_branch_rows_from_trace_dynamic(&trace, width).expect("rows");
+        let cycles = rows.len().next_power_of_two().max(2);
+        let final_pc = trace.final_state.pc;
+        let mask = dynamic_mask(&rows, &trace);
+        let backend =
+            RingSwitchPackedBitPcs::new(P3SharedPcs::new(100, Vec::new(), Vec::new(), Vec::new()));
+
+        // Chain segment: with the statement bounds, which is what ties the chain
+        // to the machine's entry/exit PCs.
+        let chain_row = PcChainRow::new(width);
+        let chain_cols = chain_row.base_cols().next_power_of_two();
+        let chain_witness = chain_row_bits(&rows, final_pc, mask, cycles, width);
+        let (base_cols, s1, s2) =
+            gated_shared_matrices_lazy(&chain_row, cycles, Some((rows[0].0, final_pc)))
+                .expect("chain matrices");
+        assert_eq!(base_cols, chain_cols);
+        let layout = segment_layout(cycles * base_cols).expect("layout");
+        let chain_bools: Vec<bool> = (0..chain_witness.len())
+            .map(|index| chain_witness.get(index))
+            .collect();
+        let chain_proof = prove_lockstep_bits(
+            &chain_bools, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
+        )
+        .expect("chain proof");
+        verify_lockstep_bits(
+            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &chain_proof, &backend,
+        )
+        .expect("chain verification");
+
+        // Per-class segments: projected component row, no chain rows.
+        let plan = class_split_plan_for_trace(&trace, width).expect("plan");
+        assert!(plan.classes.len() >= 2, "the addi mix has at least two classes");
+        for (class, _) in &plan.classes {
+            let row = ProjectedClassRow::new(mask, *class, width).expect("projected row");
+            let class_cycles = class_split_plan_for_trace(&trace, width)
+                .expect("plan")
+                .cycles[plan.classes.iter().position(|(c, _)| c == class).unwrap()]
+            .next_power_of_two()
+            .max(2);
+            let witness = class_bits_for_trace(&trace, width, *class).expect("class bits");
+            assert_eq!(
+                witness.len(),
+                class_cycles * row.relation().num_vars.next_power_of_two()
+            );
+            let (base_cols, s1, s2) =
+                gated_shared_matrices_with_chain(&row, class_cycles, None, false)
+                    .expect("class matrices");
+            let layout = segment_layout(class_cycles * base_cols).expect("layout");
+            eprintln!(
+                "class {class}: vars={} base_cols={base_cols} cycles={class_cycles} bits={} segments={:?}",
+                row.relation().num_vars,
+                witness.len(),
+                layout.segments.iter().map(|s| s.len).collect::<Vec<_>>()
+            );
+            let bools: Vec<bool> = (0..witness.len()).map(|index| witness.get(index)).collect();
+            let proof = prove_lockstep_bits(
+                &bools, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
+            )
+            .expect("class proof");
+            verify_lockstep_bits(
+                &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &proof, &backend,
+            )
+            .unwrap_or_else(|error| panic!("class {class} verification failed: {error}"));
+        }
+    }
+
     /// Step-4b gate: the chain segment is provable **on its own** with the
     /// dedicated `PcChainRow`, and the verifier accepts it. This is the component
     /// the redesign was missing: the union row's relation spans the class
@@ -8796,6 +9008,7 @@ mod tests {
                 fill_class_bits(&trace, &rows, final_pc, mask, *class, rows.len(), width)
                     .expect("class fill");
             let (_, start, class_cols) = layout.classes[index];
+            let stride = (class_cols + 1).next_power_of_two();
             let mut slot = 0usize;
             for (row_index, (_, input)) in rows.iter().enumerate() {
                 if input_class(input) != *class {
@@ -8803,7 +9016,7 @@ mod tests {
                 }
                 for column in 0..class_cols {
                     assert_eq!(
-                        filled.get(slot * class_cols + column),
+                        filled.get(slot * stride + column),
                         union.get(row_index * base_cols + start + column),
                         "class {class} bit (cycle {row_index}, col {column}) differs"
                     );
@@ -8920,12 +9133,13 @@ mod tests {
             assert!(class_cycles > 0, "class {class} appears in the mix but not the trace");
             let layout = class_column_layout(mask, width).expect("layout");
             let class_cols = layout.classes[index].2;
+            let stride = (class_cols + 1).next_power_of_two();
             let filled =
-                fill_class_bits(&trace, &rows, final_pc, mask, *class, rows.len(), width)
+                fill_class_bits(&trace, &rows, final_pc, mask, *class, cycles, width)
                     .expect("class fill must satisfy the projected component relation");
             assert_eq!(
                 filled.len(),
-                class_cycles.next_power_of_two().max(2) * class_cols
+                class_cycles.next_power_of_two().max(2) * stride
             );
         }
         let split_cells: usize = plan

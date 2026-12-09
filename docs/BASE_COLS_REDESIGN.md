@@ -517,3 +517,58 @@ component that is already proven and profiled.
 So the project no longer has an unproven algebraic step: the last risk is
 engineering effort (threading a second Shout + the index columns through the
 statement, the prover and the verifier), not a new argument.
+
+## 14. End-to-end attempt: two corrections and one blocker
+
+Attempting the real integration surfaced two corrections to §9-§12 and one
+blocker. All are recorded here rather than hidden, because they change the
+numbers the project is being judged on.
+
+### 14.1 Correction: the per-class stride is padded, so the win is 1.88x, not 3.02x
+
+§9-§12 measured class segments using the component's raw variable count
+(`2452` for the ALU component). The lockstep layout requires the witness to be a
+power-of-two multiple of the row's padded stride, so each cycle actually pays
+`(num_vars + 1).next_power_of_two()` — `4096` for ALU, not `2452`.
+
+Re-measured with the padded stride (`base_cols_split_memory`):
+
+| size | union bits | chain bits | class bits | message | codeword (1/4) | ratio |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 2^14 | 2^27 | 4.19M | 67.1M | 16.0 -> 8.5 MiB | 64.0 -> 34.0 MiB | **1.88x** |
+| 2^16 | 2^29 | 16.8M | 268.4M | 64.0 -> 34.0 MiB | 256.0 -> 136.0 MiB | **1.88x** |
+
+Per cycle: union `8192` -> split `4096 (ALU) + 256 (chain) = 4352`, i.e. `1.88x`.
+At `2^20` that is message `1.00 -> 0.53 GiB`, codeword `4.00 -> 2.13 GiB`. Still a
+material win, but the `3.02x` in §12.1 was an over-claim caused by using the
+unpadded component width, and it is retracted.
+
+### 14.2 Blocker: per-class segments hit a matrix-dimension mismatch
+
+`gated_shared_matrices_with_chain(row, cycles, None, false)` now drops the
+cross-step chain rows (`LazyExtraRows::Gated { bare: true }`, added to
+`magnetar-proof`), which is the piece that makes a subsequence segment provable at
+all. With that in place the chain segment proves and verifies (§12), but each
+**class** segment fails inside the shared-block lockstep prover with
+`Proof(Pcs(Dimensions))`: the shared-block matrices are built from the component's
+constraint system, whose row count and stride are those of the *union* row, while
+the segment's layout is the component's. Reconciling them needs the block-matrix
+builder to accept a projected system (`SharedBlockMatrix::from_projected_system`)
+rather than only `from_system` over the whole row.
+
+The probe is kept in the tree as `split_segments_each_prove_and_verify`,
+`#[ignore]`d with that reason, so the failure is reproducible rather than folklore.
+
+### 14.3 Where that leaves the project
+
+| item | state |
+| --- | --- |
+| witness-level split, gates 1-3 | done, green |
+| chain row + chain proof | done, green |
+| per-class proof over the projected system | **blocked** on the shared-block projection |
+| position binding (Shout multiset) | feasible (§13), unstarted |
+| memory win | **1.88x measured** (corrected from 3.02x) |
+
+So the redesign is *not* wired end to end: the honest stopping point is
+"witness layout + chain proof + measured 1.88x win", with two remaining pieces
+(projected block matrices, Shout binding) that are both bounded but real.

@@ -26,6 +26,11 @@ pub enum LazyExtraRows {
         next_pc: Vec<usize>,
         one: usize,
         statement: Option<(u64, u64)>,
+        /// Split layouts: a per-class segment has no cross-step PC chain (the
+        /// chain segment proves continuity separately), so its extra rows are
+        /// statement-only. Defaults to `false`, which keeps every existing
+        /// caller byte-identical.
+        bare: bool,
     },
 }
 
@@ -100,10 +105,11 @@ impl LazyExtraRows {
             next_pc,
             one,
             statement,
+            bare,
             ..
         } = self;
         let mut sum = F2_128::from(0u64);
-        let chain_instances = cycles.saturating_sub(1);
+        let chain_instances = if *bare { 0 } else { cycles.saturating_sub(1) };
         match part {
             1 => {
                 let local_weight = col_local_eq[*one];
@@ -192,6 +198,7 @@ impl LazyExtraRows {
             next_pc,
             one,
             statement,
+            bare,
             ..
         } = self;
         if !width.is_power_of_two() || !extra_base.is_multiple_of(1usize << extra_bits) {
@@ -351,6 +358,7 @@ impl LazyExtraRows {
             next_pc,
             one,
             statement,
+            ..
         } = self;
         let chain = cycles.saturating_sub(1);
         if offset < chain * width {
@@ -426,6 +434,7 @@ impl LazyExtraRows {
             next_pc,
             one,
             statement,
+            ..
         } = self;
         let chain = cycles.saturating_sub(1);
         if instance < chain {
@@ -484,6 +493,7 @@ impl LazyExtraRows {
             next_pc,
             one,
             statement,
+            ..
         } = self;
         let mut offset = 0usize;
         for instance in 0..cycles.saturating_sub(1) {
