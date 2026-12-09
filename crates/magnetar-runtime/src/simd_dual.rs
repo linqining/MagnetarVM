@@ -783,15 +783,32 @@ fn gated_shared_matrices_with_chain<R: GatedRowLike>(
         statement,
         bare: !chain,
     };
-    let a1 = SharedBlockMatrix::from_system(&s2_system, MatrixPart::A, cycles)
-        .map_err(|error| RuntimeError::Proof(error.to_string()))?
-        .with_lazy_extra(pattern(0));
-    let b1 = SharedBlockMatrix::from_system(&s2_system, MatrixPart::B, cycles)
-        .map_err(|error| RuntimeError::Proof(error.to_string()))?
-        .with_lazy_extra(pattern(1));
-    let c1 = SharedBlockMatrix::from_system(&s2_system, MatrixPart::C, cycles)
-        .map_err(|error| RuntimeError::Proof(error.to_string()))?
-        .with_lazy_extra(pattern(2));
+    // Without a chain and without statement bounds there are no extra rows to
+    // add; the sparse rows alone carry the relation, so skip the lazy pattern
+    // entirely (it cannot describe zero extra rows).
+    let plain = !chain && statement.is_none() && extra_count == 0;
+    let with_extra = |matrix: SharedBlockMatrix, part: u8| {
+        if plain {
+            matrix
+        } else {
+            matrix.with_lazy_extra(pattern(part))
+        }
+    };
+    let a1 = with_extra(
+        SharedBlockMatrix::from_system(&s2_system, MatrixPart::A, cycles)
+            .map_err(|error| RuntimeError::Proof(error.to_string()))?,
+        0,
+    );
+    let b1 = with_extra(
+        SharedBlockMatrix::from_system(&s2_system, MatrixPart::B, cycles)
+            .map_err(|error| RuntimeError::Proof(error.to_string()))?,
+        1,
+    );
+    let c1 = with_extra(
+        SharedBlockMatrix::from_system(&s2_system, MatrixPart::C, cycles)
+            .map_err(|error| RuntimeError::Proof(error.to_string()))?,
+        2,
+    );
     Ok((base_cols, [a0, b0, c0], [a1, b1, c1]))
 }
 
@@ -8721,7 +8738,6 @@ mod tests {
     /// and verify, using the dedicated `${chain, projected}` rows and no cross-step
     /// chain rows on the class segments.
     #[test]
-    #[ignore = "integration probe: per-class segments fail with Proof(Pcs(Dimensions)) in the shared-block lockstep path; see docs/BASE_COLS_REDESIGN.md §14.2"]
     fn split_segments_each_prove_and_verify() {
         use magnetar_executor::execute;
         use magnetar_pcs::P3SharedPcs;
@@ -8805,12 +8821,6 @@ mod tests {
                 gated_shared_matrices_with_chain(&row, class_cycles, None, false)
                     .expect("class matrices");
             let layout = segment_layout(class_cycles * base_cols).expect("layout");
-            eprintln!(
-                "class {class}: vars={} base_cols={base_cols} cycles={class_cycles} bits={} segments={:?}",
-                row.relation().num_vars,
-                witness.len(),
-                layout.segments.iter().map(|s| s.len).collect::<Vec<_>>()
-            );
             let bools: Vec<bool> = (0..witness.len()).map(|index| witness.get(index)).collect();
             let proof = prove_lockstep_bits(
                 &bools, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,

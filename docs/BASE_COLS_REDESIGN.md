@@ -625,3 +625,48 @@ task.
 4. thread `class_split_digest` + the new proof bundle through
    `UnifiedTraceProof`, the statement and the verifier;
 5. measure `2^16/2^18` end to end and compare against the `1.88x` witness win.
+
+## 16. Phase 2: the blocker is resolved — per-class segments prove and verify
+
+The `Proof(Pcs(Dimensions))` from §14.2 was not a dimension mismatch in the
+projection. It was **an extra-row count of zero**: when a class segment has no
+cross-step chain rows (`bare`) and no statement bounds, `extra_count == 0`, and the
+lazy extra-row pattern (`LazyExtraRows::Gated`) cannot describe *zero* extra rows —
+it always emits some, so the packed matrices end up with more rows than the sparse
+ones and the lockstep prover rejects with `Dimensions`.
+
+The fix is one branch: when there is no chain and no statement, skip
+`with_lazy_extra` entirely and let the sparse rows alone carry the relation.
+
+```
+let plain = !chain && statement.is_none() && extra_count == 0;
+```
+
+With that, `split_segments_each_prove_and_verify` passes: the chain segment proves
+and verifies with its statement bounds, and every class segment proves and verifies
+against its projected component relation with no chain and no bounds. Measured
+segment shapes for the `adds` trace:
+
+```
+class ALU   : vars=2452 base_cols=4096 cycles=4 bits=16384
+class JUMP  : vars=835  base_cols=1024 cycles=2 bits=2048
+chain       : base_cols=256
+```
+
+which is exactly the `1.88x` per-cycle arithmetic of §14.1
+(`4096 + 256 = 4352` against the union's `8192`).
+
+### 16.1 What that changes about the design
+
+Two assumptions were confirmed by the fix:
+
+1. **class segments must not carry statement bounds** — the segment's row 0 is the
+   class's first cycle, not the machine's entry, so binding it to
+   `(initial_pc, final_pc)` fails verification (`lockstep inner mismatch`, observed
+   and recorded);
+2. **class segments must not carry chain rows** — their rows are a subsequence, so
+   adjacent rows are not adjacent cycles.
+
+So the trust split is exactly as designed: the chain segment is the only place with
+machine bounds and continuity, and the class segments are bound to it by the §13
+multiset argument. Phase-2 items 1-2 of §15.4 are done; items 3-5 remain.
