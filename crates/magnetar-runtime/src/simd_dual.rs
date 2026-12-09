@@ -6949,7 +6949,7 @@ fn fill_dynamic_instances(
 /// layout would need. It is a pure function of the mask, the cycle count and the
 /// per-cycle class, so the verifier can derive the same plan from the ROM.
 #[allow(dead_code)]
-pub(crate) struct ClassSplitPlan {
+pub struct ClassSplitPlan {
     /// `(class mask bit, base_cols for that class alone)`.
     pub classes: Vec<(u8, usize)>,
     /// Cycles per class, in `classes` order.
@@ -7053,6 +7053,74 @@ pub(crate) fn union_bits_for_mask(
 /// `class` are laid out densely in the returned matrix, in cycle order. The
 /// result must equal the corresponding rows of the union matrix, which is the
 /// equivalence the spike gate checks.
+/// Convenience wrappers for the step-4 measurement example: derive the plan and
+/// the split witnesses from a trace, using the same mask rules the prover uses.
+#[allow(dead_code)]
+pub fn class_split_plan_for_trace(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<ClassSplitPlan, RuntimeError> {
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let mask = dynamic_mask(&rows, trace);
+    let cycles = rows.len().next_power_of_two().max(2);
+    let final_pc = trace.final_state.pc;
+    let classes: Vec<u8> = (0..cycles)
+        .map(|index| input_class(&fill_input(index, &rows, final_pc, mask).1))
+        .collect();
+    class_split_plan(mask, width, &classes)
+}
+
+#[allow(dead_code)]
+pub fn union_bits_for_trace(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<magnetar_proof::PackedBits, RuntimeError> {
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let mask = dynamic_mask(&rows, trace);
+    let cycles = rows.len().next_power_of_two().max(2);
+    let final_pc = trace.final_state.pc;
+    let setup = dynamic_segment_setup(trace, width)?;
+    let _ = (mask, cycles, final_pc);
+    Ok(setup.bits)
+}
+
+#[allow(dead_code)]
+pub fn chain_bits_for_trace(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<magnetar_proof::PackedBits, RuntimeError> {
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let mask = dynamic_mask(&rows, trace);
+    let cycles = rows.len().next_power_of_two().max(2);
+    chain_bits(trace, &rows, trace.final_state.pc, mask, cycles, width)
+}
+
+#[allow(dead_code)]
+pub fn class_bits_for_trace(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+    class: u8,
+) -> Result<magnetar_proof::PackedBits, RuntimeError> {
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let mask = dynamic_mask(&rows, trace);
+    let cycles = rows.len().next_power_of_two().max(2);
+    fill_class_bits(trace, &rows, trace.final_state.pc, mask, class, cycles, width)
+}
+
+/// The mix mask the prover derives for a trace (same rules as
+/// `dynamic_segment_setup`).
+#[allow(dead_code)]
+pub fn dynamic_mask(rows: &[(u64, MixedAluBranchInput)], trace: &magnetar_spec::Trace) -> u8 {
+    let mut mask = mixed_rows_component_mask(rows);
+    if rows.len() < rows.len().next_power_of_two().max(2) {
+        mask |= MIXED_BRANCH;
+    }
+    if rows.last().map(|(pc, _)| *pc) == Some(trace.final_state.pc) && mask & MIXED_JUMP == 0 {
+        mask |= MIXED_BRANCH;
+    }
+    mask
+}
+
 /// Statement-level binding of the split layout (step 3).
 ///
 /// The verifier must not trust the segment shapes from the proof: the class
@@ -7188,12 +7256,12 @@ pub(crate) fn fill_class_bits(
     span: usize,
     width: usize,
 ) -> Result<magnetar_proof::PackedBits, RuntimeError> {
-    // `span` is the whole cycle window to scan; the class's own cycle count is
-    // what the segment fills.
-    let cycles = rows
-        .iter()
-        .take(span)
-        .filter(|(_, input)| input_class(input) == class)
+    // `span` is the whole (padded) cycle window to scan; padded cycles use the
+    // runtime's padding input, which has its own class.
+    let cycles = (0..span)
+        .filter(|index| {
+            input_class(&fill_input(*index, rows, final_pc, mask).1) == class
+        })
         .count();
     if cycles == 0 {
         return Err(RuntimeError::Proof(format!(
@@ -7225,12 +7293,13 @@ pub(crate) fn fill_class_bits(
     let mut scratch = WitnessScratch::new(original.relation.num_vars);
     let mut block = vec![false; base_cols];
     let mut slot = 0usize;
-    for (row_index, (pc, input)) in rows.iter().enumerate().take(span) {
-        if input_class(input) != class {
+    for row_index in 0..span {
+        let (pc, input) = fill_input(row_index, rows, final_pc, mask);
+        if input_class(&input) != class {
             continue;
         }
-        let correction = row_pc_correction(trace.rows.get(row_index), input);
-        original.witness_at_scratch(&mut scratch, *pc, input, correction)?;
+        let correction = row_pc_correction(trace.rows.get(row_index), &input);
+        original.witness_at_scratch(&mut scratch, pc, &input, correction)?;
         block.fill(false);
         for (from, to) in mapping.iter().enumerate() {
             if scratch.bits[from] {

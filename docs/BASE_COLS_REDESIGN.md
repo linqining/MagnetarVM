@@ -341,3 +341,54 @@ function.
    (`2.44x` for the adds shape, `3.43x` for `arith_memory`).
 
 Steps 1-3 are all gated and green; step 4 is where the measured numbers land.
+
+## 11. Step 4: the memory claim is now measured (2.44x, matching the projection)
+
+`crates/magnetar-testkit/examples/base_cols_split_memory.rs` builds, for the real
+`adds` trace, the union witness and the step-2 split witness (chain segment plus
+one segment per class) and reports their real commitment sizes:
+
+| size | union bits | chain bits | class bits | message | codeword (rate 1/4) | ratio |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 2^14 | 2^27 | 14.8M | 40.2M | 16.0 -> 6.6 MiB | 64.0 -> 26.2 MiB | **2.44x** |
+| 2^16 | 2^29 | 59.1M | 160.7M | 64.0 -> 26.2 MiB | 256.0 -> 104.8 MiB | **2.44x** |
+
+Scaling to the `2^20` bench that the prover actually runs: message `1.00 ->
+0.41 GiB`, codeword `4.00 -> 1.64 GiB` — **identical to the §9.1 projection**,
+so the calibration holds end to end.
+
+Two details the measurement pinned down:
+
+1. **Padding cycles belong to a class.** A trace with `2^k` rows pads to `2^(k+1)`
+   cycles, and those padding cycles are class `MIXED_BRANCH` (the runtime's
+   `dynamic_padding_input`). Mis-classifying them (as the first version of the
+   probe did) inflates the split by counting a whole 16,384-column Branch segment
+   of padding; classifying them correctly gives the 2.44x. The plan therefore
+   classifies **all** padded cycles, not just the real rows.
+2. **The chain segment is cheap**: 59.1M bits vs 160.7M for the class segments at
+   `2^16`, i.e. about 27 % — and it is the price of keeping PC continuity.
+
+### 11.1 Honest scope of step 4
+
+The measurement covers the committed witness (the object the redesign is about),
+but **not** the proof wiring, and the reason is a real finding rather than
+laziness: the chain segment cannot be proven by `prove_lockstep_bits` as-is. That
+API takes a row whose `BitRelation` spans *all* of the row's variables, while the
+chain segment holds the union row's tail — whose constraints reference the class
+components too. Proving the chain on its own therefore needs a **dedicated chain
+row**: a small row over `{pc, next_pc, one}` plus the PC-step adder, carrying only
+the continuity constraints (and the statement bounds). That is new code, not
+wiring, and it is the last piece of the design that has not been demonstrated.
+
+So the state of the project is:
+
+| step | deliverable | state |
+| --- | --- | --- |
+| 1 | per-class fill + own-relation gate | done, gated |
+| 2 | shared chain segment + column partition | done, gated |
+| 3 | component projection + recomposition + layout binding digest | done, gated |
+| 4a | split commitment memory (`2.44x` measured) | **done, measured** |
+| 4b | chain row + per-class lockstep wiring + statement threading | not started |
+
+4a was the decision input and it is green; 4b is the remaining engineering, whose
+only new component is the chain row.
