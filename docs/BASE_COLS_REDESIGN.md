@@ -290,3 +290,54 @@ paper-shaped bench is `4.00 -> 1.64 GiB` (at `2^22`: `16.00 -> 6.55 GiB`).
 
 The remaining risk is item 3 (a binding extension, not a new assumption), which
 is why the projection above is the decision point for the whole project.
+
+## 10. Step 3: the per-class row is a *projection*, not `build(class)`
+
+Step 1/2 assumed a class segment could be proven with
+`DynamicMixedRow::build(class)`. Step 3 found that is **wrong**: that row is a
+fresh, self-contained row — it re-introduces its own PC chain, its own selectors
+and its own variable numbering — so it is a *different polynomial* from the union
+row's class component. Comparing the two fails immediately (bit `(cycle 0, col
+2454)` differs).
+
+The correct object is the **projection** of the union row onto that class:
+
+* the union row's `components` are laid out in mask-bit order, each with its own
+  local variable space (`PcComponent::relation()`);
+* the union's `mapping` sends component-local variable `l` to union column
+  `offset + l`;
+* so the class segment is the union block sliced at
+  `[start, start + len)` from `class_column_layout`, judged by
+  **`component.relation()`** — the component's own local relation.
+
+That is what `fill_class_bits` now does, and the gates confirm it:
+
+| gate | property | result |
+| --- | --- | --- |
+| `class_columns_partition_the_union_row` | class ranges + tail partition `[0,total)` | pass |
+| `class_split_fills_each_class_row` | the projected component relation accepts **every** cycle of its class | pass |
+| `split_segments_recompose_the_union_matrix` | chain segment == union tail bit-for-bit, and each class segment == the union's class block bit-for-bit | pass |
+| `class_split_digest_binds_the_layout` | the layout digest changes with class order, column count, cycle count and width | pass |
+
+### 10.1 The binding
+
+`class_split_digest(plan, width)` hashes the class order, each class's
+`base_cols`, its cycle count and the width into a SHA-256 digest. The verifier
+derives the plan from the ROM and compares the digest against the statement, so
+no shape is ever trusted from the proof. That is the "binding extension" §9.2
+flagged as the remaining risk — it is now implemented and gated; what remains is
+threading it through `statement`/`UnifiedTraceProof` rather than only existing as a
+function.
+
+### 10.2 What is left for step 4
+
+1. thread `class_split_digest` through the statement and the proof;
+2. emit the chain table and the `n_classes` class tables as mosaic tables and
+   carry their openings in the proof;
+3. prove the chain segment with the union row's tail relation (as today) and each
+   class segment with its projected component relation, batching the per-class
+   ring switches;
+4. measure `2^16/2^18` peak, prove wall and proof size against §9.1's projection
+   (`2.44x` for the adds shape, `3.43x` for `arith_memory`).
+
+Steps 1-3 are all gated and green; step 4 is where the measured numbers land.

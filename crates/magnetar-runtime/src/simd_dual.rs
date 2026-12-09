@@ -7053,6 +7053,28 @@ pub(crate) fn union_bits_for_mask(
 /// `class` are laid out densely in the returned matrix, in cycle order. The
 /// result must equal the corresponding rows of the union matrix, which is the
 /// equivalence the spike gate checks.
+/// Statement-level binding of the split layout (step 3).
+///
+/// The verifier must not trust the segment shapes from the proof: the class
+/// order, each class's `base_cols` and its cycle count all change the polynomial,
+/// so they are hashed into a digest that the statement commits to. The verifier
+/// derives the same digest from the ROM and compares.
+#[allow(dead_code)]
+pub(crate) fn class_split_digest(plan: &ClassSplitPlan, width: usize) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"magnetar-class-split-v1");
+    hasher.update((width as u64).to_le_bytes());
+    hasher.update((plan.union_base_cols as u64).to_le_bytes());
+    hasher.update((plan.classes.len() as u64).to_le_bytes());
+    for ((class, cols), cycles) in plan.classes.iter().zip(&plan.cycles) {
+        hasher.update([*class]);
+        hasher.update((*cols as u64).to_le_bytes());
+        hasher.update((*cycles as u64).to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
 /// Column partition of the union row for the `base_cols` split (step 2).
 ///
 /// The union row (one `segmented_dynamic_row`) lays its columns out as
@@ -7112,6 +7134,50 @@ pub fn class_column_layout(
     })
 }
 
+/// The shared chain segment's bit matrix: for every cycle, the union row's
+/// **tail** columns (PC-chain adder, selectors, AND/raw-next, PC correction and
+/// the `pc`/`next_pc` pairs).
+///
+/// This is the step-2 design's answer to PC continuity: the chain segment keeps
+/// every cycle in order, and the per-class segments hold only the component
+/// columns. Together they must reproduce the union matrix exactly, which is what
+/// the step-3 gate checks.
+#[allow(dead_code)]
+pub(crate) fn chain_bits(
+    trace: &magnetar_spec::Trace,
+    rows: &[(u64, MixedAluBranchInput)],
+    final_pc: u64,
+    mask: u8,
+    cycles: usize,
+    width: usize,
+) -> Result<magnetar_proof::PackedBits, RuntimeError> {
+    let original = DynamicMixedRow::build(mask, width)?;
+    let (row, mapping, _layout) = segmented_dynamic_row(mask, width, cycles)?;
+    let base_cols = (row.relation.num_vars + 1).next_power_of_two().max(2);
+    let layout = class_column_layout(mask, width)?;
+    let tail_cols = layout.tail.1;
+    let mut bits = magnetar_proof::PackedBits::zeroed(cycles * tail_cols);
+    let mut scratch = WitnessScratch::new(original.relation.num_vars);
+    let mut block = vec![false; base_cols];
+    for index in 0..cycles {
+        let (pc, input) = fill_input(index, rows, final_pc, mask);
+        let correction = row_pc_correction(trace.rows.get(index), &input);
+        original.witness_at_scratch(&mut scratch, pc, &input, correction)?;
+        block.fill(false);
+        for (from, to) in mapping.iter().enumerate() {
+            if scratch.bits[from] {
+                block[*to] = true;
+            }
+        }
+        for column in 0..tail_cols {
+            if block[layout.tail.0 + column] {
+                bits.set(index * tail_cols + column, true);
+            }
+        }
+    }
+    Ok(bits)
+}
+
 #[allow(dead_code)]
 pub(crate) fn fill_class_bits(
     trace: &magnetar_spec::Trace,
@@ -7123,7 +7189,7 @@ pub(crate) fn fill_class_bits(
     width: usize,
 ) -> Result<magnetar_proof::PackedBits, RuntimeError> {
     // `span` is the whole cycle window to scan; the class's own cycle count is
-    // what it fills.
+    // what the segment fills.
     let cycles = rows
         .iter()
         .take(span)
@@ -7134,23 +7200,36 @@ pub(crate) fn fill_class_bits(
             "class {class} has no cycles in the mix"
         )));
     }
+    // A class segment is the **projection** of the union row onto that class's
+    // component: the union's column range `[start, start + len)` and the
+    // component's own relation (whose variables are local to the component).
+    // Building `DynamicMixedRow::build(class)` instead would re-introduce the
+    // component's own PC chain and a different variable order, which is not the
+    // same polynomial.
     let original = DynamicMixedRow::build(mask, width)?;
-    // The per-class segment is padded to a power of two, as the mosaic requires;
-    // only the real cycles are filled, the padding rows stay zero.
-    let padded = cycles.next_power_of_two().max(2);
-    let (row, mapping, _layout) = segmented_dynamic_row(mask, width, padded)?;
+    let (row, mapping, _layout) = segmented_dynamic_row(mask, width, cycles.next_power_of_two().max(2))?;
     let base_cols = (row.relation.num_vars + 1).next_power_of_two().max(2);
-    let class_vars = mixed_row_relation_vars(class, width)?;
-    let class_cols = (class_vars + 1).next_power_of_two();
+    let layout = class_column_layout(mask, width)?;
+    let (index, (_, start, class_cols)) = layout
+        .classes
+        .iter()
+        .enumerate()
+        .find(|(_, (bit, _, _))| *bit == class)
+        .ok_or_else(|| RuntimeError::Proof(format!("class {class} is not in the mix")))?;
+    let component = original
+        .components
+        .get(index)
+        .ok_or_else(|| RuntimeError::Proof("class/component count mismatch".into()))?;
+    let padded = cycles.next_power_of_two().max(2);
     let mut bits = magnetar_proof::PackedBits::zeroed(padded * class_cols);
     let mut scratch = WitnessScratch::new(original.relation.num_vars);
     let mut block = vec![false; base_cols];
     let mut slot = 0usize;
-    for (index, (pc, input)) in rows.iter().enumerate().take(span) {
+    for (row_index, (pc, input)) in rows.iter().enumerate().take(span) {
         if input_class(input) != class {
             continue;
         }
-        let correction = row_pc_correction(trace.rows.get(index), input);
+        let correction = row_pc_correction(trace.rows.get(row_index), input);
         original.witness_at_scratch(&mut scratch, *pc, input, correction)?;
         block.fill(false);
         for (from, to) in mapping.iter().enumerate() {
@@ -7158,16 +7237,15 @@ pub(crate) fn fill_class_bits(
                 block[*to] = true;
             }
         }
-        // The class's own row relation must accept the cycle on its own, which
-        // is what makes a per-class segment sound.
-        if !row.relation.check(&block) {
+        let slice = &block[*start..*start + *class_cols];
+        // The projected component must accept the cycle: that is what makes the
+        // class's segment provable on its own.
+        if !component.relation().check(slice) {
             return Err(RuntimeError::Proof(format!(
-                "class {class} row {slot} relation fail"
+                "class {class} component relation fail at cycle {row_index}"
             )));
         }
-        // Only the class's own columns survive the split; the rest are the
-        // other classes' variables and are structurally zero for this cycle.
-        for (column, value) in block.iter().enumerate().take(class_cols) {
+        for (column, value) in slice.iter().enumerate() {
             if *value {
                 bits.set(slot * class_cols + column, true);
             }
@@ -8369,6 +8447,128 @@ mod shared_claim_tests {
 mod tests {
     use super::*;
 
+    /// Step-3 binding gate: the layout digest must depend on the class order,
+    /// each class's column count and its cycle count. If any of those could change
+    /// without changing the digest, the verifier could be handed a different
+    /// polynomial than the statement commits to.
+    #[test]
+    fn class_split_digest_binds_the_layout() {
+        let width = 64;
+        let base = class_split_plan(MIXED_ALU | MIXED_JUMP, width, &[MIXED_ALU; 5])
+            .expect("plan");
+        let digest = class_split_digest(&base, width);
+
+        // Same plan -> same digest (deterministic, no hidden state).
+        let again = class_split_plan(MIXED_ALU | MIXED_JUMP, width, &[MIXED_ALU; 5])
+            .expect("plan");
+        assert_eq!(class_split_digest(&again, width), digest);
+
+        // More cycles of the same class -> different digest.
+        let more_cycles = class_split_plan(MIXED_ALU | MIXED_JUMP, width, &[MIXED_ALU; 6])
+            .expect("plan");
+        assert_ne!(class_split_digest(&more_cycles, width), digest);
+
+        // A different width -> different digest.
+        assert_ne!(class_split_digest(&base, 32), digest);
+
+        // A different mix -> different digest.
+        let other_mix = class_split_plan(MIXED_ALU | MIXED_MEMORY, width, &[MIXED_ALU; 5])
+            .expect("plan");
+        assert_ne!(class_split_digest(&other_mix, width), digest);
+    }
+
+    /// Step-3 gate: chain segment + per-class segments must **recompose the union
+    /// matrix exactly**. Every union column is either a class component column
+    /// (present in that class's segment, for the cycles that run it) or a tail
+    /// column (present in the chain segment, for every cycle); no bit may be lost
+    /// and none duplicated.
+    #[test]
+    fn split_segments_recompose_the_union_matrix() {
+        use magnetar_executor::execute;
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let program = ProgramImage::new(
+            0x1000,
+            vec![
+                addi(1, 0, 5).encode(),
+                addi(2, 1, 7).encode(),
+                addi(3, 2, 9).encode(),
+                Instruction::new(Op::Ecall).encode(),
+            ],
+        );
+        let trace = execute(&program, config).expect("trace");
+        let width = 64;
+        let rows = mixed_alu_branch_rows_from_trace_dynamic(&trace, width).expect("rows");
+        let cycles = rows.len().next_power_of_two().max(2);
+        let final_pc = trace.final_state.pc;
+        let mut mask = mixed_rows_component_mask(&rows);
+        if rows.len() < cycles {
+            mask |= MIXED_BRANCH;
+        }
+        let union = union_bits_for_mask(&trace, &rows, final_pc, mask, cycles, width)
+            .expect("union fill");
+        let layout = class_column_layout(mask, width).expect("layout");
+        let base_cols = (layout.total + 1).next_power_of_two().max(2);
+
+        // Chain segment: every cycle's tail columns must equal the union's.
+        let chain = chain_bits(&trace, &rows, final_pc, mask, cycles, width).expect("chain");
+        for index in 0..cycles {
+            for column in 0..layout.tail.1 {
+                assert_eq!(
+                    chain.get(index * layout.tail.1 + column),
+                    union.get(index * base_cols + layout.tail.0 + column),
+                    "chain bit ({index},{column}) differs from the union tail"
+                );
+            }
+        }
+
+        // Per-class segments: cycle slot `s` of class `c` must equal the union's
+        // block for that class's block-columns, and the class's own row must
+        // accept it (checked inside `fill_class_bits`).
+        let cycle_classes = rows
+            .iter()
+            .map(|(_, input)| input_class(input))
+            .collect::<Vec<_>>();
+        let plan = class_split_plan(mask, width, &cycle_classes).expect("plan");
+        for (index, (class, _)) in plan.classes.iter().enumerate() {
+            let filled =
+                fill_class_bits(&trace, &rows, final_pc, mask, *class, rows.len(), width)
+                    .expect("class fill");
+            let (_, start, class_cols) = layout.classes[index];
+            let mut slot = 0usize;
+            for (row_index, (_, input)) in rows.iter().enumerate() {
+                if input_class(input) != *class {
+                    continue;
+                }
+                for column in 0..class_cols {
+                    assert_eq!(
+                        filled.get(slot * class_cols + column),
+                        union.get(row_index * base_cols + start + column),
+                        "class {class} bit (cycle {row_index}, col {column}) differs"
+                    );
+                }
+                slot += 1;
+            }
+            assert_eq!(slot, plan.cycles[index]);
+        }
+    }
+
     /// Step-2 gate: the union row's columns split into per-class component
     /// ranges plus one shared tail, with **no gap and no overlap**, and the tail
     /// is exactly the PC-chain machinery (`pc`, `next_pc`, the chain adder, the
@@ -8470,19 +8670,14 @@ mod tests {
 
         // Each class's own row must accept its own cycles, and the split must be
         // smaller than the union whenever a class is smaller than the union.
-        for (index, (class, class_cols)) in plan.classes.iter().enumerate() {
+        for (index, (class, _class_cols)) in plan.classes.iter().enumerate() {
             let class_cycles = plan.cycles[index];
             assert!(class_cycles > 0, "class {class} appears in the mix but not the trace");
-            let filled = fill_class_bits(
-                &trace,
-                &rows,
-                final_pc,
-                mask,
-                *class,
-                rows.len(),
-                width,
-            )
-            .expect("class fill must satisfy the class's own relation");
+            let layout = class_column_layout(mask, width).expect("layout");
+            let class_cols = layout.classes[index].2;
+            let filled =
+                fill_class_bits(&trace, &rows, final_pc, mask, *class, rows.len(), width)
+                    .expect("class fill must satisfy the projected component relation");
             assert_eq!(
                 filled.len(),
                 class_cycles.next_power_of_two().max(2) * class_cols
