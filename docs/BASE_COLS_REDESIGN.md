@@ -447,3 +447,73 @@ So the redesign's accounting is now:
 That last row is what a production implementation would still have to build; the
 memory win is no longer in doubt, and it is larger than projected (`3.0x`, not
 `2.44x`).
+
+## 13. Feasibility of the segment position binding: it is a BinaryShout, not new algebra
+
+§12.2 called the remaining piece "new algebra (a smaller logup/permutation between
+segments)". That was too pessimistic: the required statement is exactly the shape
+the repo's committed logup-Shout already proves.
+
+### 13.1 The statement
+
+After the split we have
+
+* one **chain** segment with, for every cycle `j in 0..C`, a row carrying
+  `(index = j, class(j))`;
+* one segment per class, whose row `s` carries `(index = j_s, class = c)`, where
+  `j_s` is the global cycle index of that row.
+
+The binding that is missing is a **multiset equality**: the multiset of
+`(index, class)` over all class rows must equal the chain's multiset. That gives,
+in one shot:
+
+* coverage — every cycle index appears in exactly one class segment;
+* order/position — a class row is tied to its global cycle, so the row index can
+  no longer be relabelled;
+* class agreement — the class bit carried by the row must match the chain's.
+
+### 13.2 Why the existing machinery proves it
+
+The committed logup-Shout (`logup_shout::prove_committed_logup_shout`,
+`claim_shout::ShoutColumns`) proves exactly "these query entries, with these
+multiplicities, are all present in that committed table, with these
+multiplicities". A multiset equality is the two-sided case of that, and the repo
+already relies on the two-sided reading for the ROM/access tables. Concretely:
+
+* **table** = the chain segment's `(index, class)` entries (size `C`, one entry per
+  cycle, all distinct);
+* **queries** = the concatenation of the class segments' `(index, class)` entries
+  (size `C` in total);
+* equal sizes plus logup's multiset equality gives a permutation, so every cycle is
+  covered exactly once.
+
+`ShoutColumns` already carries `address0`, `address1`, `valid`, `link` and a field
+`word`, i.e. a two-word key plus a payload — the tuple is a natural fit, and the
+ROM binding hash the prover already computes is the same kind of commitment.
+
+### 13.3 Cost
+
+* **Columns**: each class row gains `log2(C) + 8` index/class bits. At `2^20` that
+  is `20 + 8 = 28` bits, padded to `32` — against `4096` for the ALU row (+0.8 %)
+  and `256` for the chain row (+12.5 %). The measured `3.02x` therefore stays above
+  `2.97x`.
+* **Prover**: one more logup pass over `C` rows — the same order as the logup the
+  prover already runs for the ROM/access tables.
+* **Verifier**: one more Shout reduction; the profile shows
+  `shout logup reduction` at ~1.3 ms for `2^18`, so ~2-3 ms at `2^20`.
+
+That is a small price against a `2 GB` codeword saving at `2^20`, and it reuses a
+component that is already proven and profiled.
+
+### 13.4 Revised remaining-work list
+
+| component | state |
+| --- | --- |
+| per-class fill, projected relation, chain row, layout digest | done, gated |
+| memory win | **measured 3.02x** |
+| segment position binding | **feasible by reuse: one committed-Shout multiset check** |
+| end-to-end wiring into `UnifiedTraceProof`/statement | not started |
+
+So the project no longer has an unproven algebraic step: the last risk is
+engineering effort (threading a second Shout + the index columns through the
+statement, the prover and the verifier), not a new argument.
