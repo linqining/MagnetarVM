@@ -8721,7 +8721,7 @@ mod tests {
     /// and verify, using the dedicated `${chain, projected}` rows and no cross-step
     /// chain rows on the class segments.
     #[test]
-    #[ignore = "integration probe: per-class segments hit a matrix-dimension mismatch in the shared-block lockstep path; see docs/BASE_COLS_REDESIGN.md §14"]
+    #[ignore = "integration probe: per-class segments fail with Proof(Pcs(Dimensions)) in the shared-block lockstep path; see docs/BASE_COLS_REDESIGN.md §14.2"]
     fn split_segments_each_prove_and_verify() {
         use magnetar_executor::execute;
         use magnetar_pcs::P3SharedPcs;

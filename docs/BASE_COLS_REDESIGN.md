@@ -572,3 +572,56 @@ The probe is kept in the tree as `split_segments_each_prove_and_verify`,
 So the redesign is *not* wired end to end: the honest stopping point is
 "witness layout + chain proof + measured 1.88x win", with two remaining pieces
 (projected block matrices, Shout binding) that are both bounded but real.
+
+## 15. Archive: state, assets and the exact next step
+
+**Phase 1 is archived here.** What exists on `main` and what it is worth:
+
+### 15.1 Shipped, gated assets
+
+| asset | where | gate |
+| --- | --- | --- |
+| per-class witness fill (component projection) | `simd_dual::fill_class_bits` | `class_split_fills_each_class_row` |
+| column partition (classes + shared chain) | `simd_dual::class_column_layout` | `class_columns_partition_the_union_row` |
+| bit-exact recomposition of the union matrix | `simd_dual::chain_bits` | `split_segments_recompose_the_union_matrix` |
+| layout binding digest | `simd_dual::class_split_digest` | `class_split_digest_binds_the_layout` |
+| dedicated chain row + chain proof | `simd_dual::PcChainRow` | `pc_chain_row_proves_and_verifies_the_chain_segment` |
+| chain-free extra rows for subsequence segments | `magnetar_proof::LazyExtraRows::Gated { bare }` | exercised by the chain test |
+| projection + memory probes | `magnetar-testkit/examples/base_cols_{projection,split_memory}.rs` | runnable |
+
+### 15.2 Measured result
+
+* memory: `1.88x` on the selected witness for the `adds` shape
+  (`2^20`: message `1.00 -> 0.53 GiB`, codeword `4.00 -> 2.13 GiB`);
+* everything above this line is measured or gated; nothing here is a projection.
+
+### 15.3 The one blocker, precisely
+
+`split_segments_each_prove_and_verify` is `#[ignore]`d and fails with
+`Proof(Pcs(Dimensions))` when proving a **class** segment. Everything about that
+segment is internally consistent (stride, layout total, relation, extra rows all
+agree), so the mismatch is inside the shared-block lockstep path. Two things were
+tried and both failed, which narrows the search:
+
+1. building the class matrices from the projected relation as-is (dimensions
+   mismatch);
+2. padding the projected relation's `num_vars` up to the stride (this changes the
+   computed `base_cols` to `8192` and makes the layout twice the witness).
+
+So the next step is **not** more padding. It is to read the shared-block row-count
+invariant in `magnetar-proof/src/simd.rs`
+(`SharedBlockMatrix::from_system` + `with_extra_zero_rows` + the lazy pattern) and
+check what it assumes about `system.num_vars` versus `base_cols`: the union row has
+`num_vars = 4189` with `base_cols = 8192` and works, while the ALU projection has
+`num_vars = 2452` with `base_cols = 4096`. Comparing those two cases field by field
+is the concrete first task of phase 2 — it is a debugging task now, not a design
+task.
+
+### 15.4 Phase-2 checklist (in order)
+
+1. find and fix the shared-block dimension invariant for projected systems;
+2. run `split_segments_each_prove_and_verify` green;
+3. implement the §13 Shout multiset binding between class rows and the chain;
+4. thread `class_split_digest` + the new proof bundle through
+   `UnifiedTraceProof`, the statement and the verifier;
+5. measure `2^16/2^18` end to end and compare against the `1.88x` witness win.
