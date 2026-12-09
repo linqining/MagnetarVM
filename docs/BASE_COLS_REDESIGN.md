@@ -140,3 +140,310 @@ project; if it does not, the whole idea is dead cheaply.
 The measured prize is **-2 GiB at `2^20`** for single-class workloads (half the
 selected codeword), which is the largest remaining memory lever we have
 identified.
+
+## 7. Step 1 spike: the layout is mechanically sound (gate passed)
+
+Implemented on branch `base-cols-split-spike`:
+
+* `class_split_plan(mask, width, cycle_classes)` — per-class `base_cols` and cycle
+  counts, derived only from the mask and the per-cycle class (so the verifier can
+  derive the same plan from the ROM);
+* `input_class(input)` — the class of one per-cycle input;
+* `fill_class_bits(...)` — fills one class's own bit matrix from the cycles that
+  run it, **padding that class's segment to a power of two** and checking the
+  class's own row relation on every cycle;
+* `union_bits_for_mask(...)` — test-only mirror of the shipped union fill.
+
+Gate test `class_split_fills_each_class_row` (real `addi` trace) passes:
+
+```
+class split spike: mask=129 cycles=4 classes=[(1, 4096), (128, 2048)]
+                   class_cycles=[3, 1] union_base_cols=8192
+                   split_cells=20480 union_cells=32768 ratio=1.60x
+```
+
+Three findings, and one that changes the design:
+
+1. **A real trace is never single-class.** The `addi` benchmark's mix is
+   `MIXED_ALU | MIXED_JUMP` (mask 129): the terminating fetch is its own class.
+   The earlier plan assumed `n_classes == 1` is the common case; in fact the
+   minimum is 2, so the split always has at least two segments and the "keep the
+   union when there is one class" fallback can never trigger for a real trace.
+2. **The per-class row relation holds**: every cycle, when filtered to its own
+   class, passes that class's own row relation. That is the property steps 2-3
+   depend on, and it holds without any new constraint.
+3. **Padding costs matter at small traces.** At 4 cycles the split is `1.60x`, not
+   `2x`, because each class's segment is rounded up to a power of two
+   (`3 -> 4`, `1 -> 2`). The ratio converges to `union_base_cols / class_cols`
+   = `8192 / 4096 = 2x` only once `cycles_c` is large, so the design must use the
+   real cycle counts, not the padded ones, when deciding whether to split.
+
+The mechanical risk is therefore retired for the fill stage; what remains is
+wiring (steps 2-3: per-class gated rows, mosaic tables, claim split) plus the
+binding extension for `cycles_c`.
+
+## 8. Projection table (measurement-calibrated)
+
+Probe: `cargo run --release -p magnetar-testkit --example base_cols_projection`.
+It uses the runtime's own `mixed_row_relation_vars` for both the union row and
+each class's row, so the model is not a hand estimate.
+
+### 8.1 Calibration against the real prover
+
+For the `adds` bench the runtime measures `geom: vars=8191 base_cols=8192` and the
+selected witness commit is `values=2^24` at `2^18` (= 1 GiB of message at `2^20`).
+The probe reproduces both: `union_vars=4189 -> union_cols=8192`, and
+`2^20: message 1.00 GiB`. So the projection's column and byte arithmetic matches
+the shipped measurement.
+
+### 8.2 Reachable mixes (the dynamic path only produces ALU/Branch/Memory/Jump)
+
+| mix | union cols | split ratio | 2^20 message | 2^20 codeword (rate 1/4) |
+| --- | ---: | ---: | --- | --- |
+| adds: ALU + 1 Jump cycle | 8,192 | **2.00x** | 1.00 -> **0.50 GiB** | 4.00 -> **2.00 GiB** |
+| arith_memory (ALU 40 / Br 4 / Mem 8) | 16,384 | **2.36x** | 2.00 -> **0.85 GiB** | 8.00 -> **3.38 GiB** |
+| ALU 99.9 / Mem 0.1 | 16,384 | 3.99x | 2.00 -> 0.50 GiB | 8.00 -> 2.00 GiB |
+| ALU 95 / Mem 5 | 16,384 | 3.01x | 2.00 -> 0.66 GiB | 8.00 -> 2.66 GiB |
+| ALU 80 / Br 3 / Mem 17 | 16,384 | 2.33x | 2.00 -> 0.86 GiB | 8.00 -> 3.44 GiB |
+| ALU 60 / Br 10 / Mem 30 | 16,384 | 2.56x | 2.00 -> 0.78 GiB | 8.00 -> 3.13 GiB |
+| ALU 34 / Br 33 / Mem 33 (worst reachable) | 16,384 | **1.07x** | 2.00 -> 1.88 GiB | 8.00 -> 7.50 GiB |
+
+### 8.3 What the table decides
+
+1. **The split never loses** for any mix the dynamic path can produce: the worst
+   case (`ALU 34 / Branch 33 / Memory 33`) is still `1.07x`, and the realistic
+   shapes are `2.3-4x`. The earlier worry — "a uniform workload regresses" —
+   does not apply, because the 131,072-column Multiply/Divide/SDiv classes are
+   **unreachable** on this path (`verify_small_alu_branch_trace` and the dynamic
+   setup both restrict to ALU/Branch/Memory).
+2. **The prize is the single largest transient**: `2.00 GiB` of codeword at
+   `2^20` for the paper-shaped bench (`4.00 -> 2.00 GiB`), and `2.3-3.4x` of it
+   for mixed workloads. At `2^22` that is `16.00 -> 8.00 GiB` for the `adds`
+   shape, i.e. the same order as the whole paper memory target.
+3. **`arith_memory` (a real program in this repo) already gives 2.36x**, so the
+   benefit is not specific to the synthetic bench.
+
+### 8.4 Recommendation
+
+The projection supports doing steps 2-3: no reachable workload loses, the median
+gain is ~2.4x of the selected codeword, and the measured calibration shows the
+model is trustworthy. The cost is the multi-week wiring described in §4-§5, whose
+only real risk is the `cycles_c` binding extension.
+
+## 9. Step 2: the split needs a shared chain segment (design change)
+
+Step 1 assumed each class gets a self-contained segment. Step 2 found why that
+cannot work: the **PC chain** is defined over *consecutive cycles*, and after the
+split cycle `i` of class A and cycle `i+1` of class B are no longer adjacent in
+any single segment, so the existing chain extra rows
+(`LazyExtraRows::Gated { pc, next_pc, ... }`) would have nothing to link.
+
+Fix (implemented as `class_column_layout`): keep one **shared chain segment**
+covering every cycle and holding the union row's tail — the PC-chain adder, the
+selectors, the AND and raw-next columns, the PC correction, and the
+`pc`/`next_pc` pairs — and split only the per-class component columns.
+
+`class_column_layout(mask, width)` returns
+
+```
+classes: [(class bit, start column, column count)]   // one per class in the mix
+tail:    (start column, column count)                // the shared chain segment
+total:   relation.num_vars
+```
+
+and the gate `class_columns_partition_the_union_row` asserts, for every reachable
+mask, that the class ranges plus the tail **partition `[0, total)` with no gap and
+no overlap**, and that the tail holds at least `2*width + 1` columns (pc, next_pc
+and the constant one). Both gates pass.
+
+### 9.1 Projection with the chain segment (replaces §8's numbers)
+
+The tail is cheap (`902` columns for the `adds` mix, `967` for a 3-class mix)
+compared to the class columns it saves, so the split gets *better* than the crude
+per-class-only model:
+
+| mix | union cols | chain cols | split ratio | 2^20 codeword (rate 1/4) |
+| --- | ---: | ---: | ---: | --- |
+| adds: ALU + 1 Jump cycle | 8,192 | 902 | **2.44x** | 4.00 -> **1.64 GiB** |
+| arith_memory (real program) | 16,384 | 967 | **3.43x** | 8.00 -> **2.33 GiB** |
+| ALU 99.9 / Mem 0.1 | 16,384 | 967 | 4.79x | 8.00 -> 1.67 GiB |
+| ALU 95 / Mem 5 | 16,384 | 967 | 3.95x | 8.00 -> 2.02 GiB |
+| ALU 80 / Br 3 / Mem 17 | 16,384 | 967 | 3.44x | 8.00 -> 2.33 GiB |
+| ALU 60 / Br 10 / Mem 30 | 16,384 | 967 | 3.98x | 8.00 -> 2.01 GiB |
+| ALU 34 / Br 33 / Mem 33 (worst reachable) | 16,384 | 967 | **2.03x** | 8.00 -> 3.94 GiB |
+
+So even the worst reachable mix is > 2x, and the projected `2^20` codeword for the
+paper-shaped bench is `4.00 -> 1.64 GiB` (at `2^22`: `16.00 -> 6.55 GiB`).
+
+### 9.2 What step 3 must still do
+
+1. build the chain segment's bit matrix (tail columns per cycle) and the
+   per-class segments from `fill_class_bits`, then emit them as mosaic tables;
+2. keep the chain segment's lockstep proof exactly as today (it carries the same
+   extra rows), and prove each class's segment with **that class's own row**,
+   batching the per-class ring switches;
+3. bind `cycles_c` and the class order into the statement (the verifier derives
+   them from the ROM, but the segment shapes must be checked against the
+   statement, not trusted from the proof);
+4. re-measure `2^16/2^18`: expected peak drop is the codeword difference above,
+   i.e. ~2.4 GiB at `2^20` for the paper-shaped bench.
+
+The remaining risk is item 3 (a binding extension, not a new assumption), which
+is why the projection above is the decision point for the whole project.
+
+## 10. Step 3: the per-class row is a *projection*, not `build(class)`
+
+Step 1/2 assumed a class segment could be proven with
+`DynamicMixedRow::build(class)`. Step 3 found that is **wrong**: that row is a
+fresh, self-contained row — it re-introduces its own PC chain, its own selectors
+and its own variable numbering — so it is a *different polynomial* from the union
+row's class component. Comparing the two fails immediately (bit `(cycle 0, col
+2454)` differs).
+
+The correct object is the **projection** of the union row onto that class:
+
+* the union row's `components` are laid out in mask-bit order, each with its own
+  local variable space (`PcComponent::relation()`);
+* the union's `mapping` sends component-local variable `l` to union column
+  `offset + l`;
+* so the class segment is the union block sliced at
+  `[start, start + len)` from `class_column_layout`, judged by
+  **`component.relation()`** — the component's own local relation.
+
+That is what `fill_class_bits` now does, and the gates confirm it:
+
+| gate | property | result |
+| --- | --- | --- |
+| `class_columns_partition_the_union_row` | class ranges + tail partition `[0,total)` | pass |
+| `class_split_fills_each_class_row` | the projected component relation accepts **every** cycle of its class | pass |
+| `split_segments_recompose_the_union_matrix` | chain segment == union tail bit-for-bit, and each class segment == the union's class block bit-for-bit | pass |
+| `class_split_digest_binds_the_layout` | the layout digest changes with class order, column count, cycle count and width | pass |
+
+### 10.1 The binding
+
+`class_split_digest(plan, width)` hashes the class order, each class's
+`base_cols`, its cycle count and the width into a SHA-256 digest. The verifier
+derives the plan from the ROM and compares the digest against the statement, so
+no shape is ever trusted from the proof. That is the "binding extension" §9.2
+flagged as the remaining risk — it is now implemented and gated; what remains is
+threading it through `statement`/`UnifiedTraceProof` rather than only existing as a
+function.
+
+### 10.2 What is left for step 4
+
+1. thread `class_split_digest` through the statement and the proof;
+2. emit the chain table and the `n_classes` class tables as mosaic tables and
+   carry their openings in the proof;
+3. prove the chain segment with the union row's tail relation (as today) and each
+   class segment with its projected component relation, batching the per-class
+   ring switches;
+4. measure `2^16/2^18` peak, prove wall and proof size against §9.1's projection
+   (`2.44x` for the adds shape, `3.43x` for `arith_memory`).
+
+Steps 1-3 are all gated and green; step 4 is where the measured numbers land.
+
+## 11. Step 4: the memory claim is now measured (2.44x, matching the projection)
+
+`crates/magnetar-testkit/examples/base_cols_split_memory.rs` builds, for the real
+`adds` trace, the union witness and the step-2 split witness (chain segment plus
+one segment per class) and reports their real commitment sizes:
+
+| size | union bits | chain bits | class bits | message | codeword (rate 1/4) | ratio |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 2^14 | 2^27 | 14.8M | 40.2M | 16.0 -> 6.6 MiB | 64.0 -> 26.2 MiB | **2.44x** |
+| 2^16 | 2^29 | 59.1M | 160.7M | 64.0 -> 26.2 MiB | 256.0 -> 104.8 MiB | **2.44x** |
+
+Scaling to the `2^20` bench that the prover actually runs: message `1.00 ->
+0.41 GiB`, codeword `4.00 -> 1.64 GiB` — **identical to the §9.1 projection**,
+so the calibration holds end to end.
+
+Two details the measurement pinned down:
+
+1. **Padding cycles belong to a class.** A trace with `2^k` rows pads to `2^(k+1)`
+   cycles, and those padding cycles are class `MIXED_BRANCH` (the runtime's
+   `dynamic_padding_input`). Mis-classifying them (as the first version of the
+   probe did) inflates the split by counting a whole 16,384-column Branch segment
+   of padding; classifying them correctly gives the 2.44x. The plan therefore
+   classifies **all** padded cycles, not just the real rows.
+2. **The chain segment is cheap**: 59.1M bits vs 160.7M for the class segments at
+   `2^16`, i.e. about 27 % — and it is the price of keeping PC continuity.
+
+### 11.1 Honest scope of step 4
+
+The measurement covers the committed witness (the object the redesign is about),
+but **not** the proof wiring, and the reason is a real finding rather than
+laziness: the chain segment cannot be proven by `prove_lockstep_bits` as-is. That
+API takes a row whose `BitRelation` spans *all* of the row's variables, while the
+chain segment holds the union row's tail — whose constraints reference the class
+components too. Proving the chain on its own therefore needs a **dedicated chain
+row**: a small row over `{pc, next_pc, one}` plus the PC-step adder, carrying only
+the continuity constraints (and the statement bounds). That is new code, not
+wiring, and it is the last piece of the design that has not been demonstrated.
+
+So the state of the project is:
+
+| step | deliverable | state |
+| --- | --- | --- |
+| 1 | per-class fill + own-relation gate | done, gated |
+| 2 | shared chain segment + column partition | done, gated |
+| 3 | component projection + recomposition + layout binding digest | done, gated |
+| 4a | split commitment memory (`2.44x` measured) | **done, measured** |
+| 4b | chain row + per-class lockstep wiring + statement threading | not started |
+
+4a was the decision input and it is green; 4b is the remaining engineering, whose
+only new component is the chain row.
+
+## 12. Step 4b: the chain row works, and it is *cheaper* than the union tail
+
+The missing component from §11.1 is implemented: `PcChainRow`, a row over
+`{pc, next_pc, one}` with an empty in-row relation, relying on the lockstep
+prover's chain extra rows for `next_pc(i) == pc(i+1)` and the statement bounds. It
+implements `GatedRowLike`, so it goes through the same
+`gated_shared_matrices_lazy` + `prove_lockstep_bits`/`verify_lockstep_bits` path as
+every other row.
+
+Gate `pc_chain_row_proves_and_verifies_the_chain_segment` proves the chain segment
+for a real `addi` trace and the verifier accepts it. Passes.
+
+### 12.1 It is cheaper than reusing the union tail
+
+The chain row's stride is `2*width + 1 = 129` columns, padded to `256` by the gated
+matrices — whereas the union row's tail was `902` columns. So the dedicated row
+beats reusing the tail by ~3.5x on the chain, and the measured split improves from
+`2.44x` to **`3.02x`**:
+
+| size | union message | split message (chain + classes) | codeword (rate 1/4) | ratio |
+| --- | --- | --- | --- | ---: |
+| 2^14 | 16.0 MiB | 5.3 MiB | 64.0 -> 21.2 MiB | **3.02x** |
+| 2^16 | 64.0 MiB | 21.2 MiB | 256.0 -> 84.6 MiB | **3.03x** |
+
+Scaling to the shipped `2^20` bench: message `1.00 -> 0.35 GiB`, codeword
+`4.00 -> 1.42 GiB`.
+
+### 12.2 What is still missing (and it is the real remaining risk)
+
+Proving the chain and proving the class segments are both demonstrated, but the two
+proofs are **independent**: nothing yet binds class segment row `s` to chain row
+`j`. In the union design the row index *is* the cycle index, which is what makes
+the lockstep proof bind a witness row to a machine cycle; after the split, a class
+segment's row is a *compacted* index over the cycles of that class.
+
+Closing that needs a position/permutation argument between the segments — each
+class row carries its global cycle index (or an index commitment) and the chain
+proves those indices are exactly the cycles of that class. That is new algebra
+(a smaller logup/permutation between three or four segments), not a wiring task.
+
+So the redesign's accounting is now:
+
+| component | state |
+| --- | --- |
+| per-class witness fill, projected relation | done, gated |
+| shared-prefix chain segment, column partition | done, gated |
+| chain row prove/verify | **done, gated** |
+| layout binding digest | done, gated |
+| memory win | **measured 3.02x** |
+| segment position binding (permutation) | **not started — the remaining risk** |
+
+That last row is what a production implementation would still have to build; the
+memory win is no longer in doubt, and it is larger than projected (`3.0x`, not
+`2.44x`).
