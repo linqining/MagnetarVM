@@ -7092,7 +7092,13 @@ pub fn chain_bits_for_trace(
     let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
     let mask = dynamic_mask(&rows, trace);
     let cycles = rows.len().next_power_of_two().max(2);
-    chain_bits(trace, &rows, trace.final_state.pc, mask, cycles, width)
+    Ok(chain_row_bits(
+        &rows,
+        trace.final_state.pc,
+        mask,
+        cycles,
+        width,
+    ))
 }
 
 #[allow(dead_code)]
@@ -7200,6 +7206,95 @@ pub fn class_column_layout(
         tail: (cursor, original.relation.num_vars - cursor),
         total: original.relation.num_vars,
     })
+}
+
+/// The dedicated PC-chain row for the `base_cols` split (step 4b).
+///
+/// The union row's relation spans the class components as well as the chain
+/// columns, so it cannot prove a chain-only segment. This row carries just
+/// `{pc, next_pc, one}`: its in-row relation is empty and the lockstep prover's
+/// chain extra rows enforce `next_pc(i) == pc(i+1)` plus the statement bounds, so
+/// the segment is provable on its own.
+#[allow(dead_code)]
+pub struct PcChainRow {
+    width: usize,
+    pc: Vec<magnetar_constraint::VarId>,
+    next_pc: Vec<magnetar_constraint::VarId>,
+    one: magnetar_constraint::VarId,
+    relation: magnetar_proof::dual_field::BitRelation,
+}
+
+impl PcChainRow {
+    #[allow(dead_code)]
+    pub fn new(width: usize) -> Self {
+        let pc: Vec<magnetar_constraint::VarId> = (0..width).collect();
+        let next_pc: Vec<magnetar_constraint::VarId> = (width..2 * width).collect();
+        let one: magnetar_constraint::VarId = 2 * width;
+        let relation = magnetar_proof::dual_field::BitRelation::new(2 * width + 1);
+        Self {
+            width,
+            pc,
+            next_pc,
+            one,
+            relation,
+        }
+    }
+
+    /// Bits per cycle in the chain segment.
+    #[allow(dead_code)]
+    pub fn base_cols(&self) -> usize {
+        2 * self.width + 1
+    }
+}
+
+impl GatedRowLike for PcChainRow {
+    fn relation(&self) -> &magnetar_proof::dual_field::BitRelation {
+        &self.relation
+    }
+    fn packed_companion_system(&self) -> magnetar_constraint::ConstraintSystem {
+        self.relation.to_system()
+    }
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn pc(&self) -> &[magnetar_constraint::VarId] {
+        &self.pc
+    }
+    fn next_pc(&self) -> &[magnetar_constraint::VarId] {
+        &self.next_pc
+    }
+    fn one(&self) -> magnetar_constraint::VarId {
+        self.one
+    }
+}
+
+/// The chain segment's witness: `pc(i) || next_pc(i) || 1` for every cycle.
+#[allow(dead_code)]
+pub(crate) fn chain_row_bits(
+    rows: &[(u64, MixedAluBranchInput)],
+    final_pc: u64,
+    mask: u8,
+    cycles: usize,
+    width: usize,
+) -> magnetar_proof::PackedBits {
+    // The gated matrices pad the row to a power of two, so the witness must use
+    // the padded stride.
+    let base_cols = (2 * width + 1).next_power_of_two();
+    let mut bits = magnetar_proof::PackedBits::zeroed(cycles * base_cols);
+    for index in 0..cycles {
+        let (pc, _) = fill_input(index, rows, final_pc, mask);
+        let next_pc = fill_input(index + 1, rows, final_pc, mask).0;
+        for bit in 0..width {
+            if (pc >> bit) & 1 == 1 {
+                bits.set(index * base_cols + bit, true);
+            }
+            if (next_pc >> bit) & 1 == 1 {
+                bits.set(index * base_cols + width + bit, true);
+            }
+        }
+        bits.set(index * base_cols + 2 * width, true);
+    }
+    bits
 }
 
 /// The shared chain segment's bit matrix: for every cycle, the union row's
@@ -8515,6 +8610,87 @@ mod shared_claim_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Step-4b gate: the chain segment is provable **on its own** with the
+    /// dedicated `PcChainRow`, and the verifier accepts it. This is the component
+    /// the redesign was missing: the union row's relation spans the class
+    /// components, so it cannot prove a chain-only segment.
+    #[test]
+    fn pc_chain_row_proves_and_verifies_the_chain_segment() {
+        use magnetar_executor::execute;
+        use magnetar_pcs::P3SharedPcs;
+        use magnetar_proof::{prove_lockstep_bits, verify_lockstep_bits, BitPcs, RingSwitchPackedBitPcs};
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let program = ProgramImage::new(
+            0x1000,
+            vec![
+                addi(1, 0, 5).encode(),
+                addi(2, 1, 7).encode(),
+                addi(3, 2, 9).encode(),
+                Instruction::new(Op::Ecall).encode(),
+            ],
+        );
+        let trace = execute(&program, config).expect("trace");
+        let width = 64;
+        let rows = mixed_alu_branch_rows_from_trace_dynamic(&trace, width).expect("rows");
+        let cycles = rows.len().next_power_of_two().max(2);
+        let final_pc = trace.final_state.pc;
+        let mask = dynamic_mask(&rows, &trace);
+
+        let row = PcChainRow::new(width);
+        let base_cols = row.base_cols().next_power_of_two();
+        let bits = chain_row_bits(&rows, final_pc, mask, cycles, width);
+        assert_eq!(bits.len(), cycles * base_cols);
+
+        let (base_cols_checked, s1, s2) = gated_shared_matrices_lazy(
+            &row,
+            cycles,
+            Some((rows[0].0, final_pc)),
+        )
+        .expect("matrices");
+        assert_eq!(base_cols_checked, base_cols);
+        let layout = segment_layout(cycles * base_cols).expect("layout");
+        let backend = RingSwitchPackedBitPcs::new(P3SharedPcs::new(
+            100,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        let bools: Vec<bool> = (0..bits.len()).map(|index| bits.get(index)).collect();
+        let proof = prove_lockstep_bits(
+            &bools,
+            &s1[0], &s1[1], &s1[2],
+            &s2[0], &s2[1], &s2[2],
+            &layout,
+            &backend,
+        )
+        .expect("chain proof");
+        verify_lockstep_bits(
+            &s1[0], &s1[1], &s1[2],
+            &s2[0], &s2[1], &s2[2],
+            &layout,
+            &proof,
+            &backend,
+        )
+        .expect("chain verification must accept");
+    }
 
     /// Step-3 binding gate: the layout digest must depend on the class order,
     /// each class's column count and its cycle count. If any of those could change

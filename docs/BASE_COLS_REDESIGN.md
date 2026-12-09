@@ -392,3 +392,58 @@ So the state of the project is:
 
 4a was the decision input and it is green; 4b is the remaining engineering, whose
 only new component is the chain row.
+
+## 12. Step 4b: the chain row works, and it is *cheaper* than the union tail
+
+The missing component from §11.1 is implemented: `PcChainRow`, a row over
+`{pc, next_pc, one}` with an empty in-row relation, relying on the lockstep
+prover's chain extra rows for `next_pc(i) == pc(i+1)` and the statement bounds. It
+implements `GatedRowLike`, so it goes through the same
+`gated_shared_matrices_lazy` + `prove_lockstep_bits`/`verify_lockstep_bits` path as
+every other row.
+
+Gate `pc_chain_row_proves_and_verifies_the_chain_segment` proves the chain segment
+for a real `addi` trace and the verifier accepts it. Passes.
+
+### 12.1 It is cheaper than reusing the union tail
+
+The chain row's stride is `2*width + 1 = 129` columns, padded to `256` by the gated
+matrices — whereas the union row's tail was `902` columns. So the dedicated row
+beats reusing the tail by ~3.5x on the chain, and the measured split improves from
+`2.44x` to **`3.02x`**:
+
+| size | union message | split message (chain + classes) | codeword (rate 1/4) | ratio |
+| --- | --- | --- | --- | ---: |
+| 2^14 | 16.0 MiB | 5.3 MiB | 64.0 -> 21.2 MiB | **3.02x** |
+| 2^16 | 64.0 MiB | 21.2 MiB | 256.0 -> 84.6 MiB | **3.03x** |
+
+Scaling to the shipped `2^20` bench: message `1.00 -> 0.35 GiB`, codeword
+`4.00 -> 1.42 GiB`.
+
+### 12.2 What is still missing (and it is the real remaining risk)
+
+Proving the chain and proving the class segments are both demonstrated, but the two
+proofs are **independent**: nothing yet binds class segment row `s` to chain row
+`j`. In the union design the row index *is* the cycle index, which is what makes
+the lockstep proof bind a witness row to a machine cycle; after the split, a class
+segment's row is a *compacted* index over the cycles of that class.
+
+Closing that needs a position/permutation argument between the segments — each
+class row carries its global cycle index (or an index commitment) and the chain
+proves those indices are exactly the cycles of that class. That is new algebra
+(a smaller logup/permutation between three or four segments), not a wiring task.
+
+So the redesign's accounting is now:
+
+| component | state |
+| --- | --- |
+| per-class witness fill, projected relation | done, gated |
+| shared-prefix chain segment, column partition | done, gated |
+| chain row prove/verify | **done, gated** |
+| layout binding digest | done, gated |
+| memory win | **measured 3.02x** |
+| segment position binding (permutation) | **not started — the remaining risk** |
+
+That last row is what a production implementation would still have to build; the
+memory win is no longer in doubt, and it is larger than projected (`3.0x`, not
+`2.44x`).
