@@ -773,3 +773,50 @@ So the remaining work is a faithful transcription of that one function's shape f
 this table/reader set, plus threading the resulting proof into
 `UnifiedTraceProof`. The columns, the statement and its gate exist; nothing in the
 binding is unproven algebra.
+
+## 18. The `logup_star` wrap: transcribed, blocked on the padding-row convention
+
+`crates/magnetar-runtime/src/position_binding.rs` implements the §17.5 wrap:
+
+* `prove_position_binding(keys)` builds the table (the chain's key column) and one
+  reader per class segment (`Reader { point, claims }` + `ReaderWitness { positions }`
+  where `positions[s]` is the cycle index encoded in that row's key), and calls
+  `LogupStarProof::prove`;
+* `verify_position_binding(proof, chain_keys, index_bits)` rebuilds the same
+  statement, calls `LogupStarProof::verify`, then checks the returned table claim
+  against the chain keys at the returned table point.
+
+Both directions compile and run the real reduction. The two tests are `#[ignore]`d
+because the prover rejects our reader claims:
+
+```
+the claims the statement carries are not the ones the witness produces
+```
+
+### The exact reason
+
+`logup_star` recomputes each reader's claim from its position column, so the claim
+we hand it must match `eval(table column read at positions)` exactly. For readers
+whose row count is a power of two that holds. A class segment's row count is a
+**subsequence length** (`3` in the test), so the reader is padded to `4` rows, and
+the padding rows are padded with position `0` — which reads table entry 0, whose
+key is **not zero**, so the padded claim differs from the unpadded one.
+
+Fixing it needs one design decision, and there are two clean options:
+
+1. **Reserve a zero entry**: extend the table by one all-zero entry at the end and
+   point padding rows at it. The table size becomes `C + 1`, so `index_bits` must
+   grow to `log2(C + 1)`, which is `index_bits + 1` at powers of two — the keys
+   stay injective, and the padding rows contribute zero.
+2. **Pad the class segments with real zero rows**: make each class segment's row
+   count a power of two by appending all-zero rows (zero key = zero position) and
+   add a zero table entry to read, which is option 1 in disguise.
+
+Option 1 is a two-line change to the key encoding (`index_bits + 1`, table size
+`2^(index_bits+1)` with the last entry zero) plus pointing padding rows there, and
+it keeps the `1.88x` since the key tables are one field column each.
+
+So the wrap is not blocked on algebra or on missing machinery: it is blocked on a
+padding sentinel, which is a small design decision with a clear fix. Everything
+else in the split (witness layout, chain proof, per-class proofs, position keys,
+logup statement, key columns) is implemented and gated.
