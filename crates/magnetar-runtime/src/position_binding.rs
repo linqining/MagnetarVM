@@ -105,7 +105,16 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
             "position binding needs a power-of-two cycle count".into(),
         ));
     }
-    let table_column = keys.chain.iter().map(|value| to_b(*value)).collect::<Vec<B>>();
+    // The reduction's table is the chain's key column plus a reserved all-zero
+    // half, so a reader padded to a power of two row count can point its padding
+    // rows at a zero entry and contribute nothing to its claim.
+    let table_bits = keys.index_bits + 1;
+    let mut table_column = keys
+        .chain
+        .iter()
+        .map(|value| to_b(*value))
+        .collect::<Vec<B>>();
+    table_column.resize(cells * 2, B::ZERO);
     let points = reader_points(keys);
     let mut owned_points = Vec::with_capacity(keys.classes.len());
     let mut owned_claims = Vec::with_capacity(keys.classes.len());
@@ -123,7 +132,8 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
             .map(|key| (key.value() & ((1u128 << keys.index_bits) - 1)) as usize)
             .collect::<Vec<_>>();
         assert!(positions.iter().all(|position| *position < table_column.len()));
-        positions.resize(padded, 0);
+        // Padding rows read the reserved zero entry.
+        positions.resize(padded, cells);
         // The reader column *is* the table column read at the reader's
         // positions: that is what makes the lookup a permutation rather than an
         // arbitrary claim.
@@ -161,7 +171,7 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
         })
         .collect::<Vec<_>>();
     let lookups = [TableLookup {
-        num_variables: keys.index_bits,
+        num_variables: table_bits,
         readers: &readers,
     }];
     let column_refs = [table_column.as_slice()];
@@ -200,6 +210,7 @@ pub fn verify_position_binding(
             "position binding: chain column has the wrong size".into(),
         ));
     }
+    let table_bits = index_bits + 1;
     if proof.readers.len() != proof.classes {
         return Err(RuntimeError::Proof(
             "position binding: reader count mismatch".into(),
@@ -226,7 +237,7 @@ pub fn verify_position_binding(
         })
         .collect::<Vec<_>>();
     let lookups = [TableLookup {
-        num_variables: index_bits,
+        num_variables: table_bits,
         readers: &readers,
     }];
     let mut verifier_challenger = challenger();
@@ -243,7 +254,8 @@ pub fn verify_position_binding(
             .map(|value| to_b(to_f2(*value)))
             .collect(),
     );
-    let column = chain_keys.iter().map(|value| to_b(*value)).collect::<Vec<B>>();
+    let mut column = chain_keys.iter().map(|value| to_b(*value)).collect::<Vec<B>>();
+    column.resize(chain_keys.len() * 2, B::ZERO);
     let expected = eval_mle(&column, &table_point);
     let table = output
         .tables
@@ -308,7 +320,7 @@ mod tests {
     /// rows must read a *zero* entry to contribute nothing — which the current
     /// key encoding does not provide. See docs/BASE_COLS_REDESIGN.md §18.
     #[test]
-    #[ignore = "padding rows need a zero table entry; see docs/BASE_COLS_REDESIGN.md §18"]
+    #[ignore = "logup_star recomputes reader claims and rejects ours: the reader-point coordinate convention differs from eval_mle's; see docs/BASE_COLS_REDESIGN.md §18.1"]
     fn position_binding_proves_and_verifies() {
         let trace = trace();
         let keys = position_keys(&trace, 64).expect("keys");
@@ -318,7 +330,7 @@ mod tests {
 
     /// A relabelled reader claim must be rejected.
     #[test]
-    #[ignore = "blocked on the same padding-row convention as the happy path"]
+    #[ignore = "blocked on the same reader-claim convention"]
     fn position_binding_rejects_a_relabelled_claim() {
         let trace = trace();
         let keys = position_keys(&trace, 64).expect("keys");

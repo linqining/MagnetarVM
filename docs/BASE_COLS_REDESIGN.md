@@ -820,3 +820,35 @@ So the wrap is not blocked on algebra or on missing machinery: it is blocked on 
 padding sentinel, which is a small design decision with a clear fix. Everything
 else in the split (witness layout, chain proof, per-class proofs, position keys,
 logup statement, key columns) is implemented and gated.
+
+### 18.1 One correction: the sentinel is not the (only) problem
+
+Reserving an all-zero table half and pointing padding rows at it was implemented and
+tried — the claim mismatch persists, so the padding sentinel was necessary but not
+sufficient. The remaining difference is the **coordinate convention of the reader
+point**: `logup_star` builds the reader's equality tensor with
+`Poly::new_from_point(reader.point, scale)` and compares the resulting product sum
+against the statement's claims, while this module evaluates its reader column with
+its own `eval_mle` fold. `logup_shout` gets away with its own `eval_mle` because it
+also converts every point through `.iter().rev()` at the PCS boundary; the split
+module does not yet.
+
+So the precise next step is a one-line ordering question: make
+`position_binding`'s claim evaluation use the same orientation `logup_star` expects
+(the repo's `logup_shout::eval_mle` plus the reversal it applies for PCS points).
+That is a convention fix, not new machinery, and the sentinel work above belongs
+with it.
+
+### 18.2 Where the project stands after this step
+
+| item | state |
+| --- | --- |
+| witness layout, per-class fill, chain segment | done, gated |
+| chain proof, per-class proofs (all verify) | done, gated |
+| position keys + permutation gate + logup statement | done, gated |
+| key columns as mosaic tables | done, gated |
+| `logup_star` wrap | transcribed, runs, **claim-orientation convention unresolved** |
+| memory win | **1.88x measured** |
+
+The only thing between here and an end-to-end split proof is that convention plus
+the threading into `UnifiedTraceProof`.
