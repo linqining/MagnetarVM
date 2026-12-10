@@ -670,3 +670,75 @@ Two assumptions were confirmed by the fix:
 So the trust split is exactly as designed: the chain segment is the only place with
 machine bounds and continuity, and the class segments are bound to it by the §13
 multiset argument. Phase-2 items 1-2 of §15.4 are done; items 3-5 remain.
+
+## 17. Position binding: keys, gate, and the exact logup shape
+
+### 17.1 The key
+
+Each class segment carries, per row, that row's **global cycle index**. The key is
+one field element:
+
+```
+key(j) = j + class(j) * 2^index_bits        index_bits = log2(cycles)
+```
+
+since `j < 2^index_bits` and `class < 2^8`, the encoding is injective on
+`(index, class)` for `index_bits + 8 <= 128`, i.e. every realistic trace size.
+
+`simd_dual::position_keys(trace, width)` builds
+
+* `chain: Vec<F2_128>` — one key per cycle, in cycle order;
+* `classes[i]: Vec<F2_128>` — one key per row of class segment `i`, in row order;
+
+and `position_keys_cover_all_cycles` checks the multiset equality locally.
+
+Gate `position_keys_are_a_permutation_of_the_chain` passes on a real `addi` trace,
+including the negative case: bumping one class row's index breaks the check.
+
+### 17.2 It is a `logup_star` reduction, not new code
+
+`vendor/plonky3/multi-stark/src/logup_star` is already a general multi-table
+lookup reduction (`TableLookup { num_variables, readers }`, entries = field
+columns), and `magnetar-runtime` already drives it for the ROM/access tables. The
+position binding is exactly one instance of it:
+
+| logup_star role | here |
+| --- | --- |
+| table | the chain's key column, `C` entries, `2^index_bits` rows |
+| readers | one per class segment, reading their own key column |
+| claim | the key value at the reader's point |
+
+Equal entry counts (`C` total readers vs `C` table entries) plus the logup
+equality make the reading a permutation, which is precisely
+"every cycle is in exactly one class segment, at the right position, with the right
+class".
+
+### 17.3 Cost: the index columns are free
+
+`index_bits = 20` at `2^20`, added to each segment's variable count. Checked
+against the padded strides:
+
+| segment | vars | + index | base_cols |
+| --- | ---: | ---: | ---: |
+| ALU | 2452 | 2472 | 4096 (unchanged) |
+| JUMP | 835 | 855 | 1024 (unchanged) |
+| chain | 129 | 149 | 256 (unchanged) |
+
+So the index columns are absorbed by the existing power-of-two padding and the
+`1.88x` is preserved exactly (`4096 + 256 = 4352` vs `8192`). The added cost is the
+logup itself: one more reduction over `C` rows (~1.3 ms verifier at `2^18` by the
+existing profile, so ~2-3 ms at `2^20`), which is the same order as the graph/SHOUT
+reductions already in the verifier.
+
+### 17.4 What is left
+
+1. commit the chain key column and the per-class key columns (they are 1 field
+   column each, i.e. small mosaic tables);
+2. drive one `logup_star` instance with that table/reader set, and carry its proof
+   in the split proof bundle;
+3. thread the bundle + `class_split_digest` into `UnifiedTraceProof` and the
+   verifier, and measure `2^16/2^18` end to end.
+
+Items 1-2 are the remaining algebra-adjacent work; item 3 is plumbing. Nothing in
+this section is a projection: the keys, the gate and the padding arithmetic above
+are all computed from the real trace and the real strides.

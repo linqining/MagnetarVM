@@ -7185,6 +7185,90 @@ pub fn dynamic_mask(rows: &[(u64, MixedAluBranchInput)], trace: &magnetar_spec::
     mask
 }
 
+/// Position keys for the segment binding (`BASE_COLS_REDESIGN.md` §13/§17).
+///
+/// Each class segment carries, per row, the **global cycle index** of that row.
+/// The chain's key for cycle `j` is `j + class(j) * 2^index_bits`, and a class
+/// row's key is the same encoding for its own cycle. A multiset equality between
+/// the chain's `C` keys and the concatenation of the class segments' keys then
+/// proves that every cycle appears in exactly one class segment, at the right
+/// position, with the right class.
+#[allow(dead_code)]
+pub struct PositionKeys {
+    /// `log2(cycles)`.
+    pub index_bits: usize,
+    /// One key per cycle, in cycle order.
+    pub chain: Vec<F2_128>,
+    /// One key per class, in `plan.classes` order, in that class's row order.
+    pub classes: Vec<Vec<F2_128>>,
+}
+
+/// Build the position keys for a trace.
+#[allow(dead_code)]
+pub fn position_keys(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<PositionKeys, RuntimeError> {
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let cycles = rows.len().next_power_of_two().max(2);
+    let final_pc = trace.final_state.pc;
+    let mask = dynamic_mask(&rows, trace);
+    let index_bits = cycles.trailing_zeros() as usize;
+    let mut chain = Vec::with_capacity(cycles);
+    for index in 0..cycles {
+        let (_, input) = fill_input(index, &rows, final_pc, mask);
+        let class = input_class(&input);
+        chain.push(F2_128::from((index as u64) | (u64::from(class) << index_bits)));
+    }
+    let plan = class_split_plan_for_trace(trace, width)?;
+    let mut classes = vec![Vec::new(); plan.classes.len()];
+    for index in 0..cycles {
+        let (_, input) = fill_input(index, &rows, final_pc, mask);
+        let class = input_class(&input);
+        let position = plan
+            .classes
+            .iter()
+            .position(|(bit, _)| *bit == class)
+            .ok_or_else(|| RuntimeError::Proof(format!("class {class} is not in the plan")))?;
+        classes[position].push(F2_128::from((index as u64) | (u64::from(class) << index_bits)));
+    }
+    Ok(PositionKeys {
+        index_bits,
+        chain,
+        classes,
+    })
+}
+
+impl PositionKeys {
+    /// Clone for the tampering test.
+    #[allow(dead_code)]
+    fn clone_for_test(&self) -> Self {
+        Self {
+            index_bits: self.index_bits,
+            chain: self.chain.clone(),
+            classes: self.classes.clone(),
+        }
+    }
+}
+
+/// Check the multiset equality locally (the witness-level half of the binding;
+/// the proof version is a `logup_star` reduction, see §17).
+#[allow(dead_code)]
+pub fn position_keys_cover_all_cycles(keys: &PositionKeys) -> bool {
+    let mut class_keys = Vec::new();
+    for segment in &keys.classes {
+        class_keys.extend(segment.iter().copied());
+    }
+    if class_keys.len() != keys.chain.len() {
+        return false;
+    }
+    // Both sides sorted: equality of multisets without a map allocation.
+    let mut expected = keys.chain.clone();
+    expected.sort_by_key(|value| value.value());
+    class_keys.sort_by_key(|value| value.value());
+    expected == class_keys
+}
+
 /// Statement-level binding of the split layout (step 3).
 ///
 /// The verifier must not trust the segment shapes from the proof: the class
@@ -8733,6 +8817,64 @@ mod shared_claim_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Position-binding gate: the class segments' `(index, class)` keys are a
+    /// permutation of the chain's, and any single relabelling breaks it. This is
+    /// the witness-level statement that the §17 logup reduction proves.
+    #[test]
+    fn position_keys_are_a_permutation_of_the_chain() {
+        use magnetar_executor::execute;
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let program = ProgramImage::new(
+            0x1000,
+            vec![
+                addi(1, 0, 5).encode(),
+                addi(2, 1, 7).encode(),
+                addi(3, 2, 9).encode(),
+                Instruction::new(Op::Ecall).encode(),
+            ],
+        );
+        let trace = execute(&program, config).expect("trace");
+        let width = 64;
+        let keys = position_keys(&trace, width).expect("keys");
+        assert!(keys.index_bits >= 1);
+        assert_eq!(keys.chain.len(), 1usize << keys.index_bits);
+        assert!(
+            position_keys_cover_all_cycles(&keys),
+            "class keys must be a permutation of the chain keys"
+        );
+
+        // Relabelling one class row's index must break the permutation.
+        let mut tampered = keys.clone_for_test();
+        assert!(!tampered.classes.is_empty() && !tampered.classes[0].is_empty());
+        let first = tampered.classes[0][0];
+        let mask = (1u128 << keys.index_bits) - 1;
+        let bumped = (first.value() & mask).wrapping_add(1) & mask;
+        tampered.classes[0][0] = F2_128::from(
+            bumped | (first.value() & !mask),
+        );
+        assert!(
+            !position_keys_cover_all_cycles(&tampered),
+            "a relabelled index must break the multiset equality"
+        );
+    }
 
     /// End-to-end split gate: chain segment + every per-class segment each prove
     /// and verify, using the dedicated `${chain, projected}` rows and no cross-step
