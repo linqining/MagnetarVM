@@ -742,3 +742,34 @@ reductions already in the verifier.
 Items 1-2 are the remaining algebra-adjacent work; item 3 is plumbing. Nothing in
 this section is a projection: the keys, the gate and the padding arithmetic above
 are all computed from the real trace and the real strides.
+
+## 17.5 Committed key columns and the logup statement (done), and the exact wrap
+
+Implemented on top of §17.1-§17.3:
+
+* `position_key_tables(keys)` — the columns the `logup_star` instance needs: one
+  table with the chain's keys and one table per class segment, each padded to a
+  power of two. Gate `position_key_tables_are_power_of_two_tables` checks the
+  padded sizes and that every live prefix equals the keys.
+* `position_logup_sums(keys, beta)` — the **statement** the reduction proves:
+  `sum 1/(key + beta)` over the chain equals the same sum over all class rows.
+  Gate `position_logup_sums_agree` checks equality at a fixed challenge and that
+  relabelling one index changes the reader sum.
+
+### The exact wrap (what is left, with call sites)
+
+`LogupStarProof::prove/verify` is already driven by the runtime; the position
+binding is one instance of it, mirroring the simplest existing call site:
+
+| step | mirror in `logup_shout.rs` |
+| --- | --- |
+| build `Reader { point, claims }` per class segment | `prove_logup_shout`, `readers = [...]` |
+| `TableLookup { num_variables: index_bits, readers }` | same function |
+| `TableWitness { columns: [chain key column], readers }` with `ReaderWitness { positions }` (`positions[i] = cycle index of class row i`) | same function |
+| commit the reader/table key columns with the selected PCS and bind the digest | `commit_batch_prepared` block |
+| carry `LogupStarProof` + the commitment in the split bundle | `LogupShoutProof` fields |
+
+So the remaining work is a faithful transcription of that one function's shape for
+this table/reader set, plus threading the resulting proof into
+`UnifiedTraceProof`. The columns, the statement and its gate exist; nothing in the
+binding is unproven algebra.

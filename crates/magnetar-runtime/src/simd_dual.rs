@@ -7269,6 +7269,84 @@ pub fn position_keys_cover_all_cycles(keys: &PositionKeys) -> bool {
     expected == class_keys
 }
 
+/// The committed key columns for the position binding: one table holding the
+/// chain's keys and one per class segment, each padded to a power of two.
+///
+/// These are the columns the §17 `logup_star` instance needs (the table's key
+/// column and each reader's key column). They are one field column each, so the
+/// tables are small: `C` cells for the chain and `cycles_c` for each class.
+#[allow(dead_code)]
+pub fn position_key_tables(keys: &PositionKeys) -> Vec<magnetar_pcs::P3MosaicTable> {
+    let pad = |values: &[F2_128]| -> Vec<F2_128> {
+        let len = values.len().next_power_of_two().max(2);
+        let mut column = values.to_vec();
+        column.resize(len, F2_128::from(0u64));
+        column
+    };
+    let mut tables = vec![magnetar_pcs::P3MosaicTable {
+        columns: vec![pad(&keys.chain)],
+    }];
+    for segment in &keys.classes {
+        tables.push(magnetar_pcs::P3MosaicTable {
+            columns: vec![pad(segment)],
+        });
+    }
+    tables
+}
+
+/// Logup sums for the position binding (`BASE_COLS_REDESIGN.md` §17).
+///
+/// This is the **statement** the `logup_star` reduction proves: with a random
+/// challenge `beta`, the reader side and the table side must satisfy
+///
+/// ```text
+/// sum over class rows   1 / (key + beta)  ==  sum over cycles 1 / (key + beta)
+/// ```
+///
+/// Equal entry counts make the reading a permutation. The function returns both
+/// sums so a caller can compare them; the sound proof wraps these same columns in
+/// `logup_star` (see §17.5 for the exact call sites to mirror).
+#[allow(dead_code)]
+pub struct PositionLogupSums {
+    /// `log2(cycles)`.
+    pub index_bits: usize,
+    /// Sum over the chain's keys.
+    pub table: F2_128,
+    /// Sum over the class segments' keys.
+    pub readers: F2_128,
+    /// Number of entries on each side.
+    pub entries: usize,
+}
+
+#[allow(dead_code)]
+pub fn position_logup_sums(keys: &PositionKeys, beta: F2_128) -> Result<PositionLogupSums, RuntimeError> {
+    use magnetar_constraint::Field as _;
+    let invert = |value: F2_128| -> Result<F2_128, RuntimeError> {
+        let denominator = value + beta;
+        denominator
+            .inv()
+            .ok_or_else(|| RuntimeError::Proof("position binding: degenerate challenge".into()))
+    };
+    let mut table = F2_128::from(0u64);
+    for key in &keys.chain {
+        table = table + invert(*key)?;
+    }
+    let mut readers = F2_128::from(0u64);
+    let mut entries = 0usize;
+    for segment in &keys.classes {
+        for key in segment {
+            readers = readers + invert(*key)?;
+            entries += 1;
+        }
+    }
+    Ok(PositionLogupSums {
+        index_bits: keys.index_bits,
+        table,
+        readers,
+        entries,
+    })
+}
+
 /// Statement-level binding of the split layout (step 3).
 ///
 /// The verifier must not trust the segment shapes from the proof: the class
@@ -8874,6 +8952,114 @@ mod tests {
             !position_keys_cover_all_cycles(&tampered),
             "a relabelled index must break the multiset equality"
         );
+    }
+
+    /// Position-binding statement gate: the logup sums of the chain keys and the
+    /// class keys agree at a random challenge, and any relabelling breaks them.
+    #[test]
+    fn position_logup_sums_agree() {
+        use magnetar_executor::execute;
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let program = ProgramImage::new(
+            0x1000,
+            vec![
+                addi(1, 0, 5).encode(),
+                addi(2, 1, 7).encode(),
+                addi(3, 2, 9).encode(),
+                Instruction::new(Op::Ecall).encode(),
+            ],
+        );
+        let trace = execute(&program, config).expect("trace");
+        let width = 64;
+        let keys = position_keys(&trace, width).expect("keys");
+        let beta = F2_128::from(0x9e37_79b9_7f4a_7c15u64);
+        let sums = position_logup_sums(&keys, beta).expect("sums");
+        assert_eq!(sums.entries, keys.chain.len());
+        assert_eq!(
+            sums.table, sums.readers,
+            "chain and class logup sums must agree"
+        );
+
+        // A relabelled index changes the reader sum.
+        let mut tampered = keys.clone_for_test();
+        let masked = (1u128 << keys.index_bits) - 1;
+        let first = tampered.classes[0][0];
+        let bumped = (first.value() & masked).wrapping_add(1) & masked;
+        tampered.classes[0][0] = F2_128::from(bumped | (first.value() & !masked));
+        let bad = position_logup_sums(&tampered, beta).expect("sums");
+        assert_ne!(bad.readers, sums.readers, "relabelling must change the sum");
+    }
+
+    /// The position-binding key columns are emit-able as mosaic tables whose
+    /// padded sizes match the segment strides.
+    #[test]
+    fn position_key_tables_are_power_of_two_tables() {
+        use magnetar_executor::execute;
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let program = ProgramImage::new(
+            0x1000,
+            vec![
+                addi(1, 0, 5).encode(),
+                addi(2, 1, 7).encode(),
+                addi(3, 2, 9).encode(),
+                Instruction::new(Op::Ecall).encode(),
+            ],
+        );
+        let trace = execute(&program, config).expect("trace");
+        let width = 64;
+        let keys = position_keys(&trace, width).expect("keys");
+        let tables = position_key_tables(&keys);
+        assert_eq!(tables.len(), 1 + keys.classes.len());
+        for table in &tables {
+            let column = &table.columns[0];
+            assert!(column.len().is_power_of_two());
+            assert!(column.len() >= 2);
+        }
+        // The chain table's live prefix must be exactly the chain keys.
+        let chain_table = &tables[0].columns[0];
+        for (index, key) in keys.chain.iter().enumerate() {
+            assert_eq!(chain_table[index], *key);
+        }
+        // Each class table's live prefix must be that class's keys.
+        for (segment, table) in keys.classes.iter().zip(tables.iter().skip(1)) {
+            for (index, key) in segment.iter().enumerate() {
+                assert_eq!(table.columns[0][index], *key);
+            }
+        }
     }
 
     /// End-to-end split gate: chain segment + every per-class segment each prove
