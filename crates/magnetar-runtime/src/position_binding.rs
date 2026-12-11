@@ -533,6 +533,18 @@ mod tests {
         assert!(verify_position_binding(&proof, keys.chain.len()).is_err());
     }
 
+    /// The binding travels inside `UnifiedTraceProof`, so the committed-pushforward
+    /// shape must survive the bincode round trip the benchmark uses.
+    #[test]
+    fn position_binding_round_trips_through_serde() {
+        let trace = trace();
+        let keys = position_keys(&trace, 64).expect("keys");
+        let proof = prove_position_binding(&keys).expect("prove");
+        let bytes = bincode::serialize(&proof).expect("serialize");
+        let decoded: PositionBindingProof = bincode::deserialize(&bytes).expect("deserialize");
+        verify_position_binding(&decoded, keys.chain.len()).expect("verify decoded");
+    }
+
     /// T6: the pushforward values the reduction consumes are no longer sent, so
     /// a tampered evaluation must fail the opening check.
     #[test]
