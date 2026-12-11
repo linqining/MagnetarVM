@@ -139,6 +139,11 @@ fn main() {
         prove_unified_trace_paper(&trace, width()).unwrap()
     };
     let prove = started.elapsed();
+    if let Some(path) = std::env::var_os("MAGNETAR_SAVE_PROOF") {
+        std::fs::write(&path, bincode::serialize(&proof).expect("serialize proof"))
+            .expect("save proof");
+        eprintln!("bench: saved proof to {}", path.to_string_lossy());
+    }
     if let (Some(before), Some(after)) = (cpu_before, process_cpu_seconds()) {
         eprintln!("prove cpu: {:.1} s", after - before);
     }
