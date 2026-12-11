@@ -1198,3 +1198,106 @@ The tree is back on the working non-streaming configuration: both split gates pa
 (`split_selected_segments_prove_and_verify_against_the_statement`,
 `split_bundle_verifies_through_the_selected_claims_entry_point`) and the baseline is
 unaffected (`proof = 1,113,883 B`, verify 9.7 ms at `2^16`).
+
+## 24. §23.3 resolved: the segment layouts were fine, the verifier was not
+
+The experiment §23.3 asked for was run (T1 of `docs/NEXT_ROUND_PLAN.md`), and
+the `lockstep inner mismatch` was not a layout or claim convention at all.
+
+### 24.1 The bug: the fallback MLE path ignored lazy extra rows
+
+`LazyExtraRows::Gated` rows are generated on demand and are deliberately absent
+from `SharedBlockMatrix::extra`. The streaming prover reads them through
+`LockstepRows`/`ColumnRows`; the eager prover and the verifier did not:
+
+* `SharedBlockMatrix::mul_vec` (used by `prove_lockstep_bits`) iterated only
+  `self.extra` and `self.extra_zero_rows`, so every lazy chain/statement row
+  evaluated to zero;
+* `SharedBlockMatrix::eval_mle_with_eq` (the verifier's fallback) did the same;
+* `eval_mle_fast_inner` *does* read lazy rows, but only when the extra block
+  starts on a power-of-two boundary (`extra_base % 2^extra_bits == 0`). A chain
+  segment has `base_rows = 1`, i.e. `extra_base = cycles`, while the extra block
+  is `(cycles+1) * width` wide, so the fast path returned `None` and the
+  verifier fell back to the lazy-blind evaluator.
+
+Eager prover and verifier agreed with each other and disagreed with the
+streaming prover, which is exactly the "inner mismatch" symptom.
+
+### 24.2 The fix
+
+`crates/magnetar-proof/src/simd.rs`:
+
+* `mul_vec` and `row_combination` generate the lazy rows too, so the eager
+  prover consumes the same matrix as the streaming prover;
+* `eval_mle_with_eq` adds `LazyExtraRows::eval_sum` over the extra block. The
+  column equality tensors are built from the matching point slices; slicing the
+  full tensor adds spurious `eq(high, 0)` / `eq(low, 0)` factors and was the
+  second-order bug found while fixing the first;
+* `LazyExtraRows::{len, entry, for_each, for_each_instance_entry,
+  eval_sum_factorized}` now honour `bare` (they previously emitted chain rows
+  even for a `bare` pattern, which T4 would have hit if classes used the lazy
+  pattern).
+
+After the fix the eager and streaming proofs of the union-like chain segment are
+byte-identical (commitment, six claims, outer/inner sum-check polys, segment
+claims, opening) and both verify with the statement-only verifier.
+
+### 24.3 Splitting with streaming
+
+* `prove_split_segments` now proves the chain and every class segment with
+  `prove_lockstep_bits_streaming`. The dense `Vec<F2_128>` copy of §23.2 is
+  gone; the ALU class segment at 2^16 is a 32 MiB packed message instead of a
+  4 GiB field vector.
+* The class segments need no change to the prover's lazy support: they use
+  `gated_shared_matrices_with_chain(.., false)` with no statement, i.e. the
+  `plain` matrices with no extra rows at all.
+* `MAGNETAR_BASE_COLS_SPLIT=1` now routes the native dynamic prover to
+  `prove_dynamic_cpu_claims_split_after` (chain proof in the bundle's proof
+  slot, no union witness built or committed).
+
+Measured at 2^16 (`ADDS=65535`, sliced trace, M4a access+dedup, `NO_CLAIM=1`):
+
+| configuration | prove peak | prove CPU |
+| --- | ---: | ---: |
+| union baseline | 1.26 GiB | 3345.6 s |
+| split | **1.22 GiB** | 1683.3 s |
+
+The 2^16 peak is set by Access/Opening, so the win is small there; the selected
+witness only dominates at 2^18+, and only once the segment work no longer
+overlaps the Access stage. At 2^18 (`ADDS=262143`, same env, `NO_CLAIM=1`):
+
+| configuration | prove peak | prove wall / CPU |
+| --- | ---: | ---: |
+| union reference (docs/TRACE_FREE_VERIFY_GAP.md §34.2) | 2.65-2.88 GiB | 154.9 s (their host) |
+| split, no serialization (`STREAM_BUDGET_LOG=24`) | 3.67-3.80 GiB | 5113-5143 s / 7353-7356 s |
+| split, `SERIALIZE_ACCESS=1` (`STREAM_BUDGET_LOG=22`) | **2.16 GiB** | ~74 min (contended) / 7333 s |
+
+So the split does move the peak at 2^18 (2.16 vs 2.65-2.88 GiB, 19-27 %), but
+only with the serialization gate; without it the ALU segment proof overlaps the
+Access stage and the peak goes *up*. The proof grows to 9.89 MB because the
+standalone position binding alone is ~8.5 MB at this size; T6 is what removes
+it.
+
+### 24.4 The new blocker: a claim binding over the split (statement-only verify)
+
+The trace-path verifier binds the split segments to the trace:
+
+`verify_split_segments_against_trace` re-runs every segment proof, rebuilds
+that segment's bits from the trace, recomputes the segment claims at the
+verified point and rejects a mismatch. Gate:
+`split_selected_claims_verify_against_the_trace` (a different trace is
+rejected). This path is memory-heavy at 2^16 (trace-mode verification rebuilds
+the RAM/Shout witnesses, >11 GiB), so it is a correctness gate, not the
+acceptance path.
+
+The statement-only (v4) verifier needs a claim binding over the *segment*
+commitments. The union path folds one linear claim into the union lockstep
+proof. The split has no union commitment, and a class row's global cycle index
+lives only inside the position-binding `logup_star` (the key columns are
+committed, not revealed), so the claim needs a position-weighted sum over the
+key columns and the class values. That is the next step: fold the position
+binding's key columns into the existing Shout instance (`NEXT_ROUND_PLAN.md`
+T6) and express the dynamic claim as a sum over segments against those keys.
+
+Until then `verify_native_unified_v4` rejects a split bundle explicitly, rather
+than silently accepting it or failing with "no claim binding".

@@ -4,6 +4,131 @@ Status: planning document. Everything below is backed by the measurements in
 `docs/BASE_COLS_REDESIGN.md` (§1-§23) and `docs/TRACE_FREE_VERIFY_GAP.md` (§28-§37).
 Read this file first; it is the resume point.
 
+## 0. Status after the implementation round (2026-12-11)
+
+Read this section first; §1-§5 are the plan as written and are kept for the
+reasoning trail.
+
+| task | status | evidence |
+| --- | --- | --- |
+| T1 reproduce the union configuration for one segment | **done** | `streaming_union_like_segment_proves_and_verifies` (toy + 64-cycle shapes) |
+| T2 flip the folded claim | **done** | `streaming_union_like_segment_with_claim_proves_and_verifies` |
+| T3 chain segment streams | **done** | `prove_split_segments` uses `prove_lockstep_bits_streaming`; split gates green |
+| T4 class segments stream | **done** | `split_selected_segments_prove_and_verify_against_the_statement` |
+| T5 route the dynamic path + measure | **prover done; peak target met with serialization; statement-only verify blocked** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 peak **1.22 GiB** (union 1.26 GiB, same env); **2^18 peak 2.16 GiB** with `SERIALIZE_ACCESS=1` (union reference 2.65-2.88 GiB); split bundle verifies against the trace (`split_selected_claims_verify_against_the_trace`) |
+| T6 batch the position binding | pending | see §0.2 |
+| T7 re-measure the 2^22 budget | pending | 2^18 peak measured this round; 2^22 still needs the bigger host |
+
+### 0.1 The blocker was a verifier bug, not the prover
+
+The `lockstep inner mismatch` of §23.3 had a concrete cause: the verifier's
+*fallback* MLE path ignored `LazyExtraRows`.
+
+* `prove_lockstep_bits` (eager) built `z` and used
+  `SharedBlockMatrix::mul_vec`, which only iterated the materialized
+  `self.extra` rows. Lazy (`Gated`) extra rows were silently zero.
+* `SharedBlockMatrix::eval_mle` / `eval_mle_with_eq` did the same, so the
+  verifier agreed with the eager prover and **both dropped the chain and
+  statement extra rows**. The streaming prover (`LockstepRows`/`ColumnRows`)
+  read them, so streaming proofs failed against the old verifier exactly with
+  `lockstep inner mismatch`.
+* `eval_mle_fast_inner` handled lazy rows, but only when
+  `extra_base % 2^extra_bits == 0`. A chain segment has `base_rows = 1`, so
+  `extra_base = cycles < 2^extra_bits` and the fast path always returned
+  `None` there, falling back to the lazy-blind evaluator.
+
+The fix is in `crates/magnetar-proof/src/simd.rs`:
+
+* `mul_vec`, `row_combination`, `eval_mle_with_eq` now include lazy rows;
+* `LazyExtraRows::{len, entry, for_each, for_each_instance_entry,
+  eval_sum_factorized}` now honour `bare` (they previously ignored it, which
+  would have made a future `bare` class segment unsound);
+* the fallback evaluator builds the column equality tensors from the matching
+  point slices (slicing the full tensor would add spurious `eq(·, 0)` factors).
+
+With that, the eager and streaming provers now produce **identical** proofs
+(commitment, claims, inner/outer rounds, segments, opening) for the union-like
+chain segment, and both verify with `verify_lockstep_bits`.
+
+### 0.2 T5's remaining half: a claim binding over the split
+
+The prover side is implemented and measured. The verifier side splits in two:
+
+* **trace path** (`verify_unified_trace`, used by `NO_CLAIM=1` without
+  `MAGNETAR_TRACE_FREE`): works. `verify_split_segments_against_trace`
+  re-runs each segment proof, rebuilds that segment's witness bits from the
+  trace, and compares the recomputed segment claims with the proof. This is a
+  real soundness gate: a bundle checked against a different trace is rejected
+  (`split_selected_claims_verify_against_the_trace`). It is memory-heavy at
+  2^16 because the trace-mode verifier rebuilds the RAM/Shout witnesses
+  (>11 GiB on this 15 GiB host), so it is a correctness gate, not the
+  2^16/2^18 acceptance path.
+* **statement-only path** (`verify_native_unified`, `MAGNETAR_TRACE_FREE=1`):
+  **not implemented**. The v4 verifier needs a claim binding that proves the
+  folded dynamic claim over the *committed claim table* against the selected
+  witness. The union path does that with one opening of the union commitment.
+  The split has no union commitment, and the class rows' global cycle indices
+  are only known inside the position-binding `logup_star` (the key columns are
+  committed, not revealed), so the claim cannot be evaluated per class segment
+  without a position-weighted sum. `verify_native_unified_v4` now rejects this
+  case explicitly instead of failing with "no claim binding".
+
+That position-weighted sum is the next concrete step: it is T6 (fold the key
+columns into the existing logup) plus a claim functional over each segment.
+Until it exists, run the split measurement with the trace path or
+`BENCH_SKIP_VERIFY=1`, and quote the 2^16 correctness gate plus the prover peak.
+
+### 0.3 Measurements this round
+
+Same environment (`TRACE_SHOUT=1`, `M4A_ACCESS=1`, `M4A_DEDUP=1`,
+`STREAM_BUDGET_LOG=22`, `NO_CLAIM=1`, `ADDS=65535`):
+
+| configuration | prove peak RSS | prove CPU |
+| --- | ---: | ---: |
+| union baseline | 1.26 GiB | 3345.6 s |
+| split (`MAGNETAR_BASE_COLS_SPLIT=1`) | **1.22 GiB** | 1683.3 s |
+
+At 2^16 the peak is dominated by the Access/Opening stages, not by the selected
+witness, so the win is small there; the 2^18 number is the one that matters
+(`2.65-2.88 GiB` union in §2).
+
+2^18 (`ADDS=262143`, `TRACE_SHOUT=1`, `M4A_ACCESS=1`, `M4A_DEDUP=1`,
+`NO_CLAIM=1`, `BENCH_SKIP_VERIFY=1`, `ADDS`-sliced trace):
+
+| configuration | prove peak | prove wall / CPU | notes |
+| --- | ---: | ---: | --- |
+| union reference (§2 / `TRACE_FREE_VERIFY_GAP.md` §34.2) | 2.65-2.88 GiB | 154.9 s (their host) | `MAGNETAR_SERIALIZE_ACCESS=1` |
+| split, no serialization, `STREAM_BUDGET_LOG=24` | 3.67-3.80 GiB | 5113-5143 s wall / 7353-7356 s CPU | Access overlaps the segment commit |
+| **split, `SERIALIZE_ACCESS=1`, `STREAM_BUDGET_LOG=22`** | **2.16 GiB** | ~74 min wall (contended) / 7333 s CPU | **below the union 2.65-2.88 GiB** |
+
+Reading:
+
+* the serialization gate is essential: at 2^18 the split's un-serialized peak is
+  *above* the union reference, because the segment commit/proof overlaps the
+  Access stage; with `MAGNETAR_SERIALIZE_ACCESS=1` the peak is 2.16 GiB, i.e.
+  0.5-0.7 GiB (19-27 %) below the union path;
+* the win is smaller than the 1.5-2.0 GiB projection because the peak is still
+  set by the largest class segment (ALU: `4096` columns x `2^18` cycles) plus
+  the mosaic Opening, not by the union witness alone;
+* the proof grows from ~1.44 MB to **9.89 MB**, almost all of it the standalone
+  position binding (`proof.split_binding`, ~8.5 MB at 2^18). T6 (fold the key
+  columns into the existing Shout instance) is what removes it;
+* the 2^18 run used `BENCH_SKIP_VERIFY=1`: verification of the split at this
+  size is the open item in §0.2 (statement-only claim binding), and trace-mode
+  verification at 2^16 already exceeds the 15 GiB host.
+
+The 2^18 split proof's `selected_cpu` field is 667,370 B, so the segment proofs
+themselves are cheap; the position binding is the whole delta.
+
+The whole-workspace gate is green after every change in this round:
+`cargo test --workspace --release` exits 0, with 391 runtime tests passing and
+16 ignored (the extra two are the new split gates). The split gates themselves:
+`streaming_union_like_segment_proves_and_verifies`,
+`streaming_union_like_segment_with_claim_proves_and_verifies`,
+`split_selected_claims_verify_against_the_trace`,
+`split_selected_segments_prove_and_verify_against_the_statement`,
+`split_bundle_verifies_through_the_selected_claims_entry_point`.
+
 ## 1. Where we are
 
 Correctness is complete and gated (`cargo test --workspace --release` is green):
@@ -152,8 +277,13 @@ env ADDS=65535 WIDTH=64 TRACE_SHOUT=1 MAGNETAR_STREAM_BUDGET_LOG=22 \
     MAGNETAR_STREAM_PCS_OPEN=1 MAGNETAR_TRACE_FREE=1 MAGNETAR_M4A_ACCESS=1 \
     MAGNETAR_M4A_DEDUP=1 MAGNETAR_MAX_RSS_GIB=6 \
     target/release/examples/paper_unified_bench
-# split bundle (step 2 behaviour: both representations live)
-#   add MAGNETAR_BASE_COLS_SPLIT=1 (needs ~10 GiB at 2^16)
+# split-only selected witness (T5): drop TRACE_FREE so the verifier has the
+# trace, or add BENCH_SKIP_VERIFY=1 for a peak-only run. The statement-only
+# (TRACE_FREE) path still needs the split claim binding (§0.2).
+#   add MAGNETAR_BASE_COLS_SPLIT=1 NO_CLAIM=1
+#   trace-mode verification at 2^16 rebuilds the RAM/Shout witnesses and needs
+#   >11 GiB on the 15 GiB host; the 2^14 size is the practical correctness gate.
+#   add BENCH_SKIP_VERIFY=1 for the 2^18 peak measurement.
 # 2^20 (needs >=13 GiB free; ~15-25 min)
 #   ADDS=1048575 MAGNETAR_STREAM_BUDGET_LOG=26 MAGNETAR_MAX_RSS_GIB=13
 # layout-only probes
