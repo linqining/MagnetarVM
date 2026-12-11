@@ -1343,13 +1343,22 @@ consumed when `proof.gated` is `Some` (which dynamic-selected proofs never set).
 `selected.split.is_some()`. The union paths are untouched (the guard only fires
 for split proofs). With that one change the full split pipeline accepts:
 
-| size | proof | prove | verify | prove peak |
-| --- | ---: | ---: | ---: | ---: |
-| 2^14 | 1,095,365 B | 108 s | **3.25 s** | 0.93 GiB |
-| 2^16 | 1,292,739 B | 441 s | **12.63 s** | 1.22 GiB |
+| size | proof | prove | verify | prove peak | verify peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2^14 | 1,095,365 B | 108 s | **3.25 s** | 0.93 GiB | - |
+| 2^16 | 1,292,739 B | 441 s | **12.63 s** | 1.22 GiB | - |
+| 2^18 | 1,523,455 B | 3328 s | **49.7 s** | 2.16 GiB | **2.54 GiB** |
+
+The 2^18 row is the acceptance run: the full pipeline (`prove_unified_trace_dynamic_native`
+plus `verify_unified_trace`) exits 0, and the verification was re-run from the
+saved bundle with `paper_verify_saved` to obtain the 2.54 GiB verify peak. The
+2^18 proof is 1.52 MB, down from 9.89 MB before the committed-pushforward
+binding, and both prove and verify stay under the union reference peaks
+(2.65-2.88 GiB prove).
 
 The 2^16 proof confirms T6 in the real flow: 1.29 MB total, with the committed
-pushforward binding inside the 568 KB `selected` bundle. Verification here is
+pushforward binding inside the 568 KB `selected` bundle. `split_bundle_verifies_through_the_orchestrator`
+is the regression test for the verifier-context fix. Verification here is
 the trace path (it still rebuilds the trace-derived Shout/router witnesses,
 which is where the 12.6 s goes); the statement-only v4 path still needs the
 claim-over-segments binding of §24.4.

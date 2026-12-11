@@ -10,3 +10,4 @@
 .toolchain/
 .build.log
 .bench_*.log
+.proof_*.bin
