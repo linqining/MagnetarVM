@@ -320,7 +320,7 @@ mod tests {
     /// rows must read a *zero* entry to contribute nothing — which the current
     /// key encoding does not provide. See docs/BASE_COLS_REDESIGN.md §18.
     #[test]
-    #[ignore = "logup_star recomputes reader claims and rejects ours: the reader-point coordinate convention differs from eval_mle's; see docs/BASE_COLS_REDESIGN.md §18.1"]
+    #[ignore = "logup_star's statement-vs-witness claim accounting differs for padded readers; see docs/BASE_COLS_REDESIGN.md §18.3"]
     fn position_binding_proves_and_verifies() {
         let trace = trace();
         let keys = position_keys(&trace, 64).expect("keys");
@@ -330,7 +330,7 @@ mod tests {
 
     /// A relabelled reader claim must be rejected.
     #[test]
-    #[ignore = "blocked on the same reader-claim convention"]
+    #[ignore = "blocked on the same statement/witness accounting"]
     fn position_binding_rejects_a_relabelled_claim() {
         let trace = trace();
         let keys = position_keys(&trace, 64).expect("keys");

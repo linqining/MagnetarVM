@@ -852,3 +852,38 @@ with it.
 
 The only thing between here and an end-to-end split proof is that convention plus
 the threading into `UnifiedTraceProof`.
+
+### 18.3 What the probe proved: the claims are consumed, the padded reader is the gap
+
+Two experiments narrowed this down and both are recorded because they save the next
+session real time.
+
+1. **The claims are consumed.** Setting every reader claim to zero changes the
+   failing comparison's right-hand side to zero (`right: 0`), so the statement side
+   really is our claims — nothing is being ignored.
+2. **The fold order is not the problem.** Computing the claim with the adjacent-pair
+   fold and with the low/high-half fold gives *the same* value here (the two reader
+   points are two-dimensional, and the two folds coincide on that data), while the
+   witness's left-hand side is still different.
+
+So the remaining difference is **how `logup_star` accounts for a reader whose row
+count is not the table's**: the class segments are subsequences, so their readers
+are padded (`3 -> 4` rows) and the padded row's contribution is *not* zero in the
+witness's product even when it reads the reserved zero entry — the pushforward
+weights the row by an equality value, and `eq(point, 3) != 0` in general.
+
+The clean fix is therefore structural, not cosmetic: **pad the class segments to a
+power-of-two row count in the witness itself** (append zero-key rows) and make the
+reduction read those rows as a zero entry, i.e. the padded rows must exist in both
+the position column and the claim, or the reader must be constrained to a
+power-of-two row count by construction.
+
+That means the split layout should give every class segment `2^a` rows by including
+its padding rows in the position column, rather than padding only at the reduction
+boundary. That is a change to `position_keys`/`fill_class_bits`, and it is the
+concrete next task; everything else (chain proof, per-class proofs, key columns,
+statement, the reduction transcription) is in place.
+
+Honest status: **the `logup_star` wrap does not verify yet.** The tests are
+`#[ignore]`d with that reason, and this section records exactly what was ruled out
+so the next attempt starts from the probe results instead of repeating them.
