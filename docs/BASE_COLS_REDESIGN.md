@@ -1148,3 +1148,53 @@ prover to be as cheap per bit as the union prover, which means:
 So the honest position: the split is **correct end to end** (§19-§22) but its
 segment prover is **~8x too memory-hungry** to replace the union one, and that is
 the remaining engineering problem — not a binding or contract problem.
+
+### 23.2 Correction: the blow-up is the dense witness vector, not the matrices
+
+Working §23.1 item 1 (share one matrix set across classes) turned up the actual
+cause of the 64.7 GiB, and it is not the matrices:
+
+`prove_lockstep_bits` (the non-streaming prover) materialises the whole witness as
+`Vec<F2_128>`:
+
+```rust
+let z = (0..bits.len()).map(|i| F2_128::from(bits.get(i))).collect();
+```
+
+For the ALU class segment at `2^16` that is `2^28` bits -> `2^28` field elements
+= **4 GiB**, per segment, before any codeword. Two class segments plus the chain
+segment and their proofs therefore land in the tens of GiB, which is exactly what
+the watchdog measured. The union path never pays this because it uses the streaming
+prover, which folds the witness without materialising `z`.
+
+So §23.1's item 1 was aimed at the wrong thing, and the ordering is:
+
+1. **streaming first** — it removes the 4 GiB-per-segment `z`;
+2. the shared matrix set is a much smaller second-order win.
+
+### 23.3 Streaming was tried and does not accept the segment layouts yet
+
+Switching both segment provers to `prove_lockstep_bits_streaming` (auto level) and
+giving them the same **grouped** layout the union path uses
+(`cached_segment_layout(mask, width, cycles, base_cols)`) still fails at
+verification with `lockstep inner mismatch`, on the chain segment first — the same
+symptom §21.1 recorded for the streaming prover.
+
+So the streaming prover needs something else about the union setup that the
+segments do not reproduce. The union path differs in three known ways:
+
+* its layout comes from `segmented_dynamic_row`, which also carries the row's
+  chain extra rows through `LazyExtraRows::Gated` with `bare = false`;
+* the chain segment here is `bare` (no cross-step rows) and the class segments are
+  `bare` with no statement;
+* the union proof is produced with a *claim* folded in
+  (`prove_lockstep_bits_streaming_claim`), not the plain streaming prover.
+
+The next experiment is therefore narrow and cheap: reproduce the union path exactly
+for one segment (grouped layout, `bare = false`, plain streaming) and then flip one
+difference at a time. That is the concrete resume point.
+
+The tree is back on the working non-streaming configuration: both split gates pass
+(`split_selected_segments_prove_and_verify_against_the_statement`,
+`split_bundle_verifies_through_the_selected_claims_entry_point`) and the baseline is
+unaffected (`proof = 1,113,883 B`, verify 9.7 ms at `2^16`).
