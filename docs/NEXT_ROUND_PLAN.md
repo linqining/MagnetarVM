@@ -16,7 +16,7 @@ reasoning trail.
 | T3 chain segment streams | **done** | `prove_split_segments` uses `prove_lockstep_bits_streaming`; split gates green |
 | T4 class segments stream | **done** | `split_selected_segments_prove_and_verify_against_the_statement` |
 | T5 route the dynamic path + measure | **prover done; peak target met with serialization; statement-only verify blocked** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 peak **1.22 GiB** (union 1.26 GiB, same env); **2^18 peak 2.16 GiB** with `SERIALIZE_ACCESS=1` (union reference 2.65-2.88 GiB); split bundle verifies against the trace (`split_selected_claims_verify_against_the_trace`) |
-| T6 batch the position binding | pending | see §0.2 |
+| T6 batch the position binding | **proof size done; verify fold remains** | pushforwards committed (`logup_star::prove_committed`); binding proof at 2^16 is 174,315 B (was ~2.25 MB). The opening (164 KB, ~9.5 ms) is still its own PCS batch, so the verify-delta half of T6 is open (§0.4) |
 | T7 re-measure the 2^22 budget | pending | 2^18 peak measured this round; 2^22 still needs the bigger host |
 
 ### 0.1 The blocker was a verifier bug, not the prover
@@ -77,6 +77,37 @@ That position-weighted sum is the next concrete step: it is T6 (fold the key
 columns into the existing logup) plus a claim functional over each segment.
 Until it exists, run the split measurement with the trace path or
 `BENCH_SKIP_VERIFY=1`, and quote the 2^16 correctness gate plus the prover peak.
+
+### 0.4 T6: the table-wide pushforwards no longer travel, the opening still does
+
+The vendored `logup_star` already has the committed-pushforward path
+(`LogupStarProof::prove_committed` / `verify_committed`): the binder commits the
+pushforward vectors before any challenge is drawn, the transcript absorbs a
+32-byte binding, and the verifier reopens the commitment at the reduction and
+product points. `position_binding.rs` now uses it and batches the chain key
+column (column 0) with the pushforward (column 1) in one commitment/opening.
+
+Measured at 2^16 (`position_binding_proof_size_at_2_16`, run with `--ignored`):
+
+| piece | size |
+| --- | ---: |
+| position binding total | **174,315 B** |
+| `logup` (pushforwards gone) | 9,456 B |
+| batch commitment | 48 B |
+| batch opening | 164,152 B |
+| reduction + product evals | 48 B |
+
+The old proof carried the pushforward in the clear: `2^(index_bits+1)` extension
+fields = 2.1 MB at 2^16 and 8.4 MB at 2^18 (this is exactly the 8.5 MB seen at
+2^18). So the T6 proof-size acceptance (**< 300 KB**) is met, and the 2^18 split
+proof should fall from 9.89 MB to ~1.5 MB.
+
+The **verify-delta** half is not met: the opening is still a separate PCS batch
+and its verification is ~9.5 ms at 2^16, versus a ~9.7 ms baseline verify. The
+remaining T6 step is to put these two columns into the committed Shout batch
+that is already opened and verified once, so the binding adds no second PCS
+verification. Tamper gates: `position_binding_rejects_a_tampered_pushforward_eval`,
+`position_binding_rejects_a_swapped_commitment`.
 
 ### 0.3 Measurements this round
 

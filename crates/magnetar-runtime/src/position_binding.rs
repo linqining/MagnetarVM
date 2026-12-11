@@ -93,6 +93,24 @@ pub struct PositionBindingProof {
     pub opening: Option<P3BatchOpening>,
     /// The table point the chain column is opened at (device order).
     pub table_point: Vec<F2_128>,
+    /// Pushforward values at the fraction reduction's table-block points.
+    #[serde(default)]
+    pub reduction_evals: Vec<F2_128>,
+    /// Pushforward values at the product sumcheck's per-table points.
+    #[serde(default)]
+    pub product_evals: Vec<F2_128>,
+}
+
+/// Transcript binding of a pushforward commitment: the reduction absorbs these
+/// bytes in place of the table-wide vectors, and both sides derive them from the
+/// commitment, so a swapped commitment changes the transcript.
+fn pushforward_binding(commitment: &P3BatchCommitment) -> Result<[u8; 32], RuntimeError> {
+    let bytes = bincode::serialize(commitment)
+        .map_err(|error| RuntimeError::Proof(error.to_string()))?;
+    Ok(magnetar_transcript::sha256_labeled(
+        b"magnetar-position-pushforward",
+        &bytes,
+    ))
 }
 
 fn reader_points(keys: &PositionKeys) -> Vec<Vec<F2_128>> {
@@ -201,28 +219,50 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
         readers: &reader_witnesses,
     }];
     let mut prover_challenger = challenger();
-    let (logup, output) = LogupStarProof::<B, B>::prove(
-        &lookups,
-        &table_witness,
-        &mut prover_challenger,
-    );
-
-    // Commit the key columns and open them: the chain column at the reduction's
-    // table point, each reader column at its own point. The verifier then takes
-    // the table side of the check from this opening instead of from the trace.
-    // Only the table side is committed here. The reader key columns live inside
-    // the class segments' own mosaic commitments (`position_key_tables`), so their
-    // openings belong to those tables, not to this batch.
-    let columns_f2 = vec![table_column
+    let pcs = P3BinaryPcs::with_params(100, 2, 21, 2);
+    // One committed batch holds the chain key column (column 0, the table side)
+    // and the table-wide pushforward (column 1). The pushforward is ~2.1 MB at
+    // 2^16 and ~8.4 MB at 2^18 in the clear; `prove_committed` binds it through
+    // the transcript instead, and one batch opening covers both columns.
+    let mut columns_f2 = vec![table_column
         .iter()
         .map(|value| to_f2(*value))
         .collect::<Vec<F2_128>>()];
-    let pcs = P3BinaryPcs::with_params(100, 2, 21, 2);
-    let commitment = pcs
-        .commit_batch(&columns_f2)
-        .map_err(|error| RuntimeError::Proof(error.to_string()))?;
-    // PCS batch points are in reversed ("device") coordinate order, matching the
-    // convention `logup_shout` uses at its PCS boundary.
+    let mut commitment: Option<P3BatchCommitment> = None;
+    let (logup, output, bindings, reduction_claims, product_claims) =
+        LogupStarProof::<B, B>::prove_committed(
+            &lookups,
+            &table_witness,
+            &mut prover_challenger,
+            |pushforwards| {
+                columns_f2.extend(pushforwards.iter().map(|column| {
+                    column
+                        .iter()
+                        .map(|value| to_f2(*value))
+                        .collect::<Vec<F2_128>>()
+                }));
+                let batch = pcs
+                    .commit_batch(&columns_f2)
+                    .expect("commit position binding columns");
+                let binding = pushforward_binding(&batch).expect("pushforward binding");
+                commitment = Some(batch);
+                vec![binding]
+            },
+        );
+    debug_assert_eq!(bindings.len(), 1);
+    let commitment = commitment.expect("committed pushforward");
+    let reduction_evals = reduction_claims
+        .iter()
+        .map(|(_, value)| to_f2(*value))
+        .collect::<Vec<_>>();
+    let product_evals = product_claims
+        .iter()
+        .map(|(_, value)| to_f2(*value))
+        .collect::<Vec<_>>();
+    // Column 0 opens at the reduction's table point; column 1 at every point the
+    // committed-pushforward verifier derives (reduction table blocks, then the
+    // product sumcheck's per-table points). PCS batch points are in reversed
+    // ("device") coordinate order.
     let table_point_f2: Vec<F2_128> = output
         .table_point
         .as_slice()
@@ -230,10 +270,20 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
         .rev()
         .map(|value| to_f2(*value))
         .collect();
-    let batch_points = vec![P3BatchPoint {
+    let mut batch_points = vec![P3BatchPoint {
         point: table_point_f2.clone(),
         columns: vec![0],
     }];
+    for (point, _) in reduction_claims.iter().chain(product_claims.iter()) {
+        batch_points.push(P3BatchPoint {
+            point: point
+                .iter()
+                .rev()
+                .map(|value| to_f2(*value))
+                .collect::<Vec<F2_128>>(),
+            columns: vec![1],
+        });
+    }
     let opening = pcs
         .open_batch(&columns_f2, &batch_points)
         .map_err(|error| RuntimeError::Proof(error.to_string()))?;
@@ -245,6 +295,8 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
         commitment: Some(commitment),
         opening: Some(opening),
         table_point: table_point_f2,
+        reduction_evals,
+        product_evals,
     })
 }
 
@@ -291,22 +343,40 @@ pub fn verify_position_binding(
         num_variables: table_bits,
         readers: &readers,
     }];
+    let commitment = proof
+        .commitment
+        .as_ref()
+        .ok_or_else(|| RuntimeError::Proof("position binding: missing key commitment".into()))?;
+    let binding = pushforward_binding(commitment)?;
+    let reduction_evals = proof
+        .reduction_evals
+        .iter()
+        .map(|value| to_b(*value))
+        .collect::<Vec<_>>();
+    let product_evals = proof
+        .product_evals
+        .iter()
+        .map(|value| to_b(*value))
+        .collect::<Vec<_>>();
     let mut verifier_challenger = challenger();
-    let output = logup
-        .verify(&lookups, &mut verifier_challenger)
+    let (output, reduction_claims, product_claims) = logup
+        .verify_committed(
+            &lookups,
+            &mut verifier_challenger,
+            &[binding],
+            &reduction_evals,
+            &product_evals,
+        )
         .map_err(|error| RuntimeError::Proof(format!("position binding rejected: {error}")))?;
-    // The reduction returns the chain's key claim at its table point; the
-    // verifier recomputes it from the (trusted) chain keys.
-    let table_point: Point<B> = Point::new(
-        output
-            .table_point
-            .as_slice()
-            .iter()
-            .map(|value| to_b(to_f2(*value)))
-            .collect::<Vec<B>>(),
-    );
-    // The chain key claim comes from the committed key columns' opening, which
-    // binds it without the verifier knowing the trace's per-cycle classes.
+    if reduction_claims.len() != proof.reduction_evals.len()
+        || product_claims.len() != proof.product_evals.len()
+    {
+        return Err(RuntimeError::Proof(
+            "position binding: pushforward claim count mismatch".into(),
+        ));
+    }
+    // The chain key claim comes from the committed columns' opening, which binds
+    // it without the verifier knowing the trace's per-cycle classes.
     let table = output
         .tables
         .first()
@@ -319,24 +389,37 @@ pub fn verify_position_binding(
     let opening = proof
         .opening
         .as_ref()
-        .ok_or_else(|| RuntimeError::Proof("position binding: missing key opening".into()))?;
-    let _ = table_point;
-    // One batch opening covers every key column: the chain's at the reduction's
-    // table point and each reader's at its own point. Its values are exactly the
-    // claims the reduction uses, so a valid opening ties the committed columns to
-    // those claims.
-    let batch_points = vec![P3BatchPoint {
+        .ok_or_else(|| RuntimeError::Proof("position binding: missing batch opening".into()))?;
+    // One batch opening: column 0 (chain keys) at the table point, column 1 (the
+    // pushforward) at the reduction and product points below. A valid opening
+    // ties the committed vectors to exactly the values the reduction used.
+    let mut batch_points = vec![P3BatchPoint {
         point: proof.table_point.clone(),
         columns: vec![0],
     }];
-    let values = vec![vec![to_f2(actual)]];
+    let mut values = vec![vec![to_f2(actual)]];
+    for ((point, _), value) in reduction_claims
+        .iter()
+        .zip(&proof.reduction_evals)
+        .chain(product_claims.iter().zip(&proof.product_evals))
+    {
+        batch_points.push(P3BatchPoint {
+            point: point
+                .iter()
+                .rev()
+                .map(|coordinate| to_f2(*coordinate))
+                .collect::<Vec<F2_128>>(),
+            columns: vec![1],
+        });
+        values.push(vec![*value]);
+    }
     let pcs = P3BinaryPcs::with_params(100, 2, 21, 2);
     let accepted = pcs
         .verify_batch(opening, &batch_points, &values)
         .map_err(|error| RuntimeError::Proof(error.to_string()))?;
     if !accepted {
         return Err(RuntimeError::Proof(
-            "position binding: key column opening rejected".into(),
+            "position binding: column opening rejected".into(),
         ));
     }
     Ok(())
@@ -448,6 +531,98 @@ mod tests {
         let mut proof = prove_position_binding(&keys).expect("prove");
         proof.readers[0].claim = proof.readers[0].claim + F2_128::from(1u64);
         assert!(verify_position_binding(&proof, keys.chain.len()).is_err());
+    }
+
+    /// T6: the pushforward values the reduction consumes are no longer sent, so
+    /// a tampered evaluation must fail the opening check.
+    #[test]
+    fn position_binding_rejects_a_tampered_pushforward_eval() {
+        let trace = trace();
+        let keys = position_keys(&trace, 64).expect("keys");
+        let mut proof = prove_position_binding(&keys).expect("prove");
+        assert!(!proof.reduction_evals.is_empty());
+        proof.reduction_evals[0] = proof.reduction_evals[0] + F2_128::from(1u64);
+        assert!(verify_position_binding(&proof, keys.chain.len()).is_err());
+    }
+
+    /// T6: replacing the batch commitment changes the transcript binding and the
+    /// committed vectors, so verification must fail.
+    #[test]
+    fn position_binding_rejects_a_swapped_commitment() {
+        let trace = trace();
+        let keys = position_keys(&trace, 64).expect("keys");
+        let proof = prove_position_binding(&keys).expect("prove");
+        let mut swapped = proof.clone();
+        let pcs = P3BinaryPcs::with_params(100, 2, 21, 2);
+        let other = pcs
+            .commit_batch(&[vec![F2_128::from(1u64); keys.chain.len() * 2]])
+            .expect("other commitment");
+        swapped.commitment = Some(other);
+        assert!(verify_position_binding(&swapped, keys.chain.len()).is_err());
+    }
+
+    /// T6 measurement: the position binding's serialized size at 2^16. Run with
+    /// `cargo test --release -p magnetar-runtime position_binding_proof_size_at_2_16 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "2^16 measurement"]
+    fn position_binding_proof_size_at_2_16() {
+        use magnetar_executor::execute;
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 70_000,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let mut program = (0..65_535usize)
+            .map(|index| addi(1, (index % 32) as u8, (index % 1024) as i64).encode())
+            .collect::<Vec<_>>();
+        program.push(Instruction::new(Op::Ecall).encode());
+        let trace = execute(&ProgramImage::new(0x1000, program), config).expect("trace");
+        let keys = position_keys(&trace, 64).expect("keys");
+        let proof = prove_position_binding(&keys).expect("prove");
+        let bytes = bincode::serialize(&proof).expect("serialize");
+        eprintln!(
+            "position binding at 2^16: total={} B logup={} B commitment={} B opening={} B evals={} B",
+            bytes.len(),
+            proof
+                .logup
+                .as_ref()
+                .map(|logup| bincode::serialize(logup).expect("logup").len())
+                .unwrap_or(0),
+            proof
+                .commitment
+                .as_ref()
+                .map(|commitment| bincode::serialize(commitment).expect("commitment").len())
+                .unwrap_or(0),
+            proof
+                .opening
+                .as_ref()
+                .map(|opening| bincode::serialize(opening).expect("opening").len())
+                .unwrap_or(0),
+            bincode::serialize(&(proof.reduction_evals.clone(), proof.product_evals.clone()))
+                .expect("evals")
+                .len(),
+        );
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            verify_position_binding(&proof, keys.chain.len()).expect("verify");
+        }
+        eprintln!(
+            "position binding verify at 2^16: {:?} / iter",
+            started.elapsed() / 10
+        );
     }
 }
 

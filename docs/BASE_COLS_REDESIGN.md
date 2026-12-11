@@ -1301,3 +1301,21 @@ T6) and express the dynamic claim as a sum over segments against those keys.
 
 Until then `verify_native_unified_v4` rejects a split bundle explicitly, rather
 than silently accepting it or failing with "no claim binding".
+
+### 24.5 T6 first half: the pushforward vectors are committed, not sent
+
+`logup_star`'s committed-pushforward path was already vendored but unused. The
+position binding now calls `LogupStarProof::prove_committed` with a binder that
+commits `[chain key column, pushforward]` as one P3 batch, and the verifier uses
+`verify_committed` plus the same batch opening. The transcript binding is
+`sha256_labeled(b"magnetar-position-pushforward", serialize(commitment))`.
+
+At 2^16 the binding proof is **174,315 B** (logup 9,456 B, commitment 48 B,
+opening 164,152 B, evals 48 B). The pushforward alone used to be 2.1 MB at 2^16
+and 8.4 MB at 2^18, so the 2^18 split proof is expected to drop from 9.89 MB to
+about 1.5 MB.
+
+What is left of T6 is the verify side: the opening is still a second PCS batch
+(~9.5 ms at 2^16). Moving those two columns into the committed Shout batch that
+is already opened and verified once is the remaining step; it is also the
+natural base for the statement-only split claim binding (§24.4).
