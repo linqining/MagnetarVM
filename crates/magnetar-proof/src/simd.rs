@@ -208,7 +208,7 @@ impl LazyExtraRows {
         if log_width > extra_bits {
             return None;
         }
-        let chain_instances = cycles.saturating_sub(1);
+        let chain_instances = if *bare { 0 } else { cycles.saturating_sub(1) };
         if chain_instances > (1usize << (extra_bits - log_width)) {
             return None;
         }
@@ -242,7 +242,10 @@ impl LazyExtraRows {
         } else {
             None
         };
-        let instance_dot = match closed {
+        let instance_dot = if chain_instances == 0 {
+            F2_128::from(0u64)
+        } else {
+            match closed {
             Some(value) => {
                 if std::env::var_os("MAGNETAR_EVAL_CHECK").is_some() {
                     let instance_eq = eq_vector_tensor(&row_point[log_width..extra_bits]);
@@ -278,6 +281,7 @@ impl LazyExtraRows {
                     dot = dot + instance_eq[instance] * column_weight;
                 }
                 dot
+            }
             }
         };
         match part {
@@ -336,10 +340,11 @@ impl LazyExtraRows {
                 width,
                 cycles,
                 statement,
+                bare,
                 ..
             } => {
-                cycles.saturating_sub(1) * width
-                    + if statement.is_some() { 2 * width } else { 0 }
+                let chain = if *bare { 0 } else { cycles.saturating_sub(1) };
+                chain * width + if statement.is_some() { 2 * width } else { 0 }
             }
         }
     }
@@ -358,9 +363,10 @@ impl LazyExtraRows {
             next_pc,
             one,
             statement,
+            bare,
             ..
         } = self;
-        let chain = cycles.saturating_sub(1);
+        let chain = if *bare { 0 } else { cycles.saturating_sub(1) };
         if offset < chain * width {
             let instance = offset / width;
             let bit = offset % width;
@@ -434,9 +440,10 @@ impl LazyExtraRows {
             next_pc,
             one,
             statement,
+            bare,
             ..
         } = self;
-        let chain = cycles.saturating_sub(1);
+        let chain = if *bare { 0 } else { cycles.saturating_sub(1) };
         if instance < chain {
             for bit in 0..*width {
                 let column = match part {
@@ -493,10 +500,12 @@ impl LazyExtraRows {
             next_pc,
             one,
             statement,
+            bare,
             ..
         } = self;
         let mut offset = 0usize;
-        for instance in 0..cycles.saturating_sub(1) {
+        let chain = if *bare { 0 } else { cycles.saturating_sub(1) };
+        for instance in 0..chain {
             for bit in 0..*width {
                 let column = match part {
                     0 => instance * base_cols + next_pc[bit],
@@ -718,13 +727,24 @@ impl SharedBlockMatrix {
             let start = instance * self.base.cols;
             result.extend(self.base.mul_vec(&z[start..start + self.base.cols])?);
         }
-        for row in &self.extra {
-            result.push(
-                row.iter()
-                    .fold(F2_128::from(0u64), |sum, (column, coefficient)| {
-                        sum + *coefficient * z[*column]
-                    }),
-            );
+        if let Some(lazy) = &self.lazy_extra {
+            // Lazy (gated) rows are generated on demand, not stored in
+            // `self.extra`; include them so the eager prover sees the same
+            // matrix the streaming prover and the verifier do.
+            let mut extra = vec![F2_128::from(0u64); lazy.len()];
+            lazy.for_each(|offset, column, coefficient| {
+                extra[offset] = extra[offset] + coefficient * z[column];
+            });
+            result.extend(extra);
+        } else {
+            for row in &self.extra {
+                result.push(
+                    row.iter()
+                        .fold(F2_128::from(0u64), |sum, (column, coefficient)| {
+                            sum + *coefficient * z[*column]
+                        }),
+                );
+            }
         }
         result.resize(self.rows(), F2_128::from(0u64));
         Ok(result)
@@ -749,11 +769,40 @@ impl SharedBlockMatrix {
                 result[instance * self.base.cols + column] = *coefficient * weight;
             }
         }
+        let extra_base = self.base.rows.len() * self.instances;
         for (offset, row) in self.extra.iter().enumerate() {
-            let row_index = self.base.rows.len() * self.instances + offset;
+            let row_index = extra_base + offset;
             let weight = eq(row_point, &bits(row_index, row_bits));
             for (column, coefficient) in row {
                 result[*column] = result[*column] + *coefficient * weight;
+            }
+        }
+        // Lazy (gated) rows: mirror the alignment shortcut `eval_mle_fast_inner`
+        // uses when the extra block starts on a power-of-two boundary, and fall
+        // back to the full row equality otherwise (the chain-segment case: the
+        // episode count is not a multiple of the extra-block size).
+        if let Some(lazy) = &self.lazy_extra {
+            let extra_len = lazy.len();
+            let extra_bits = extra_len.next_power_of_two().trailing_zeros() as usize;
+            let aligned = extra_bits == 0 || extra_base.is_multiple_of(1usize << extra_bits);
+            let (low_weights, high_weight) = if aligned {
+                let low = eq_vector_tensor(&row_point[..extra_bits]);
+                let high = eq(
+                    &row_point[extra_bits..],
+                    &bits(extra_base >> extra_bits, row_point.len() - extra_bits),
+                );
+                (Some(low), high)
+            } else {
+                (None, F2_128::from(0u64))
+            };
+            for offset in 0..extra_len {
+                let weight = match &low_weights {
+                    Some(low) => low[offset] * high_weight,
+                    None => eq(row_point, &bits(extra_base + offset, row_bits)),
+                };
+                if let Some((column, coefficient)) = lazy.entry(offset) {
+                    result[column] = result[column] + coefficient * weight;
+                }
             }
         }
         Ok(result)
@@ -925,6 +974,28 @@ impl SharedBlockMatrix {
         }
         let mut sum = base * instance_sum * block_weight;
         let extra_base = self.base.rows.len() * self.instances;
+        // Lazy (gated) extra rows are not materialized in `self.extra`. The
+        // evaluation must still include them: the streaming prover reads them
+        // through `LazyExtraRows`, and a verifier that ignored them would
+        // disagree with the prover (and drop the chain/statement constraints).
+        if let Some(lazy) = &self.lazy_extra {
+            let log_base_cols = self.base.cols.trailing_zeros() as usize;
+            let end = extra_base + lazy.len();
+            assert!(end <= row_eq.len(), "lazy extra rows exceed the matrix");
+            // `col_eq` is the tensor over the whole column index; the local and
+            // instance factors must come from the matching point slices, not
+            // from slices of that tensor (which would carry spurious
+            // `eq(high, 0)` / `eq(low, 0)` factors).
+            let col_local_eq = eq_vector_tensor(&col_point[..log_base_cols]);
+            let col_instance_eq = eq_vector_tensor(&col_point[log_base_cols..]);
+            sum = sum
+                + lazy.eval_sum(
+                    &row_eq[extra_base..end],
+                    &col_local_eq,
+                    &col_instance_eq,
+                    self.base.cols,
+                );
+        }
         let chunks = if self.extra.len() >= 1 << 16 {
             std::thread::available_parallelism()
                 .map(|count| count.get().min(4))

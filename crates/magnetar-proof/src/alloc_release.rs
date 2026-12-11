@@ -106,7 +106,9 @@ fn release_pages() -> usize {
     // glibc only; other Linux libcs and non-Unix targets have no equivalent.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        let _ = libc::malloc_trim(0);
+        // SAFETY: `malloc_trim` only releases already-free heap pages back to
+        // the OS; it takes no pointers and returns a status we ignore.
+        let _ = unsafe { libc::malloc_trim(0) };
         0
     }
     #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
