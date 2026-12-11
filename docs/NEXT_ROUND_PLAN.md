@@ -154,6 +154,41 @@ prover's thread structure. The safest next-round shape is a split-mode-only
 taking the position binding's points/evals from the proof; the default path
 stays untouched.
 
+### 0.6 Next round: the Shout-side fold, concretely
+
+The remaining T6 step has a concrete shape now that the replay exists:
+
+1. `logup_shout::prove_committed_logup_shout` takes the split's position
+   lookups/witness (or `PositionKeys`, which it can derive) and a
+   `table_bits = max(committed_table_bits(cycle_bits, address_bits), index_bits+1)`
+   override; the four Shout columns are zero-padded to that width. Split mode
+   only, so a default proof keeps the old width and bytes.
+2. It calls `rebuild_pushforwards_committed` for the position statement, appends
+   the chain key column and the pushforward as columns 4 and 5 of the *same*
+   `P3BatchCommitment`, then runs both `prove_committed` calls (its own and the
+   position one) against that commitment; each binder returns the commitment
+   digest.
+3. One `open_batch` covers the Shout points (columns 0-3) and the position
+   points (column 4 at the logup table point, column 5 at the reduction and
+   product points).
+4. The returned `PositionBindingProof` shrinks to `readers` + `logup` + the two
+   eval vectors (no commitment, no opening); its transcript binding is the
+   Shout commitment digest.
+5. `verify_committed_logup_shout` gains an optional extra-claims argument: it
+   derives the Shout points as today, calls the position `verify_committed`
+   (binding = digest of the Shout commitment), appends those points/values to
+   the single opening check, and returns the position output. `verify_position_binding`
+   then either delegates to it or only re-derives the statement from `keys`.
+6. The verifier must decide "split columns present" from the proof, not from the
+   env var, so an env-less verifier cannot be tricked into accepting a
+   differently-shaped opening.
+
+Acceptance: the binding adds no second PCS verification (`verify` delta under
+5 %), the proof stays ~174 KB at 2^16, and both the trace path and the runtime
+suite stay green. Expected peak cost at 2^18: the Shout tables grow from 4x2^18
+to 4x2^19 entries (~16 MB message, ~64 MB codeword), well inside the 2.16 GiB
+headroom measured in §0.3.
+
 ### 0.3 Measurements this round
 
 Same environment (`TRACE_SHOUT=1`, `M4A_ACCESS=1`, `M4A_DEDUP=1`,
