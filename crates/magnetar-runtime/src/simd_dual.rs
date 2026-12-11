@@ -7269,6 +7269,140 @@ pub fn position_keys_cover_all_cycles(keys: &PositionKeys) -> bool {
     expected == class_keys
 }
 
+/// One segment's lockstep proof plus the shape the verifier rebuilds its matrices
+/// from (no witness needed).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(
+    bound = "<magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Commitment: serde::Serialize + serde::de::DeserializeOwned, <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Opening: serde::Serialize + serde::de::DeserializeOwned"
+)]
+pub struct SplitSegmentProof {
+    pub base_cols: usize,
+    pub cycles: usize,
+    /// Statement bounds the matrices were built with (chain segment only).
+    pub statement: Option<(u64, u64)>,
+    pub layout: magnetar_constraint::WitnessLayout,
+    pub proof: magnetar_proof::LockstepProof<
+        <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Commitment,
+        <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Opening,
+    >,
+}
+
+/// Prove the split's selected segments: the chain segment (with statement bounds)
+/// and one projected component segment per class (no chain rows, no bounds).
+///
+/// The temporary union witness is used only to fill the segments and is dropped
+/// before this returns, so the caller can decide what stays committed.
+#[allow(dead_code)]
+pub fn prove_split_segments(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<(u8, usize, usize, SplitSegmentProof, Vec<SplitSegmentProof>, Vec<(u8, usize, usize)>), RuntimeError> {
+    use magnetar_proof::prove_lockstep_bits;
+    use magnetar_pcs::P3BinaryPcs;
+    use magnetar_proof::RingSwitchPackedBitPcs;
+
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let cycles = rows.len().next_power_of_two().max(2);
+    let final_pc = trace.final_state.pc;
+    let mask = dynamic_mask(&rows, trace);
+    let plan = class_split_plan_for_trace(trace, width)?;
+    let backend = RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 2, 19, 3));
+
+    // Chain segment.
+    let chain_row = PcChainRow::new(width);
+    let chain_witness = chain_row_bits(&rows, final_pc, mask, cycles, width);
+    let (chain_cols, s1, s2) =
+        gated_shared_matrices_lazy(&chain_row, cycles, Some((rows[0].0, final_pc)))?;
+    let chain_layout = segment_layout(cycles * chain_cols)?;
+    let chain_bools: Vec<bool> = (0..chain_witness.len())
+        .map(|index| chain_witness.get(index))
+        .collect();
+    let chain_proof = prove_lockstep_bits(
+        &chain_bools,
+        &s1[0], &s1[1], &s1[2],
+        &s2[0], &s2[1], &s2[2],
+        &chain_layout,
+        &backend,
+    )?;
+    let chain = SplitSegmentProof {
+        base_cols: chain_cols,
+        cycles,
+        statement: Some((rows[0].0, final_pc)),
+        layout: chain_layout,
+        proof: chain_proof,
+    };
+
+    // Class segments.
+    let mut classes = Vec::with_capacity(plan.classes.len());
+    let mut shapes = Vec::with_capacity(plan.classes.len());
+    for (index, (class, _)) in plan.classes.iter().enumerate() {
+        let class_cycles = plan.cycles[index].next_power_of_two().max(2);
+        let row = ProjectedClassRow::new(mask, *class, width)?;
+        let witness = fill_class_bits(trace, &rows, final_pc, mask, *class, cycles, width)?;
+        let (base_cols, s1, s2) =
+            gated_shared_matrices_with_chain(&row, class_cycles, None, false)?;
+        let layout = segment_layout(class_cycles * base_cols)?;
+        let bools: Vec<bool> = (0..witness.len()).map(|index| witness.get(index)).collect();
+        let proof = prove_lockstep_bits(
+            &bools, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
+        )?;
+        classes.push(SplitSegmentProof {
+            base_cols,
+            cycles: class_cycles,
+            statement: None,
+            layout,
+            proof,
+        });
+        shapes.push((*class, base_cols, class_cycles));
+    }
+    Ok((mask, width, cycles, chain, classes, shapes))
+}
+
+/// Verify the split's selected segments against the statement alone.
+#[allow(dead_code)]
+pub fn verify_split_segments(
+    mask: u8,
+    width: usize,
+    chain: &SplitSegmentProof,
+    classes: &[SplitSegmentProof],
+    shapes: &[(u8, usize, usize)],
+) -> Result<(), RuntimeError> {
+    use magnetar_pcs::P3BinaryPcs;
+    use magnetar_proof::{verify_lockstep_bits, RingSwitchPackedBitPcs};
+
+    let backend = RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 2, 19, 3));
+    let chain_row = PcChainRow::new(width);
+    let (chain_cols, s1, s2) =
+        gated_shared_matrices_lazy(&chain_row, chain.cycles, chain.statement)?;
+    if chain_cols != chain.base_cols {
+        return Err(RuntimeError::Proof("split: chain shape mismatch".into()));
+    }
+    verify_lockstep_bits(
+        &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &chain.layout, &chain.proof, &backend,
+    )
+    .map_err(|error| RuntimeError::Proof(format!("split: chain segment rejected: {error}")))?;
+    if classes.len() != shapes.len() {
+        return Err(RuntimeError::Proof("split: class shape count mismatch".into()));
+    }
+    for (segment, (class, base_cols, cycles)) in classes.iter().zip(shapes) {
+        if segment.base_cols != *base_cols || segment.cycles != *cycles {
+            return Err(RuntimeError::Proof("split: class shape mismatch".into()));
+        }
+        let row = ProjectedClassRow::new(mask, *class, width)?;
+        let (cols, s1, s2) = gated_shared_matrices_with_chain(&row, *cycles, None, false)?;
+        if cols != *base_cols {
+            return Err(RuntimeError::Proof("split: class stride mismatch".into()));
+        }
+        verify_lockstep_bits(
+            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &segment.layout, &segment.proof, &backend,
+        )
+        .map_err(|error| {
+            RuntimeError::Proof(format!("split: class {class} segment rejected: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
 /// The committed key columns for the position binding: one table holding the
 /// chain's keys and one per class segment, each padded to a power of two.
 ///

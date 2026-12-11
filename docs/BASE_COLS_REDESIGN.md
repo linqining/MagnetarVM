@@ -981,3 +981,52 @@ So the split is now **end-to-end correct but not yet end-to-end profitable**: ev
 component is implemented, gated and verified inside the real prover/verifier, and
 the remaining work is to (a) batch the binding into the existing logup pass and
 (b) replace the union selected witness so the 1.88x lands in the peak.
+
+## 21. Step 2, increment 1: the split's own selected proofs verify
+
+The union selected witness is committed and proven with **one** lockstep proof over
+the union row. Replacing it with the split means producing, instead:
+
+* a chain-segment lockstep proof (with the statement bounds), and
+* one lockstep proof per class segment (projected component relation, no chain
+  rows, no bounds),
+
+which is now implemented as
+
+```rust
+simd_dual::prove_split_segments(trace, width)
+    -> (mask, width, cycles, chain_proof, class_proofs, shapes)
+simd_dual::verify_split_segments(mask, width, &chain, &classes, &shapes)
+```
+
+and gated by `split_selected_segments_prove_and_verify_against_the_statement`,
+which proves both kind of segment on a real `addi` trace, verifies them from the
+statement-side data only (`mask`, `width`, the shapes), and then verifies the §19
+position binding on the same trace. Passes.
+
+Two practical notes that cost time and are worth recording:
+
+1. **the streaming prover and the plain one are not interchangeable here**:
+   `prove_lockstep_bits_streaming` produced a proof that
+   `verify_lockstep_bits` rejected with `lockstep inner mismatch`, while
+   `prove_lockstep_bits` verified. The chain and class segments use the plain
+   prover;
+2. the statement bounds must travel **with the segment proof**
+   (`SplitSegmentProof.statement`), because the verifier rebuilds the matrices from
+   them; recomputing them from the trace is not possible on the verifier side.
+
+### 21.1 What still stands between this and the memory win
+
+The proofs exist, but the proof *bundle* still carries the union `SelectedCpuProof`
+and the selected claims are still taken over the union layout, so the union witness
+is still committed and the peak does not move. The flip is:
+
+1. make the prover commit the chain/class tables instead of the union bit vector
+   (they are the objects the new proofs open);
+2. carry the `mask`/`shapes`/`layout` metadata in the proof (already present in
+   `SplitSegmentProof`) and derive the same shapes in the verifier;
+3. point the claim bundle at the per-segment claims, which changes the contract
+   `SelectedCpuClaims` shares with `claim_native`/the statement binding — the
+   ~79 call sites noted in §21.2.
+
+That is the remaining work for step 2; the proof algebra for it is done and gated.

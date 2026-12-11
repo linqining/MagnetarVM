@@ -450,3 +450,73 @@ mod tests {
         assert!(verify_position_binding(&proof, keys.chain.len()).is_err());
     }
 }
+
+/// The split's selected-CPU proofs: one lockstep proof for the chain segment and
+/// one per class segment, each over its projected row.
+///
+/// This is increment 1 of "replace the union selected witness": the proofs exist
+/// and verify against the statement alone, but the union witness is still
+/// committed, so the peak does not move yet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SplitSelectedProof {
+    pub mask: u8,
+    pub width: usize,
+    pub cycles: usize,
+    pub index_bits: usize,
+    /// Chain segment proof (carries the statement bounds).
+    pub chain: crate::simd_dual::SplitSegmentProof,
+    /// One proof per class, in `plan.classes` order.
+    pub classes: Vec<crate::simd_dual::SplitSegmentProof>,
+    /// `(class, base_cols, cycles_c)` per class, in the same order.
+    pub shapes: Vec<(u8, usize, usize)>,
+}
+
+#[cfg(test)]
+mod split_selected_tests {
+    use super::*;
+    use crate::simd_dual::{
+        position_keys, prove_split_segments, verify_split_segments,
+    };
+    use magnetar_executor::execute;
+    use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+    #[test]
+    fn split_selected_segments_prove_and_verify_against_the_statement() {
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let program = ProgramImage::new(
+            0x1000,
+            vec![
+                addi(1, 0, 5).encode(),
+                addi(2, 1, 7).encode(),
+                addi(3, 2, 9).encode(),
+                Instruction::new(Op::Ecall).encode(),
+            ],
+        );
+        let trace = execute(&program, config).expect("trace");
+        let width = 64;
+        let keys = position_keys(&trace, width).expect("keys");
+        let (mask, width_out, _cycles, chain, classes, shapes) =
+            prove_split_segments(&trace, width).expect("prove segments");
+        assert_eq!(width_out, width);
+        verify_split_segments(mask, width, &chain, &classes, &shapes)
+        .expect("segment verification");
+        // And the position binding on the same trace.
+        let binding = prove_position_binding(&keys).expect("binding");
+        verify_position_binding(&binding, keys.chain.len()).expect("binding verification");
+    }
+}
