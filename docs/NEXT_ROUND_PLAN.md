@@ -191,6 +191,71 @@ suite stay green. Expected peak cost at 2^18: the Shout tables grow from 4x2^18
 to 4x2^19 entries (~16 MB message, ~64 MB codeword), well inside the 2.16 GiB
 headroom measured in §0.3.
 
+### 0.7 Design for the statement-only split claim binding (the remaining half)
+
+The union v4 path binds the selected witness to the statement through four
+objects: the host-built claim table (union bit columns over `cycles` rows), the
+folded target `target = sum_slot alpha^slot * MLE_col_slot(row_point)` derived
+from `selected.claim_binding`, the claim-table relation sumcheck, and the
+selected lockstep's public claim at `row_point` (the `LinearClaim` folded into
+the segment sumcheck). The split has no union witness, and its class rows are
+scattered over the cycle space, so the union target's per-row weights
+`eq(row_point, global_cycle)` cannot be evaluated from a class segment's local
+rows: that is the position-weighted sum of §0.2.
+
+The tractable construction is a **split claim table with a block-concatenated
+row space**:
+
+1. Row space = the chain block (`2^log(cycles)` rows, all cycles) followed by
+   one power-of-two block per class, `2^log(cycles_c)` rows. Blocks are
+   power-of-two aligned, so for a point over the concatenated space
+   `eq(point, offset_k + i) = eq(point_high, block_k) * eq(point_low, i)`.
+2. Columns = the same union claim slots, but a slot's bits live only in its
+   owning block (chain slots in the chain block for every cycle, class slots in
+   that class's block). The table is still host-built from the trace, exactly
+   like `claim_table_columns`, so the statement root can commit it (the host
+   knows the split layout via `class_split_plan_for_trace` /
+   `class_column_layout`; add a `claim_table_columns_split` analogue).
+3. Target = `sum_slot alpha^slot * MLE_col_slot(composed_point)`, which
+   decomposes into per-block contributions
+   `sum_k eq(point_high, block_k) * (segment claim at its own row point)`.
+4. The verifier already obtains each segment's row point `ry_k` and its public
+   claim from the verified split segment proofs
+   (`verify_lockstep_bits_with_replacements_point` returns `ry`), and the
+   split prover already folds claims into its segments
+   (`prove_lockstep_bits_streaming(..., claim)` /
+   `verify_split_segments_with_points`). So each segment can carry its block's
+   contribution as a `LinearClaim`; no per-segment opening at an arbitrary
+   point is needed.
+5. The table relation is the existing `prove_claim_table`/`verify_claim_table_with`
+   shape: fold the table's columns at the composed point, check the target via
+   the slot sumcheck, and open the table once at `(composed_point, slot_point)`.
+   The composed point is fixed by the *verified* segment row points plus a
+   block-selector challenge drawn from a hash of the segment commitments, so
+   the prover cannot pick it after seeing the target.
+
+Open questions before coding:
+
+* The block-selector and column challenges must be derived from the split
+  commitments (chain + classes) and the split table root, and must not depend
+  on the segment row points they later weight (otherwise the point is circular).
+  A natural split: `high_point`/`alpha` from
+  `H(chain_commitment || class_commitments || split_table_root)`, then the
+  composed row point uses `ry_k` only in the low coordinates.
+* The split claim table's row space is about twice the union one (chain block +
+  class blocks, both `~cycles`), so its single PCS opening is larger than the
+  union table's. The proof-size budget has to be re-measured; if it exceeds
+  ~300 KB, the alternative is to commit only the *h* vector (not the raw table)
+  and carry its opening, or to use the folded claim table with a smaller slot
+  count.
+* The statement constructor (`statement_claim_root_base`) must build the split
+  table when split mode is on, so that `claim_binding_root_from_parts` commits
+  the right root. This mirrors the existing v4 switch and keeps the union
+  statement byte-identical.
+
+This is the concrete path to `verify_native_unified_v4` accepting a split
+bundle; until it exists, v4 keeps rejecting split explicitly.
+
 ### 0.3 Measurements this round
 
 Same environment (`TRACE_SHOUT=1`, `M4A_ACCESS=1`, `M4A_DEDUP=1`,
