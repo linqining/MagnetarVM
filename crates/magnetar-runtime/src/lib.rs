@@ -4420,6 +4420,15 @@ pub fn verify_unified_trace(
             ));
         }
     }
+    // A split bundle carries its position binding; authenticate it here too.
+    // The trace-bound segment check already implies the binding's statement
+    // (`verify_split_segments_against_trace`), but without this check the
+    // binding's own logup/PCS data would be dead weight that no verifier ever
+    // touches. The check is statement-only (no witness) and costs ~11 ms at
+    // 2^16, i.e. under 0.1% of the trace-path verification.
+    if let Some(binding) = &proof.split_binding {
+        crate::position_binding::verify_position_binding(binding, trace.len())?;
+    }
     crate::protocol::Orchestrator::default().verify(trace, proof, width)
 }
 
