@@ -3020,7 +3020,21 @@ pub fn prove_unified_trace_dynamic_native(
     trace: &Trace,
     width: usize,
 ) -> Result<UnifiedTraceProof, RuntimeError> {
-    let mut proof = prove_unified_trace_dynamic_native_profile(trace, width)?.0;
+    prove_unified_trace_dynamic_native_with_split(
+        trace,
+        width,
+        crate::simd_dual::split_mode_enabled(),
+    )
+}
+
+/// [`prove_unified_trace_dynamic_native`] with an explicit split decision.
+pub(crate) fn prove_unified_trace_dynamic_native_with_split(
+    trace: &Trace,
+    width: usize,
+    split: bool,
+) -> Result<UnifiedTraceProof, RuntimeError> {
+    let mut proof =
+        prove_unified_trace_dynamic_native_profile_with_split(trace, width, split)?.0;
     if crate::m4a_binding::dedup_enabled() {
         // M4a dedup: the statement root carries the packed-bits commitment; the
         // prover must bind the same trace-derived root.
@@ -3131,6 +3145,7 @@ pub fn prove_unified_trace_paper(
         shout_rom,
         false,
         linear_shout,
+        false,
     )?
     .0;
     proof.logup_shout = classic_shout;
@@ -3162,6 +3177,21 @@ pub fn prove_unified_trace_dynamic_native_profile(
     trace: &Trace,
     width: usize,
 ) -> Result<(UnifiedTraceProof, Vec<StageTiming>), RuntimeError> {
+    prove_unified_trace_dynamic_native_profile_with_split(
+        trace,
+        width,
+        crate::simd_dual::split_mode_enabled(),
+    )
+}
+
+/// [`prove_unified_trace_dynamic_native_profile`] with the split decision taken
+/// from the caller instead of `MAGNETAR_BASE_COLS_SPLIT`. Tests use this to
+/// exercise the split verifier path without mutating process-wide env flags.
+pub(crate) fn prove_unified_trace_dynamic_native_profile_with_split(
+    trace: &Trace,
+    width: usize,
+    split: bool,
+) -> Result<(UnifiedTraceProof, Vec<StageTiming>), RuntimeError> {
     let (mut proof, timings) = prove_unified_trace_dynamic_native_profile_inner(
         trace,
         width,
@@ -3169,10 +3199,11 @@ pub fn prove_unified_trace_dynamic_native_profile(
         true,
         crate::logup_shout::linear_shout_enabled()
             && !crate::logup_shout::classic_logup_enabled(),
+        split,
     )?;
-    // `MAGNETAR_BASE_COLS_SPLIT=1`: attach the per-class split's position binding
-    // so the verifier can check it against the statement alone.
-    if std::env::var_os("MAGNETAR_BASE_COLS_SPLIT").is_some() {
+    // Attach the per-class split's position binding so the verifier can check it
+    // against the statement alone.
+    if split {
         let keys = crate::simd_dual::position_keys(trace, width)?;
         proof.split_binding = Some(crate::position_binding::prove_position_binding(&keys)?);
     }
@@ -3189,6 +3220,7 @@ pub fn prove_unified_trace_dynamic_native_profile(
         None,
         true,
         linear_shout,
+        crate::simd_dual::split_mode_enabled(),
     )
     }
 }
@@ -3204,6 +3236,7 @@ fn prove_unified_trace_dynamic_native_profile_inner(
     shout_rom: Option<(&[F2_128], &[F2_128])>,
     with_trace_logup: bool,
     linear_shout: bool,
+    split: bool,
 ) -> Result<(UnifiedTraceProof, Vec<StageTiming>), RuntimeError> {
     let selected_started = std::time::Instant::now();
     let backend = crate::protocol::selected_backend();
@@ -3240,7 +3273,7 @@ fn prove_unified_trace_dynamic_native_profile_inner(
             // `MAGNETAR_BASE_COLS_SPLIT=1` (T5): the split's own segment proofs
             // replace the union selected witness, so the union bit matrix and
             // its codeword are never allocated.
-            if crate::simd_dual::split_mode_enabled() {
+            if split {
                 crate::simd_dual::prove_dynamic_cpu_claims_split_after(trace, width, commit_gate)
             } else {
                 crate::simd_dual::prove_dynamic_cpu_claims_after(
@@ -6560,6 +6593,44 @@ mod tests {
         let proof = prove_unified_trace_group(&trace, 64, 4).unwrap();
         verify_unified_proof(&proof).unwrap();
         verify_unified_trace(&trace, &proof, 64).unwrap();
+    }
+
+    /// T5 regression: a split bundle must verify through the full Orchestrator
+    /// path. `UnifiedVerifyContext::new` used to build the union gated virtual
+    /// input even for split proofs (a 64 GiB allocation at 2^14), so this
+    /// exercises the no-trace verifier end to end without process-wide env
+    /// flags (the prover has an explicit split entry point for tests).
+    #[test]
+    fn split_bundle_verifies_through_the_orchestrator() {
+        let mut rom = (1..=7)
+            .map(|index| {
+                Instruction {
+                    op: Op::Addi,
+                    rd: (index % 8) as u8,
+                    rs1: 0,
+                    rs2: 0,
+                    imm: index,
+                    shamt: 0,
+                }
+                .encode()
+            })
+            .collect::<Vec<_>>();
+        rom.push(Instruction::new(Op::Ecall).encode());
+        let trace = execute(&ProgramImage::new(0x1000, rom), config()).unwrap();
+        let mut proof =
+            prove_unified_trace_dynamic_native_with_split(&trace, 64, true).unwrap();
+        assert!(
+            proof
+                .selected_cpu
+                .as_ref()
+                .and_then(|selected| selected.split.as_ref())
+                .is_some(),
+            "the explicit split prover did not route to the split bundle"
+        );
+        proof.claim_proof = None;
+        let rows_root = crate::trace_claims::TraceClaimTree::build(&trace).root();
+        proof.trace_claim_root = composed_trace_claim_root(&proof, rows_root);
+        verify_unified_trace(&trace, &proof, 64).expect("split bundle must verify");
     }
 
     #[test]
