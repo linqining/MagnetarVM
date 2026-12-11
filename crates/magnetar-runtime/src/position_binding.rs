@@ -573,11 +573,21 @@ mod tests {
         assert!(verify_position_binding(&swapped, keys.chain.len()).is_err());
     }
 
-    /// T6 measurement: the position binding's serialized size at 2^16. Run with
-    /// `cargo test --release -p magnetar-runtime position_binding_proof_size_at_2_16 -- --ignored --nocapture`.
+    /// T6 measurement: the position binding's serialized size at 2^16.
     #[test]
     #[ignore = "2^16 measurement"]
     fn position_binding_proof_size_at_2_16() {
+        measure_position_binding(65_535);
+    }
+
+    /// T6 measurement at 2^18 (the bundle's binding term).
+    #[test]
+    #[ignore = "2^18 measurement"]
+    fn position_binding_proof_size_at_2_18() {
+        measure_position_binding(262_143);
+    }
+
+    fn measure_position_binding(instructions: usize) {
         use magnetar_executor::execute;
         use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
 
@@ -587,7 +597,7 @@ mod tests {
             ram_base: 0x1000_0000,
             ram_size: 0x40,
             stack_top: 0x1000_0040,
-            max_cycles: 70_000,
+            max_cycles: instructions as u64 + 16,
         };
         let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
             op: Op::Addi,
@@ -597,7 +607,7 @@ mod tests {
             imm,
             shamt: 0,
         };
-        let mut program = (0..65_535usize)
+        let mut program = (0..instructions)
             .map(|index| addi(1, (index % 32) as u8, (index % 1024) as i64).encode())
             .collect::<Vec<_>>();
         program.push(Instruction::new(Op::Ecall).encode());
@@ -606,7 +616,8 @@ mod tests {
         let proof = prove_position_binding(&keys).expect("prove");
         let bytes = bincode::serialize(&proof).expect("serialize");
         eprintln!(
-            "position binding at 2^16: total={} B logup={} B commitment={} B opening={} B evals={} B",
+            "position binding at {} cycles: total={} B logup={} B commitment={} B opening={} B evals={} B",
+            keys.chain.len(),
             bytes.len(),
             proof
                 .logup
@@ -632,7 +643,8 @@ mod tests {
             verify_position_binding(&proof, keys.chain.len()).expect("verify");
         }
         eprintln!(
-            "position binding verify at 2^16: {:?} / iter",
+            "position binding verify at {} cycles: {:?} / iter",
+            keys.chain.len(),
             started.elapsed() / 10
         );
     }
