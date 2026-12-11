@@ -738,6 +738,86 @@ pub(crate) fn verify_claim_table_with(
     Ok(())
 }
 
+/// A power-of-two row block in the split claim table's concatenated row space.
+///
+/// The chain block holds every cycle; each class block holds that class's rows.
+/// Blocks are placed largest-first so every block starts at a multiple of its
+/// own size: an aligned block makes the multilinear equality factorise,
+/// `eq(point, offset + i) = eq(point_high, block) * eq(point_low, i)`, which is
+/// what lets a split segment's local claim be lifted to the concatenated table
+/// without a position-weighted sum.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitClaimBlock {
+    /// `0` for the chain block, otherwise the class mask bit.
+    pub class: u8,
+    /// Start of the block in the concatenated row space (a multiple of `len`).
+    pub offset: usize,
+    /// Rows in the block (a power of two).
+    pub len: usize,
+}
+
+/// Concatenated row layout for the split claim table: the chain block plus one
+/// power-of-two block per class. Total rows are padded to a power of two for the
+/// multilinear point.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitClaimLayout {
+    pub blocks: Vec<SplitClaimBlock>,
+    /// `log2` of the padded total row count (the point length).
+    pub row_bits: usize,
+}
+
+/// Build the block layout from the chain row count and each class's row count.
+#[allow(dead_code)]
+pub(crate) fn split_claim_layout(
+    cycles: usize,
+    class_cycles: &[usize],
+) -> Result<SplitClaimLayout, RuntimeError> {
+    if !cycles.is_power_of_two() || cycles == 0 {
+        return Err(RuntimeError::Proof(
+            "split claim layout needs a power-of-two cycle count".into(),
+        ));
+    }
+    let mut blocks = Vec::with_capacity(class_cycles.len() + 1);
+    blocks.push((0u8, cycles));
+    for (index, count) in class_cycles.iter().enumerate() {
+        if *count == 0 {
+            return Err(RuntimeError::Proof(
+                "split claim layout needs non-empty class blocks".into(),
+            ));
+        }
+        // The split segment is padded to a power of two (`fill_class_bits`), so
+        // the claim block must use the same padded size.
+        let len = count.next_power_of_two().max(2);
+        // Class masks are assigned by the caller's plan order; the index only
+        // distinguishes blocks here.
+        blocks.push((1u8 << (index % 8), len));
+    }
+    // Largest first (stable for equal sizes, so the chain block stays first
+    // unless a class is larger, which cannot happen: classes partition cycles).
+    blocks.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
+    let mut layout = Vec::with_capacity(blocks.len());
+    let mut cursor = 0usize;
+    for (class, len) in blocks {
+        if cursor % len != 0 {
+            return Err(RuntimeError::Proof(
+                "split claim block is not aligned".into(),
+            ));
+        }
+        layout.push(SplitClaimBlock {
+            class,
+            offset: cursor,
+            len,
+        });
+        cursor += len;
+    }
+    Ok(SplitClaimLayout {
+        blocks: layout,
+        row_bits: cursor.next_power_of_two().trailing_zeros() as usize,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,5 +950,52 @@ mod tests {
                 &opening
             )
             .expect("verify"));
+    }
+
+    #[test]
+    fn split_claim_blocks_are_aligned_and_cover_the_row_space() {
+        // Chain of 1024 cycles plus two classes of 768 and 256 rows (the
+        // class rows partition the cycles, so their counts sum to 1024).
+        let layout = super::split_claim_layout(1024, &[768, 256]).expect("layout");
+        assert_eq!(layout.blocks.len(), 3);
+        assert_eq!(layout.blocks[0].class, 0);
+        assert_eq!(layout.blocks[0].len, 1024);
+        for block in &layout.blocks {
+            assert_eq!(block.offset % block.len, 0, "block {block:?} misaligned");
+        }
+        // 768 pads to 1024, so the row space is 1024 (chain) + 1024 + 256, and
+        // the point is padded to 2^12.
+        let total: usize = layout.blocks.iter().map(|block| block.len).sum();
+        assert_eq!(total, 2304);
+        assert_eq!(layout.row_bits, 12);
+    }
+
+    #[test]
+    fn split_claim_block_eq_factorises_over_an_aligned_block() {
+        // For an aligned block, eq(point, offset + i) = eq(high, offset) *
+        // eq(low, i) with point = [low.., high..] in the usual bit order.
+        let layout = super::split_claim_layout(8, &[4, 4]).expect("layout");
+        let mut point = vec![F2_128::from(0u64); layout.row_bits as usize];
+        for (index, coordinate) in point.iter_mut().enumerate() {
+            *coordinate = F2_128::from(index as u64 * 7 + 3);
+        }
+        let eq = |coords: &[F2_128], bits: usize| {
+            let mut value = F2_128::from(1u64);
+            for (coordinate, bit) in coords.iter().zip(0..) {
+                let b = F2_128::from(((bits >> bit) & 1) as u64);
+                value = value * (F2_128::from(1u64) + *coordinate + b);
+            }
+            value
+        };
+        for block in &layout.blocks {
+            let size_bits = block.len.trailing_zeros() as usize;
+            let high = &point[size_bits..];
+            let low = &point[..size_bits];
+            for i in 0..block.len {
+                let direct = eq(&point, block.offset + i);
+                let factored = eq(high, block.offset >> size_bits) * eq(low, i);
+                assert_eq!(direct, factored, "block {block:?} row {i}");
+            }
+        }
     }
 }
