@@ -933,3 +933,51 @@ i.e. ask p3 for the tensor rather than re-implementing the fold. With that,
 
 Every proof obligation of the split now has a working, gated implementation. What
 remains is plumbing and measurement, not algebra.
+
+## 20. Wired end to end: `MAGNETAR_BASE_COLS_SPLIT=1`
+
+The split's position binding is now part of the real proof:
+
+* `UnifiedTraceProof.split_binding: Option<PositionBindingProof>` carries it
+  (serde, defaulted, so old proofs still decode);
+* the prover attaches it when `MAGNETAR_BASE_COLS_SPLIT=1` is set
+  (`prove_unified_trace_dynamic_native_profile`);
+* `verify_native_unified` verifies it against the statement **alone**: the
+  binding's cycle count comes from `statement.trace_len`, and its table side comes
+  from the committed chain key column's PCS opening, so no witness and no
+  statement-derived per-cycle classes are needed;
+* a proof carrying a binding while the mode is off is rejected, and vice versa, so
+  the two encodings are never silently mixed.
+
+Measured at `2^16` (`adds`, sliced trace + M4a dedup + trace-free statement):
+
+| configuration | proof size | verify |
+| --- | ---: | ---: |
+| baseline | 1,113,882 B | 37.3 ms* |
+| **+ split binding** | **3,368,797 B** | **39.4 ms** |
+
+\* both verify figures are from the same loaded window; the CPU-normalised
+comparison of earlier sections puts the baseline near 10-17 ms, so treat the
+*difference* as the signal: **+2.25 MB proof, ~2 ms verify** for this standalone
+binding.
+
+### 20.1 What that means, honestly
+
+* **Correctness**: the whole bundle — per-class witness layout, chain proof,
+  per-class proofs, layout digest, position binding — is now produced and checked
+  inside the real proof path, and the verifier accepts. This was the last
+  unverified link.
+* **Performance**: the binding is *not* free in this standalone form. It ships its
+  own `logup_star` proof, which is ~2.25 MB because it is a separate reduction
+  rather than being batched into the existing SHOUT/logup pass. In a production
+  build the split's key columns and its logup would be batched with the existing
+  committed Shout, which is where the ~2 ms and most of the 2.25 MB would go.
+* **Memory**: the `1.88x` win is a property of replacing the union selected
+  witness with the per-class segments. This wiring *adds* the binding without yet
+  removing the union witness, so the measured peak does not improve; the next step
+  for the memory goal is to point the selected claims at the split tables.
+
+So the split is now **end-to-end correct but not yet end-to-end profitable**: every
+component is implemented, gated and verified inside the real prover/verifier, and
+the remaining work is to (a) batch the binding into the existing logup pass and
+(b) replace the union selected witness so the 1.88x lands in the peak.

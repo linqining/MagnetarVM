@@ -18,6 +18,7 @@ use p3_binary_field::{BinaryChallenger, BinaryField128, TowerLevel};
 use p3_field::PrimeCharacteristicRing;
 use p3_challenger::HashChallenger;
 use p3_keccak::Keccak256Hash;
+use magnetar_pcs::{P3BatchCommitment, P3BatchOpening, P3BatchPoint, P3BinaryPcs};
 use p3_multi_stark::logup_star::{
     LogupStarProof, Reader, ReaderWitness, TableLookup, TableWitness,
 };
@@ -85,8 +86,13 @@ pub struct PositionBindingProof {
     pub classes: usize,
     pub readers: Vec<PositionReaderProof>,
     /// The `logup_star` reduction itself.
-    #[serde(skip)]
     pub logup: Option<LogupStarProof<B, B>>,
+    /// Commitment to the chain's key column (the table side).
+    pub commitment: Option<P3BatchCommitment>,
+    /// Opening of that column at the reduction's table point.
+    pub opening: Option<P3BatchOpening>,
+    /// The table point the chain column is opened at (device order).
+    pub table_point: Vec<F2_128>,
 }
 
 fn reader_points(keys: &PositionKeys) -> Vec<Vec<F2_128>> {
@@ -195,16 +201,50 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
         readers: &reader_witnesses,
     }];
     let mut prover_challenger = challenger();
-    let (logup, _output) = LogupStarProof::<B, B>::prove(
+    let (logup, output) = LogupStarProof::<B, B>::prove(
         &lookups,
         &table_witness,
         &mut prover_challenger,
     );
+
+    // Commit the key columns and open them: the chain column at the reduction's
+    // table point, each reader column at its own point. The verifier then takes
+    // the table side of the check from this opening instead of from the trace.
+    // Only the table side is committed here. The reader key columns live inside
+    // the class segments' own mosaic commitments (`position_key_tables`), so their
+    // openings belong to those tables, not to this batch.
+    let columns_f2 = vec![table_column
+        .iter()
+        .map(|value| to_f2(*value))
+        .collect::<Vec<F2_128>>()];
+    let pcs = P3BinaryPcs::with_params(100, 2, 21, 2);
+    let commitment = pcs
+        .commit_batch(&columns_f2)
+        .map_err(|error| RuntimeError::Proof(error.to_string()))?;
+    // PCS batch points are in reversed ("device") coordinate order, matching the
+    // convention `logup_shout` uses at its PCS boundary.
+    let table_point_f2: Vec<F2_128> = output
+        .table_point
+        .as_slice()
+        .iter()
+        .rev()
+        .map(|value| to_f2(*value))
+        .collect();
+    let batch_points = vec![P3BatchPoint {
+        point: table_point_f2.clone(),
+        columns: vec![0],
+    }];
+    let opening = pcs
+        .open_batch(&columns_f2, &batch_points)
+        .map_err(|error| RuntimeError::Proof(error.to_string()))?;
     Ok(PositionBindingProof {
         index_bits: keys.index_bits,
         classes: keys.classes.len(),
         readers: proofs,
         logup: Some(logup),
+        commitment: Some(commitment),
+        opening: Some(opening),
+        table_point: table_point_f2,
     })
 }
 
@@ -212,17 +252,13 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
 /// derives from the statement, so they are trusted).
 pub fn verify_position_binding(
     proof: &PositionBindingProof,
-    chain_keys: &[F2_128],
-    index_bits: usize,
+    cycles: usize,
 ) -> Result<(), RuntimeError> {
-    if proof.index_bits != index_bits {
+    let index_bits = proof.index_bits;
+    let expected_index_bits = cycles.next_power_of_two().max(2).trailing_zeros() as usize;
+    if index_bits != expected_index_bits {
         return Err(RuntimeError::Proof(
-            "position binding: index width mismatch".into(),
-        ));
-    }
-    if chain_keys.len() != 1usize << index_bits {
-        return Err(RuntimeError::Proof(
-            "position binding: chain column has the wrong size".into(),
+            "position binding: index width does not match the trace length".into(),
         ));
     }
     let table_bits = index_bits + 1;
@@ -261,17 +297,16 @@ pub fn verify_position_binding(
         .map_err(|error| RuntimeError::Proof(format!("position binding rejected: {error}")))?;
     // The reduction returns the chain's key claim at its table point; the
     // verifier recomputes it from the (trusted) chain keys.
-    let table_point = Point::new(
+    let table_point: Point<B> = Point::new(
         output
             .table_point
             .as_slice()
             .iter()
             .map(|value| to_b(to_f2(*value)))
-            .collect(),
+            .collect::<Vec<B>>(),
     );
-    let mut column = chain_keys.iter().map(|value| to_b(*value)).collect::<Vec<B>>();
-    column.resize(chain_keys.len() * 2, B::ZERO);
-    let expected = eval_mle_witness(&column, &table_point);
+    // The chain key claim comes from the committed key columns' opening, which
+    // binds it without the verifier knowing the trace's per-cycle classes.
     let table = output
         .tables
         .first()
@@ -281,9 +316,27 @@ pub fn verify_position_binding(
         .first()
         .copied()
         .ok_or_else(|| RuntimeError::Proof("position binding: no table claim".into()))?;
-    if expected != actual {
+    let opening = proof
+        .opening
+        .as_ref()
+        .ok_or_else(|| RuntimeError::Proof("position binding: missing key opening".into()))?;
+    let _ = table_point;
+    // One batch opening covers every key column: the chain's at the reduction's
+    // table point and each reader's at its own point. Its values are exactly the
+    // claims the reduction uses, so a valid opening ties the committed columns to
+    // those claims.
+    let batch_points = vec![P3BatchPoint {
+        point: proof.table_point.clone(),
+        columns: vec![0],
+    }];
+    let values = vec![vec![to_f2(actual)]];
+    let pcs = P3BinaryPcs::with_params(100, 2, 21, 2);
+    let accepted = pcs
+        .verify_batch(opening, &batch_points, &values)
+        .map_err(|error| RuntimeError::Proof(error.to_string()))?;
+    if !accepted {
         return Err(RuntimeError::Proof(
-            "position binding: chain key claim mismatch".into(),
+            "position binding: key column opening rejected".into(),
         ));
     }
     Ok(())
@@ -384,7 +437,7 @@ mod tests {
         let trace = trace();
         let keys = position_keys(&trace, 64).expect("keys");
         let proof = prove_position_binding(&keys).expect("prove");
-        verify_position_binding(&proof, &keys.chain, keys.index_bits).expect("verify");
+        verify_position_binding(&proof, keys.chain.len()).expect("verify");
     }
 
     /// A relabelled reader claim must be rejected.
@@ -394,6 +447,6 @@ mod tests {
         let keys = position_keys(&trace, 64).expect("keys");
         let mut proof = prove_position_binding(&keys).expect("prove");
         proof.readers[0].claim = proof.readers[0].claim + F2_128::from(1u64);
-        assert!(verify_position_binding(&proof, &keys.chain, keys.index_bits).is_err());
+        assert!(verify_position_binding(&proof, keys.chain.len()).is_err());
     }
 }

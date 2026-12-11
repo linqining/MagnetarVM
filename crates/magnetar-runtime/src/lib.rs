@@ -1251,6 +1251,11 @@ pub struct UnifiedTraceProof {
     pub virtual_claim_root: [u8; 32],
     pub opening: Option<P3MosaicOpening>,
     pub e5_opening: Option<E5Opening>,
+    /// `MAGNETAR_BASE_COLS_SPLIT=1`: the per-class split's position binding, i.e.
+    /// the proof that the class segments' `(index, class)` keys are a permutation
+    /// of the chain's (`docs/BASE_COLS_REDESIGN.md` §17-§19).
+    #[serde(default)]
+    pub split_binding: Option<crate::position_binding::PositionBindingProof>,
     pub field_opening: Option<P3MosaicOpening>,
     pub field_pcs_commitment: Option<P3MosaicCommitment>,
     pub field_tables: Vec<usize>,
@@ -3157,6 +3162,23 @@ pub fn prove_unified_trace_dynamic_native_profile(
     trace: &Trace,
     width: usize,
 ) -> Result<(UnifiedTraceProof, Vec<StageTiming>), RuntimeError> {
+    let (mut proof, timings) = prove_unified_trace_dynamic_native_profile_inner(
+        trace,
+        width,
+        None,
+        true,
+        crate::logup_shout::linear_shout_enabled()
+            && !crate::logup_shout::classic_logup_enabled(),
+    )?;
+    // `MAGNETAR_BASE_COLS_SPLIT=1`: attach the per-class split's position binding
+    // so the verifier can check it against the statement alone.
+    if std::env::var_os("MAGNETAR_BASE_COLS_SPLIT").is_some() {
+        let keys = crate::simd_dual::position_keys(trace, width)?;
+        proof.split_binding = Some(crate::position_binding::prove_position_binding(&keys)?);
+    }
+    return Ok((proof, timings));
+    #[allow(unreachable_code)]
+    {
     // M4v3 stays a measured opt-in on the native path: the committed proof is
     // pure addition there (+151 KB) in exchange for verify CPU -36 %.
     let linear_shout = crate::logup_shout::linear_shout_enabled()
@@ -3168,6 +3190,7 @@ pub fn prove_unified_trace_dynamic_native_profile(
         true,
         linear_shout,
     )
+    }
 }
 
 /// Shared native profile prover. `shout_rom` folds an externally computed
@@ -4447,6 +4470,22 @@ pub fn verify_native_unified(
     if proof.width != width {
         return Err(RuntimeError::Proof(
             "proof width does not match the requested width".into(),
+        ));
+    }
+    // `MAGNETAR_BASE_COLS_SPLIT=1`: verify the per-class split's position binding
+    // against the statement's trace length. The binding's table side comes from
+    // its own PCS opening, so no witness is needed here.
+    if std::env::var_os("MAGNETAR_BASE_COLS_SPLIT").is_some() {
+        let binding = proof.split_binding.as_ref().ok_or_else(|| {
+            RuntimeError::Proof("split mode: proof carries no position binding".into())
+        })?;
+        crate::position_binding::verify_position_binding(
+            binding,
+            statement.trace_len as usize,
+        )?;
+    } else if proof.split_binding.is_some() {
+        return Err(RuntimeError::Proof(
+            "split binding present but the split mode is off".into(),
         ));
     }
     // M5 v4: the claim table commitment replaces the row Merkle root/blob.
