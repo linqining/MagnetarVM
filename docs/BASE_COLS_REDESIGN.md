@@ -887,3 +887,49 @@ statement, the reduction transcription) is in place.
 Honest status: **the `logup_star` wrap does not verify yet.** The tests are
 `#[ignore]`d with that reason, and this section records exactly what was ruled out
 so the next attempt starts from the probe results instead of repeating them.
+
+## 19. Resolved: the position binding proves and verifies
+
+Root cause found by isolating the reduction to a **toy case** (a 4-entry table with
+one reader) instead of debugging the real trace:
+
+* my layering of the claim was right (claim = the inner product of the reader's
+  gathered column with the reader's equality weights);
+* the **equality weights** were wrong. `eval_mle`'s low/high-half fold is a valid
+  MLE evaluation, but `logup_star` builds its weights with
+  `Poly::new_from_point`, and on these points the two orders differ (the toy case
+  showed `left: 9, right: 5` while the predicate predicted `9 == 9`).
+
+Fix: compute every claim — the readers' and the table's — with
+
+```rust
+let eq = Poly::new_from_point(point.as_slice(), B::ONE);
+claim = column.iter().zip(eq.as_slice()).map(|(c, w)| *c * *w).sum();
+```
+
+i.e. ask p3 for the tensor rather than re-implementing the fold. With that,
+
+* `toy_reduction_with_unpadded_reader` passes (`left == right == 9`);
+* `toy_reduction_with_padded_reader` passes (`left == right == 13`), so the padded
+  reader (subsequence length rounded up, padding pointed at the reserved zero
+  entry) is handled correctly;
+* `position_binding_proves_and_verifies` passes on a real `addi` trace — a real
+  `LogupStarProof` proves the class segments' `(index, class)` keys are a
+  permutation of the chain's, and the verifier accepts;
+* `position_binding_rejects_a_relabelled_claim` passes — bumping one reader claim
+  is rejected.
+
+### 19.1 What this closes
+
+| item | state |
+| --- | --- |
+| witness layout, per-class fill, chain segment | done, gated |
+| chain proof, per-class proofs (all verify) | done, gated |
+| position keys + permutation gate + logup statement | done, gated |
+| key columns as mosaic tables | done, gated |
+| **`logup_star` position binding: prove + verify + reject** | **done, gated** |
+| memory win | 1.88x measured |
+| threading into `UnifiedTraceProof` + end-to-end peak | not started |
+
+Every proof obligation of the split now has a working, gated implementation. What
+remains is plumbing and measurement, not algebra.

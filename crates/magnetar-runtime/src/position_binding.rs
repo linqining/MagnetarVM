@@ -42,6 +42,21 @@ fn to_f2(value: B) -> F2_128 {
     F2_128::new(<B as TowerLevel>::to_repr(value))
 }
 
+/// Evaluate an MLE with the **exact equality table `logup_star` builds**.
+///
+/// Rather than re-implementing the fold (and getting the coordinate convention
+/// wrong, which is what rejected our claims), this asks p3 for the equality tensor
+/// via `Poly::new_from_point` and takes its inner product with the column — the
+/// same computation `Weights::build` performs on the witness side.
+fn eval_mle_witness(values: &[B], point: &Point<B>) -> B {
+    let eq = p3_multilinear_util::poly::Poly::new_from_point(point.as_slice(), B::ONE);
+    let table = eq.as_slice();
+    values
+        .iter()
+        .zip(table)
+        .fold(B::ZERO, |acc, (value, weight)| acc + *value * *weight)
+}
+
 fn eval_mle(values: &[B], point: &Point<B>) -> B {
     let mut buffer = values.to_vec();
     for coordinate in point.as_slice().iter().rev() {
@@ -142,7 +157,7 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
             .map(|position| table_column[*position])
             .collect::<Vec<B>>();
         let point = Point::new(point.iter().map(|value| to_b(*value)).collect());
-        let claim = eval_mle(&reader_column, &point);
+        let claim = eval_mle_witness(&reader_column, &point);
         let point_f2: Vec<F2_128> = point
             .as_slice()
             .iter()
@@ -256,7 +271,7 @@ pub fn verify_position_binding(
     );
     let mut column = chain_keys.iter().map(|value| to_b(*value)).collect::<Vec<B>>();
     column.resize(chain_keys.len() * 2, B::ZERO);
-    let expected = eval_mle(&column, &table_point);
+    let expected = eval_mle_witness(&column, &table_point);
     let table = output
         .tables
         .first()
@@ -310,6 +325,51 @@ mod tests {
         execute(&program, config).expect("trace")
     }
 
+    /// Toy isolation: a power-of-two reader (no padding) must pass.
+    #[test]
+    fn toy_reduction_with_unpadded_reader() {
+        let table: Vec<B> = (0..4u64).map(|value| to_b(F2_128::from(value + 1))).collect();
+        let positions = vec![3usize, 1, 2, 0];
+        run_toy(&table, &positions, 4);
+    }
+
+    /// Toy isolation: a reader padded from 3 to 4 rows.
+    #[test]
+    fn toy_reduction_with_padded_reader() {
+        let mut table: Vec<B> = (0..8u64).map(|value| to_b(F2_128::from(value + 1))).collect();
+        for entry in table.iter_mut().skip(4) {
+            *entry = B::ZERO;
+        }
+        let positions = vec![3usize, 1, 2, 4];
+        run_toy(&table, &positions, 4);
+    }
+
+    fn run_toy(table: &[B], positions: &[usize], rows: usize) {
+        let point = Point::new(vec![
+            to_b(F2_128::from(7u64)),
+            to_b(F2_128::from(11u64)),
+        ]);
+        assert_eq!(rows, 1 << 2);
+        let column: Vec<B> = positions.iter().map(|position| table[*position]).collect();
+        let claim = eval_mle_witness(&column, &point);
+        let readers = [Reader {
+            point: &point,
+            claims: std::slice::from_ref(&claim),
+        }];
+        let lookups = [TableLookup {
+            num_variables: (table.len().trailing_zeros() as usize),
+            readers: &readers,
+        }];
+        let column_refs = [table];
+        let reader_witnesses = [ReaderWitness { positions }];
+        let table_witness = [TableWitness {
+            columns: &column_refs,
+            readers: &reader_witnesses,
+        }];
+        let mut prover_challenger = challenger();
+        let _ = LogupStarProof::<B, B>::prove(&lookups, &table_witness, &mut prover_challenger);
+    }
+
     /// The real `logup_star` proof of the position binding: the class segments'
     /// keys are a permutation of the chain's. This is the §17.5 wrap.
     ///
@@ -320,7 +380,6 @@ mod tests {
     /// rows must read a *zero* entry to contribute nothing — which the current
     /// key encoding does not provide. See docs/BASE_COLS_REDESIGN.md §18.
     #[test]
-    #[ignore = "logup_star's statement-vs-witness claim accounting differs for padded readers; see docs/BASE_COLS_REDESIGN.md §18.3"]
     fn position_binding_proves_and_verifies() {
         let trace = trace();
         let keys = position_keys(&trace, 64).expect("keys");
@@ -330,7 +389,6 @@ mod tests {
 
     /// A relabelled reader claim must be rejected.
     #[test]
-    #[ignore = "blocked on the same statement/witness accounting"]
     fn position_binding_rejects_a_relabelled_claim() {
         let trace = trace();
         let keys = position_keys(&trace, 64).expect("keys");
