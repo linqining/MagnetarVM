@@ -5000,7 +5000,25 @@ pub struct SelectedCpuClaims<C: Clone + std::fmt::Debug, O: Clone + std::fmt::De
     /// recomputes the target from the authenticated rows and compares.
     #[serde(default)]
     pub claim_binding: Option<DynamicClaimBinding>,
+    /// `MAGNETAR_BASE_COLS_SPLIT=1`: the per-class split's own segment proofs.
+    /// When present, the verifier checks these **instead of** `proof`, which is
+    /// the contract change that lets the split replace the union witness
+    /// (`docs/BASE_COLS_REDESIGN.md` §22).
+    #[serde(default)]
+    pub split: Option<Box<SplitSelectedClaims>>,
     pub proof: LockstepProof<C, O>,
+}
+
+/// The split's selected-CPU claim bundle.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SplitSelectedClaims {
+    pub mask: u8,
+    pub width: usize,
+    pub cycles: usize,
+    pub chain: SplitSegmentProof,
+    pub classes: Vec<SplitSegmentProof>,
+    /// `(class, base_cols, cycles_c)` per class, in `classes` order.
+    pub shapes: Vec<(u8, usize, usize)>,
 }
 
 /// Proof-only claim binding carried by a dynamic selected proof.
@@ -5077,6 +5095,7 @@ pub fn prove_selected_cpu_claims<B: magnetar_proof::BitPcs>(
     };
     let segments = selected_segment_claims(&layout, &proof)?;
     Ok(SelectedCpuClaims {
+        split: None,
         op,
         width,
         cycles,
@@ -5728,6 +5747,7 @@ fn prove_dynamic_cpu_claims_gated<B: magnetar_proof::BitPcs>(
         columns_root: claim.columns_root,
     });
     Ok(SelectedCpuClaims {
+        split: None,
         op: SelectedOp::Dynamic,
         width,
         cycles: trace.rows.len().next_power_of_two().max(2),
@@ -5755,6 +5775,25 @@ where
         return Err(RuntimeError::Proof(
             "not a dynamic selected claim bundle".into(),
         ));
+    }
+    // Step 2 of the `base_cols` split: when the bundle carries the split's own
+    // segment proofs, verify those **instead of** the union lockstep proof. This
+    // is the contract hook that lets the split replace the union witness without
+    // changing any consumer's type (`docs/BASE_COLS_REDESIGN.md` §22).
+    if let Some(split) = claims.split.as_deref() {
+        if split.width != claims.width {
+            return Err(RuntimeError::Proof(
+                "split selected bundle: width mismatch".into(),
+            ));
+        }
+        crate::simd_dual::verify_split_segments(
+            split.mask,
+            split.width,
+            &split.chain,
+            &split.classes,
+            &split.shapes,
+        )?;
+        return Ok(());
     }
     if !claims.layout.segments.is_empty() && !claims.segments.is_empty() {
         let expected = selected_segment_claims(&claims.layout, &claims.proof)?;
@@ -9739,6 +9778,7 @@ mod tests {
             )
             .unwrap();
             let selected = SelectedCpuClaims {
+                split: None,
                 op: SelectedOp::Dynamic,
                 width: 64,
                 cycles: trace.rows.len().next_power_of_two().max(2),

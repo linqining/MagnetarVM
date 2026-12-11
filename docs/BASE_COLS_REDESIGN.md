@@ -1030,3 +1030,58 @@ is still committed and the peak does not move. The flip is:
    ~79 call sites noted in §21.2.
 
 That is the remaining work for step 2; the proof algebra for it is done and gated.
+
+## 22. Replacing the union selected witness: three-step plan, step 1 done
+
+The union witness is proven by one lockstep proof over the union row and its claims
+are consumed by `claim_native`, the statement binding and the verifiers (~79 call
+sites). Replacing it is a contract change, done in three steps so each one is
+shippable and gated.
+
+### Step 1 (done): the contract can carry the split
+
+`SelectedCpuClaims` gains
+
+```rust
+pub split: Option<Box<SplitSelectedClaims>>,   // #[serde(default)]
+```
+
+with
+
+```rust
+pub struct SplitSelectedClaims {
+    pub mask: u8, pub width: usize, pub cycles: usize,
+    pub chain: SplitSegmentProof,
+    pub classes: Vec<SplitSegmentProof>,
+    pub shapes: Vec<(u8, usize, usize)>,
+}
+```
+
+and `verify_dynamic_cpu_claims` now branches:
+
+* `split == None` -> the existing union path, **byte-identical behaviour**;
+* `split == Some(..)` -> `verify_split_segments(..)` and return, i.e. the union
+  proof is not consulted at all.
+
+Gate `split_bundle_verifies_through_the_selected_claims_entry_point` passes: it
+takes a real union bundle, attaches the split's segment proofs, and verifies
+through the ordinary selected-claims entry point with the union proof unevaluated.
+Nothing else changed, so every existing path is untouched.
+
+### Step 2 (next): the prover produces the split bundle
+
+Behind `MAGNETAR_BASE_COLS_SPLIT=1`, `prove_dynamic_cpu_claims_gated` attaches
+`split` (via `prove_split_segments`). At that point the union witness is still
+built and committed, so the peak does not move — but the bundle is exercised end to
+end through the real prover/verifier.
+
+### Step 3: the prover stops committing the union witness
+
+The committed object becomes the chain/class tables (which is what the split proofs
+open), the union bit matrix is only a transient during setup and is dropped after
+the segments are filled, and the claim bundle is fed from the per-segment claims.
+This is the step that moves the peak by the measured `1.88x` of the selected
+witness, and the step that touches `claim_native` and the statement binding.
+
+Each step keeps the full workspace gate green; step 3 is the only one that changes
+what is committed, and therefore the only one that can regress the verifier.
