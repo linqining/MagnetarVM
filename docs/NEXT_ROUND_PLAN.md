@@ -59,10 +59,12 @@ The prover side is implemented and measured. The verifier side splits in two:
   re-runs each segment proof, rebuilds that segment's witness bits from the
   trace, and compares the recomputed segment claims with the proof. This is a
   real soundness gate: a bundle checked against a different trace is rejected
-  (`split_selected_claims_verify_against_the_trace`). It is memory-heavy at
-  2^16 because the trace-mode verifier rebuilds the RAM/Shout witnesses
-  (>11 GiB on this 15 GiB host), so it is a correctness gate, not the
-  2^16/2^18 acceptance path.
+  (`split_selected_claims_verify_against_the_trace`). It used to die on a 64 GiB
+  allocation because `UnifiedVerifyContext` built the union gated input even for
+  split proofs; that is fixed (§24.6), and the trace path now accepts end to end
+  at 2^14 (3.25 s), 2^16 (12.63 s) and 2^18 (50.8 s, 2.54 GiB verify peak). It
+  still rebuilds the trace-derived Shout/router witnesses, so it is a
+  correctness/acceptance path rather than the statement-only one.
 * **statement-only path** (`verify_native_unified`, `MAGNETAR_TRACE_FREE=1`):
   **not implemented**. The v4 verifier needs a claim binding that proves the
   folded dynamic claim over the *committed claim table* against the selected
