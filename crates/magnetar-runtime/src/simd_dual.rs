@@ -5746,8 +5746,25 @@ fn prove_dynamic_cpu_claims_gated<B: magnetar_proof::BitPcs>(
         target: claim.claim.target,
         columns_root: claim.columns_root,
     });
+    // Step 2 of the split contract (`docs/BASE_COLS_REDESIGN.md` §22): attach the
+    // per-class segment proofs behind the flag. The union witness is still
+    // committed at this step, so the peak does not move yet.
+    let split = if std::env::var_os("MAGNETAR_BASE_COLS_SPLIT").is_some() {
+        let (split_mask, split_width, split_cycles, chain, classes, shapes) =
+            prove_split_segments(trace, width)?;
+        Some(Box::new(SplitSelectedClaims {
+            mask: split_mask,
+            width: split_width,
+            cycles: split_cycles,
+            chain,
+            classes,
+            shapes,
+        }))
+    } else {
+        None
+    };
     Ok(SelectedCpuClaims {
-        split: None,
+        split,
         op: SelectedOp::Dynamic,
         width,
         cycles: trace.rows.len().next_power_of_two().max(2),

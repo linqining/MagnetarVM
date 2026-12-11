@@ -1068,12 +1068,29 @@ takes a real union bundle, attaches the split's segment proofs, and verifies
 through the ordinary selected-claims entry point with the union proof unevaluated.
 Nothing else changed, so every existing path is untouched.
 
-### Step 2 (next): the prover produces the split bundle
+### Step 2 (done): the prover produces the split bundle
 
 Behind `MAGNETAR_BASE_COLS_SPLIT=1`, `prove_dynamic_cpu_claims_gated` attaches
-`split` (via `prove_split_segments`). At that point the union witness is still
-built and committed, so the peak does not move — but the bundle is exercised end to
-end through the real prover/verifier.
+`split` via `prove_split_segments`. Measured at `2^16` (`adds`, sliced trace + M4a
+dedup + trace-free statement):
+
+| configuration | proof | verify | peak footprint |
+| --- | ---: | ---: | ---: |
+| baseline | 1,113,882 B | 17.8 ms* | ~1.1 GiB |
+| + split bundle | 3,772,872 B | 17.8 ms | **8.25 GiB** |
+
+\* both verify figures are from loaded windows; the signal is the delta.
+
+The proof grows by 2.66 MB and — more importantly — the **peak grows to 8.25 GiB**,
+because at this step *both* representations are live: the union witness and its
+commitment are still built (for the union proof) while the segment matrices and
+their proofs are produced as well. That is exactly the cost step 3 removes: once the
+union witness is no longer committed, the segment machinery replaces it rather than
+duplicating it.
+
+So step 2 proves the bundle works end to end through the real prover and verifier
+(the verifier accepts, and the union proof is not consulted when `split` is present),
+and it quantifies why step 3 is the one that matters for the memory goal.
 
 ### Step 3: the prover stops committing the union witness
 
