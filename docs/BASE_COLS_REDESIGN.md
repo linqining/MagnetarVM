@@ -1326,3 +1326,30 @@ What is left of T6 is the verify side: the opening is still a second PCS batch
 (~10.9 ms at 2^16, ~11.6 ms at 2^18). Moving those two columns into the committed Shout batch that
 is already opened and verified once is the remaining step; it is also the
 natural base for the statement-only split claim binding (§24.4).
+
+
+### 24.6 The split verifier's 64 GiB wall: the union gated input was built anyway
+
+The first end-to-end split verification attempt died in
+`UnifiedVerifyContext::new` on a 64 GiB allocation. The culprit was
+`reservation_grouped_virtual_view`: it replays the trace into the grouped
+virtual reservation layout (`choose_group(cycles) == 2`, so `cycles/2 * block_cols`
+bits), which at 2^14 alone is a `2^32`-element `z`/mapping — 64 GiB. It was built
+even though a split proof carries no union `proof.gated`; the input is only
+consumed when `proof.gated` is `Some` (which dynamic-selected proofs never set).
+
+`UnifiedVerifyContext::new` now skips both the trace replay
+(`reservation_cpu_rows_from_trace_full`) and the virtual view when
+`selected.split.is_some()`. The union paths are untouched (the guard only fires
+for split proofs). With that one change the full split pipeline accepts:
+
+| size | proof | prove | verify | prove peak |
+| --- | ---: | ---: | ---: | ---: |
+| 2^14 | 1,095,365 B | 108 s | **3.25 s** | 0.93 GiB |
+| 2^16 | 1,292,739 B | 441 s | **12.63 s** | 1.22 GiB |
+
+The 2^16 proof confirms T6 in the real flow: 1.29 MB total, with the committed
+pushforward binding inside the 568 KB `selected` bundle. Verification here is
+the trace path (it still rebuilds the trace-derived Shout/router witnesses,
+which is where the 12.6 s goes); the statement-only v4 path still needs the
+claim-over-segments binding of §24.4.

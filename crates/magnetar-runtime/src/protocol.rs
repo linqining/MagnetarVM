@@ -3401,14 +3401,26 @@ impl<'a> UnifiedVerifyContext<'a> {
             }
             _ => {}
         }
-        let gated_rows =
-            crate::reservation_cpu_row::reservation_cpu_rows_from_trace_full(trace, width)
-                .ok()
-                .filter(|rows| width <= 128 && !rows.is_empty() && rows.len().is_power_of_two());
         let dynamic_selected = proof
             .selected_cpu
             .as_ref()
             .is_some_and(|selected| selected.op == crate::simd_dual::SelectedOp::Dynamic);
+        // A split bundle proves the per-segment claims instead of the union
+        // ones, so the union gated input (`proof.gated` is None) is never
+        // consumed here. Building it would replay the whole trace into the
+        // grouped virtual matrix: at 2^14 that is a 2^32-element reservation
+        // layout (64 GiB), which made split verification unfinishable.
+        let split_selected = proof
+            .selected_cpu
+            .as_ref()
+            .is_some_and(|selected| selected.split.is_some());
+        let gated_rows = if split_selected {
+            None
+        } else {
+            crate::reservation_cpu_row::reservation_cpu_rows_from_trace_full(trace, width)
+                .ok()
+                .filter(|rows| width <= 128 && !rows.is_empty() && rows.len().is_power_of_two())
+        };
         match (gated_rows.is_some(), proof.gated.is_some()) {
             (true, false) if dynamic_selected => {}
             (true, false) | (false, true) => {

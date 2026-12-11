@@ -15,7 +15,7 @@ reasoning trail.
 | T2 flip the folded claim | **done** | `streaming_union_like_segment_with_claim_proves_and_verifies` |
 | T3 chain segment streams | **done** | `prove_split_segments` uses `prove_lockstep_bits_streaming`; split gates green |
 | T4 class segments stream | **done** | `split_selected_segments_prove_and_verify_against_the_statement` |
-| T5 route the dynamic path + measure | **prover done; peak target met with serialization; statement-only verify blocked** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 peak **1.22 GiB** (union 1.26 GiB, same env); **2^18 peak 2.16 GiB** with `SERIALIZE_ACCESS=1` (union reference 2.65-2.88 GiB); split bundle verifies against the trace (`split_selected_claims_verify_against_the_trace`) |
+| T5 route the dynamic path + measure | **prover done; trace-path verifier accepts end-to-end; statement-only verify blocked** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 peak **1.22 GiB** (union 1.26 GiB, same env); **2^18 peak 2.16 GiB** with `SERIALIZE_ACCESS=1` (union reference 2.65-2.88 GiB); full pipeline verifies at 2^14 (**3.25 s**) and 2^16 (**12.63 s**, proof 1,292,739 B) after the split verify context stopped building the union gated input (§24.6); statement-only v4 still rejects split |
 | T6 batch the position binding | **proof size done; verify fold remains** | pushforwards committed (`logup_star::prove_committed`); binding proof at 2^16 is 174,315 B (was ~2.25 MB). The opening (164 KB, ~9.5 ms) is still its own PCS batch, so the verify-delta half of T6 is open (§0.4) |
 | T7 re-measure the 2^22 budget | pending | 2^18 peak measured this round; 2^22 still needs the bigger host |
 
