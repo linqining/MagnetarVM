@@ -5667,6 +5667,48 @@ pub fn prove_dynamic_cpu_claims<B: magnetar_proof::BitPcs>(
 /// witness (1.5 GiB at RV64 `2^16`). Running it while the unified mosaic commit
 /// holds its own codeword sums the two transients; waiting until that stage is
 /// done keeps the process peak at the larger single transient instead.
+/// Split-mode selected claims: the split's own segment proofs, with the **chain
+/// segment's** proof occupying the bundle's single-proof slot.
+///
+/// Step 3 of `docs/BASE_COLS_REDESIGN.md` §22: the union witness is never built or
+/// committed here, so the peak pays for the split segments only. The chain proof
+/// carries the commitment that the claim flows bind (`claim_shout`/`claim_table`
+/// hash `selected.proof.commitment`), and the chain's segment claims stand in for
+/// the union segment claims.
+#[allow(dead_code)]
+pub fn prove_dynamic_cpu_claims_split(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<SelectedCpuClaims<
+    <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Commitment,
+    <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Opening,
+>, RuntimeError> {
+    let (mask, _width, cycles, chain, classes, shapes) = prove_split_segments(trace, width)?;
+    let segments = selected_segment_claims(&chain.layout, &chain.proof)?;
+    let split = SplitSelectedClaims {
+        mask,
+        width,
+        cycles,
+        chain: chain.clone(),
+        classes,
+        shapes,
+    };
+    Ok(SelectedCpuClaims {
+        split: Some(Box::new(split)),
+        op: SelectedOp::Dynamic,
+        width,
+        cycles: trace.rows.len().next_power_of_two().max(2),
+        matrix_cycles: cycles,
+        mask,
+        initial_pc: trace.rows[0].pc,
+        final_pc: trace.final_state.pc,
+        layout: chain.layout.clone(),
+        segments,
+        claim_binding: None,
+        proof: chain.proof.clone(),
+    })
+}
+
 pub(crate) fn prove_dynamic_cpu_claims_after<B: magnetar_proof::BitPcs>(
     trace: &magnetar_spec::Trace,
     width: usize,

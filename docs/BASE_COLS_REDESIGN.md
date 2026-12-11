@@ -1102,3 +1102,49 @@ witness, and the step that touches `claim_native` and the statement binding.
 
 Each step keeps the full workspace gate green; step 3 is the only one that changes
 what is committed, and therefore the only one that can regress the verifier.
+
+## 23. Step 3 attempted: the segment prover is not memory-viable yet
+
+Step 3 was attempted as "never build the union witness; produce the split's claims
+directly". `prove_dynamic_cpu_claims_split` was written to do exactly that (chain
+proof in the bundle's single-proof slot, so the claim flows' commitment binding
+still has an object to hash, and the chain's segment claims standing in for the
+union ones), and the dynamic path was routed to it behind
+`MAGNETAR_BASE_COLS_SPLIT=1`.
+
+It does not run: with `NO_CLAIM=1` at `2^16` the process reaches a **64.7 GiB
+footprint** and is aborted by the watchdog (limit 10 GiB). For comparison the union
+path at the same size stays around 1 GiB and the step-2 configuration (both
+representations live) reached 8.25 GiB.
+
+So the bottleneck is not the union witness at all — it is **`prove_split_segments`
+itself**, which builds, per segment, a full `gated_shared_matrices_*` set plus a
+lockstep proof at that segment's stride:
+
+* the ALU class segment is `2^16 x 4096` bits = `2^28` bits, i.e. a `2^21`-element
+  packed message and a rate-1/4 codeword on top of it;
+* the chain segment adds its own matrices and codeword;
+* the union path's single proof reuses *one* set of matrices for every class, which
+  the split by construction cannot.
+
+The routing change was reverted (the flag keeps the step-2 behaviour) and
+`prove_dynamic_cpu_claims_split` is left in the tree, `#[allow(dead_code)]`, as the
+starting point for the real fix.
+
+### 23.1 What step 3 actually needs
+
+Not "stop committing the union witness" — that part is easy. It needs the segment
+prover to be as cheap per bit as the union prover, which means:
+
+1. **one matrix set for all class segments**, with the per-class relation projected
+   into it (the block-diagonal structure is the same for every class, only the
+   projected system differs), instead of `n_classes` independent matrix sets;
+2. **streamed proofs per segment** so the codeword of one segment is not resident
+   while the next is built (`prove_lockstep_bits_streaming` exists, and §21.1
+   records that its proofs are not currently accepted by `verify_lockstep_bits` —
+   that mismatch has to be resolved first);
+3. only then does dropping the union witness translate into a lower peak.
+
+So the honest position: the split is **correct end to end** (§19-§22) but its
+segment prover is **~8x too memory-hungry** to replace the union one, and that is
+the remaining engineering problem — not a binding or contract problem.
