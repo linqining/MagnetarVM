@@ -1316,6 +1316,12 @@ measured with `position_binding_proof_size_at_{2_16,2_18}`. The pushforward alon
 used to be 2.1 MB at 2^16 and 8.4 MB at 2^18, so the 2^18 split proof drops from
 9.89 MB to about 1.7 MB.
 
+The chicken-and-egg between the pushforward and the batch commitment is solved:
+the vendored crate now exposes `rebuild_pushforwards_committed` (the committed
+transcript uses a different domain separator, so the plain replay produced the
+wrong vector), and `prove_position_binding` computes and commits the vector
+before `prove_committed`, whose binder returns the precomputed digest.
+
 What is left of T6 is the verify side: the opening is still a second PCS batch
 (~10.9 ms at 2^16, ~11.6 ms at 2^18). Moving those two columns into the committed Shout batch that
 is already opened and verified once is the remaining step; it is also the

@@ -111,6 +111,49 @@ that is already opened and verified once, so the binding adds no second PCS
 verification. Tamper gates: `position_binding_rejects_a_tampered_pushforward_eval`,
 `position_binding_rejects_a_swapped_commitment`.
 
+### 0.5 End-to-end proof size with the T6 binding, and why the verify fold is not trivial
+
+The 2^16 split prover with the committed-pushforward binding produces a
+**1,292,739 B** proof (`ADDS=65535`, `TRACE_SHOUT=1`, `M4A_ACCESS=1`,
+`M4A_DEDUP=1`, `SERIALIZE_ACCESS=1`, `STREAM_BUDGET_LOG=22`, `NO_CLAIM=1`,
+`BENCH_SKIP_VERIFY=1`): prove 442 s, peak 1.22 GiB (unchanged), access 319,468 B,
+selected 568,098 B, and ~174 KB of binding. That is down from the 3.77 MB step-2
+bundle and from the ~2.1 MB the clear pushforward alone used to add.
+
+The remaining T6 step ("fold the columns into the existing committed Shout
+instance so there is one PCS verification") runs into two structural facts that
+the next round has to handle explicitly:
+
+1. **The table sizes differ by exactly one bit.** The position-binding table is
+   `2^(index_bits+1)` entries (the reserved all-zero half makes padded class
+   readers contribute nothing); the committed Shout tables are
+   `2^max(cycle_bits, address_bits)`. For the benchmark traces
+   (`ROM cells == cycles`) that is `2^(cycle_bits+1)` vs `2^cycle_bits`, so the
+   Shout tables would have to be zero-padded to `2^(cycle_bits+1)` (split mode
+   only, so the default proof stays byte-identical). The four Shout columns grow
+   from `2^18` to `2^19` entries at 2^16 — cheap (~+1 MB of codeword) — and the
+   logged `table_variables` currently has to equal the recomputed value, so the
+   verifier check becomes `>=` the structural minimum, with the padded value
+   carried by the proof.
+2. **The pushforward commit is a chicken-and-egg with the batch commitment.**
+   `logup_star` calls the binder with the pushforward vectors *after* drawing the
+   reader-batching challenge, while the batch commitment must exist before that
+   call. This round already solved that half: the vendored crate now exposes
+   `rebuild_pushforwards_committed` (same replay as `rebuild_pushforwards`, but
+   with the committed transcript's domain separator), and
+   `prove_position_binding` uses it to compute the vector, commit it, and return
+   the precomputed commitment digest from the binder. Verified by the existing
+   proof/verify and tamper gates. What is left is the Shout side: the prover has
+   to own the position-binding lookups/witness (or receive their columns and
+   points) because one opening has to cover both sets of points.
+
+Neither is hard, but both change the `CommittedLogupShoutProof` prover/verifier
+API (extra columns, optional padded width, extra points/values) and the unified
+prover's thread structure. The safest next-round shape is a split-mode-only
+`extra_columns` parameter on `prove_committed_logup_shout` plus the verifier
+taking the position binding's points/evals from the proof; the default path
+stays untouched.
+
 ### 0.3 Measurements this round
 
 Same environment (`TRACE_SHOUT=1`, `M4A_ACCESS=1`, `M4A_DEDUP=1`,

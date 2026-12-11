@@ -20,7 +20,7 @@ use p3_challenger::HashChallenger;
 use p3_keccak::Keccak256Hash;
 use magnetar_pcs::{P3BatchCommitment, P3BatchOpening, P3BatchPoint, P3BinaryPcs};
 use p3_multi_stark::logup_star::{
-    LogupStarProof, Reader, ReaderWitness, TableLookup, TableWitness,
+    rebuild_pushforwards_committed, LogupStarProof, Reader, ReaderWitness, TableLookup, TableWitness,
 };
 use p3_multilinear_util::point::Point;
 use serde::{Deserialize, Serialize};
@@ -218,39 +218,45 @@ pub fn prove_position_binding(keys: &PositionKeys) -> Result<PositionBindingProo
         columns: &column_refs,
         readers: &reader_witnesses,
     }];
-    let mut prover_challenger = challenger();
     let pcs = P3BinaryPcs::with_params(100, 2, 21, 2);
     // One committed batch holds the chain key column (column 0, the table side)
     // and the table-wide pushforward (column 1). The pushforward is ~2.1 MB at
     // 2^16 and ~8.4 MB at 2^18 in the clear; `prove_committed` binds it through
     // the transcript instead, and one batch opening covers both columns.
+    //
+    // The vector has to exist *before* the batch is committed (the binder is
+    // called after the reader-batching challenge, and the commitment digest is
+    // what the binder returns). `rebuild_pushforwards` replays the statement ->
+    // reader-batching prefix on its own challenger, which is deterministic, so
+    // the vector it produces is exactly the one `prove_committed` will use. This
+    // is also the shape the committed-Shout fold needs: whoever commits the
+    // batch owns the vector.
+    let early = rebuild_pushforwards_committed(&lookups, &table_witness, &mut challenger())
+        .map_err(|error| {
+            RuntimeError::Proof(format!("position binding pushforward replay: {error}"))
+        })?;
     let mut columns_f2 = vec![table_column
         .iter()
         .map(|value| to_f2(*value))
         .collect::<Vec<F2_128>>()];
-    let mut commitment: Option<P3BatchCommitment> = None;
-    let (logup, output, bindings, reduction_claims, product_claims) =
+    columns_f2.extend(early.iter().map(|column| {
+        column
+            .iter()
+            .map(|value| to_f2(*value))
+            .collect::<Vec<F2_128>>()
+    }));
+    let commitment = pcs
+        .commit_batch(&columns_f2)
+        .map_err(|error| RuntimeError::Proof(error.to_string()))?;
+    let binding = pushforward_binding(&commitment)?;
+    let mut prover_challenger = challenger();
+    let (logup, output, _bindings, reduction_claims, product_claims) =
         LogupStarProof::<B, B>::prove_committed(
             &lookups,
             &table_witness,
             &mut prover_challenger,
-            |pushforwards| {
-                columns_f2.extend(pushforwards.iter().map(|column| {
-                    column
-                        .iter()
-                        .map(|value| to_f2(*value))
-                        .collect::<Vec<F2_128>>()
-                }));
-                let batch = pcs
-                    .commit_batch(&columns_f2)
-                    .expect("commit position binding columns");
-                let binding = pushforward_binding(&batch).expect("pushforward binding");
-                commitment = Some(batch);
-                vec![binding]
-            },
+            |_pushforwards| vec![binding],
         );
-    debug_assert_eq!(bindings.len(), 1);
-    let commitment = commitment.expect("committed pushforward");
     let reduction_evals = reduction_claims
         .iter()
         .map(|(_, value)| to_f2(*value))

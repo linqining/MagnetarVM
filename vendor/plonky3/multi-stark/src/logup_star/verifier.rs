@@ -595,11 +595,51 @@ where
     EF: ExtensionField<F>,
     Challenger: FieldChallenger<F> + GrindingChallenger<Witness = F>,
 {
+    rebuild_pushforwards_inner(lookups, witness, challenger, false)
+}
+
+/// Rebuild the pushforward vectors of a **committed** statement.
+///
+/// [`Self::rebuild_pushforwards`] replays the plain transcript; the committed
+/// variant uses a different domain separator, so its reader-batching challenge
+/// (and therefore the pushforward vectors) differ. A caller that has to commit
+/// the vectors *before* calling `prove_committed` needs this replay: the
+/// batching challenge is drawn before the commitment binding is absorbed, so
+/// the vectors can be computed without knowing the binding.
+pub fn rebuild_pushforwards_committed<F, EF, Challenger>(
+    lookups: &[TableLookup<'_, EF>],
+    witness: &[TableWitness<'_, F>],
+    challenger: &mut Challenger,
+) -> Result<Vec<Vec<EF>>, LogupStarError>
+where
+    F: TranscriptField,
+    EF: ExtensionField<F>,
+    Challenger: FieldChallenger<F> + GrindingChallenger<Witness = F>,
+{
+    rebuild_pushforwards_inner(lookups, witness, challenger, true)
+}
+
+fn rebuild_pushforwards_inner<F, EF, Challenger>(
+    lookups: &[TableLookup<'_, EF>],
+    witness: &[TableWitness<'_, F>],
+    challenger: &mut Challenger,
+    committed: bool,
+) -> Result<Vec<Vec<EF>>, LogupStarError>
+where
+    F: TranscriptField,
+    EF: ExtensionField<F>,
+    Challenger: FieldChallenger<F> + GrindingChallenger<Witness = F>,
+{
     let plan = LogupStarPlan::new(lookups);
     let shape = LogupStarShape::new(&plan);
-    let mut transcript = LogupStarProverTranscript::<Challenger, F, EF>::new(challenger, &shape);
+    let mut transcript = if committed {
+        LogupStarProverTranscript::<Challenger, F, EF>::new_committed(challenger, &shape)
+    } else {
+        LogupStarProverTranscript::<Challenger, F, EF>::new(challenger, &shape)
+    };
     transcript.statement(&TableLookup::statement(lookups));
     let reader_batching = transcript.reader_batching();
     transcript.abandon();
     Ok(Weights::build(&plan, lookups, witness, reader_batching).pushforwards)
 }
+
