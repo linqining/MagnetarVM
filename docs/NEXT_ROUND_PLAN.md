@@ -87,23 +87,25 @@ pushforward vectors before any challenge is drawn, the transcript absorbs a
 product points. `position_binding.rs` now uses it and batches the chain key
 column (column 0) with the pushforward (column 1) in one commitment/opening.
 
-Measured at 2^16 (`position_binding_proof_size_at_2_16`, run with `--ignored`):
+Measured at 2^16 and 2^18 (`position_binding_proof_size_at_{2_16,2_18}`, run
+with `--ignored`):
 
-| piece | size |
-| --- | ---: |
-| position binding total | **174,315 B** |
-| `logup` (pushforwards gone) | 9,456 B |
-| batch commitment | 48 B |
-| batch opening | 164,152 B |
-| reduction + product evals | 48 B |
+| piece | 2^16 | 2^18 |
+| --- | ---: | ---: |
+| position binding total | **174,315 B** | **211,971 B** |
+| `logup` (pushforwards gone) | 9,456 B | 11,456 B |
+| batch commitment | 48 B | 48 B |
+| batch opening | 164,152 B | 199,744 B |
+| reduction + product evals | 48 B | 48 B |
+| verify / iter | 10.9 ms | 11.6 ms |
 
 The old proof carried the pushforward in the clear: `2^(index_bits+1)` extension
 fields = 2.1 MB at 2^16 and 8.4 MB at 2^18 (this is exactly the 8.5 MB seen at
 2^18). So the T6 proof-size acceptance (**< 300 KB**) is met, and the 2^18 split
-proof should fall from 9.89 MB to ~1.5 MB.
+proof should fall from 9.89 MB to ~1.7 MB.
 
 The **verify-delta** half is not met: the opening is still a separate PCS batch
-and its verification is ~9.5 ms at 2^16, versus a ~9.7 ms baseline verify. The
+and its verification is ~10.9 ms at 2^16, versus a ~9.7 ms baseline verify. The
 remaining T6 step is to put these two columns into the committed Shout batch
 that is already opened and verified once, so the binding adds no second PCS
 verification. Tamper gates: `position_binding_rejects_a_tampered_pushforward_eval`,

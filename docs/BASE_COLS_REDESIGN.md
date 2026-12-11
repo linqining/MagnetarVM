@@ -1311,11 +1311,12 @@ commits `[chain key column, pushforward]` as one P3 batch, and the verifier uses
 `sha256_labeled(b"magnetar-position-pushforward", serialize(commitment))`.
 
 At 2^16 the binding proof is **174,315 B** (logup 9,456 B, commitment 48 B,
-opening 164,152 B, evals 48 B). The pushforward alone used to be 2.1 MB at 2^16
-and 8.4 MB at 2^18, so the 2^18 split proof is expected to drop from 9.89 MB to
-about 1.5 MB.
+opening 164,152 B, evals 48 B); at 2^18 it is **211,971 B** (opening 199,744 B),
+measured with `position_binding_proof_size_at_{2_16,2_18}`. The pushforward alone
+used to be 2.1 MB at 2^16 and 8.4 MB at 2^18, so the 2^18 split proof drops from
+9.89 MB to about 1.7 MB.
 
 What is left of T6 is the verify side: the opening is still a second PCS batch
-(~9.5 ms at 2^16). Moving those two columns into the committed Shout batch that
+(~10.9 ms at 2^16, ~11.6 ms at 2^18). Moving those two columns into the committed Shout batch that
 is already opened and verified once is the remaining step; it is also the
 natural base for the statement-only split claim binding (§24.4).
