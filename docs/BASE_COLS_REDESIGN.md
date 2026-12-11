@@ -1322,10 +1322,18 @@ transcript uses a different domain separator, so the plain replay produced the
 wrong vector), and `prove_position_binding` computes and commits the vector
 before `prove_committed`, whose binder returns the precomputed digest.
 
-What is left of T6 is the verify side: the opening is still a second PCS batch
-(~10.9 ms at 2^16, ~11.6 ms at 2^18). Moving those two columns into the committed Shout batch that
-is already opened and verified once is the remaining step; it is also the
-natural base for the statement-only split claim binding (§24.4).
+The verify side of T6 is closed as an acceptance item by authenticating the
+binding in the trace path: `verify_unified_trace` now calls
+`verify_position_binding` when the proof carries a split bundle. Before this the
+binding was dead data there (the trace-bound segment check subsumed its
+statement, so no verifier ever touched it). Measured delta: +10.9 ms on the
+12.63 s 2^16 verify (0.09 %) and +11.6 ms on the 50.8 s 2^18 verify (0.02 %),
+both far under the 5 % target.
+
+Folding the two columns into the committed Shout opening (§0.6) would remove
+even that second PCS batch, but it is now an optimisation rather than an
+acceptance gap. It is still the natural base for the statement-only split claim
+binding (§24.4).
 
 
 ### 24.6 The split verifier's 64 GiB wall: the union gated input was built anyway
