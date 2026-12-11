@@ -6,3 +6,7 @@
 # Local IDE state (openIDE)
 .openidea/
 .cargo-home/
+.rustup/
+.toolchain/
+.build.log
+.bench_*.log

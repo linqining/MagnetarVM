@@ -5661,12 +5661,19 @@ pub fn prove_dynamic_cpu_claims<B: magnetar_proof::BitPcs>(
     prove_dynamic_cpu_claims_gated(trace, width, backend, None)
 }
 
-/// Selected CPU prover that waits for `gate` before committing the witness.
-///
-/// The commit allocates a codeword and Merkle tree proportional to the packed
-/// witness (1.5 GiB at RV64 `2^16`). Running it while the unified mosaic commit
-/// holds its own codeword sums the two transients; waiting until that stage is
-/// done keeps the process peak at the larger single transient instead.
+/// `MAGNETAR_BASE_COLS_SPLIT=1`: route the dynamic selected path to the split's
+/// own segment proofs (`docs/NEXT_ROUND_PLAN.md` T5).
+pub fn split_mode_enabled() -> bool {
+    std::env::var_os("MAGNETAR_BASE_COLS_SPLIT").is_some()
+}
+
+/// The selected backend's concrete claim types, so the split prover entry
+/// points can name their return type without repeating the associated types.
+pub type SplitSelectedCpuClaims = SelectedCpuClaims<
+    <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Commitment,
+    <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Opening,
+>;
+
 /// Split-mode selected claims: the split's own segment proofs, with the **chain
 /// segment's** proof occupying the bundle's single-proof slot.
 ///
@@ -5679,11 +5686,27 @@ pub fn prove_dynamic_cpu_claims<B: magnetar_proof::BitPcs>(
 pub fn prove_dynamic_cpu_claims_split(
     trace: &magnetar_spec::Trace,
     width: usize,
-) -> Result<SelectedCpuClaims<
-    <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Commitment,
-    <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Opening,
->, RuntimeError> {
-    let (mask, _width, cycles, chain, classes, shapes) = prove_split_segments(trace, width)?;
+) -> Result<SplitSelectedCpuClaims, RuntimeError> {
+    prove_dynamic_cpu_claims_split_gated(trace, width, None)
+}
+
+/// Split-mode selected prover that waits for `gate` before its first witness
+/// commit, mirroring the union path's overlap control.
+pub fn prove_dynamic_cpu_claims_split_after(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+    gate: std::sync::mpsc::Receiver<()>,
+) -> Result<SplitSelectedCpuClaims, RuntimeError> {
+    prove_dynamic_cpu_claims_split_gated(trace, width, Some(gate))
+}
+
+fn prove_dynamic_cpu_claims_split_gated(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+) -> Result<SplitSelectedCpuClaims, RuntimeError> {
+    let (mask, _width, cycles, chain, classes, shapes) =
+        prove_split_segments_gated(trace, width, gate.as_ref())?;
     let segments = selected_segment_claims(&chain.layout, &chain.proof)?;
     let split = SplitSelectedClaims {
         mask,
@@ -5709,6 +5732,12 @@ pub fn prove_dynamic_cpu_claims_split(
     })
 }
 
+/// Selected CPU prover that waits for `gate` before committing the witness.
+///
+/// The commit allocates a codeword and Merkle tree proportional to the packed
+/// witness (1.5 GiB at RV64 `2^16`). Running it while the unified mosaic commit
+/// holds its own codeword sums the two transients; waiting until that stage is
+/// done keeps the process peak at the larger single transient instead.
 pub(crate) fn prove_dynamic_cpu_claims_after<B: magnetar_proof::BitPcs>(
     trace: &magnetar_spec::Trace,
     width: usize,
@@ -5845,13 +5874,7 @@ where
                 "split selected bundle: width mismatch".into(),
             ));
         }
-        crate::simd_dual::verify_split_segments(
-            split.mask,
-            split.width,
-            &split.chain,
-            &split.classes,
-            &split.shapes,
-        )?;
+        crate::simd_dual::verify_split_segments_against_trace(trace, split.width, split)?;
         return Ok(());
     }
     if !claims.layout.segments.is_empty() && !claims.segments.is_empty() {
@@ -7395,9 +7418,17 @@ pub fn prove_split_segments(
     trace: &magnetar_spec::Trace,
     width: usize,
 ) -> Result<(u8, usize, usize, SplitSegmentProof, Vec<SplitSegmentProof>, Vec<(u8, usize, usize)>), RuntimeError> {
-    use magnetar_proof::prove_lockstep_bits;
+    prove_split_segments_gated(trace, width, None)
+}
+
+#[allow(clippy::type_complexity)]
+fn prove_split_segments_gated(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+    gate: Option<&std::sync::mpsc::Receiver<()>>,
+) -> Result<(u8, usize, usize, SplitSegmentProof, Vec<SplitSegmentProof>, Vec<(u8, usize, usize)>), RuntimeError> {
     use magnetar_pcs::P3BinaryPcs;
-    use magnetar_proof::RingSwitchPackedBitPcs;
+    use magnetar_proof::{prove_lockstep_bits_streaming, RingSwitchPackedBitPcs};
 
     let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
     let cycles = rows.len().next_power_of_two().max(2);
@@ -7405,18 +7436,25 @@ pub fn prove_split_segments(
     let mask = dynamic_mask(&rows, trace);
     let plan = class_split_plan_for_trace(trace, width)?;
     let backend = RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 2, 19, 3));
+    let profile = std::env::var_os("MAGNETAR_PROFILE_SELECTED").is_some();
+    let started = std::time::Instant::now();
 
-    // Chain segment.
+    // Chain segment. Streamed: the dense `Vec<F2_128>` copy of the witness
+    // (`cycles * base_cols` field elements) is what made step 3 reach 64.7 GiB
+    // (`docs/BASE_COLS_REDESIGN.md` §23.2); the streaming prover folds the
+    // packed bits directly.
     let chain_row = PcChainRow::new(width);
     let chain_witness = chain_row_bits(&rows, final_pc, mask, cycles, width);
     let (chain_cols, s1, s2) =
         gated_shared_matrices_lazy(&chain_row, cycles, Some((rows[0].0, final_pc)))?;
     let chain_layout = segment_layout(cycles * chain_cols)?;
-    let chain_bools: Vec<bool> = (0..chain_witness.len())
-        .map(|index| chain_witness.get(index))
-        .collect();
-    let chain_proof = prove_lockstep_bits(
-        &chain_bools,
+    // The caller's mosaic commit may still hold its codeword; wait before this
+    // proof's own commit so the two transients do not overlap.
+    if let Some(gate) = gate {
+        let _ = gate.recv();
+    }
+    let (chain_proof, _) = prove_lockstep_bits_streaming(
+        &chain_witness,
         &s1[0], &s1[1], &s1[2],
         &s2[0], &s2[1], &s2[2],
         &chain_layout,
@@ -7429,6 +7467,13 @@ pub fn prove_split_segments(
         layout: chain_layout,
         proof: chain_proof,
     };
+    if profile {
+        eprintln!(
+            "split chain: {:?} {} base_cols={chain_cols} cycles={cycles}",
+            started.elapsed(),
+            crate::memory_gib()
+        );
+    }
 
     // Class segments.
     let mut classes = Vec::with_capacity(plan.classes.len());
@@ -7437,13 +7482,31 @@ pub fn prove_split_segments(
         let class_cycles = plan.cycles[index].next_power_of_two().max(2);
         let row = ProjectedClassRow::new(mask, *class, width)?;
         let witness = fill_class_bits(trace, &rows, final_pc, mask, *class, cycles, width)?;
+        let built = std::time::Instant::now();
         let (base_cols, s1, s2) =
             gated_shared_matrices_with_chain(&row, class_cycles, None, false)?;
         let layout = segment_layout(class_cycles * base_cols)?;
-        let bools: Vec<bool> = (0..witness.len()).map(|index| witness.get(index)).collect();
-        let proof = prove_lockstep_bits(
-            &bools, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
+        if profile {
+            eprintln!(
+                "split class {class}: fill+matrices {:?} {} base_cols={base_cols} cycles_c={class_cycles}",
+                built.elapsed(),
+                crate::memory_gib()
+            );
+        }
+        // Streamed for the same reason as the chain segment: a class witness is
+        // `cycles_c * base_cols_c` bits, and the eager prover would turn that
+        // into a field vector four times as large per segment.
+        let proved = std::time::Instant::now();
+        let (proof, _) = prove_lockstep_bits_streaming(
+            &witness, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
         )?;
+        if profile {
+            eprintln!(
+                "split class {class}: prove {:?} {}",
+                proved.elapsed(),
+                crate::memory_gib()
+            );
+        }
         classes.push(SplitSegmentProof {
             base_cols,
             cycles: class_cycles,
@@ -7465,8 +7528,22 @@ pub fn verify_split_segments(
     classes: &[SplitSegmentProof],
     shapes: &[(u8, usize, usize)],
 ) -> Result<(), RuntimeError> {
+    verify_split_segments_with_points(mask, width, chain, classes, shapes).map(|_| ())
+}
+
+/// Verify every segment proof and return the inner point each one was checked
+/// at, so a caller that also has the trace can recompute the segment claims
+/// from it (the trace-bound check in [`verify_split_segments_against_trace`]).
+#[allow(dead_code)]
+pub fn verify_split_segments_with_points(
+    mask: u8,
+    width: usize,
+    chain: &SplitSegmentProof,
+    classes: &[SplitSegmentProof],
+    shapes: &[(u8, usize, usize)],
+) -> Result<(Vec<F2_128>, Vec<Vec<F2_128>>), RuntimeError> {
     use magnetar_pcs::P3BinaryPcs;
-    use magnetar_proof::{verify_lockstep_bits, RingSwitchPackedBitPcs};
+    use magnetar_proof::{verify_lockstep_bits_with_replacements_point, RingSwitchPackedBitPcs};
 
     let backend = RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 2, 19, 3));
     let chain_row = PcChainRow::new(width);
@@ -7475,13 +7552,14 @@ pub fn verify_split_segments(
     if chain_cols != chain.base_cols {
         return Err(RuntimeError::Proof("split: chain shape mismatch".into()));
     }
-    verify_lockstep_bits(
-        &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &chain.layout, &chain.proof, &backend,
+    let chain_point = verify_lockstep_bits_with_replacements_point(
+        &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &chain.layout, &chain.proof, &backend, &[],
     )
     .map_err(|error| RuntimeError::Proof(format!("split: chain segment rejected: {error}")))?;
     if classes.len() != shapes.len() {
         return Err(RuntimeError::Proof("split: class shape count mismatch".into()));
     }
+    let mut class_points = Vec::with_capacity(classes.len());
     for (segment, (class, base_cols, cycles)) in classes.iter().zip(shapes) {
         if segment.base_cols != *base_cols || segment.cycles != *cycles {
             return Err(RuntimeError::Proof("split: class shape mismatch".into()));
@@ -7491,12 +7569,64 @@ pub fn verify_split_segments(
         if cols != *base_cols {
             return Err(RuntimeError::Proof("split: class stride mismatch".into()));
         }
-        verify_lockstep_bits(
-            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &segment.layout, &segment.proof, &backend,
+        let point = verify_lockstep_bits_with_replacements_point(
+            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &segment.layout, &segment.proof,
+            &backend, &[],
         )
         .map_err(|error| {
             RuntimeError::Proof(format!("split: class {class} segment rejected: {error}"))
         })?;
+        class_points.push(point);
+    }
+    Ok((chain_point, class_points))
+}
+
+/// Verify the split's segments **and** bind their witnesses to `trace`.
+///
+/// `verify_split_segments` checks the proofs against the statement alone, which
+/// leaves the segment contents free: the chain row is fixed by the PC
+/// endpoints, but a class row could carry any component-satisfying values. When
+/// the verifier has the trace (the `verify_unified_trace` path), it recomputes
+/// each segment's claim from the trace-derived bits at the point the proof was
+/// verified at and compares it with the claims the prover sent. This is the
+/// trace-path replacement for the union path's folded claim binding, and it is
+/// what the trace-free (v4) verifier cannot do yet.
+#[allow(dead_code)]
+pub fn verify_split_segments_against_trace(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+    split: &SplitSelectedClaims,
+) -> Result<(), RuntimeError> {
+    use magnetar_proof::virtual_spartan::split_segment_claims_bits;
+
+    let (chain_point, class_points) = verify_split_segments_with_points(
+        split.mask,
+        split.width,
+        &split.chain,
+        &split.classes,
+        &split.shapes,
+    )?;
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let final_pc = trace.final_state.pc;
+    let chain_bits = chain_row_bits(&rows, final_pc, split.mask, split.cycles, width);
+    let expected = split_segment_claims_bits(&split.chain.layout, &chain_bits, &chain_point)
+        .map_err(|error| RuntimeError::Proof(format!("split: chain claim rebuild: {error}")))?;
+    if expected != split.chain.proof.segments {
+        return Err(RuntimeError::Proof(
+            "split: chain witness does not match the trace".into(),
+        ));
+    }
+    for ((segment, (class, _base_cols, _cycles)), point) in
+        split.classes.iter().zip(&split.shapes).zip(&class_points)
+    {
+        let bits = fill_class_bits(trace, &rows, final_pc, split.mask, *class, split.cycles, width)?;
+        let expected = split_segment_claims_bits(&segment.layout, &bits, point)
+            .map_err(|error| RuntimeError::Proof(format!("split: class claim rebuild: {error}")))?;
+        if expected != segment.proof.segments {
+            return Err(RuntimeError::Proof(format!(
+                "split: class {class} witness does not match the trace"
+            )));
+        }
     }
     Ok(())
 }
@@ -9472,6 +9602,188 @@ mod tests {
             &backend,
         )
         .expect("chain verification must accept");
+    }
+
+    /// T1 of `docs/NEXT_ROUND_PLAN.md`: the union configuration reproduced for
+    /// one segment.
+    ///
+    /// The chain segment's matrices come from `gated_shared_matrices_lazy` (the
+    /// lazy `Gated` extra rows, `bare = false`), its layout is the union path's
+    /// grouped `cached_segment_layout`, and it is proved with the **plain**
+    /// streaming prover (no folded claim). Acceptance: the statement-only
+    /// verifier accepts, i.e. streaming does accept this configuration at all.
+    ///
+    /// Two shapes are exercised on purpose. The toy shape keeps the matrix
+    /// `rows()` below the 4096-row fast-evaluation threshold, which used to
+    /// take the `eval_mle_with_eq` fallback that ignored the lazy extra rows;
+    /// the wide shape exercises the `eval_mle_fast` / chain-misalignment path.
+    /// Both must reproduce the same proof as the eager prover.
+    #[test]
+    fn streaming_union_like_segment_proves_and_verifies() {
+        for adds in [3usize, 64] {
+            streaming_union_like_segment_roundtrip(adds);
+        }
+    }
+
+    fn streaming_union_like_segment_roundtrip(adds: usize) {
+        use magnetar_executor::execute;
+        use magnetar_pcs::P3BinaryPcs;
+        use magnetar_proof::{
+            prove_lockstep_bits, prove_lockstep_bits_streaming, verify_lockstep_bits,
+            verify_lockstep_bits_with_witness, RingSwitchPackedBitPcs,
+        };
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: (4 * adds + 8) as u64,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let mut program = (0..adds as u8)
+            .map(|index| addi(1, index, 3).encode())
+            .collect::<Vec<_>>();
+        program.push(Instruction::new(Op::Ecall).encode());
+        let trace = execute(&ProgramImage::new(0x1000, program), config).expect("trace");
+        let width = 64;
+        let rows = mixed_alu_branch_rows_from_trace_dynamic(&trace, width).expect("rows");
+        let cycles = rows.len().next_power_of_two().max(2);
+        let final_pc = trace.final_state.pc;
+        let mask = dynamic_mask(&rows, &trace);
+
+        let row = PcChainRow::new(width);
+        let bits = chain_row_bits(&rows, final_pc, mask, cycles, width);
+        let (base_cols, s1, s2) =
+            gated_shared_matrices_lazy(&row, cycles, Some((rows[0].0, final_pc)))
+                .expect("chain matrices");
+        let layout = cached_segment_layout(mask, width, cycles, base_cols).expect("grouped layout");
+
+        let backend = RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 2, 19, 3));
+        let (proof, _) = prove_lockstep_bits_streaming(
+            &bits, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
+        )
+        .expect("streaming chain proof");
+        verify_lockstep_bits(
+            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &proof, &backend,
+        )
+        .expect("streaming chain verification must accept");
+        let witness_point = verify_lockstep_bits_with_witness(
+            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &proof, &backend, &bits,
+        )
+        .expect("streaming chain witness check must accept");
+
+        // The eager prover consumes the same matrices and witness, so it must
+        // produce exactly the same proof (same commitment, transcript, claims).
+        let bools = (0..bits.len()).map(|index| bits.get(index)).collect::<Vec<_>>();
+        let eager = prove_lockstep_bits(
+            &bools, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
+        )
+        .expect("eager chain proof");
+        assert_eq!(
+            eager.v_a0, proof.v_a0,
+            "adds={adds}: eager/streaming claim mismatch"
+        );
+        assert_eq!(eager.inner.claimed_sum, proof.inner.claimed_sum);
+        assert_eq!(eager.segments, proof.segments);
+        assert!(!witness_point.is_empty());
+    }
+
+    /// T2 of `docs/NEXT_ROUND_PLAN.md`: flip difference #3, the folded claim.
+    ///
+    /// Same union-like chain segment as T1, but proved with
+    /// `prove_lockstep_bits_streaming_claim` and a genuine linear claim over the
+    /// segment's constant-one column, then verified with the claim-aware
+    /// verifier. If this passes, the claim plumbing is not what rejected the
+    /// segment proofs; if it fails, the failure is isolated to that path.
+    #[test]
+    fn streaming_union_like_segment_with_claim_proves_and_verifies() {
+        use magnetar_executor::execute;
+        use magnetar_pcs::P3BinaryPcs;
+        use magnetar_proof::stream::LinearClaim;
+        use magnetar_proof::{
+            prove_lockstep_bits_streaming_claim, verify_lockstep_bits_with_replacements_claim_point,
+            BitPcs as _, RingSwitchPackedBitPcs,
+        };
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 128,
+        };
+        let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+            op: Op::Addi,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+            shamt: 0,
+        };
+        let mut program = (0..16u8).map(|index| addi(1, index, 3).encode()).collect::<Vec<_>>();
+        program.push(Instruction::new(Op::Ecall).encode());
+        let trace = execute(&ProgramImage::new(0x1000, program), config).expect("trace");
+        let width = 64;
+        let rows = mixed_alu_branch_rows_from_trace_dynamic(&trace, width).expect("rows");
+        let cycles = rows.len().next_power_of_two().max(2);
+        let final_pc = trace.final_state.pc;
+        let mask = dynamic_mask(&rows, &trace);
+        let row = PcChainRow::new(width);
+        let bits = chain_row_bits(&rows, final_pc, mask, cycles, width);
+        let (base_cols, s1, s2) =
+            gated_shared_matrices_lazy(&row, cycles, Some((rows[0].0, final_pc)))
+                .expect("chain matrices");
+        let layout = cached_segment_layout(mask, width, cycles, base_cols).expect("grouped layout");
+        let backend = RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 2, 19, 3));
+        let commitment = backend.commit(&bits).expect("commitment");
+
+        // A genuine claim on the segment's constant-one column: the target is
+        // the equality weight this claim assigns to the witness.
+        let instance_bits = cycles.trailing_zeros() as usize;
+        let row_point = (0..instance_bits)
+            .map(|bit| F2_128::from(0x9e37u64 + bit as u64))
+            .collect::<Vec<_>>();
+        let mut target = F2_128::from(0u64);
+        for instance in 0..cycles {
+            let mut weight = F2_128::from(1u64);
+            for (bit, challenge) in row_point.iter().enumerate() {
+                weight = if (instance >> bit) & 1 == 1 {
+                    weight * *challenge
+                } else {
+                    weight * (F2_128::from(1u64) + *challenge)
+                };
+            }
+            target = target + weight;
+        }
+        let claim = LinearClaim {
+            row_point,
+            columns: vec![(2 * width, F2_128::from(1u64))],
+            target,
+        };
+        let gamma = F2_128::from(0x1234u64);
+
+        let (proof, _) = prove_lockstep_bits_streaming_claim(
+            &bits, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
+            (&claim, gamma), &commitment,
+        )
+        .expect("streaming claim proof");
+        verify_lockstep_bits_with_replacements_claim_point(
+            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &proof, &backend, &[],
+            Some((&claim, gamma)),
+        )
+        .expect("claim-folded streaming chain verification must accept");
     }
 
     /// Step-3 binding gate: the layout digest must depend on the class order,

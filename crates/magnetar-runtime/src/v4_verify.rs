@@ -58,6 +58,14 @@ pub(crate) fn verify_native_unified_v4(
         .selected_cpu
         .as_ref()
         .ok_or_else(|| RuntimeError::Proof("missing selected CPU proof".into()))?;
+    if selected.split.is_some() {
+        return Err(RuntimeError::Proof(
+            "M5c: the split selected claims need a statement-only claim binding over the \
+             segments to verify without the trace; that is not implemented yet (run the \
+             trace path: no MAGNETAR_TRACE_FREE, NO_CLAIM=1)"
+                .into(),
+        ));
+    }
 
     // 1. Three-component v4 root binding.
     let stage = crate::verify_profile::Stage::new("v4 root");

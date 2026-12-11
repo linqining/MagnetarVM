@@ -3237,7 +3237,19 @@ fn prove_unified_trace_dynamic_native_profile_inner(
         // the process peak.
         let (commit_done, commit_gate) = std::sync::mpsc::channel::<()>();
         let selected = scope.spawn(move || {
-            crate::simd_dual::prove_dynamic_cpu_claims_after(trace, width, &backend, commit_gate)
+            // `MAGNETAR_BASE_COLS_SPLIT=1` (T5): the split's own segment proofs
+            // replace the union selected witness, so the union bit matrix and
+            // its codeword are never allocated.
+            if crate::simd_dual::split_mode_enabled() {
+                crate::simd_dual::prove_dynamic_cpu_claims_split_after(trace, width, commit_gate)
+            } else {
+                crate::simd_dual::prove_dynamic_cpu_claims_after(
+                    trace,
+                    width,
+                    &backend,
+                    commit_gate,
+                )
+            }
         });
         let mut committed_logup_shout = if linear_shout {
             packed_witness.as_ref().map(|witness| {
@@ -3386,9 +3398,15 @@ fn prove_unified_trace_dynamic_native_profile_inner(
             }
             // Commit the claim columns and prove the claim relation against the
             // selected claim target (polylog verifier, width 64 only).
+            // Split mode commits per-segment witnesses, not the union one the
+            // claim table opens, so it runs without that table (its trace-path
+            // verifier binds the segments to the trace directly; the
+            // statement-only claim binding over split segments is still open).
             if selected.op == crate::simd_dual::SelectedOp::Dynamic
                 && width == crate::claim_table::CLAIM_TABLE_WIDTH
                 && crate::claim_table::claim_table_enabled()
+                && !crate::simd_dual::split_mode_enabled()
+                && selected.split.is_none()
             {
                 let (table, binding_root) =
                     crate::claim_table::prove_claim_table(trace, width, selected)?;
@@ -4292,6 +4310,14 @@ pub(crate) fn cpu_statement_claims(
             None
         };
     Ok((ry, value, gated_ry))
+}
+
+/// The `trace_claim_root` the trace-path verifier expects for `proof`, given
+/// the trace's row Merkle root. Benchmark harnesses that deliberately drop the
+/// claim proof (`NO_CLAIM`) must publish this composed root, not the bare row
+/// root, whenever the proof also carries the committed Shout tables.
+pub fn composed_trace_claim_root(proof: &UnifiedTraceProof, rows_root: [u8; 32]) -> [u8; 32] {
+    composed_statement_root(proof, &rows_root)
 }
 
 /// Compose the statement root the verifier expects: the M2/M3 claim binding,

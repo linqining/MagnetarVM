@@ -127,9 +127,12 @@ fn main() {
             Some(claims)
         };
         if no_claim {
-            // Trace-mode verification binds the legacy row root only.
+            // Trace-mode verification recomposes this root from the row root
+            // and the proof-carried committed Shout tables (the bare row root
+            // only matches when no committed tables are present).
+            let rows_root = magnetar_runtime::trace_claims::TraceClaimTree::build(&trace).root();
             proof.trace_claim_root =
-                magnetar_runtime::trace_claims::TraceClaimTree::build(&trace).root();
+                magnetar_runtime::composed_trace_claim_root(&proof, rows_root);
         }
         proof
     } else {

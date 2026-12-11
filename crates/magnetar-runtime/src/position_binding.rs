@@ -537,6 +537,61 @@ mod split_selected_tests {
         execute(&program, config).expect("trace")
     }
 
+    /// T5 gate: the split-only selected bundle (no union witness) verifies
+    /// against the trace, and a bundle checked against a different trace is
+    /// rejected because the trace-bound segment claims no longer match.
+    #[test]
+    fn split_selected_claims_verify_against_the_trace() {
+        use crate::simd_dual::{
+            prove_dynamic_cpu_claims_split, verify_dynamic_cpu_claims, SplitSelectedCpuClaims,
+        };
+
+        let trace = trace_for_split();
+        let width = 64;
+        let backend = magnetar_proof::RingSwitchPackedBitPcs::new(
+            magnetar_pcs::P3BinaryPcs::with_params(100, 2, 19, 3),
+        );
+        let claims: SplitSelectedCpuClaims =
+            prove_dynamic_cpu_claims_split(&trace, width).expect("split claims");
+        assert!(claims.split.is_some());
+        assert!(claims.claim_binding.is_none());
+        verify_dynamic_cpu_claims(&trace, &claims, &backend).expect("split claims verify");
+
+        // A different trace must be rejected: the per-segment witness claims are
+        // rebuilt from the trace, so they cannot match another execution.
+        let other = {
+            use magnetar_executor::execute;
+            use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+            let config = MachineConfig {
+                entry: 0x1000,
+                rom_base: 0x1000,
+                ram_base: 0x1000_0000,
+                ram_size: 0x40,
+                stack_top: 0x1000_0040,
+                max_cycles: 64,
+            };
+            let addi = |rd: u8, rs1: u8, imm: i64| Instruction {
+                op: Op::Addi,
+                rd,
+                rs1,
+                rs2: 0,
+                imm,
+                shamt: 0,
+            };
+            let program = ProgramImage::new(
+                0x1000,
+                vec![
+                    addi(1, 0, 6).encode(),
+                    addi(2, 1, 8).encode(),
+                    addi(3, 2, 10).encode(),
+                    Instruction::new(Op::Ecall).encode(),
+                ],
+            );
+            execute(&program, config).expect("other trace")
+        };
+        assert!(verify_dynamic_cpu_claims(&other, &claims, &backend).is_err());
+    }
+
     #[test]
     fn split_selected_segments_prove_and_verify_against_the_statement() {
         let config = MachineConfig {
