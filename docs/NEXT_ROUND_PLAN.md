@@ -15,7 +15,7 @@ reasoning trail.
 | T2 flip the folded claim | **done** | `streaming_union_like_segment_with_claim_proves_and_verifies` |
 | T3 chain segment streams | **done** | `prove_split_segments` uses `prove_lockstep_bits_streaming`; split gates green |
 | T4 class segments stream | **done** | `split_selected_segments_prove_and_verify_against_the_statement` |
-| T5 route the dynamic path + measure | **done on the trace path (prover + verifier); statement-only v4 still blocks** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 prove peak **1.22 GiB** (union 1.26); 2^18 prove peak **2.16 GiB** with `SERIALIZE_ACCESS=1` (union 2.65-2.88). Full pipeline verifies end-to-end: 2^14 3.25 s, 2^16 **12.63 s**, 2^18 **49.7 s / 2.54 GiB peak**, after `UnifiedVerifyContext` stopped building the union gated input for split proofs (§24.6). 2^18 proof **1,523,455 B** (was 9,892,023 B before T6). Statement-only v4 still rejects split (§0.2) |
+| T5 route the dynamic path + measure | **done on the trace path (prover + verifier); statement-only binding prototyped, v4 wiring open** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 prove peak **1.22 GiB** (union 1.26); 2^18 prove peak **2.16 GiB** with `SERIALIZE_ACCESS=1` (union 2.65-2.88). Full pipeline verifies end-to-end: 2^14 3.25 s, 2^16 **12.63 s**, 2^18 **49.7 s / 2.54 GiB peak**, after `UnifiedVerifyContext` stopped building the union gated input for split proofs (§24.6). 2^18 proof **1,523,455 B** (was 9,892,023 B before T6). Statement-only: the per-block claim binding (segments + host tables + statement root) is implemented and authenticated in the trace path under `MAGNETAR_SPLIT_CLAIM=1` (§0.7); v4 statement-root wiring and the claimed-segment refactor remain |
 | T6 batch the position binding | **done (proof and verify delta)** | pushforwards committed (`logup_star::prove_committed`); binding proof is 174,315 B at 2^16 / 211,971 B at 2^18 (was ~2.25 MB / ~8.4 MB). The trace path now authenticates the binding (it was dead data): +10.9 ms on the 12.63 s 2^16 verify (0.09 %) and +11.6 ms on the 50.8 s 2^18 verify (0.02 %), both far under 5 %. Folding the columns into the Shout opening (§0.6) remains an optimisation, not an acceptance gap |
 | T7 re-measure the 2^22 budget | pending | 2^18 peak measured this round; 2^22 still needs the bigger host |
 
@@ -66,7 +66,13 @@ The prover side is implemented and measured. The verifier side splits in two:
   still rebuilds the trace-derived Shout/router witnesses, so it is a
   correctness/acceptance path rather than the statement-only one.
 * **statement-only path** (`verify_native_unified`, `MAGNETAR_TRACE_FREE=1`):
-  **not implemented**. The v4 verifier needs a claim binding that proves the
+  **v4 wiring not implemented yet; the binding itself exists.** The per-block
+  design of §0.7 is implemented as `prove_split_claim_binding` /
+  `verify_split_claim_binding` plus `split_claim_statement` /
+  `split_claim_binding_statement` (host root vs proof recomposition), attached
+  to `UnifiedTraceProof.split_claim` and authenticated by the trace path under
+  `MAGNETAR_SPLIT_CLAIM=1` (`split_bundle_with_claim_binding_verifies`). What is
+  missing is the v4 statement root variant and the claimed-segment refactor. The v4 verifier needs a claim binding that proves the
   folded dynamic claim over the *committed claim table* against the selected
   witness. The union path does that with one opening of the union commitment.
   The split has no union commitment, and the class rows' global cycle indices
