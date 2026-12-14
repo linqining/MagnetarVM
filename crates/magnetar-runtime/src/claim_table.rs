@@ -467,7 +467,7 @@ pub(crate) fn claim_relation_inputs(
 
 /// Multilinear evaluation with the same convention as the ring-switch
 /// backend: `point[b]` is the coordinate of bit `b` of the vector index.
-fn eval_mle_f2(values: &[F2_128], point: &[F2_128]) -> F2_128 {
+pub(crate) fn eval_mle_f2(values: &[F2_128], point: &[F2_128]) -> F2_128 {
     debug_assert_eq!(values.len(), 1usize << point.len());
     let mut current = values.to_vec();
     for challenge in point {

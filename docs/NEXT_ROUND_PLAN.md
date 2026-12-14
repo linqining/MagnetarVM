@@ -305,6 +305,19 @@ would share a single opening. That is the design to implement next: per-block
 tables (or one packed commitment over them) + `verify_claim_table_with` per
 block at the segment's own `ry_k`.
 
+**Prototype validated (round 13).** `split_chain_claim_binds_segment_and_table`
+(1024-cycle trace) closes the loop for the chain block: the segment bits are
+committed, the claim point `(row_point, alpha, gamma)` is derived from that
+commitment, the lockstep proof is produced with the claim folded in
+(`prove_lockstep_bits_streaming_claim`), the verifier re-derives the claim and
+accepts, a tampered target is rejected, and the host-built chain claim table
+(`claim_table_columns_split` + `prove_claim_relation`) proves the *same* target
+at the *same* point. So the per-block binding needs no new cryptographic
+mechanism: one commitment-derived claim per segment plus the block table
+relation, with the statement committing the block table roots. Class blocks are
+the same construction with their own columns; the remaining work is all of the
+blocks, the statement root, the v4 wiring, and the batched commitment.
+
 Open questions before coding:
 
 * The block-selector and column challenges must be derived from the split
