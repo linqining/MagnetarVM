@@ -334,6 +334,17 @@ statement root, attach the pair to the split selected proof, and accept it in
 `verify_native_unified_v4`. The proof-size work (one batched commitment instead
 of N table openings) is independent and can follow.
 
+**Statement side landed (round 16).** The host now builds the same block tables
+the prover proves: `split_claim_block_table` (in `claim_table`) is the single
+builder used by the host, the prover derives every claim target from those
+host-built tables (never from the segment bits), and
+`split_claim_statement(trace)` / `split_claim_binding_statement(proof)` compose
+the same root from the block table commitments. A test checks both roots are
+equal and that swapping a block table changes the root. The one remaining step
+is to fold `SplitClaimStatement::root` into the v4 statement root (next to the
+Shout/access-final components) and route the split selected proof through
+`prove_split_claim_binding` in the unified prover, then accept it in v4.
+
 Open questions before coding:
 
 * The block-selector and column challenges must be derived from the split

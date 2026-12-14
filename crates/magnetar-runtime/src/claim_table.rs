@@ -1010,6 +1010,55 @@ pub(crate) struct SplitClaimColumns {
     pub root: [u8; 32],
 }
 
+/// Pack one block's claim table (slot-major bits over `rows`) from the shared
+/// columns. The host, the prover and the verifier's slot count all use this, so
+/// the committed table cannot drift between them.
+#[allow(dead_code)]
+pub(crate) fn split_claim_block_table(
+    columns: &SplitClaimColumns,
+    block_index: usize,
+    rows: usize,
+) -> Result<magnetar_proof::PackedBits, RuntimeError> {
+    let block_slots = columns
+        .slots
+        .iter()
+        .filter(|slot| slot.block == block_index)
+        .collect::<Vec<_>>();
+    let mut slots = block_slots.len().next_power_of_two().max(2);
+    while slots.saturating_mul(rows) < 1024 {
+        slots *= 2;
+    }
+    let mut bits = magnetar_proof::PackedBits::zeroed(slots * rows);
+    for (slot, slot_data) in block_slots.iter().enumerate() {
+        for (row, value) in slot_data.bits.iter().enumerate().take(rows) {
+            if *value {
+                bits.set(slot * rows + row, true);
+            }
+        }
+    }
+    Ok(bits)
+}
+
+/// Padded slot count a block table must use (`split_claim_block_table`'s rule).
+#[allow(dead_code)]
+pub(crate) fn split_claim_block_slots(
+    columns: &SplitClaimColumns,
+    block_index: usize,
+    rows: usize,
+) -> usize {
+    let mut slots = columns
+        .slots
+        .iter()
+        .filter(|slot| slot.block == block_index)
+        .count()
+        .next_power_of_two()
+        .max(2);
+    while slots.saturating_mul(rows) < 1024 {
+        slots *= 2;
+    }
+    slots
+}
+
 /// Build the split claim table's columns from the trace: the chain segment's
 /// `pc || next_pc || 1` block plus each class's claim-interface block.
 ///

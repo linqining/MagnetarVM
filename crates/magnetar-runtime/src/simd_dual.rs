@@ -7777,15 +7777,29 @@ pub fn prove_split_claim_binding(
     let cycles = rows.len().next_power_of_two().max(2);
     let mask = dynamic_mask(&rows, trace);
     let plan = class_split_plan_for_trace(trace, width)?;
+    // The block tables are the host-built ones: the prover derives the claim
+    // target from them, so the statement root and the proof cannot disagree.
+    let table_columns = crate::claim_table::claim_table_columns_split(trace, width)?;
     let mut blocks = Vec::with_capacity(1 + plan.classes.len());
 
     // Chain block.
+    let chain_index = table_columns
+        .layout
+        .blocks
+        .iter()
+        .position(|block| block.class == 0)
+        .ok_or_else(|| RuntimeError::Proof("split claim chain block missing".into()))?;
+    let chain_columns = (0..2 * width)
+        .chain(std::iter::once(2 * width))
+        .collect::<Vec<_>>();
+    let table_bits =
+        crate::claim_table::split_claim_block_table(&table_columns, chain_index, cycles)?;
+    let slots = crate::claim_table::split_claim_block_slots(&table_columns, chain_index, cycles);
     let chain_row = PcChainRow::new(width);
     let chain_bits = chain_row_bits(&rows, final_pc, mask, cycles, width);
     let (chain_cols, s1, s2) =
         gated_shared_matrices_lazy(&chain_row, cycles, Some((rows[0].0, final_pc)))?;
     let layout = segment_layout(cycles * chain_cols)?;
-    let chain_columns = (0..2 * width).chain(std::iter::once(2 * width)).collect::<Vec<_>>();
     let commitment = backend
         .commit(&chain_bits)
         .map_err(|error| RuntimeError::Proof(error.to_string()))?;
@@ -7793,14 +7807,13 @@ pub fn prove_split_claim_binding(
     let row_bits = cycles.trailing_zeros() as usize;
     let schema_root = split_claim_schema_root(mask, 0, width, &chain_columns);
     let (row_point, alpha, gamma) = dynamic_claim_challenges(&bytes, &schema_root, row_bits);
-    let slots = split_claim_slots(chain_columns.len(), cycles);
     let coeffs = split_claim_coeffs(slots, chain_columns.len(), alpha);
     let mut h = vec![F2_128::from(0u64); slots];
-    for (slot, column) in chain_columns.iter().enumerate() {
+    for (slot, value) in h.iter_mut().enumerate() {
         let values = (0..cycles)
-            .map(|row| F2_128::from(u64::from(chain_bits.get(row * chain_cols + column))))
+            .map(|row| F2_128::from(u64::from(table_bits.get(slot * cycles + row))))
             .collect::<Vec<_>>();
-        h[slot] = crate::claim_table::eval_mle_f2(&values, &row_point);
+        *value = crate::claim_table::eval_mle_f2(&values, &row_point);
     }
     let target = coeffs
         .iter()
@@ -7822,14 +7835,6 @@ pub fn prove_split_claim_binding(
         (&claim, gamma), &commitment,
     )
     .map_err(|error| RuntimeError::Proof(error.to_string()))?;
-    let mut table_bits = magnetar_proof::PackedBits::zeroed(slots * cycles);
-    for (slot, column) in chain_columns.iter().enumerate() {
-        for row in 0..cycles {
-            if chain_bits.get(row * chain_cols + column) {
-                table_bits.set(slot * cycles + row, true);
-            }
-        }
-    }
     let spec = crate::claim_table::ClaimRelationSpec {
         schema_root: &schema_root,
         row_point: &row_point,
@@ -7861,12 +7866,25 @@ pub fn prove_split_claim_binding(
     // Class blocks.
     for (index, (class, _)) in plan.classes.iter().enumerate() {
         let class_cycles = plan.cycles[index].next_power_of_two().max(2);
+        let (stride, class_columns) = split_claim_class_columns(mask, *class, width)?;
+        let class_index = table_columns
+            .layout
+            .blocks
+            .iter()
+            .position(|block| block.class == *class)
+            .ok_or_else(|| RuntimeError::Proof("split claim class block missing".into()))?;
+        let table_bits = crate::claim_table::split_claim_block_table(
+            &table_columns,
+            class_index,
+            class_cycles,
+        )?;
+        let slots =
+            crate::claim_table::split_claim_block_slots(&table_columns, class_index, class_cycles);
         let row = ProjectedClassRow::new(mask, *class, width)?;
         let class_bits = fill_class_bits(trace, &rows, final_pc, mask, *class, cycles, width)?;
         let (base_cols, s1, s2) =
             gated_shared_matrices_with_chain(&row, class_cycles, None, false)?;
         let layout = segment_layout(class_cycles * base_cols)?;
-        let (stride, class_columns) = split_claim_class_columns(mask, *class, width)?;
         let commitment = backend
             .commit(&class_bits)
             .map_err(|error| RuntimeError::Proof(error.to_string()))?;
@@ -7874,14 +7892,13 @@ pub fn prove_split_claim_binding(
         let row_bits = class_cycles.trailing_zeros() as usize;
         let schema_root = split_claim_schema_root(mask, *class, width, &class_columns);
         let (row_point, alpha, gamma) = dynamic_claim_challenges(&bytes, &schema_root, row_bits);
-        let slots = split_claim_slots(class_columns.len(), class_cycles);
         let coeffs = split_claim_coeffs(slots, class_columns.len(), alpha);
         let mut h = vec![F2_128::from(0u64); slots];
-        for (slot, column) in class_columns.iter().enumerate() {
+        for (slot, value) in h.iter_mut().enumerate() {
             let values = (0..class_cycles)
-                .map(|row| F2_128::from(u64::from(class_bits.get(row * stride + column))))
+                .map(|row| F2_128::from(u64::from(table_bits.get(slot * class_cycles + row))))
                 .collect::<Vec<_>>();
-            h[slot] = crate::claim_table::eval_mle_f2(&values, &row_point);
+            *value = crate::claim_table::eval_mle_f2(&values, &row_point);
         }
         let target = coeffs
             .iter()
@@ -7903,14 +7920,6 @@ pub fn prove_split_claim_binding(
             (&claim, gamma), &commitment,
         )
         .map_err(|error| RuntimeError::Proof(error.to_string()))?;
-        let mut table_bits = magnetar_proof::PackedBits::zeroed(slots * class_cycles);
-        for (slot, column) in class_columns.iter().enumerate() {
-            for row_v in 0..class_cycles {
-                if class_bits.get(row_v * stride + column) {
-                    table_bits.set(slot * class_cycles + row_v, true);
-                }
-            }
-        }
         let spec = crate::claim_table::ClaimRelationSpec {
             schema_root: &schema_root,
             row_point: &row_point,
@@ -7945,6 +7954,113 @@ pub fn prove_split_claim_binding(
         cycles,
         blocks,
     })
+}
+
+/// One block of the split claim statement: its class, row count and the root of
+/// its committed claim table.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitClaimStatementBlock {
+    pub class: u8,
+    pub rows: usize,
+    pub table_root: [u8; 32],
+}
+
+/// The split claim statement the host commits and the verifier recomposes.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitClaimStatement {
+    pub mask: u8,
+    pub width: usize,
+    pub cycles: usize,
+    pub blocks: Vec<SplitClaimStatementBlock>,
+    pub root: [u8; 32],
+}
+
+fn compose_split_claim_statement(
+    mask: u8,
+    width: usize,
+    cycles: usize,
+    blocks: Vec<SplitClaimStatementBlock>,
+) -> SplitClaimStatement {
+    let mut bytes = b"magnetar-split-claim-root-v1".to_vec();
+    bytes.push(mask);
+    bytes.extend_from_slice(&(width as u64).to_le_bytes());
+    bytes.extend_from_slice(&(cycles as u64).to_le_bytes());
+    for block in &blocks {
+        bytes.push(block.class);
+        bytes.extend_from_slice(&(block.rows as u64).to_le_bytes());
+        bytes.extend_from_slice(&block.table_root);
+    }
+    SplitClaimStatement {
+        mask,
+        width,
+        cycles,
+        blocks,
+        root: magnetar_transcript::sha256(&bytes),
+    }
+}
+
+/// Host side: build every split block's claim table from the trace and commit
+/// it, giving the roots the statement publishes.
+#[allow(dead_code)]
+pub(crate) fn split_claim_statement(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<SplitClaimStatement, RuntimeError> {
+    use magnetar_proof::BitPcs;
+    // The tables are committed by the claim-table backend (the same one
+    // `prove_claim_relation` uses), not the segment backend.
+    let backend = crate::claim_table::claim_table_backend();
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let cycles = rows.len().next_power_of_two().max(2);
+    let mask = dynamic_mask(&rows, trace);
+    let plan = class_split_plan_for_trace(trace, width)?;
+    let columns = crate::claim_table::claim_table_columns_split(trace, width)?;
+    // Same order as the prover: chain first, then the plan's classes.
+    let mut specs = Vec::with_capacity(1 + plan.classes.len());
+    specs.push((0u8, cycles));
+    for (index, (class, _)) in plan.classes.iter().enumerate() {
+        specs.push((*class, plan.cycles[index].next_power_of_two().max(2)));
+    }
+    let mut blocks = Vec::with_capacity(specs.len());
+    for (class, rows_here) in specs {
+        let block_index = columns
+            .layout
+            .blocks
+            .iter()
+            .position(|block| block.class == class)
+            .ok_or_else(|| RuntimeError::Proof("split claim block missing".into()))?;
+        let bits =
+            crate::claim_table::split_claim_block_table(&columns, block_index, rows_here)?;
+        let commitment = backend
+            .commit(&bits)
+            .map_err(|error| RuntimeError::Proof(error.to_string()))?;
+        blocks.push(SplitClaimStatementBlock {
+            class,
+            rows: rows_here,
+            table_root: crate::claim_table::claim_table_root(&commitment),
+        });
+    }
+    Ok(compose_split_claim_statement(mask, width, cycles, blocks))
+}
+
+/// Verifier side: recompose the split claim statement from the proof's block
+/// tables and compare it with the statement root.
+#[allow(dead_code)]
+pub(crate) fn split_claim_binding_statement(
+    proof: &SplitClaimBindingProof,
+) -> SplitClaimStatement {
+    let blocks = proof
+        .blocks
+        .iter()
+        .map(|block| SplitClaimStatementBlock {
+            class: block.class,
+            rows: block.rows,
+            table_root: crate::claim_table::claim_table_root(&block.table.commitment),
+        })
+        .collect::<Vec<_>>();
+    compose_split_claim_statement(proof.mask, proof.width, proof.cycles, blocks)
 }
 
 /// Verify the split's per-block claim binding without the trace: re-derive the
@@ -13169,6 +13285,48 @@ mod virtual_spec_tests {
         let mut bad_table = proof.clone();
         bad_table.blocks[1].table = proof.blocks[0].table.clone();
         assert!(verify_split_claim_binding(&bad_table, width).is_err());
+    }
+
+    /// The host-built split claim statement equals the one recomposed from the
+    /// proof's block tables, and a swapped table changes the root.
+    #[test]
+    fn split_claim_statement_matches_the_binding() {
+        let mut rom = (0..1023u64)
+            .map(|index| {
+                Instruction {
+                    op: Op::Addi,
+                    rd: 1,
+                    rs1: 1,
+                    rs2: 0,
+                    imm: index as i64 + 1,
+                    shamt: 0,
+                }
+                .encode()
+            })
+            .collect::<Vec<_>>();
+        rom.push(Instruction::new(Op::Ecall).encode());
+        let config = magnetar_spec::MachineConfig {
+            entry: 0x10,
+            rom_base: 0x10,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 2048,
+        };
+        let trace = execute(&ProgramImage::new(0x10, rom), config).unwrap();
+        let width = 64;
+        let host = split_claim_statement(&trace, width).expect("host statement");
+        let proof = prove_split_claim_binding(&trace, width).expect("prove binding");
+        let recomposed = split_claim_binding_statement(&proof);
+        assert_eq!(host, recomposed, "host and proof statements disagree");
+        assert_eq!(host.blocks.len(), proof.blocks.len());
+        let mut tampered = proof.clone();
+        tampered.blocks[0].table.commitment = proof.blocks[1].table.commitment.clone();
+        assert_ne!(
+            split_claim_binding_statement(&tampered).root,
+            host.root,
+            "a swapped table must change the statement root"
+        );
     }
 
     #[test]
