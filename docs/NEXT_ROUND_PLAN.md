@@ -321,6 +321,19 @@ columns, commitment-derived claim, same target against the class's host table,
 tampered target rejected). The remaining work is all blocks in one prover/
 verifier pair, the statement root, the v4 wiring, and the batched commitment.
 
+**Combined pair done (round 15).** `prove_split_claim_binding` /
+`verify_split_claim_binding` now produce and check the whole bundle
+statement-only: the verifier reconstructs every segment's matrices from
+`(mask, class, width, base_cols, cycles, statement)`, re-derives the claim point
+from the segment commitment, rebuilds the claim from the public columns, checks
+the folded segment claim and the block table relation at the same point/target,
+and rejects a tampered target or a swapped table
+(`split_claim_binding_proves_and_verifies_all_blocks`, 1024 cycles, chain + ALU,
+~17 s). What is left is the statement side: commit the block table roots in the
+statement root, attach the pair to the split selected proof, and accept it in
+`verify_native_unified_v4`. The proof-size work (one batched commitment instead
+of N table openings) is independent and can follow.
+
 Open questions before coding:
 
 * The block-selector and column challenges must be derived from the split
