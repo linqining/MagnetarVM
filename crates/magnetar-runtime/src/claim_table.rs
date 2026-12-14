@@ -772,7 +772,7 @@ pub(crate) struct SplitClaimLayout {
 #[allow(dead_code)]
 pub(crate) fn split_claim_layout(
     cycles: usize,
-    class_cycles: &[usize],
+    class_cycles: &[(u8, usize)],
 ) -> Result<SplitClaimLayout, RuntimeError> {
     if !cycles.is_power_of_two() || cycles == 0 {
         return Err(RuntimeError::Proof(
@@ -781,7 +781,7 @@ pub(crate) fn split_claim_layout(
     }
     let mut blocks = Vec::with_capacity(class_cycles.len() + 1);
     blocks.push((0u8, cycles));
-    for (index, count) in class_cycles.iter().enumerate() {
+    for (class, count) in class_cycles.iter() {
         if *count == 0 {
             return Err(RuntimeError::Proof(
                 "split claim layout needs non-empty class blocks".into(),
@@ -790,9 +790,7 @@ pub(crate) fn split_claim_layout(
         // The split segment is padded to a power of two (`fill_class_bits`), so
         // the claim block must use the same padded size.
         let len = count.next_power_of_two().max(2);
-        // Class masks are assigned by the caller's plan order; the index only
-        // distinguishes blocks here.
-        blocks.push((1u8 << (index % 8), len));
+        blocks.push((*class, len));
     }
     // Largest first (stable for equal sizes, so the chain block stays first
     // unless a class is larger, which cannot happen: classes partition cycles).
@@ -815,6 +813,123 @@ pub(crate) fn split_claim_layout(
     Ok(SplitClaimLayout {
         blocks: layout,
         row_bits: cursor.next_power_of_two().trailing_zeros() as usize,
+    })
+}
+
+/// One claimed column of the split claim table: the global slot's bit vector
+/// over its block's (padded) rows.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitClaimSlot {
+    /// Index into [`SplitClaimLayout::blocks`].
+    pub block: usize,
+    /// Column in the owning segment's witness row (chain: `pc || next_pc || 1`;
+    /// class: the projected component's local variable).
+    pub column: usize,
+    pub bits: Vec<bool>,
+}
+
+/// Host/prover-shared split claim table columns.
+///
+/// The row space is [`SplitClaimLayout`]; slots are ordered block by block, and
+/// within a block by increasing column index — the order that defines the
+/// `alpha` powers of the split claim.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitClaimColumns {
+    pub layout: SplitClaimLayout,
+    pub slots: Vec<SplitClaimSlot>,
+    pub root: [u8; 32],
+}
+
+/// Build the split claim table's columns from the trace: the chain segment's
+/// `pc || next_pc || 1` block plus each class's claim-interface block.
+///
+/// Both the statement constructor (host) and the prover call this, so the
+/// committed claim table is a function of the trace alone, exactly like the
+/// union [`claim_table_columns`].
+#[allow(dead_code)]
+pub(crate) fn claim_table_columns_split(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<SplitClaimColumns, RuntimeError> {
+    let shape = crate::simd_dual::split_claim_shape(trace, width)?;
+    let rows = crate::simd_dual::mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let final_pc = trace.final_state.pc;
+    let class_counts = shape
+        .classes
+        .iter()
+        .map(|class| (class.class, class.cycles))
+        .collect::<Vec<_>>();
+    let layout = split_claim_layout(shape.cycles, &class_counts)?;
+    let chain_bits = crate::simd_dual::chain_row_bits(
+        &rows,
+        final_pc,
+        shape.mask,
+        shape.cycles,
+        width,
+    );
+    let mut class_bits = Vec::with_capacity(shape.classes.len());
+    for class in &shape.classes {
+        class_bits.push(crate::simd_dual::fill_class_bits(
+            trace,
+            &rows,
+            final_pc,
+            shape.mask,
+            class.class,
+            shape.cycles,
+            width,
+        )?);
+    }
+    let mut slots = Vec::new();
+    for (block_index, block) in layout.blocks.iter().enumerate() {
+        let (columns, stride, bits): (&[usize], usize, &magnetar_proof::PackedBits) =
+            if block.class == 0 {
+                (&shape.chain_columns, shape.chain_stride, &chain_bits)
+            } else {
+                let index = shape
+                    .classes
+                    .iter()
+                    .position(|class| class.class == block.class)
+                    .ok_or_else(|| {
+                        RuntimeError::Proof("split claim class block missing".into())
+                    })?;
+                (
+                    &shape.classes[index].columns,
+                    shape.classes[index].stride,
+                    &class_bits[index],
+                )
+            };
+        for column in columns {
+            let mut values = vec![false; block.len];
+            for (row, value) in values.iter_mut().enumerate() {
+                *value = bits.get(row * stride + *column);
+            }
+            slots.push(SplitClaimSlot {
+                block: block_index,
+                column: *column,
+                bits: values,
+            });
+        }
+    }
+    // The root binds the row layout (block order, class, offsets) and the slot
+    // list (which segment column each alpha power belongs to).
+    let mut bytes = b"magnetar-split-claim-v1".to_vec();
+    bytes.extend_from_slice(&(shape.cycles as u64).to_le_bytes());
+    bytes.extend_from_slice(&(layout.row_bits as u64).to_le_bytes());
+    for block in &layout.blocks {
+        bytes.push(block.class);
+        bytes.extend_from_slice(&(block.offset as u64).to_le_bytes());
+        bytes.extend_from_slice(&(block.len as u64).to_le_bytes());
+    }
+    for slot in &slots {
+        bytes.extend_from_slice(&(slot.block as u64).to_le_bytes());
+        bytes.extend_from_slice(&(slot.column as u64).to_le_bytes());
+    }
+    Ok(SplitClaimColumns {
+        layout,
+        slots,
+        root: magnetar_transcript::sha256(&bytes),
     })
 }
 
@@ -956,7 +1071,7 @@ mod tests {
     fn split_claim_blocks_are_aligned_and_cover_the_row_space() {
         // Chain of 1024 cycles plus two classes of 768 and 256 rows (the
         // class rows partition the cycles, so their counts sum to 1024).
-        let layout = super::split_claim_layout(1024, &[768, 256]).expect("layout");
+        let layout = super::split_claim_layout(1024, &[(1, 768), (2, 256)]).expect("layout");
         assert_eq!(layout.blocks.len(), 3);
         assert_eq!(layout.blocks[0].class, 0);
         assert_eq!(layout.blocks[0].len, 1024);
@@ -974,7 +1089,7 @@ mod tests {
     fn split_claim_block_eq_factorises_over_an_aligned_block() {
         // For an aligned block, eq(point, offset + i) = eq(high, offset) *
         // eq(low, i) with point = [low.., high..] in the usual bit order.
-        let layout = super::split_claim_layout(8, &[4, 4]).expect("layout");
+        let layout = super::split_claim_layout(8, &[(1, 4), (2, 4)]).expect("layout");
         let mut point = vec![F2_128::from(0u64); layout.row_bits as usize];
         for (index, coordinate) in point.iter_mut().enumerate() {
             *coordinate = F2_128::from(index as u64 * 7 + 3);
@@ -997,5 +1112,60 @@ mod tests {
                 assert_eq!(direct, factored, "block {block:?} row {i}");
             }
         }
+    }
+
+    #[test]
+    fn split_claim_columns_are_deterministic_and_cover_their_blocks() {
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let mut rom = Vec::new();
+        for index in 0..3u64 {
+            rom.push(
+                Instruction {
+                    op: Op::Addi,
+                    rd: 1,
+                    rs1: 1,
+                    rs2: 0,
+                    imm: index as i64 + 1,
+                    shamt: 0,
+                }
+                .encode(),
+            );
+        }
+        rom.push(Instruction::new(Op::Ecall).encode());
+        let trace = crate::ReferencePipeline::run(&ProgramImage::new(0x1000, rom), config, 1)
+            .expect("pipeline")
+            .trace;
+        let columns = super::claim_table_columns_split(&trace, 64).expect("columns");
+        assert!(columns.layout.blocks.len() >= 2, "chain plus a class block");
+        assert_eq!(columns.layout.blocks[0].class, 0);
+        assert!(!columns.slots.is_empty());
+        let mut per_block = vec![0usize; columns.layout.blocks.len()];
+        for slot in &columns.slots {
+            assert_eq!(
+                slot.bits.len(),
+                columns.layout.blocks[slot.block].len,
+                "slot over a block of a different length"
+            );
+            per_block[slot.block] += 1;
+        }
+        assert!(per_block.iter().all(|count| *count > 0));
+        let again = super::claim_table_columns_split(&trace, 64).expect("again");
+        assert_eq!(columns.root, again.root);
+        // Chain `one` is true for every real cycle, and `cycles` is a power of
+        // two here, so the whole chain block is set.
+        let chain_one = columns
+            .slots
+            .iter()
+            .find(|slot| slot.block == 0 && slot.column == 128)
+            .expect("chain one column");
+        assert!(chain_one.bits.iter().all(|bit| *bit));
     }
 }

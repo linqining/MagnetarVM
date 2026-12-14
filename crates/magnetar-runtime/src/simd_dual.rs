@@ -5213,21 +5213,10 @@ pub(crate) fn dynamic_claim_schema(
     dynamic_claim_schema_with(&original, &mapping, layout.total_bits / matrix_cycles, matrix_cycles)
 }
 
-/// Claim schema from an already-built row and column mapping. The verifier
-/// builds both once and reuses them for the row sums, which is why this is
-/// separate from [`dynamic_claim_schema`].
-fn dynamic_claim_schema_with(
-    original: &DynamicMixedRow,
-    mapping: &[usize],
-    block_cols: usize,
-    matrix_cycles: usize,
-) -> Result<DynamicClaimSchema, RuntimeError> {
-    if !matrix_cycles.is_power_of_two() || block_cols == 0 {
-        return Err(RuntimeError::Proof("dynamic claim shape".into()));
-    }
-    // One representative input per kind is enough: a component's claimed
-    // columns do not depend on the operands, the flags or which one is selected.
-    let representatives = [
+/// One representative input per kind: a component's claimed columns do not
+/// depend on the operands, the flags or which one is selected.
+fn claim_representatives() -> [MixedAluBranchInput; 8] {
+    [
         MixedAluBranchInput::Alu {
             left: 0,
             right: 0,
@@ -5267,7 +5256,110 @@ fn dynamic_claim_schema_with(
             is_rem: false,
         },
         MixedAluBranchInput::Jump { target: 0 },
-    ];
+    ]
+}
+
+/// The per-segment claim columns of a split bundle, in the segments' own
+/// column spaces.
+///
+/// The chain segment's claim is `pc || next_pc || 1` (its witness layout); a
+/// class segment's claim columns are its component's claim interface, in the
+/// projected component's local variable order. The split claim table scatters
+/// these columns into the block layout of
+/// [`crate::claim_table::split_claim_layout`].
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitClaimClassShape {
+    pub class: u8,
+    /// Padded class row count (`fill_class_bits` pads to a power of two).
+    pub cycles: usize,
+    /// Witness row stride of the class segment.
+    pub stride: usize,
+    pub columns: Vec<usize>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitClaimShape {
+    pub mask: u8,
+    pub cycles: usize,
+    pub chain_stride: usize,
+    pub chain_columns: Vec<usize>,
+    pub classes: Vec<SplitClaimClassShape>,
+}
+
+/// Derive the split segments' claim columns from the trace and the split plan.
+#[allow(dead_code)]
+pub(crate) fn split_claim_shape(
+    trace: &magnetar_spec::Trace,
+    width: usize,
+) -> Result<SplitClaimShape, RuntimeError> {
+    let rows = mixed_alu_branch_rows_from_trace_dynamic(trace, width)?;
+    let cycles = rows.len().next_power_of_two().max(2);
+    let mask = dynamic_mask(&rows, trace);
+    let plan = class_split_plan_for_trace(trace, width)?;
+    let original = DynamicMixedRow::build(mask, width)?;
+    let layout = class_column_layout(mask, width)?;
+    let representatives = claim_representatives();
+    let mut classes = Vec::with_capacity(plan.classes.len());
+    for (index, (class, _)) in plan.classes.iter().enumerate() {
+        let (_, _, len) = *layout
+            .classes
+            .iter()
+            .find(|(bit, _, _)| bit == class)
+            .ok_or_else(|| RuntimeError::Proof("split claim class missing".into()))?;
+        let component = original
+            .components
+            .get(index)
+            .ok_or_else(|| RuntimeError::Proof("split claim component missing".into()))?;
+        let kind = component.kind();
+        let representative = representatives
+            .iter()
+            .find(|input| input.kind() == kind)
+            .ok_or_else(|| RuntimeError::Proof("split claim representative missing".into()))?;
+        let mut emissions = Vec::new();
+        component.claim_interface_into(&mut emissions, representative, true);
+        let mut columns = emissions
+            .iter()
+            .map(|(variable, _)| *variable)
+            .collect::<Vec<_>>();
+        columns.sort_unstable();
+        columns.dedup();
+        if columns.iter().any(|column| *column >= len) {
+            return Err(RuntimeError::Proof(
+                "split claim column outside the class slice".into(),
+            ));
+        }
+        classes.push(SplitClaimClassShape {
+            class: *class,
+            cycles: plan.cycles[index].next_power_of_two().max(2),
+            stride: (len + 1).next_power_of_two(),
+            columns,
+        });
+    }
+    let chain_stride = (2 * width + 1).next_power_of_two();
+    Ok(SplitClaimShape {
+        mask,
+        cycles,
+        chain_stride,
+        chain_columns: (0..2 * width).chain(std::iter::once(2 * width)).collect(),
+        classes,
+    })
+}
+
+/// Claim schema from an already-built row and column mapping. The verifier
+/// builds both once and reuses them for the row sums, which is why this is
+/// separate from [`dynamic_claim_schema`].
+fn dynamic_claim_schema_with(
+    original: &DynamicMixedRow,
+    mapping: &[usize],
+    block_cols: usize,
+    matrix_cycles: usize,
+) -> Result<DynamicClaimSchema, RuntimeError> {
+    if !matrix_cycles.is_power_of_two() || block_cols == 0 {
+        return Err(RuntimeError::Proof("dynamic claim shape".into()));
+    }
+    let representatives = claim_representatives();
     let mut columns = Vec::new();
     let mut emissions = Vec::new();
     for input in &representatives {
