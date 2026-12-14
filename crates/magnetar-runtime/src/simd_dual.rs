@@ -12603,6 +12603,175 @@ mod virtual_spec_tests {
         crate::claim_table::verify_claim_relation(&table_proof, &spec).expect("verify table relation");
     }
 
+    /// Class-block half of the per-block binding: the same construction as the
+    /// chain block, but over the projected component witness and the class's
+    /// claim-interface columns.
+    #[test]
+    fn split_class_claim_binds_segment_and_table() {
+        use magnetar_pcs::P3BinaryPcs;
+        use magnetar_proof::{
+            prove_lockstep_bits_streaming_claim, verify_lockstep_bits_with_replacements_claim_point,
+            BitPcs, RingSwitchPackedBitPcs,
+        };
+        let mut rom = (0..1023u64)
+            .map(|index| {
+                Instruction {
+                    op: Op::Addi,
+                    rd: 1,
+                    rs1: 1,
+                    rs2: 0,
+                    imm: index as i64 + 1,
+                    shamt: 0,
+                }
+                .encode()
+            })
+            .collect::<Vec<_>>();
+        rom.push(Instruction::new(Op::Ecall).encode());
+        let config = magnetar_spec::MachineConfig {
+            entry: 0x10,
+            rom_base: 0x10,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 2048,
+        };
+        let trace = execute(&ProgramImage::new(0x10, rom), config).unwrap();
+        let width = 64;
+        let rows = mixed_alu_branch_rows_from_trace_dynamic(&trace, width).unwrap();
+        let cycles = rows.len().next_power_of_two().max(2);
+        let final_pc = trace.final_state.pc;
+        let mask = dynamic_mask(&rows, &trace);
+        let plan = class_split_plan_for_trace(&trace, width).unwrap();
+        let class = plan.classes[0].0;
+        let class_cycles = plan.cycles[0].next_power_of_two().max(2);
+        let row = ProjectedClassRow::new(mask, class, width).unwrap();
+        let bits = fill_class_bits(&trace, &rows, final_pc, mask, class, cycles, width).unwrap();
+        let (base_cols, s1, s2) =
+            gated_shared_matrices_with_chain(&row, class_cycles, None, false).unwrap();
+        let layout = segment_layout(class_cycles * base_cols).unwrap();
+        let backend = RingSwitchPackedBitPcs::new(P3BinaryPcs::with_params(100, 2, 19, 3));
+        let commitment = backend.commit(&bits).unwrap();
+        let commitment_bytes = backend.commitment_bytes(&commitment);
+        let shape = split_claim_shape(&trace, width).unwrap();
+        let class_shape = shape
+            .classes
+            .iter()
+            .find(|shape| shape.class == class)
+            .expect("class shape");
+        let columns = class_shape.columns.clone();
+        let column_count = columns.len();
+        let slot_bits = column_count.next_power_of_two().trailing_zeros() as usize;
+        let slots = 1usize << slot_bits;
+        let row_bits = class_cycles.trailing_zeros() as usize;
+        let mut schema_root = [0u8; 32];
+        schema_root[..8].copy_from_slice(b"split-cl");
+        let (row_point, alpha, gamma) =
+            dynamic_claim_challenges(&commitment_bytes, &schema_root, row_bits);
+        let mut coeffs = vec![F2_128::from(0u64); slots];
+        let mut power = F2_128::from(1u64);
+        for coeff in coeffs.iter_mut().take(column_count) {
+            *coeff = power;
+            power = power * alpha;
+        }
+        let stride = class_shape.stride;
+        let column_bits = |column: usize| {
+            (0..class_cycles)
+                .map(|row| F2_128::from(u64::from(bits.get(row * stride + column))))
+                .collect::<Vec<_>>()
+        };
+        let mut h = vec![F2_128::from(0u64); slots];
+        for (slot, column) in columns.iter().enumerate() {
+            h[slot] = crate::claim_table::eval_mle_f2(&column_bits(*column), &row_point);
+        }
+        let target = coeffs
+            .iter()
+            .zip(&h)
+            .fold(F2_128::from(0u64), |sum, (coeff, value)| {
+                sum + *coeff * *value
+            });
+        let claim = magnetar_proof::stream::LinearClaim {
+            row_point: row_point.clone(),
+            columns: columns
+                .iter()
+                .enumerate()
+                .map(|(slot, column)| (*column, coeffs[slot]))
+                .collect(),
+            target,
+        };
+        let (proof, _) = prove_lockstep_bits_streaming_claim(
+            &bits, &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &backend,
+            (&claim, gamma), &commitment,
+        )
+        .expect("prove with claim");
+        verify_lockstep_bits_with_replacements_claim_point(
+            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &proof, &backend, &[],
+            Some((&claim, gamma)),
+        )
+        .expect("verify with claim");
+        let mut tampered = claim.clone();
+        tampered.target = tampered.target + F2_128::from(1u64);
+        assert!(verify_lockstep_bits_with_replacements_claim_point(
+            &s1[0], &s1[1], &s1[2], &s2[0], &s2[1], &s2[2], &layout, &proof, &backend, &[],
+            Some((&tampered, gamma)),
+        )
+        .is_err());
+
+        // Same target against the host-built class claim table.
+        let split_columns =
+            crate::claim_table::claim_table_columns_split(&trace, width).expect("split columns");
+        let block_index = split_columns
+            .layout
+            .blocks
+            .iter()
+            .position(|block| block.class == class)
+            .expect("class block");
+        let block_slots = split_columns
+            .slots
+            .iter()
+            .filter(|slot| slot.block == block_index)
+            .collect::<Vec<_>>();
+        assert_eq!(block_slots.len(), column_count);
+        let table_rows = split_columns.layout.blocks[block_index].len;
+        let mut table_bits = magnetar_proof::PackedBits::zeroed(slots * table_rows);
+        for (slot, slot_data) in block_slots.iter().enumerate() {
+            for (row, value) in slot_data.bits.iter().enumerate() {
+                if *value {
+                    table_bits.set(slot * table_rows + row, true);
+                }
+            }
+        }
+        let table_h = {
+            let mut h = vec![F2_128::from(0u64); slots];
+            for (slot, value) in h.iter_mut().enumerate() {
+                let values = (0..table_rows)
+                    .map(|row| F2_128::from(u64::from(table_bits.get(slot * table_rows + row))))
+                    .collect::<Vec<_>>();
+                *value = crate::claim_table::eval_mle_f2(&values, &row_point);
+            }
+            h
+        };
+        let table_target = coeffs
+            .iter()
+            .zip(&table_h)
+            .fold(F2_128::from(0u64), |sum, (coeff, value)| {
+                sum + *coeff * *value
+            });
+        assert_eq!(table_target, target, "table and segment targets disagree");
+        let spec = crate::claim_table::ClaimRelationSpec {
+            schema_root: &schema_root,
+            row_point: &row_point,
+            alpha,
+            gamma,
+            target: table_target,
+            commitment_bytes: &commitment_bytes,
+            coeffs: &coeffs,
+        };
+        let table_proof = crate::claim_table::prove_claim_relation(&table_bits, &spec)
+            .expect("prove table relation");
+        crate::claim_table::verify_claim_relation(&table_proof, &spec)
+            .expect("verify table relation");
+    }
+
     #[test]
     fn grouped_gated_system_links_consecutive_cycles() {
         let width = 8usize;

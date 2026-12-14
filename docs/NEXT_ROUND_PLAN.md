@@ -315,8 +315,11 @@ accepts, a tampered target is rejected, and the host-built chain claim table
 at the *same* point. So the per-block binding needs no new cryptographic
 mechanism: one commitment-derived claim per segment plus the block table
 relation, with the statement committing the block table roots. Class blocks are
-the same construction with their own columns; the remaining work is all of the
-blocks, the statement root, the v4 wiring, and the batched commitment.
+the same construction with their own columns — `split_class_claim_binds_segment_and_table`
+validates the ALU class block (projected component witness, class claim
+columns, commitment-derived claim, same target against the class's host table,
+tampered target rejected). The remaining work is all blocks in one prover/
+verifier pair, the statement root, the v4 wiring, and the batched commitment.
 
 Open questions before coding:
 
