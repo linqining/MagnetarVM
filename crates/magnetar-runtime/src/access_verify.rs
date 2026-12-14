@@ -257,13 +257,24 @@ pub fn verify_access_committed_with_claims(
         .ok_or_else(|| RuntimeError::Proof("M5b: final-RAM table is not committed".into()))?;
 
     // 3a. Statement binding: recompose the three-component v4 root from the
-    // proof-carried commitments and compare it with the public statement.
-    let claim_table_root = proof
-        .claim_proof
+    // proof-carried commitments and compare it with the public statement. A
+    // claimed-segment split carries the split claim root as its claim component
+    // instead of a union claim table.
+    let claim_table_root = if let Some(data) = proof
+        .selected_cpu
         .as_ref()
-        .and_then(|claims| claims.table.as_ref())
-        .map(|table| crate::claim_table::claim_table_root(&table.commitment))
-        .unwrap_or([0u8; 32]);
+        .and_then(|selected| selected.split.as_ref())
+        .and_then(|split| split.claim.as_deref())
+    {
+        crate::simd_dual::split_claim_binding_statement(data).root
+    } else {
+        proof
+            .claim_proof
+            .as_ref()
+            .and_then(|claims| claims.table.as_ref())
+            .map(|table| crate::claim_table::claim_table_root(&table.commitment))
+            .unwrap_or([0u8; 32])
+    };
     let shout_tables_root = proof
         .committed_logup_shout
         .as_ref()

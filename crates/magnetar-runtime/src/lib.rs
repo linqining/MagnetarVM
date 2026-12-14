@@ -1264,12 +1264,6 @@ pub struct UnifiedTraceProof {
     /// of the chain's (`docs/BASE_COLS_REDESIGN.md` §17-§19).
     #[serde(default)]
     pub split_binding: Option<crate::position_binding::PositionBindingProof>,
-    /// `MAGNETAR_SPLIT_CLAIM=1` (prototype): the split's per-block claim
-    /// binding, i.e. each segment's claim folded at its commitment-derived
-    /// point plus the block claim-table relations
-    /// (`docs/NEXT_ROUND_PLAN.md` §0.7).
-    #[serde(default)]
-    pub split_claim: Option<crate::simd_dual::SplitClaimBindingProof>,
     pub field_opening: Option<P3MosaicOpening>,
     pub field_pcs_commitment: Option<P3MosaicCommitment>,
     pub field_tables: Vec<usize>,
@@ -3038,6 +3032,7 @@ pub fn prove_unified_trace_dynamic_native(
         trace,
         width,
         crate::simd_dual::split_mode_enabled(),
+        std::env::var_os("MAGNETAR_SPLIT_CLAIM").is_some(),
     )
 }
 
@@ -3046,9 +3041,10 @@ pub(crate) fn prove_unified_trace_dynamic_native_with_split(
     trace: &Trace,
     width: usize,
     split: bool,
+    claimed: bool,
 ) -> Result<UnifiedTraceProof, RuntimeError> {
     let mut proof =
-        prove_unified_trace_dynamic_native_profile_with_split(trace, width, split)?.0;
+        prove_unified_trace_dynamic_native_profile_with_split(trace, width, split, claimed)?.0;
     if crate::m4a_binding::dedup_enabled() {
         // M4a dedup: the statement root carries the packed-bits commitment; the
         // prover must bind the same trace-derived root.
@@ -3160,6 +3156,7 @@ pub fn prove_unified_trace_paper(
         false,
         linear_shout,
         false,
+        false,
     )?
     .0;
     proof.logup_shout = classic_shout;
@@ -3195,6 +3192,7 @@ pub fn prove_unified_trace_dynamic_native_profile(
         trace,
         width,
         crate::simd_dual::split_mode_enabled(),
+        std::env::var_os("MAGNETAR_SPLIT_CLAIM").is_some(),
     )
 }
 
@@ -3205,6 +3203,7 @@ pub(crate) fn prove_unified_trace_dynamic_native_profile_with_split(
     trace: &Trace,
     width: usize,
     split: bool,
+    claimed: bool,
 ) -> Result<(UnifiedTraceProof, Vec<StageTiming>), RuntimeError> {
     let (mut proof, timings) = prove_unified_trace_dynamic_native_profile_inner(
         trace,
@@ -3214,18 +3213,13 @@ pub(crate) fn prove_unified_trace_dynamic_native_profile_with_split(
         crate::logup_shout::linear_shout_enabled()
             && !crate::logup_shout::classic_logup_enabled(),
         split,
+        claimed,
     )?;
     // Attach the per-class split's position binding so the verifier can check it
     // against the statement alone.
     if split {
         let keys = crate::simd_dual::position_keys(trace, width)?;
         proof.split_binding = Some(crate::position_binding::prove_position_binding(&keys)?);
-        // Prototype gate: the per-block claim binding is opt-in until the
-        // production split prover folds the claims into the selected segments
-        // (instead of proving a second copy of them).
-        if std::env::var_os("MAGNETAR_SPLIT_CLAIM").is_some() {
-            proof.split_claim = Some(crate::simd_dual::prove_split_claim_binding(trace, width)?);
-        }
     }
     return Ok((proof, timings));
     #[allow(unreachable_code)]
@@ -3241,6 +3235,7 @@ pub(crate) fn prove_unified_trace_dynamic_native_profile_with_split(
         true,
         linear_shout,
         crate::simd_dual::split_mode_enabled(),
+        std::env::var_os("MAGNETAR_SPLIT_CLAIM").is_some(),
     )
     }
 }
@@ -3257,6 +3252,7 @@ fn prove_unified_trace_dynamic_native_profile_inner(
     with_trace_logup: bool,
     linear_shout: bool,
     split: bool,
+    claimed: bool,
 ) -> Result<(UnifiedTraceProof, Vec<StageTiming>), RuntimeError> {
     let selected_started = std::time::Instant::now();
     let backend = crate::protocol::selected_backend();
@@ -3294,7 +3290,12 @@ fn prove_unified_trace_dynamic_native_profile_inner(
             // replace the union selected witness, so the union bit matrix and
             // its codeword are never allocated.
             if split {
-                crate::simd_dual::prove_dynamic_cpu_claims_split_after(trace, width, commit_gate)
+                crate::simd_dual::prove_dynamic_cpu_claims_split_after(
+                    trace,
+                    width,
+                    commit_gate,
+                    claimed,
+                )
             } else {
                 crate::simd_dual::prove_dynamic_cpu_claims_after(
                     trace,
@@ -3501,6 +3502,38 @@ fn prove_unified_trace_dynamic_native_profile_inner(
                 }
             } else {
                 proof.trace_claim_root = crate::trace_claims::TraceClaimTree::build(trace).root();
+            }
+            // Split statement-only (v4): the split prover owns the v4 root and the
+            // final-RAM table for its claimed segments (the union claim block above
+            // is skipped because there is no union witness).
+            let split_present = proof
+                .selected_cpu
+                .as_ref()
+                .and_then(|selected| selected.split.as_ref())
+                .is_some();
+            if split_present
+                && crate::claim_table::claims_v4_enabled()
+                && width == crate::claim_table::CLAIM_TABLE_WIDTH
+            {
+                proof.trace_claim_root = crate::claim_table::statement_claim_root(trace);
+                if crate::access_table::access_columns_enabled() {
+                    let witness = magnetar_memory::BinaryTwistWitness::from_trace(trace)
+                        .map_err(|error| RuntimeError::Proof(error.to_string()))?;
+                    let evals = crate::binary_twist::binary_twist_public_evals(
+                        &proof.access.ram,
+                        &proof.commitment,
+                    )
+                    .ok_or_else(|| {
+                        RuntimeError::Proof(
+                            "M5b: twist public evals unavailable for the final table".into(),
+                        )
+                    })?;
+                    proof.access_final = Some(crate::access_verify::prove_access_final(
+                        &witness.final_value,
+                        &evals.cell_point,
+                        evals.final_eval,
+                    )?);
+                }
             }
             // M4a skeleton: committed Shout replaces the per-cycle trace Logup
             // rebuild. Default off; `MAGNETAR_CLASSIC_LOGUP=1` forces the
@@ -4449,17 +4482,29 @@ pub fn verify_unified_trace(
     if let Some(binding) = &proof.split_binding {
         crate::position_binding::verify_position_binding(binding, trace.len())?;
     }
-    // The split claim binding (if the proof carries it) is authenticated against
-    // the trace-derived statement here; the statement-only path will use the
-    // v4 statement instead.
-    if let Some(binding) = &proof.split_claim {
-        crate::simd_dual::verify_split_claim_binding(binding, width)?;
-        let host = crate::simd_dual::split_claim_statement(trace, width)?;
-        let recomposed = crate::simd_dual::split_claim_binding_statement(binding);
-        if host.root != recomposed.root {
-            return Err(RuntimeError::Proof(
-                "split claim statement mismatch".into(),
-            ));
+    // A claimed-segment split carries its claim data next to the segments: the
+    // trace path authenticates the claimed segments and the statement root here.
+    if let Some(split) = proof
+        .selected_cpu
+        .as_ref()
+        .and_then(|selected| selected.split.as_ref())
+    {
+        if let Some(data) = split.claim.as_deref() {
+            crate::simd_dual::verify_claimed_split_segments(
+                split.mask,
+                width,
+                &split.chain,
+                &split.classes,
+                &split.shapes,
+                data,
+            )?;
+            let host = crate::simd_dual::split_claim_statement(trace, width)?;
+            let recomposed = crate::simd_dual::split_claim_binding_statement(data);
+            if host.root != recomposed.root {
+                return Err(RuntimeError::Proof(
+                    "split claim statement mismatch".into(),
+                ));
+            }
         }
     }
     crate::protocol::Orchestrator::default().verify(trace, proof, width)
@@ -4595,9 +4640,13 @@ pub fn verify_native_unified(
     let v4 = crate::claim_table::claims_v4_enabled();
     let claim_payload = proof.claim_proof.as_ref();
     let table_only = claim_payload.is_some_and(|claims| claims.is_v4_table_only());
-    // Split mode carries the per-block claim binding instead of the union claim
-    // payload; the v4 verifier's split branch consumes it.
-    let split_claim = proof.split_claim.is_some();
+    // Split mode carries the per-block claim binding next to the selected
+    // segments; the v4 verifier's split branch consumes it.
+    let split_claim = proof
+        .selected_cpu
+        .as_ref()
+        .and_then(|selected| selected.split.as_ref())
+        .is_some_and(|split| split.claim.is_some());
     if v4 && !table_only && !split_claim {
         return Err(RuntimeError::Proof(
             "M5 v4 mode: proof carries row claims (pre-M5 proof?)".into(),
@@ -6669,17 +6718,29 @@ mod tests {
         };
         let trace = execute(&program, config).unwrap();
         let mut proof =
-            prove_unified_trace_dynamic_native_with_split(&trace, 64, true).unwrap();
+            prove_unified_trace_dynamic_native_with_split(&trace, 64, true, true).unwrap();
         proof.claim_proof = None;
         let rows_root = crate::trace_claims::TraceClaimTree::build(&trace).root();
         proof.trace_claim_root = composed_trace_claim_root(&proof, rows_root);
-        proof.split_claim = Some(
-            crate::simd_dual::prove_split_claim_binding(&trace, 64).expect("claim binding"),
+        assert!(
+            proof
+                .selected_cpu
+                .as_ref()
+                .and_then(|selected| selected.split.as_ref())
+                .and_then(|split| split.claim.as_ref())
+                .is_some(),
+            "the claimed split prover must attach the claim data"
         );
         verify_unified_trace(&trace, &proof, 64).expect("split claim bundle must verify");
         let mut tampered = proof.clone();
-        if let Some(binding) = tampered.split_claim.as_mut() {
-            binding.blocks[0].target = binding.blocks[0].target + F2_128::from(1u64);
+        if let Some(split) = tampered
+            .selected_cpu
+            .as_mut()
+            .and_then(|selected| selected.split.as_mut())
+        {
+            if let Some(data) = split.claim.as_mut() {
+                data.blocks[0].target = data.blocks[0].target + F2_128::from(1u64);
+            }
         }
         assert!(verify_unified_trace(&trace, &tampered, 64).is_err());
     }
@@ -6707,7 +6768,7 @@ mod tests {
         rom.push(Instruction::new(Op::Ecall).encode());
         let trace = execute(&ProgramImage::new(0x1000, rom), config()).unwrap();
         let mut proof =
-            prove_unified_trace_dynamic_native_with_split(&trace, 64, true).unwrap();
+            prove_unified_trace_dynamic_native_with_split(&trace, 64, true, false).unwrap();
         assert!(
             proof
                 .selected_cpu
@@ -11404,6 +11465,70 @@ mod m5_v4_tests {
         std::env::remove_var("MAGNETAR_LINEAR_SHOUT");
         std::env::remove_var("MAGNETAR_CLAIM_V4");
         std::env::remove_var("MAGNETAR_ACCESS_COLUMNS");
+    }
+
+    /// Split statement-only v4: the claimed segments + claim data replace the
+    /// union claim layer, including the split-aware v4 root and the final-RAM
+    /// table. Ignored: sets process-wide env switches.
+    #[test]
+    #[ignore = "sets MAGNETAR_TRACE_FREE/LINEAR_SHOUT/BASE_COLS_SPLIT process-wide"]
+    fn split_v4_statement_only_round_trip() {
+        std::env::set_var("MAGNETAR_TRACE_FREE", "1");
+        std::env::set_var("MAGNETAR_LINEAR_SHOUT", "1");
+        std::env::set_var("MAGNETAR_BASE_COLS_SPLIT", "1");
+        let mut rom = (0..1023u64)
+            .map(|index| {
+                Instruction {
+                    op: Op::Addi,
+                    rd: 1,
+                    rs1: 1,
+                    rs2: 0,
+                    imm: index as i64 + 1,
+                    shamt: 0,
+                }
+                .encode()
+            })
+            .collect::<Vec<_>>();
+        rom.push(Instruction::new(Op::Ecall).encode());
+        let program = ProgramImage::new(0x10, rom);
+        let config = MachineConfig {
+            entry: 0x10,
+            rom_base: 0x10,
+            ram_base: 0x1000_0000,
+            ram_size: 0x100,
+            stack_top: 0x1000_0100,
+            max_cycles: 2048,
+        };
+        let outcome = ReferencePipeline::run(&program, config, 1).unwrap();
+        let mut proof =
+            prove_unified_trace_dynamic_native_with_split(&outcome.trace, 64, true, true).unwrap();
+        proof.claim_proof = None;
+        assert!(
+            proof
+                .selected_cpu
+                .as_ref()
+                .and_then(|selected| selected.split.as_ref())
+                .and_then(|split| split.claim.as_ref())
+                .is_some(),
+            "claimed split prover did not attach the claim data"
+        );
+        assert!(proof.access_final.is_some(), "split v4 final table missing");
+        verify_native_unified(&outcome.statement, &proof, 64)
+            .expect("split statement-only v4 round-trip");
+        let mut tampered = proof.clone();
+        if let Some(split) = tampered
+            .selected_cpu
+            .as_mut()
+            .and_then(|selected| selected.split.as_mut())
+        {
+            if let Some(data) = split.claim.as_mut() {
+                data.blocks[0].target = data.blocks[0].target + F2_128::from(1u64);
+            }
+        }
+        assert!(verify_native_unified(&outcome.statement, &tampered, 64).is_err());
+        std::env::remove_var("MAGNETAR_BASE_COLS_SPLIT");
+        std::env::remove_var("MAGNETAR_LINEAR_SHOUT");
+        std::env::remove_var("MAGNETAR_TRACE_FREE");
     }
 
     /// M5b-2b: the committed final-RAM cell table binds the witness-free access

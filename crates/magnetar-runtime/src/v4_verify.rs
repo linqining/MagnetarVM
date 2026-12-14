@@ -48,13 +48,10 @@ pub(crate) fn verify_native_unified_v4(
     // Split mode carries the per-block claim binding instead of the union claim
     // table (there is no union witness); the binding is the statement-only claim
     // layer for the split segments.
-    if let Some(binding) = proof.split_claim.as_ref() {
-        if selected.split.is_none() {
-            return Err(RuntimeError::Proof(
-                "M5c: split claim binding without split selected claims".into(),
-            ));
+    if let Some(split) = selected.split.as_ref() {
+        if split.claim.is_some() {
+            return verify_native_unified_v4_split(statement, proof, width);
         }
-        return verify_native_unified_v4_split(statement, proof, width, binding);
     }
     let claims = proof
         .claim_proof
@@ -333,18 +330,25 @@ fn verify_native_unified_v4_split(
     statement: &Statement,
     proof: &UnifiedTraceProof,
     width: usize,
-    binding: &crate::simd_dual::SplitClaimBindingProof,
 ) -> Result<(), RuntimeError> {
     use crate::claim_table::claim_shout_v4_root;
     let selected = proof
         .selected_cpu
         .as_ref()
         .ok_or_else(|| RuntimeError::Proof("missing selected CPU proof".into()))?;
+    let split = selected
+        .split
+        .as_ref()
+        .ok_or_else(|| RuntimeError::Proof("missing split selected claims".into()))?;
+    let data = split
+        .claim
+        .as_deref()
+        .ok_or_else(|| RuntimeError::Proof("missing split claim data".into()))?;
 
     // 1. Split v4 root binding: the split claim root is the claim component.
     let stage = crate::verify_profile::Stage::new("v4 split root");
-    let split = crate::simd_dual::split_claim_binding_statement(binding);
-    let free_claim_root = split.root;
+    let statement_data = crate::simd_dual::split_claim_binding_statement(data);
+    let free_claim_root = statement_data.root;
     let shout_root = proof
         .committed_logup_shout
         .as_ref()
@@ -404,9 +408,16 @@ fn verify_native_unified_v4_split(
         ));
     }
 
-    // 3. The per-block claim binding (segments + tables) and the position
-    // binding replace the union claim layer.
-    crate::simd_dual::verify_split_claim_binding(binding, width)?;
+    // 3. The claimed segments + tables and the position binding replace the
+    // union claim layer.
+    crate::simd_dual::verify_claimed_split_segments(
+        split.mask,
+        width,
+        &split.chain,
+        &split.classes,
+        &split.shapes,
+        data,
+    )?;
     if let Some(position) = &proof.split_binding {
         crate::position_binding::verify_position_binding(position, trace_len)?;
     }

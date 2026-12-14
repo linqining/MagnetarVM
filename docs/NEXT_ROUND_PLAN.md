@@ -15,7 +15,7 @@ reasoning trail.
 | T2 flip the folded claim | **done** | `streaming_union_like_segment_with_claim_proves_and_verifies` |
 | T3 chain segment streams | **done** | `prove_split_segments` uses `prove_lockstep_bits_streaming`; split gates green |
 | T4 class segments stream | **done** | `split_selected_segments_prove_and_verify_against_the_statement` |
-| T5 route the dynamic path + measure | **done on the trace path (prover + verifier); statement-only binding prototyped, v4 wiring open** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 prove peak **1.22 GiB** (union 1.26); 2^18 prove peak **2.16 GiB** with `SERIALIZE_ACCESS=1` (union 2.65-2.88). Full pipeline verifies end-to-end: 2^14 3.25 s, 2^16 **12.63 s**, 2^18 **49.7 s / 2.54 GiB peak**, after `UnifiedVerifyContext` stopped building the union gated input for split proofs (§24.6). 2^18 proof **1,523,455 B** (was 9,892,023 B before T6). Statement-only: the per-block claim binding (segments + host tables + statement root) is implemented and authenticated in the trace path under `MAGNETAR_SPLIT_CLAIM=1` (§0.7); v4 statement-root wiring and the claimed-segment refactor remain |
+| T5 route the dynamic path + measure | **done on the trace path; statement-only v4 implemented with the claimed-segment refactor** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 prove peak **1.22 GiB** (union 1.26); 2^18 prove peak **2.16 GiB** with `SERIALIZE_ACCESS=1` (union 2.65-2.88). Full pipeline verifies end-to-end: 2^14 3.25 s, 2^16 **12.63 s**, 2^18 **49.7 s / 2.54 GiB peak**, after `UnifiedVerifyContext` stopped building the union gated input for split proofs (§24.6). 2^18 proof **1,523,455 B** (was 9,892,023 B before T6). Statement-only: the claimed-segment split (each segment's claim folded at a commitment-derived point, data-only binding in `selected.split.claim`, split-aware v4 root/digest/access layer) verifies in `split_v4_statement_only_round_trip`; larger-scale measurement pending |
 | T6 batch the position binding | **done (proof and verify delta)** | pushforwards committed (`logup_star::prove_committed`); binding proof is 174,315 B at 2^16 / 211,971 B at 2^18 (was ~2.25 MB / ~8.4 MB). The trace path now authenticates the binding (it was dead data): +10.9 ms on the 12.63 s 2^16 verify (0.09 %) and +11.6 ms on the 50.8 s 2^18 verify (0.02 %), both far under 5 %. Folding the columns into the Shout opening (§0.6) remains an optimisation, not an acceptance gap |
 | T7 re-measure the 2^22 budget | **done (2^20 measured; 2^22 needs a bigger host)** | 2^20 split run (this host, 4 cores): prove **9,672.98 s wall / 32,365.8 s CPU**, **peak 8.81 GiB** (limit 12), proof **1,761,673 B** (varint 1,444,678 / compressed 1,198,690; selected 766,930 B, access 429,820 B, shape 2,104 B). Extrapolating 4x rows to 2^22 gives ~35 GiB, so the ~40 GiB/48 GiB-host estimate stands; 2^22 itself still needs a >=48 GiB host |
 
@@ -66,30 +66,22 @@ The prover side is implemented and measured. The verifier side splits in two:
   still rebuilds the trace-derived Shout/router witnesses, so it is a
   correctness/acceptance path rather than the statement-only one.
 * **statement-only path** (`verify_native_unified`, `MAGNETAR_TRACE_FREE=1`):
-  **implemented and verified at 2^10.** The per-block design of §0.7 is
-  implemented as `prove_split_claim_binding` / `verify_split_claim_binding` plus
-  `split_claim_statement` / `split_claim_binding_statement`, attached to
-  `UnifiedTraceProof.split_claim`. The v4 statement root and the access
-  statement digest are split-aware, and `verify_native_unified_v4_split` plays
-  the union claim layer's role. Bench run (`ADDS=1023`, `TRACE_FREE=1`,
-  `LINEAR_SHOUT=1`, `BASE_COLS_SPLIT=1`, `SPLIT_CLAIM=1`, `NO_CLAIM=1`):
-  prove **40.9 s**, statement-only verify **48.9 ms**, proof **494,846 B**
-  (selected 155,184 B + claim binding 89,726 B). Known cost: the binding carries
-  a second copy of the segment proofs; the claimed-segment refactor (reuse
-  `selected.split`) is the remaining proof-size work, and larger-scale
-  measurement is pending. The v4 verifier needs a claim binding that proves the
-  folded dynamic claim over the *committed claim table* against the selected
-  witness. The union path does that with one opening of the union commitment.
-  The split has no union commitment, and the class rows' global cycle indices
-  are only known inside the position-binding `logup_star` (the key columns are
-  committed, not revealed), so the claim cannot be evaluated per class segment
-  without a position-weighted sum. `verify_native_unified_v4` now rejects this
-  case explicitly instead of failing with "no claim binding".
-
-That position-weighted sum is the next concrete step: it is T6 (fold the key
-columns into the existing logup) plus a claim functional over each segment.
-Until it exists, run the split measurement with the trace path or
-`BENCH_SKIP_VERIFY=1`, and quote the 2^16 correctness gate plus the prover peak.
+  **implemented (claimed-segment refactor).** Each split segment is proved with
+  its per-block claim folded in at a commitment-derived point, and
+  `selected.split.claim` carries the data-only binding (claim points, targets,
+  block claim tables) — no second copy of the segment proofs.
+  `verify_native_unified_v4`'s split branch recomposes the v4 root from
+  `split_claim_binding_statement(claim)` (the split claim root replaces the
+  union claim-table component), checks the split-aware access digest, runs the
+  access layer (split-aware in `verify_access_committed_with_claims`), the
+  committed Shout, the core proof, the claimed segments and the position
+  binding. `split_v4_statement_only_round_trip` (ignored env test, 1024-cycle
+  trace, ~32 s) proves, verifies statement-only and rejects a tampered claim
+  target. Correction to an earlier round's note: the `ADDS=1023` bench with
+  `TRACE_SHOUT` unset calls `prove_unified_trace_paper`, which passes
+  `split=false`, so that bench output was a union-v4 proof, not a split one;
+  the split-v4 evidence is the test above. Larger-scale measurement of the
+  claimed-segment split is pending.
 
 ### 0.4 T6: the table-wide pushforwards no longer travel, the opening still does
 
@@ -356,18 +348,22 @@ is to fold `SplitClaimStatement::root` into the v4 statement root (next to the
 Shout/access-final components) and route the split selected proof through
 `prove_split_claim_binding` in the unified prover, then accept it in v4.
 
-**Proof attachment + trace-path authentication landed (round 17).**
-`UnifiedTraceProof.split_claim` now carries the binding (serde-defaulted);
-the split prover attaches it under `MAGNETAR_SPLIT_CLAIM=1` (off by default, so
-the measured configurations are byte-identical), and `verify_unified_trace`
-authenticates it: `verify_split_claim_binding` plus the host-vs-recomposed
-statement-root comparison. `split_bundle_with_claim_binding_verifies` proves a
-1024-cycle split bundle, attaches the binding, verifies it through the full
-trace path, and rejects a tampered claim target. What remains for v4 is the
-statement root variant (the split claim root must replace the union claim-table
-component, which also decides the access-digest derivation) and the
-claimed-segment refactor so the binding reuses `selected.split` instead of
-carrying a second copy of the segment proofs.
+**Claimed-segment refactor done (round 23).** The production split prover now
+folds each segment's claim in (`prove_claimed_split_segment`) under
+`MAGNETAR_SPLIT_CLAIM=1` and stores only the data half
+(`SplitClaimBindingData`: claim points/targets + block tables) in
+`selected.split.claim`; `UnifiedTraceProof.split_claim` and the second copy of
+the segment proofs are gone. `verify_split_segments_against_trace` verifies the
+claimed segments and binds the block tables to the trace (host table commitment
+plus target re-derivation); the trace path checks the host-vs-recomposed
+statement root; the v4 split branch (and the split-aware access root derivation
+in `verify_access_committed_with_claims`) verifies the whole thing without the
+trace. `split_v4_statement_only_round_trip` covers the v4 path,
+`split_bundle_with_claim_binding_verifies` covers the trace path, and both
+reject a tampered target.
+
+Historical notes from the composed-claim draft (superseded by the per-block
+design above):
 
 Open questions before coding:
 

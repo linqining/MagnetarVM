@@ -706,6 +706,7 @@ mod split_selected_tests {
             chain,
             classes,
             shapes,
+            claim: None,
         }));
         verify_dynamic_cpu_claims(&trace, &claims, &backend)
             .expect("split bundle must verify through the selected claims entry point");
