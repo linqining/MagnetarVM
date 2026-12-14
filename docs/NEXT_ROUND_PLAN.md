@@ -345,6 +345,19 @@ is to fold `SplitClaimStatement::root` into the v4 statement root (next to the
 Shout/access-final components) and route the split selected proof through
 `prove_split_claim_binding` in the unified prover, then accept it in v4.
 
+**Proof attachment + trace-path authentication landed (round 17).**
+`UnifiedTraceProof.split_claim` now carries the binding (serde-defaulted);
+the split prover attaches it under `MAGNETAR_SPLIT_CLAIM=1` (off by default, so
+the measured configurations are byte-identical), and `verify_unified_trace`
+authenticates it: `verify_split_claim_binding` plus the host-vs-recomposed
+statement-root comparison. `split_bundle_with_claim_binding_verifies` proves a
+1024-cycle split bundle, attaches the binding, verifies it through the full
+trace path, and rejects a tampered claim target. What remains for v4 is the
+statement root variant (the split claim root must replace the union claim-table
+component, which also decides the access-digest derivation) and the
+claimed-segment refactor so the binding reuses `selected.split` instead of
+carrying a second copy of the segment proofs.
+
 Open questions before coding:
 
 * The block-selector and column challenges must be derived from the split

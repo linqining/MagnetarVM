@@ -1256,6 +1256,12 @@ pub struct UnifiedTraceProof {
     /// of the chain's (`docs/BASE_COLS_REDESIGN.md` §17-§19).
     #[serde(default)]
     pub split_binding: Option<crate::position_binding::PositionBindingProof>,
+    /// `MAGNETAR_SPLIT_CLAIM=1` (prototype): the split's per-block claim
+    /// binding, i.e. each segment's claim folded at its commitment-derived
+    /// point plus the block claim-table relations
+    /// (`docs/NEXT_ROUND_PLAN.md` §0.7).
+    #[serde(default)]
+    pub split_claim: Option<crate::simd_dual::SplitClaimBindingProof>,
     pub field_opening: Option<P3MosaicOpening>,
     pub field_pcs_commitment: Option<P3MosaicCommitment>,
     pub field_tables: Vec<usize>,
@@ -3206,6 +3212,12 @@ pub(crate) fn prove_unified_trace_dynamic_native_profile_with_split(
     if split {
         let keys = crate::simd_dual::position_keys(trace, width)?;
         proof.split_binding = Some(crate::position_binding::prove_position_binding(&keys)?);
+        // Prototype gate: the per-block claim binding is opt-in until the
+        // production split prover folds the claims into the selected segments
+        // (instead of proving a second copy of them).
+        if std::env::var_os("MAGNETAR_SPLIT_CLAIM").is_some() {
+            proof.split_claim = Some(crate::simd_dual::prove_split_claim_binding(trace, width)?);
+        }
     }
     return Ok((proof, timings));
     #[allow(unreachable_code)]
@@ -4428,6 +4440,19 @@ pub fn verify_unified_trace(
     // 2^16, i.e. under 0.1% of the trace-path verification.
     if let Some(binding) = &proof.split_binding {
         crate::position_binding::verify_position_binding(binding, trace.len())?;
+    }
+    // The split claim binding (if the proof carries it) is authenticated against
+    // the trace-derived statement here; the statement-only path will use the
+    // v4 statement instead.
+    if let Some(binding) = &proof.split_claim {
+        crate::simd_dual::verify_split_claim_binding(binding, width)?;
+        let host = crate::simd_dual::split_claim_statement(trace, width)?;
+        let recomposed = crate::simd_dual::split_claim_binding_statement(binding);
+        if host.root != recomposed.root {
+            return Err(RuntimeError::Proof(
+                "split claim statement mismatch".into(),
+            ));
+        }
     }
     crate::protocol::Orchestrator::default().verify(trace, proof, width)
 }
@@ -6602,6 +6627,50 @@ mod tests {
         let proof = prove_unified_trace_group(&trace, 64, 4).unwrap();
         verify_unified_proof(&proof).unwrap();
         verify_unified_trace(&trace, &proof, 64).unwrap();
+    }
+
+    /// A split bundle that carries the per-block claim binding is authenticated
+    /// by the trace path end to end, and a tampered claim target is rejected.
+    #[test]
+    fn split_bundle_with_claim_binding_verifies() {
+        let mut rom = (0..1023u64)
+            .map(|index| {
+                Instruction {
+                    op: Op::Addi,
+                    rd: 1,
+                    rs1: 1,
+                    rs2: 0,
+                    imm: index as i64 + 1,
+                    shamt: 0,
+                }
+                .encode()
+            })
+            .collect::<Vec<_>>();
+        rom.push(Instruction::new(Op::Ecall).encode());
+        let program = ProgramImage::new(0x1000, rom);
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x100,
+            stack_top: 0x1000_0100,
+            max_cycles: 2048,
+        };
+        let trace = execute(&program, config).unwrap();
+        let mut proof =
+            prove_unified_trace_dynamic_native_with_split(&trace, 64, true).unwrap();
+        proof.claim_proof = None;
+        let rows_root = crate::trace_claims::TraceClaimTree::build(&trace).root();
+        proof.trace_claim_root = composed_trace_claim_root(&proof, rows_root);
+        proof.split_claim = Some(
+            crate::simd_dual::prove_split_claim_binding(&trace, 64).expect("claim binding"),
+        );
+        verify_unified_trace(&trace, &proof, 64).expect("split claim bundle must verify");
+        let mut tampered = proof.clone();
+        if let Some(binding) = tampered.split_claim.as_mut() {
+            binding.blocks[0].target = binding.blocks[0].target + F2_128::from(1u64);
+        }
+        assert!(verify_unified_trace(&trace, &tampered, 64).is_err());
     }
 
     /// T5 regression: a split bundle must verify through the full Orchestrator

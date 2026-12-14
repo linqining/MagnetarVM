@@ -7692,7 +7692,10 @@ pub fn verify_split_segments_with_points(
 /// One block's claim binding: the segment proof with the claim folded in, the
 /// commitment-derived claim data, and the block's claim-table relation.
 #[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(
+    bound = "<magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Commitment: serde::Serialize + serde::de::DeserializeOwned, <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Opening: serde::Serialize + serde::de::DeserializeOwned"
+)]
 pub struct SplitClaimBlockProof {
     /// `0` for the chain block, otherwise the class mask bit.
     pub class: u8,
@@ -7710,7 +7713,10 @@ pub struct SplitClaimBlockProof {
 /// The split's per-block statement-only claim binding (prototype; the statement
 /// root and v4 wiring are not attached yet).
 #[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(
+    bound = "<magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Commitment: serde::Serialize + serde::de::DeserializeOwned, <magnetar_proof::RingSwitchPackedBitPcs<magnetar_pcs::P3BinaryPcs> as magnetar_proof::BitPcs>::Opening: serde::Serialize + serde::de::DeserializeOwned"
+)]
 pub struct SplitClaimBindingProof {
     pub mask: u8,
     pub width: usize,
