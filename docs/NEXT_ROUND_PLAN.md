@@ -261,6 +261,22 @@ row layout (`split_claim_layout`) and the shared claim columns
 (`claim_table_columns_split`) are still the right inputs for both. The trace
 path remains the accepted verification path until one of these is chosen.
 
+**Sharding removes the composed-target problem entirely.** The claim table
+relation (`verify_claim_table_with`) never recomputes `h` from the witness: it
+checks the slot sumcheck and then that the table's MLE at `(row_point,
+slot_point)` equals the sumcheck's final value. The witness is tied in by the
+*separate* selected binding at the same `row_point`. So one table **per block**
+gives each block its own `(row_point = ry_k, slot_point_k)` and its own target
+`v_k`; the segment's `LinearClaim` proves `v_k` at `ry_k`, and the block table's
+opening ties `v_k` to the host-committed trace values. There is no global point
+and no `eq(p_high, block)` weight to compute, hence no composed target at all.
+The statement for split mode simply commits the block tables' root instead of
+the union table root. The cost is N claim-table proofs instead of one; committing
+the N block tables in one packed-mosaic batch (mixed sizes are supported there)
+would share a single opening. That is the design to implement next: per-block
+tables (or one packed commitment over them) + `verify_claim_table_with` per
+block at the segment's own `ry_k`.
+
 Open questions before coding:
 
 * The block-selector and column challenges must be derived from the split
