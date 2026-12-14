@@ -234,6 +234,33 @@ row space**:
    block-selector challenge drawn from a hash of the segment commitments, so
    the prover cannot pick it after seeing the target.
 
+**Update after implementing the layout + columns (rounds 8-9): the single-point
+composition above does not work.** The blocks have different row counts, so a
+single point `p` over the concatenated space can only satisfy
+`p[..s_k] = ry_k` for one block: the prefixes are nested, and the class segments'
+lockstep points are independent. Two ways out, both with a real cost:
+
+* **Per-block tables** (chain table + one table per class), each committed and
+  opened at its own `(ry_k, slot_point)` with its own target `v_k`. The
+  statement commits the N table roots (a composed root, as v4 does today for
+  one table). Correct, but N PCS openings instead of one; at 2^16 the union
+  claim table opening is ~156 KB, so six blocks could add several hundred KB.
+* **Keep one concatenated table and open it once per block point**, which does
+  not isolate a block: the table's MLE at a block point still sums every
+  block's rows with nonzero high-coordinate weights, so the per-block targets
+  cannot be read off the opening.
+* **Open each segment's own bit-matrix commitment at a caller-chosen point**
+  (projected from one global point), then check the α-weighted column
+  combination. One extra opening per segment; it roughly doubles the 568 KB
+  selected bundle at 2^16, which breaks the proof-size budget unless the
+  openings are folded into the existing segment openings.
+
+So the statement-only split binding needs either an N-table proof (with a
+composed statement root) or a way to reuse the segments' existing openings; the
+row layout (`split_claim_layout`) and the shared claim columns
+(`claim_table_columns_split`) are still the right inputs for both. The trace
+path remains the accepted verification path until one of these is chosen.
+
 Open questions before coding:
 
 * The block-selector and column challenges must be derived from the split
