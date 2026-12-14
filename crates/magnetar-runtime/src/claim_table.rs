@@ -509,6 +509,174 @@ fn rel_challenge(transcript: &mut Sha256Transcript, round: usize, values: &[F2_1
     F2_128::from_bits(u128::from_le_bytes(bytes.try_into().expect("16 bytes")))
 }
 
+/// Inputs of a claim-table relation, independent of how the table bits were
+/// produced (the union claim schema or one split block).
+pub(crate) struct ClaimRelationSpec<'a> {
+    pub schema_root: &'a [u8; 32],
+    pub row_point: &'a [F2_128],
+    pub alpha: F2_128,
+    pub gamma: F2_128,
+    pub target: F2_128,
+    pub commitment_bytes: &'a [u8],
+    /// Padded column coefficients (`coeffs[slot] = alpha^slot`, zero padding).
+    pub coeffs: &'a [F2_128],
+}
+
+fn relation_transcript(
+    table_root: &[u8; 32],
+    spec: &ClaimRelationSpec<'_>,
+) -> Sha256Transcript {
+    let mut transcript = Sha256Transcript::new("magnetar-claim-table-rel");
+    transcript.absorb("domain", CLAIM_REL_DOMAIN);
+    transcript.absorb("table", table_root);
+    transcript.absorb("commitment", spec.commitment_bytes);
+    transcript.absorb("columns", spec.schema_root);
+    for coordinate in spec.row_point {
+        transcript.absorb("row", &coordinate.value().to_le_bytes());
+    }
+    transcript.absorb("alpha", &spec.alpha.value().to_le_bytes());
+    transcript.absorb("target", &spec.target.value().to_le_bytes());
+    transcript
+}
+
+/// Prove the claim relation for an arbitrary bit table: commit, fold the
+/// columns at `row_point`, sum-check the slot fold, and open once.
+pub(crate) fn prove_claim_relation(
+    bits: &PackedBits,
+    spec: &ClaimRelationSpec<'_>,
+) -> Result<ClaimTableProof, RuntimeError> {
+    let slots = spec.coeffs.len();
+    let rows = 1usize << spec.row_point.len();
+    if slots < 2 || !slots.is_power_of_two() {
+        return Err(RuntimeError::Proof("claim relation slot count invalid".into()));
+    }
+    if !bits.len().is_power_of_two() || bits.len() != slots * rows {
+        return Err(RuntimeError::Proof("claim relation bit length mismatch".into()));
+    }
+    let commitment = commit_claim_table(bits)?;
+    let table_root = claim_table_root(&commitment);
+    let mut h = vec![F2_128::from(0u64); slots];
+    for (slot, value) in h.iter_mut().enumerate() {
+        let values = (0..rows)
+            .map(|row| F2_128::from(u64::from(bits.get(slot * rows + row))))
+            .collect::<Vec<_>>();
+        *value = eval_mle_f2(&values, spec.row_point);
+    }
+    let claimed = spec
+        .coeffs
+        .iter()
+        .zip(&h)
+        .fold(F2_128::from(0u64), |sum, (coeff, value)| {
+            sum + *coeff * *value
+        });
+    if claimed != spec.target {
+        return Err(RuntimeError::Proof(
+            "claim relation prover target mismatch".into(),
+        ));
+    }
+    let slot_bits = slots.trailing_zeros() as usize;
+    let mut transcript = relation_transcript(&table_root, spec);
+    let h_values = h.clone();
+    let coeffs = spec.coeffs;
+    let (sumcheck, slot_point, _final) = prove(
+        |point: &[F2_128]| eval_mle_f2(&h_values, point) * eval_mle_f2(coeffs, point),
+        slot_bits,
+        2,
+        |round, values| rel_challenge(&mut transcript, round, values),
+    )
+    .map_err(|error| RuntimeError::Proof(format!("claim relation sumcheck: {error}")))?;
+    if sumcheck.claimed_sum != spec.target {
+        return Err(RuntimeError::Proof(
+            "claim relation claimed sum mismatch".into(),
+        ));
+    }
+    let mut point = spec.row_point.to_vec();
+    point.extend_from_slice(&slot_point);
+    let (value, opening) = claim_table_backend()
+        .open_with_commitment(bits, &point, &commitment)
+        .map_err(|error| RuntimeError::Proof(format!("claim table open: {error}")))?;
+    if value != eval_mle_f2(&h, &slot_point) {
+        return Err(RuntimeError::Proof(
+            "claim table opening disagrees with the folded columns".into(),
+        ));
+    }
+    Ok(ClaimTableProof {
+        commitment,
+        root: table_root,
+        slots,
+        relations: vec![ClaimRelationProof {
+            sumcheck,
+            slot_point,
+            opening,
+        }],
+    })
+}
+
+/// Verify the claim relation of an arbitrary bit table against `spec`.
+pub(crate) fn verify_claim_relation(
+    table: &ClaimTableProof,
+    spec: &ClaimRelationSpec<'_>,
+) -> Result<(), RuntimeError> {
+    let rows = 1usize << spec.row_point.len();
+    let expected_root = claim_table_root(&table.commitment);
+    if table.root != expected_root {
+        return Err(RuntimeError::Proof("claim table root mismatch".into()));
+    }
+    if table.slots != spec.coeffs.len() {
+        return Err(RuntimeError::Proof("claim table slot count mismatch".into()));
+    }
+    if table.slots < 2 || !table.slots.is_power_of_two() {
+        return Err(RuntimeError::Proof("claim table slot count invalid".into()));
+    }
+    let slot_vars = table.slots.trailing_zeros() as usize;
+    let bits_len = table
+        .slots
+        .checked_mul(rows)
+        .ok_or_else(|| RuntimeError::Proof("claim table size overflow".into()))?;
+    if bits_len < 1024
+        || !bits_len.is_power_of_two()
+        || bits_len.trailing_zeros() as usize != slot_vars + spec.row_point.len()
+    {
+        return Err(RuntimeError::Proof("claim table bit length invalid".into()));
+    }
+    let expected_variables = bits_len.trailing_zeros() as usize - 7;
+    if expected_variables < 3 || table.commitment.num_variables != expected_variables {
+        return Err(RuntimeError::Proof("claim table commitment arity mismatch".into()));
+    }
+    if table.relations.len() != 1 {
+        return Err(RuntimeError::Proof("claim table relation count mismatch".into()));
+    }
+    let relation = &table.relations[0];
+    if relation.sumcheck.claimed_sum != spec.target {
+        return Err(RuntimeError::Proof(
+            "claim relation does not prove the claim target".into(),
+        ));
+    }
+    let mut transcript = relation_transcript(&table.root, spec);
+    let (slot_point, final_value) =
+        verify_rounds(&relation.sumcheck, slot_vars, 2, |round, values| {
+            rel_challenge(&mut transcript, round, values)
+        })
+        .map_err(|error| RuntimeError::Proof(format!("claim relation sumcheck: {error}")))?;
+    if relation.slot_point != slot_point {
+        return Err(RuntimeError::Proof("claim relation slot point mismatch".into()));
+    }
+    let coeff_eval = eval_mle_f2(spec.coeffs, &slot_point);
+    let inverse = coeff_eval
+        .inv()
+        .ok_or_else(|| RuntimeError::Proof("claim relation coefficient is zero".into()))?;
+    let expected_value = final_value * inverse;
+    let mut point = spec.row_point.to_vec();
+    point.extend_from_slice(&slot_point);
+    let valid = claim_table_backend()
+        .verify(&table.commitment, &point, expected_value, &relation.opening)
+        .map_err(|error| RuntimeError::Proof(format!("claim table opening: {error}")))?;
+    if !valid {
+        return Err(RuntimeError::Proof("claim table opening rejected".into()));
+    }
+    Ok(())
+}
+
 /// Prover: build and commit the claim table, and prove the claim relation
 /// against the selected claim target.
 ///
@@ -1111,6 +1279,99 @@ mod tests {
                 let factored = eq(high, block.offset >> size_bits) * eq(low, i);
                 assert_eq!(direct, factored, "block {block:?} row {i}");
             }
+        }
+    }
+
+    /// The per-block claim relation round-trips: this is the table half of the
+    /// split statement-only binding (the segment-claim half is separate).
+    #[test]
+    fn split_claim_block_relation_round_trips() {
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 64,
+        };
+        let mut rom = Vec::new();
+        for index in 0..3u64 {
+            rom.push(
+                Instruction {
+                    op: Op::Addi,
+                    rd: 1,
+                    rs1: 1,
+                    rs2: 0,
+                    imm: index as i64 + 1,
+                    shamt: 0,
+                }
+                .encode(),
+            );
+        }
+        rom.push(Instruction::new(Op::Ecall).encode());
+        let trace = crate::ReferencePipeline::run(&ProgramImage::new(0x1000, rom), config, 1)
+            .expect("pipeline")
+            .trace;
+        let columns = super::claim_table_columns_split(&trace, 64).expect("columns");
+        let alpha = F2_128::from(3u64);
+        for (block_index, block) in columns.layout.blocks.iter().enumerate() {
+            let block_slots = columns
+                .slots
+                .iter()
+                .filter(|slot| slot.block == block_index)
+                .collect::<Vec<_>>();
+            let slot_bits = block_slots.len().next_power_of_two().trailing_zeros() as usize;
+            let slots = 1usize << slot_bits;
+            // The ring-switch backend needs at least 1024 bits; pad the row space
+            // for tiny traces (the measurement test uses the real 2^16 rows).
+            let rows = block.len.max(256);
+            let mut bits = magnetar_proof::PackedBits::zeroed(slots * rows);
+            for (slot_index, slot) in block_slots.iter().enumerate() {
+                for (row, value) in slot.bits.iter().enumerate() {
+                    if *value {
+                        bits.set(slot_index * rows + row, true);
+                    }
+                }
+            }
+            let row_point = (0..rows.trailing_zeros() as usize)
+                .map(|index| F2_128::from((index as u64) * 7 + 1))
+                .collect::<Vec<_>>();
+            let mut coeffs = vec![F2_128::from(0u64); slots];
+            let mut power = F2_128::from(1u64);
+            for coeff in coeffs.iter_mut().take(block_slots.len()) {
+                *coeff = power;
+                power = power * alpha;
+            }
+            let mut h = vec![F2_128::from(0u64); slots];
+            for (slot, value) in h.iter_mut().enumerate() {
+                let values = (0..rows)
+                    .map(|row| F2_128::from(u64::from(bits.get(slot * rows + row))))
+                    .collect::<Vec<_>>();
+                *value = super::eval_mle_f2(&values, &row_point);
+            }
+            let target = coeffs
+                .iter()
+                .zip(&h)
+                .fold(F2_128::from(0u64), |sum, (coeff, value)| {
+                    sum + *coeff * *value
+                });
+            let spec = super::ClaimRelationSpec {
+                schema_root: &columns.root,
+                row_point: &row_point,
+                alpha,
+                gamma: F2_128::from(11u64),
+                target,
+                commitment_bytes: b"test-split-segment",
+                coeffs: &coeffs,
+            };
+            let proof = super::prove_claim_relation(&bits, &spec).expect("prove relation");
+            super::verify_claim_relation(&proof, &spec).expect("verify relation");
+            let tampered = super::ClaimRelationSpec {
+                target: target + F2_128::from(1u64),
+                ..spec
+            };
+            assert!(super::verify_claim_relation(&proof, &tampered).is_err());
         }
     }
 
