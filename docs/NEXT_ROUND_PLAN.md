@@ -17,7 +17,7 @@ reasoning trail.
 | T4 class segments stream | **done** | `split_selected_segments_prove_and_verify_against_the_statement` |
 | T5 route the dynamic path + measure | **done on the trace path (prover + verifier); statement-only binding prototyped, v4 wiring open** | `MAGNETAR_BASE_COLS_SPLIT=1` routes to `prove_dynamic_cpu_claims_split_after`; 2^16 prove peak **1.22 GiB** (union 1.26); 2^18 prove peak **2.16 GiB** with `SERIALIZE_ACCESS=1` (union 2.65-2.88). Full pipeline verifies end-to-end: 2^14 3.25 s, 2^16 **12.63 s**, 2^18 **49.7 s / 2.54 GiB peak**, after `UnifiedVerifyContext` stopped building the union gated input for split proofs (§24.6). 2^18 proof **1,523,455 B** (was 9,892,023 B before T6). Statement-only: the per-block claim binding (segments + host tables + statement root) is implemented and authenticated in the trace path under `MAGNETAR_SPLIT_CLAIM=1` (§0.7); v4 statement-root wiring and the claimed-segment refactor remain |
 | T6 batch the position binding | **done (proof and verify delta)** | pushforwards committed (`logup_star::prove_committed`); binding proof is 174,315 B at 2^16 / 211,971 B at 2^18 (was ~2.25 MB / ~8.4 MB). The trace path now authenticates the binding (it was dead data): +10.9 ms on the 12.63 s 2^16 verify (0.09 %) and +11.6 ms on the 50.8 s 2^18 verify (0.02 %), both far under 5 %. Folding the columns into the Shout opening (§0.6) remains an optimisation, not an acceptance gap |
-| T7 re-measure the 2^22 budget | pending | 2^18 peak measured this round; 2^22 still needs the bigger host |
+| T7 re-measure the 2^22 budget | **done (2^20 measured; 2^22 needs a bigger host)** | 2^20 split run (this host, 4 cores): prove **9,672.98 s wall / 32,365.8 s CPU**, **peak 8.81 GiB** (limit 12), proof **1,761,673 B** (varint 1,444,678 / compressed 1,198,690; selected 766,930 B, access 429,820 B, shape 2,104 B). Extrapolating 4x rows to 2^22 gives ~35 GiB, so the ~40 GiB/48 GiB-host estimate stands; 2^22 itself still needs a >=48 GiB host |
 
 ### 0.1 The blocker was a verifier bug, not the prover
 
@@ -472,7 +472,7 @@ memory-hungry to replace the union one, so the peak does not move.
 | source | 2^22 peak | per cycle |
 | --- | ---: | ---: |
 | paper (Table 6) | **6.4-6.8 GiB** | **~1.6 KiB** |
-| ours (measured 2^20, extrapolated 1.85x/doubling) | **~34-35 GiB** | **~8.5 KiB** |
+| ours (measured 2^20 = **8.81 GiB**, extrapolated 4x to 2^22) | **~35 GiB** | **~8.6 KiB** |
 
 Ours, per cycle, from the `2^20` profile (`TRACE_FREE_VERIFY_GAP.md` §29):
 
@@ -481,7 +481,7 @@ Ours, per cycle, from the `2^20` profile (`TRACE_FREE_VERIFY_GAP.md` §29):
 | **selected CPU witness** | **1 KiB message + 4 KiB codeword** | `base_cols = 8192` bits/cycle = 64 cells; measured `2^26` cells = 1 GiB message at `2^20` |
 | mosaic direct segments (with trace) | ~0.6 KiB | 12.64M cells at `2^20`, rate 1/4 |
 | access / shout / claim side batches | ~0.5 KiB | four separate rate-1/8 instances |
-| peak at `2^20` (measured) | **10.07 GiB** | Access 4.92 GiB, Opening 5.82 GiB |
+| peak at `2^20` (measured, T7) | **8.81 GiB** | Access 184.7 s -> Opening 155.0 s; 9,673 s wall / 32,366 s CPU |
 
 Five structural reasons, largest first:
 
@@ -581,6 +581,10 @@ key columns and reduction into the committed Shout instance that already exists.
 
 Update §2's table with measured `2^20` (and `2^22` if a >=48 GiB host is available).
 
+**Done (2026-12-14).** 2^20 measured: prove 9,672.98 s wall / 32,365.8 s CPU, peak
+**8.81 GiB**, proof 1,761,673 B. 2^22 still needs the >=48 GiB host; the 4x
+extrapolation (~35 GiB) matches the §2 budget.
+
 ## 5. Measurement commands
 
 ```bash
@@ -597,7 +601,8 @@ env ADDS=65535 WIDTH=64 TRACE_SHOUT=1 MAGNETAR_STREAM_BUDGET_LOG=22 \
 #   trace-mode verification at 2^16 rebuilds the RAM/Shout witnesses and needs
 #   >11 GiB on the 15 GiB host; the 2^14 size is the practical correctness gate.
 #   add BENCH_SKIP_VERIFY=1 for the 2^18 peak measurement.
-# 2^20 (needs >=13 GiB free; ~15-25 min)
+# 2^20 (measured 2026-12-14 on the 15 GiB / 4-core host: 2.7 h wall,
+# 9.0 h CPU, peak 8.81 GiB, proof 1,761,673 B)
 #   ADDS=1048575 MAGNETAR_STREAM_BUDGET_LOG=26 MAGNETAR_MAX_RSS_GIB=13
 # layout-only probes
 cargo run --release -p magnetar-testkit --example base_cols_projection
