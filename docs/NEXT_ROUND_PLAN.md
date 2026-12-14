@@ -261,6 +261,34 @@ row layout (`split_claim_layout`) and the shared claim columns
 (`claim_table_columns_split`) are still the right inputs for both. The trace
 path remains the accepted verification path until one of these is chosen.
 
+**Measured cost of separate per-block tables** (`split_claim_block_table_sizes_at_2_16`,
+`--ignored`, 65535 addi + ecall, every block padded to the common 2^16 row
+space): the three blocks present in that trace cost 140,232 B + 138,808 B +
+129,008 B = **408,048 B** of commitment+opening, versus ~156 KB for the whole
+union claim table. Separate commitments per block are therefore too expensive;
+the per-block relations must share **one bit-PCS commitment and one multi-point
+opening** over the concatenated slot space. The batch point for block `k` uses
+the common row space with `ry_k` in the low bits and zeros above (the padded
+rows then contribute zero), and a slot prefix that isolates the block (blocks
+are aligned in the slot space, so eq with 0/1 high coordinates vanishes outside
+the block). This needs a multi-point `open`/`verify` on the ring-switch bit-PCS
+wrapper, which currently exposes one point; that is the next implementation
+step, together with the per-block `ClaimTableProof` relations.
+
+**Measured cost of separate per-block tables** (`split_claim_block_table_sizes_at_2_16`,
+`--ignored`, 65535 addi + ecall, every block padded to the common 2^16 row
+space): the three blocks present in that trace cost 140,232 B + 138,808 B +
+129,008 B = **408,048 B** of commitment+opening, versus ~156 KB for the whole
+union claim table. Separate commitments per block are therefore too expensive;
+the per-block relations must share **one bit-PCS commitment and one multi-point
+opening** over the concatenated slot space. The batch point for block `k` uses
+the common row space with `ry_k` in the low bits and zeros above (the padded
+rows then contribute zero), and a slot prefix that isolates the block (blocks
+are aligned in the slot space, so eq with 0/1 high coordinates vanishes outside
+the block). This needs a multi-point `open`/`verify` on the ring-switch bit-PCS
+wrapper, which currently exposes one point; that is the next implementation
+step, together with the per-block `ClaimTableProof` relations.
+
 **Sharding removes the composed-target problem entirely.** The claim table
 relation (`verify_claim_table_with`) never recomputes `h` from the witness: it
 checks the slot sumcheck and then that the table's MLE at `(row_point,

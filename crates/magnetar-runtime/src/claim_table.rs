@@ -1114,6 +1114,94 @@ mod tests {
         }
     }
 
+    /// Measurement: per-block claim tables for a 2^16 split trace. The split
+    /// claim table is one table per block (chain + one per class); this records
+    /// the commitment + opening cost before committing to that design.
+    #[test]
+    #[ignore = "2^16 measurement"]
+    fn split_claim_block_table_sizes_at_2_16() {
+        use magnetar_executor::execute;
+        use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+        let config = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 0x40,
+            stack_top: 0x1000_0040,
+            max_cycles: 70_000,
+        };
+        let mut rom = (0..65_535usize)
+            .map(|index| {
+                Instruction {
+                    op: Op::Addi,
+                    rd: 1,
+                    rs1: 1,
+                    rs2: 0,
+                    imm: index as i64 + 1,
+                    shamt: 0,
+                }
+                .encode()
+            })
+            .collect::<Vec<_>>();
+        rom.push(Instruction::new(Op::Ecall).encode());
+        let trace = execute(&ProgramImage::new(0x1000, rom), config).expect("trace");
+        let columns = super::claim_table_columns_split(&trace, 64).expect("columns");
+        let backend = super::claim_table_backend();
+        let mut total = 0usize;
+        // Pad every block to the largest block's row count: the per-block tables
+        // share one row space in the batched design, and the ring-switch PCS
+        // needs a large enough arity for its folding factor.
+        let common_rows = columns
+            .layout
+            .blocks
+            .iter()
+            .map(|block| block.len)
+            .max()
+            .expect("blocks");
+        for (block_index, block) in columns.layout.blocks.iter().enumerate() {
+            let block_slots = columns
+                .slots
+                .iter()
+                .filter(|slot| slot.block == block_index)
+                .collect::<Vec<_>>();
+            let slot_bits = block_slots.len().next_power_of_two().trailing_zeros() as usize;
+            let slots = 1usize << slot_bits;
+            let rows = common_rows;
+            let mut bits = magnetar_proof::PackedBits::zeroed(slots * rows);
+            for (slot_index, slot) in block_slots.iter().enumerate() {
+                for (row, value) in slot.bits.iter().enumerate() {
+                    if *value {
+                        bits.set(slot_index * rows + row, true);
+                    }
+                }
+            }
+            let _ = block.len;
+            let commitment = backend.commit(&bits).expect("commit");
+            let row_point = (0..rows.trailing_zeros() as usize)
+                .map(|index| F2_128::from((index as u64) * 3 + 1))
+                .collect::<Vec<_>>();
+            let slot_point = (0..slot_bits)
+                .map(|index| F2_128::from((index as u64) * 5 + 2))
+                .collect::<Vec<_>>();
+            let mut point = row_point;
+            point.extend_from_slice(&slot_point);
+            let (_value, opening) = backend.open(&bits, &point).expect("open");
+            let size = bincode::serialize(&(commitment.clone(), opening)).expect("size");
+            total += size.len();
+            eprintln!(
+                "split claim block {}: class={} rows={} slots={} (padded {}) table={:.2} MiB, commitment+opening={} B",
+                block_index,
+                block.class,
+                rows,
+                block_slots.len(),
+                slots,
+                (slots * rows) as f64 / (8.0 * 1024.0 * 1024.0),
+                size.len()
+            );
+        }
+        eprintln!("split claim blocks total commitment+opening: {total} B");
+    }
+
     #[test]
     fn split_claim_columns_are_deterministic_and_cover_their_blocks() {
         use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
