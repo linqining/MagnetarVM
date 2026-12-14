@@ -41,6 +41,21 @@ pub(crate) fn verify_native_unified_v4(
             "M5 v4 verifier requires the committed access columns".into(),
         ));
     }
+    let selected = proof
+        .selected_cpu
+        .as_ref()
+        .ok_or_else(|| RuntimeError::Proof("missing selected CPU proof".into()))?;
+    // Split mode carries the per-block claim binding instead of the union claim
+    // table (there is no union witness); the binding is the statement-only claim
+    // layer for the split segments.
+    if let Some(binding) = proof.split_claim.as_ref() {
+        if selected.split.is_none() {
+            return Err(RuntimeError::Proof(
+                "M5c: split claim binding without split selected claims".into(),
+            ));
+        }
+        return verify_native_unified_v4_split(statement, proof, width, binding);
+    }
     let claims = proof
         .claim_proof
         .as_ref()
@@ -54,15 +69,9 @@ pub(crate) fn verify_native_unified_v4(
         .table
         .as_ref()
         .ok_or_else(|| RuntimeError::Proof("missing claim table".into()))?;
-    let selected = proof
-        .selected_cpu
-        .as_ref()
-        .ok_or_else(|| RuntimeError::Proof("missing selected CPU proof".into()))?;
     if selected.split.is_some() {
         return Err(RuntimeError::Proof(
-            "M5c: the split selected claims need a statement-only claim binding over the \
-             segments to verify without the trace; that is not implemented yet (run the \
-             trace path: no MAGNETAR_TRACE_FREE, NO_CLAIM=1)"
+            "M5c: the split selected claims need the split claim binding              (MAGNETAR_SPLIT_CLAIM=1 during proving); none is attached"
                 .into(),
         ));
     }
@@ -315,3 +324,110 @@ fn join_stage<T>(
         .join()
         .map_err(|_| RuntimeError::Proof("verifier stage panicked".into()))?
 }
+
+
+/// The statement-only v4 path for split selected claims: the split claim root
+/// replaces the union claim-table component, and the per-block binding plays
+/// the union claim layer's role.
+fn verify_native_unified_v4_split(
+    statement: &Statement,
+    proof: &UnifiedTraceProof,
+    width: usize,
+    binding: &crate::simd_dual::SplitClaimBindingProof,
+) -> Result<(), RuntimeError> {
+    use crate::claim_table::claim_shout_v4_root;
+    let selected = proof
+        .selected_cpu
+        .as_ref()
+        .ok_or_else(|| RuntimeError::Proof("missing selected CPU proof".into()))?;
+
+    // 1. Split v4 root binding: the split claim root is the claim component.
+    let stage = crate::verify_profile::Stage::new("v4 split root");
+    let split = crate::simd_dual::split_claim_binding_statement(binding);
+    let free_claim_root = split.root;
+    let shout_root = proof
+        .committed_logup_shout
+        .as_ref()
+        .map(|committed| {
+            crate::logup_shout::committed_tables_root(&committed.table_commitment)
+        })
+        .unwrap_or([0u8; 32]);
+    let final_root = proof
+        .access_final
+        .as_ref()
+        .map(|final_proof| crate::access_verify::access_final_root(&final_proof.commitment))
+        .unwrap_or([0u8; 32]);
+    let mut expected_root = claim_shout_v4_root(&free_claim_root, &shout_root, &final_root);
+    if crate::m4a_binding::dedup_enabled() {
+        let bits = crate::m4a_binding::bits_root_from_proof(proof)
+            .unwrap_or(crate::m4a_binding::MISSING_BITS);
+        expected_root = crate::m4a_binding::bind_root(&expected_root, &bits);
+    }
+    if expected_root != statement.trace_claim_root || proof.trace_claim_root != expected_root {
+        return Err(RuntimeError::Proof(
+            "M5c: committed split tables do not match the statement root".into(),
+        ));
+    }
+    if proof.trace_commitment != statement.trace_commitment {
+        return Err(RuntimeError::Proof(
+            "M5c: trace commitment does not match the public statement".into(),
+        ));
+    }
+    if crate::access_table::access_statement_digest(&free_claim_root)
+        != statement.access_statement_digest
+    {
+        return Err(RuntimeError::Proof(
+            "M5c: access statement digest mismatch".into(),
+        ));
+    }
+    stage.finish();
+
+    // 2. O(1) endpoints.
+    let trace_len = usize::try_from(statement.trace_len)
+        .map_err(|_| RuntimeError::Proof("M5c: trace_len overflows usize".into()))?;
+    let cycles = trace_len.next_power_of_two().max(2);
+    if selected.cycles != cycles {
+        return Err(RuntimeError::Proof(
+            "M5c: selected cycle count does not match trace_len".into(),
+        ));
+    }
+    if selected.initial_pc != statement.initial_state.pc
+        || selected.final_pc != statement.final_state.pc
+    {
+        return Err(RuntimeError::Proof(
+            "M5c: selected PC endpoints do not match the statement".into(),
+        ));
+    }
+    if selected.width != width {
+        return Err(RuntimeError::Proof(
+            "M5c: selected proof width mismatch".into(),
+        ));
+    }
+
+    // 3. The per-block claim binding (segments + tables) and the position
+    // binding replace the union claim layer.
+    crate::simd_dual::verify_split_claim_binding(binding, width)?;
+    if let Some(position) = &proof.split_binding {
+        crate::position_binding::verify_position_binding(position, trace_len)?;
+    }
+
+    // 4. The remaining statement-only layers.
+    let access_claims =
+        crate::access_verify::verify_access_committed_with_claims(statement, proof, &proof.commitment)?;
+    let committed = proof.committed_logup_shout.as_ref().ok_or_else(|| {
+        RuntimeError::Proof(
+            "M5 v4 verifier requires the committed linear Shout (MAGNETAR_LINEAR_SHOUT=1)"
+                .into(),
+        )
+    })?;
+    crate::logup_shout::verify_committed_logup_shout(
+        committed,
+        &statement.rom,
+        &statement.program_hash,
+        statement.trace_len,
+    )?;
+    crate::verify_core_proof_inner_with_access_claims(proof, true, Some(access_claims))
+        .map_err(|error| RuntimeError::Proof(format!("core verifier: {error}")))?;
+    Ok(())
+}
+

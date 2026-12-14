@@ -358,6 +358,17 @@ pub fn statement_claim_root(trace: &magnetar_spec::Trace) -> [u8; 32] {
 }
 
 fn statement_claim_root_base(trace: &magnetar_spec::Trace) -> [u8; 32] {
+    // Split mode replaces the union claim-table component with the split claim
+    // root (the union table is not produced: there is no union witness). The
+    // verifier picks the same component from `selected.split`, not from this
+    // env switch.
+    if crate::simd_dual::split_mode_enabled() && claims_v4_enabled() && claim_table_enabled() {
+        if let Ok(split) = crate::simd_dual::split_claim_statement(trace, CLAIM_TABLE_WIDTH) {
+            if let Ok(root) = statement_claim_root_v4(trace, &split.root) {
+                return root;
+            }
+        }
+    }
     if claims_v4_enabled() && claim_table_enabled() {
         if let Ok(columns) = claim_table_columns(trace) {
             let bits = claim_table_bits(&columns);

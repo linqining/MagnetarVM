@@ -269,8 +269,16 @@ pub fn rom_hash(rom: &[u32]) -> [u8; 32] {
 pub fn statement_access_digest(trace: &Trace) -> [u8; 32] {
     if crate::access_table::access_columns_enabled() && crate::claim_table::claims_v4_enabled() {
         // M5c: the digest must derive from the SAME claim-table commitment the
-        // v4 statement root binds (the schema-only M2/M3 table that the claim
-        // relation proves against). The host-side `T_access` columns worked out
+        // v4 statement root binds. In split mode that component is the split
+        // claim root, not the union table root.
+        if crate::simd_dual::split_mode_enabled() {
+            if let Ok(split) =
+                crate::simd_dual::split_claim_statement(trace, crate::claim_table::CLAIM_TABLE_WIDTH)
+            {
+                return crate::access_table::access_statement_digest(&split.root);
+            }
+        }
+        // The host-side `T_access` columns worked out
         // in M5b phase 1 are not part of that commitment yet, so deriving from
         // the combined table would leave the digest unbound.
         if let Ok(schema) = crate::claim_table::claim_table_columns(trace) {

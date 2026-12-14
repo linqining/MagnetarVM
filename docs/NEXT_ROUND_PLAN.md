@@ -66,13 +66,18 @@ The prover side is implemented and measured. The verifier side splits in two:
   still rebuilds the trace-derived Shout/router witnesses, so it is a
   correctness/acceptance path rather than the statement-only one.
 * **statement-only path** (`verify_native_unified`, `MAGNETAR_TRACE_FREE=1`):
-  **v4 wiring not implemented yet; the binding itself exists.** The per-block
-  design of §0.7 is implemented as `prove_split_claim_binding` /
-  `verify_split_claim_binding` plus `split_claim_statement` /
-  `split_claim_binding_statement` (host root vs proof recomposition), attached
-  to `UnifiedTraceProof.split_claim` and authenticated by the trace path under
-  `MAGNETAR_SPLIT_CLAIM=1` (`split_bundle_with_claim_binding_verifies`). What is
-  missing is the v4 statement root variant and the claimed-segment refactor. The v4 verifier needs a claim binding that proves the
+  **implemented and verified at 2^10.** The per-block design of §0.7 is
+  implemented as `prove_split_claim_binding` / `verify_split_claim_binding` plus
+  `split_claim_statement` / `split_claim_binding_statement`, attached to
+  `UnifiedTraceProof.split_claim`. The v4 statement root and the access
+  statement digest are split-aware, and `verify_native_unified_v4_split` plays
+  the union claim layer's role. Bench run (`ADDS=1023`, `TRACE_FREE=1`,
+  `LINEAR_SHOUT=1`, `BASE_COLS_SPLIT=1`, `SPLIT_CLAIM=1`, `NO_CLAIM=1`):
+  prove **40.9 s**, statement-only verify **48.9 ms**, proof **494,846 B**
+  (selected 155,184 B + claim binding 89,726 B). Known cost: the binding carries
+  a second copy of the segment proofs; the claimed-segment refactor (reuse
+  `selected.split`) is the remaining proof-size work, and larger-scale
+  measurement is pending. The v4 verifier needs a claim binding that proves the
   folded dynamic claim over the *committed claim table* against the selected
   witness. The union path does that with one opening of the union commitment.
   The split has no union commitment, and the class rows' global cycle indices
