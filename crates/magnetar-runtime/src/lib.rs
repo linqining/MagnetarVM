@@ -4595,7 +4595,10 @@ pub fn verify_native_unified(
     let v4 = crate::claim_table::claims_v4_enabled();
     let claim_payload = proof.claim_proof.as_ref();
     let table_only = claim_payload.is_some_and(|claims| claims.is_v4_table_only());
-    if v4 && !table_only {
+    // Split mode carries the per-block claim binding instead of the union claim
+    // payload; the v4 verifier's split branch consumes it.
+    let split_claim = proof.split_claim.is_some();
+    if v4 && !table_only && !split_claim {
         return Err(RuntimeError::Proof(
             "M5 v4 mode: proof carries row claims (pre-M5 proof?)".into(),
         ));

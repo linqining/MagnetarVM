@@ -316,6 +316,7 @@ pub(crate) fn verify_native_unified_v4(
     Ok(())
 }
 
+
 /// Join one spawned verifier stage, turning a panic into a proof error.
 fn join_stage<T>(
     handle: std::thread::ScopedJoinHandle<'_, Result<T, RuntimeError>>,
@@ -324,7 +325,6 @@ fn join_stage<T>(
         .join()
         .map_err(|_| RuntimeError::Proof("verifier stage panicked".into()))?
 }
-
 
 /// The statement-only v4 path for split selected claims: the split claim root
 /// replaces the union claim-table component, and the per-block binding plays
@@ -412,8 +412,11 @@ fn verify_native_unified_v4_split(
     }
 
     // 4. The remaining statement-only layers.
-    let access_claims =
-        crate::access_verify::verify_access_committed_with_claims(statement, proof, &proof.commitment)?;
+    let access_claims = crate::access_verify::verify_access_committed_with_claims(
+        statement,
+        proof,
+        &proof.commitment,
+    )?;
     let committed = proof.committed_logup_shout.as_ref().ok_or_else(|| {
         RuntimeError::Proof(
             "M5 v4 verifier requires the committed linear Shout (MAGNETAR_LINEAR_SHOUT=1)"
@@ -430,4 +433,3 @@ fn verify_native_unified_v4_split(
         .map_err(|error| RuntimeError::Proof(format!("core verifier: {error}")))?;
     Ok(())
 }
-
