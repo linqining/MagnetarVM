@@ -83,7 +83,9 @@ The prover side is implemented and measured. The verifier side splits in two:
   the split-v4 evidence is the test above. Trace-path measurements of the
   claimed-segment split: 2^14 proof 1,341,546 B / verify 8.23 s (plain split
   1,095,366 B / 3.25 s), 2^16 proof 1,582,520 B (plain pre-claim 1,292,739 B;
-  the claim data is +289,781 B). Larger-scale statement-only measurement and
+  the claim data is +289,781 B). Statement-only v4 (native path, claimed
+  segments): 2^10 proof 833,146 B / verify 249 ms; 2^14 proof 1,475,506 B /
+  verify 2.604 s (prove 122.1 s wall, 399.6 s CPU). Larger-scale measurement and
   the batched block-table opening remain optimizations (§0.7).
 
 ### 0.4 T6: the table-wide pushforwards no longer travel, the opening still does
@@ -383,6 +385,24 @@ verifications, the trace-side host-table rebuild/commit comparison, and the
 host statement table rebuild. It is a correctness cost, not a budget item; the
 optimizations are to batch the block-table openings (one commitment + a
 multi-point opening, §0.7) or to fold the claim tables into an existing PCS.
+
+Statement-only v4 measurements of the same claimed segments (native path,
+`TRACE_SHOUT=1`, `TRACE_FREE=1`, `LINEAR_SHOUT=1`, `BASE_COLS_SPLIT=1`,
+`SPLIT_CLAIM=1`, no `NO_CLAIM`; the bench reports "trace-free mode:
+statement-only verify"):
+
+| run | proof | selected_cpu | prove wall / CPU | verify |
+| --- | ---: | ---: | ---: | ---: |
+| 2^10 split v4 | 833,146 B | 494,535 B | 39.1 s / — | 249 ms |
+| 2^14 split v4 | 1,475,506 B | 737,543 B | 122.1 s / 399.6 s | 2.604 s |
+
+The 2^14 v4 proof breaks down as access 271,700 + opening 180,921 +
+committed_shout 134,545 + selected 737,543 + access_final 7,089 + trace_claims
+680 + table_batches 648 + commitment 248 + shape 76. The v4 path is faster to
+verify than the trace path (2.60 s vs 8.23 s at 2^14) because it does not
+rebuild the trace-derived witnesses; the split v4 block also drops the dead
+`claim_proof` payload (47,923 B at 2^14), which the earlier 1,523,428 B run
+still carried.
 
 Historical notes from the composed-claim draft (superseded by the per-block
 design above):

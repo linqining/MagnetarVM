@@ -3516,6 +3516,10 @@ fn prove_unified_trace_dynamic_native_profile_inner(
                 && width == crate::claim_table::CLAIM_TABLE_WIDTH
             {
                 proof.trace_claim_root = crate::claim_table::statement_claim_root(trace);
+                // The claimed split replaces the union claim layer; the row-claim
+                // payload the native prover would otherwise carry is dead weight
+                // in v4 (and is not verified by the split branch).
+                proof.claim_proof = None;
                 if crate::access_table::access_columns_enabled() {
                     let witness = magnetar_memory::BinaryTwistWitness::from_trace(trace)
                         .map_err(|error| RuntimeError::Proof(error.to_string()))?;
