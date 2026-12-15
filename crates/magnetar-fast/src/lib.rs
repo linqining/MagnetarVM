@@ -1,0 +1,34 @@
+//! High-speed, paper-faithful Magnetar RV64I zkVM engine (ePrint 2026/2423).
+
+pub mod field;
+pub mod ligerito;
+pub mod magnetar;
+pub mod merkle;
+pub mod mosaic;
+pub mod ntt;
+pub mod router;
+pub mod rv64i;
+pub mod sumcheck;
+pub mod transcript;
+pub mod twist_shout;
+pub mod virtual_spartan;
+pub mod workloads;
+
+/// Current peak RSS of this process in bytes (macOS `ru_maxrss` is in bytes; Linux is KiB).
+pub fn peak_rss_bytes() -> u64 {
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
+            #[cfg(target_os = "macos")]
+            {
+                usage.ru_maxrss as u64
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                (usage.ru_maxrss as u64) * 1024
+            }
+        } else {
+            0
+        }
+    }
+}

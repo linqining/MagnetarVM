@@ -26,6 +26,7 @@ members = [
     "crates/magnetar-runtime",
     "crates/magnetar-recursion",
     "crates/magnetar-privacy",
+    "crates/magnetar-fast",
     "crates/magnetar-testkit",
 ]
 

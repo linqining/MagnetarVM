@@ -1,0 +1,2874 @@
+//! Lean RV64I virtual-instruction preprocessor, fast compact executor, and
+//! Dual SIMD R1CS CPU arithmetization (Sections 2.1, 5.1, 5.4).
+//!
+//! # Witness layout (`W`: 1,024 bits/cycle = 16 aligned 64-bit words)
+//!
+//! **Direct (committed) segments (`0..8`, 512 bits/cycle = 64 B/cycle):**
+//! - `0`: `alu_a` (64b) — adder/bitwise input A, ALSO source `X_sh` for Shift BinaryRouter
+//! - `1`: `alu_b` (64b) — adder/bitwise input B
+//! - `2`: `adder_carry` (64b) — carries `c_1..c_64` (`c_64` at bit 63 is carry-out)
+//! - `3`: `and_out` (64b) — `alu_a & alu_b`
+//! - `4`: `mem_old_copy` (64b) — copy of `ram_old_val` (Store BinaryRouter `X_st[0..64]`)
+//! - `5`: `rs2_copy` (64b) — copy of `reg_rs2_val` (Store BinaryRouter `X_st[64..128]`)
+//! - `6`: `load_lanes_flags` (64b):
+//!   - `0..32`: `w32`, `32..48`: `w16`, `48..56`: `w8`
+//!   - `56..59`: `low_addr[0..3]` (3 low byte-offset bits for Store Router & load muxes)
+//!   - `59`: `lt_signed`, `60`: `branch_taken`, `61`: `cond_shift_bit`
+//!   - `62`: `rd_sign_bit`, `63`: `cshift_en` (`f_rd_cond_shift & cond_shift_bit`)
+//! - `7`: `ctrl_pc` (64b):
+//!   - `0..16`: `next_mpc`, `16..32`: `jalr_target_word` (16b `(target - rom_base) >> 2`),
+//!   - `32..38`: `cshift_mask[0..6]` (6b), `38..64`: 0
+//!
+//! **Virtual (uncommitted) segments (`8..16`, 512 bits/cycle):**
+//! - `8`:  `reg_rs1_val` (64b) — Register BinaryTwist (read 0)
+//! - `9`:  `reg_rs2_val` (64b) — Register BinaryTwist (read 1)
+//! - `10`: `reg_rd_val`  (64b) — Register BinaryTwist (write)
+//! - `11`: `ram_old_val` (64b) — RAM BinaryTwist (read)
+//! - `12`: `shift_out`   (64b) — Shift BinaryRouter
+//! - `13`: `bc_imm`      (64b) — Bytecode BinaryShout (immediate / link pc / auipc val)
+//! - `14`: `bc_meta`     (64b) — Bytecode BinaryShout:
+//!   - `0..16`: `micro_pc` (16b)
+//!   - `16..32`: `fallthrough_mpc` (16b)
+//!   - `32..48`: `branch_mpc` (16b, also holds `1 << s` on conditional shift uops)
+//!   - `48..63`: `arch_pc_word` (15b) + bit `63`: `is_first_uop` (1b)
+//! - `15`: split into TWO aligned 32-bit subcubes:
+//!   - `15a` (cols `960..992`, 32b): `bc_flags` — Bytecode BinaryShout
+//!   - `15b` (cols `992..1024`, 32b): `ram_addr` (bits `0..16` = RAM word index, `16..32` = 0) — RAM BinaryTwist
+//!
+//! # Dual SIMD R1CS relations over shared `W`
+//! - `s1` (over `F_2`, **128 constraints = 2^7**):
+//!   - rows `0..64`: 64-bit adder carry `(a_i + c_i)(b_i + c_i) = c_{i+1} + c_i`
+//!   - rows `64..128`: 64-bit bitwise AND `a_i * b_i = and_i`
+//! - `s2` (over `GF(2^128)`, **51 live constraints, padded to 64 = 2^6**):
+//!   - packed word selections, linear copies, load lane muxes, sign extension,
+//!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`!
+
+use crate::field::Gf128;
+use magnetar_spec::{decode, MachineConfig, Op, ProgramImage};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const NUM_DIRECT_SEGS: usize = 8;
+pub const NUM_VIRTUAL_SEGS_64: usize = 7;
+pub const TOTAL_WITNESS_BITS: usize = 1024;
+pub const LOG_TOTAL_WITNESS_BITS: usize = 10;
+pub const S1_NUM_ROWS: usize = 128;
+pub const S1_LOG_ROWS: usize = 7;
+pub const S2_NUM_ROWS: usize = 64;
+pub const S2_LOG_ROWS: usize = 6;
+/// Virtual register file size: `x0..x31` architectural + `x32` scratch (`K_reg = 64 = 2^6`).
+pub const REG_ADDR_BITS: usize = 6;
+pub const NUM_VIRTUAL_REGS: usize = 1 << REG_ADDR_BITS;
+pub const SCRATCH_REG: u8 = 32;
+
+// Bit positions inside `bc_flags` (32 bits at witness cols 960..992)
+pub const F_A_RS1: usize = 0;
+pub const F_A_EQ: usize = 1;
+pub const F_B_RS2: usize = 2;
+pub const F_B_NOT_RS2: usize = 3;
+pub const F_B_IMM: usize = 4;
+pub const F_B_NOT_IMM: usize = 5;
+pub const F_CIN: usize = 6;
+pub const F_RD_SUM: usize = 7;
+pub const F_RD_SUMW: usize = 8;
+pub const F_RD_AND: usize = 9;
+pub const F_RD_XOR: usize = 10;
+pub const F_RD_OR: usize = 11;
+pub const F_RD_LTU: usize = 12;
+pub const F_RD_LTS: usize = 13;
+pub const F_RD_SHIFT: usize = 14;
+pub const F_RD_COND_SHIFT: usize = 15;
+pub const F_RD_IMM: usize = 16;
+pub const F_RD_LD: usize = 17;
+pub const F_RD_LW: usize = 18;
+pub const F_RD_LH: usize = 19;
+pub const F_RD_LB: usize = 20;
+pub const F_SEXT_W32: usize = 21;
+pub const F_SEXT_W16: usize = 22;
+pub const F_SEXT_W8: usize = 23;
+pub const F_BR_CARRY: usize = 24;
+pub const F_BR_NOT_CARRY: usize = 25;
+pub const F_BR_LTS: usize = 26;
+pub const F_BR_GES: usize = 27;
+pub const F_IS_JAL: usize = 28;
+pub const F_IS_JALR: usize = 29;
+pub const F_IS_MEM: usize = 30;
+pub const F_IS_HALT: usize = 31;
+
+// Column offsets in the 1024-bit shared witness `W`
+pub const COL_ALU_A: usize = 0;
+pub const COL_ALU_B: usize = 64;
+pub const COL_ADDER_CARRY: usize = 128;
+pub const COL_AND_OUT: usize = 192;
+pub const COL_MEM_OLD_COPY: usize = 256;
+pub const COL_RS2_COPY: usize = 320;
+pub const COL_LOAD_LANES: usize = 384;
+pub const COL_W32: usize = 384;
+pub const COL_W16: usize = 384 + 32;
+pub const COL_W8: usize = 384 + 48;
+pub const COL_LOW_ADDR: usize = 384 + 56;
+pub const COL_LT_SIGNED: usize = 384 + 59;
+pub const COL_BRANCH_TAKEN: usize = 384 + 60;
+pub const COL_COND_SHIFT_BIT: usize = 384 + 61;
+pub const COL_RD_SIGN_BIT: usize = 384 + 62;
+pub const COL_CSHIFT_EN: usize = 384 + 63;
+pub const COL_CTRL_PC: usize = 448;
+pub const COL_NEXT_MPC: usize = 448;
+pub const COL_JALR_TARGET: usize = 448 + 16;
+pub const COL_CSHIFT_MASK: usize = 448 + 32;
+
+pub const COL_REG_RS1: usize = 512;
+pub const COL_REG_RS2: usize = 576;
+pub const COL_REG_RD: usize = 640;
+pub const COL_RAM_OLD: usize = 704;
+pub const COL_SHIFT_OUT: usize = 768;
+pub const COL_BC_IMM: usize = 832;
+pub const COL_BC_META: usize = 896;
+pub const COL_MICRO_PC: usize = 896;
+pub const COL_FALLTHROUGH_MPC: usize = 896 + 16;
+pub const COL_BRANCH_MPC: usize = 896 + 32;
+pub const COL_ARCH_PC_WORD: usize = 896 + 48;
+pub const COL_IS_FIRST_UOP: usize = 896 + 63;
+pub const COL_BC_FLAGS: usize = 960;
+pub const COL_RAM_ADDR: usize = 992;
+
+/// Static shift kind for BinaryRouter for shifts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ShiftOp {
+    None = 0,
+    Sll64 = 1,
+    Srl64 = 2,
+    Sra64 = 3,
+    Sll32 = 4,
+    Srl32 = 5,
+    Sra32 = 6,
+}
+
+impl ShiftOp {
+    /// Encode `(kind, shamt)` into two shorter one-hot indices `(h_lo in 0..16, h_hi in 0..32)`
+    /// as described in Section 5.4 (page 31). Returns `None` when not a shift.
+    #[inline]
+    pub fn to_routing_pair(self, shamt: u8) -> Option<(u8, u8)> {
+        let k = match self {
+            ShiftOp::None => return None,
+            ShiftOp::Sll64 => 0u8,
+            ShiftOp::Srl64 => 1u8,
+            ShiftOp::Sra64 => 2u8,
+            ShiftOp::Sll32 => 3u8,
+            ShiftOp::Srl32 => 4u8,
+            ShiftOp::Sra32 => 5u8,
+        };
+        let s = match self {
+            ShiftOp::Sll32 | ShiftOp::Srl32 | ShiftOp::Sra32 => shamt & 31,
+            _ => shamt & 63,
+        };
+        // h_lo = s & 15 (0..16), h_hi = k * 4 + (s >> 4) (0..24 < 32)
+        Some((s & 15, k * 4 + (s >> 4)))
+    }
+
+    #[inline]
+    pub fn from_routing_pair(h_lo: u8, h_hi: u8) -> Option<(Self, u8)> {
+        let k = h_hi / 4;
+        let s_hi = h_hi % 4;
+        let shamt = (s_hi << 4) | (h_lo & 15);
+        let op = match k {
+            0 => ShiftOp::Sll64,
+            1 => ShiftOp::Srl64,
+            2 => ShiftOp::Sra64,
+            3 => {
+                if shamt >= 32 {
+                    return None;
+                }
+                ShiftOp::Sll32
+            }
+            4 => {
+                if shamt >= 32 {
+                    return None;
+                }
+                ShiftOp::Srl32
+            }
+            5 => {
+                if shamt >= 32 {
+                    return None;
+                }
+                ShiftOp::Sra32
+            }
+            _ => return None,
+        };
+        Some((op, shamt))
+    }
+
+    /// Evaluate the exact 64-bit static bit routing on `input`.
+    #[inline]
+    pub fn apply(self, input: u64, shamt: u8) -> u64 {
+        match self {
+            ShiftOp::None => 0,
+            ShiftOp::Sll64 => input.wrapping_shl((shamt & 63) as u32),
+            ShiftOp::Srl64 => input.wrapping_shr((shamt & 63) as u32),
+            ShiftOp::Sra64 => ((input as i64) >> (shamt & 63)) as u64,
+            ShiftOp::Sll32 => (((input as u32).wrapping_shl((shamt & 31) as u32)) as i32 as i64) as u64,
+            ShiftOp::Srl32 => (((input as u32).wrapping_shr((shamt & 31) as u32)) as i32 as i64) as u64,
+            ShiftOp::Sra32 => ((((input as i32) >> (shamt & 31)) as i64)) as u64,
+        }
+    }
+
+    /// For a given routing `(self, shamt)` and output bit `o in 0..64`, return
+    /// `Some(u)` if output bit `o` copies input bit `u in 0..64`, or `None` if 0.
+    #[inline]
+    pub fn source_bit(self, shamt: u8, o: usize) -> Option<usize> {
+        let s = shamt as usize;
+        match self {
+            ShiftOp::None => None,
+            ShiftOp::Sll64 => (o >= s).then(|| o - s),
+            ShiftOp::Srl64 => (o + s < 64).then(|| o + s),
+            ShiftOp::Sra64 => Some((o + s).min(63)),
+            ShiftOp::Sll32 => {
+                let eff_o = o.min(31);
+                (eff_o >= s).then(|| eff_o - s)
+            }
+            ShiftOp::Srl32 => {
+                let eff_o = o.min(31);
+                (eff_o + s < 32).then(|| eff_o + s)
+            }
+            ShiftOp::Sra32 => {
+                let eff_o = o.min(31);
+                Some((eff_o + s).min(31))
+            }
+        }
+    }
+}
+
+/// Store width selector `Q_st` (0 = none, 1 = SB, 2 = SH, 3 = SW, 4 = SD).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum StoreKind {
+    None = 0,
+    Sb = 1,
+    Sh = 2,
+    Sw = 3,
+    Sd = 4,
+}
+
+impl StoreKind {
+    #[inline]
+    pub fn one_hot_idx(self) -> Option<u8> {
+        match self {
+            StoreKind::None => None,
+            StoreKind::Sb => Some(0),
+            StoreKind::Sh => Some(1),
+            StoreKind::Sw => Some(2),
+            StoreKind::Sd => Some(3),
+        }
+    }
+
+    #[inline]
+    pub fn bytes(self) -> usize {
+        match self {
+            StoreKind::None => 0,
+            StoreKind::Sb => 1,
+            StoreKind::Sh => 2,
+            StoreKind::Sw => 4,
+            StoreKind::Sd => 8,
+        }
+    }
+}
+
+/// One row of the preprocessed public bytecode ROM table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BytecodeEntry {
+    pub micro_pc: u16,
+    pub fallthrough_mpc: u16,
+    pub branch_mpc: u16,
+    pub arch_pc_word: u16,
+    pub is_first_uop: bool,
+    pub rs1: u8,
+    pub rs2: u8,
+    pub rd: u8,
+    pub imm: u64,
+    pub flags: u32,
+    pub shift_op: ShiftOp,
+    pub shift_amt: u8,
+    pub store_kind: StoreKind,
+}
+
+impl BytecodeEntry {
+    /// Pack the `bc_meta` 64-bit virtual segment for this bytecode row.
+    #[inline]
+    pub fn meta_word(&self) -> u64 {
+        (self.micro_pc as u64)
+            | ((self.fallthrough_mpc as u64) << 16)
+            | ((self.branch_mpc as u64) << 32)
+            | (((self.arch_pc_word & 0x7fff) as u64) << 48)
+            | ((self.is_first_uop as u64) << 63)
+    }
+
+    #[inline]
+    pub fn shift_routing_pair(&self) -> Option<(u8, u8)> {
+        self.shift_op.to_routing_pair(self.shift_amt)
+    }
+}
+
+/// Preprocessed public bytecode table for an RV64I program (derived purely from
+/// `ProgramImage` and `MachineConfig` during KeyGen by both prover and verifier).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PreprocessedRom {
+    pub rom_base: u64,
+    pub ram_base: u64,
+    pub ram_addr_bits: usize,
+    pub entry_mpc: u16,
+    pub halt_mpc: u16,
+    /// Power-of-two padded bytecode rows (`len = 2^rom_addr_bits`).
+    pub entries: Vec<BytecodeEntry>,
+    pub rom_addr_bits: usize,
+    /// Map from architectural word offset `(pc - rom_base) / 4` -> first `micro_pc` (for fast execution & JALR).
+    pub arch_to_mpc: Vec<u16>,
+}
+
+#[derive(Debug, Error)]
+pub enum Rv64Error {
+    #[error("decode failed at instruction {0}: {1}")]
+    Decode(usize, String),
+    #[error("unsupported instruction {0:?} at pc {1:#x}")]
+    UnsupportedOp(Op, u64),
+    #[error("invalid branch/jump target {0:#x}")]
+    InvalidTarget(u64),
+    #[error("execution exceeded max_cycles {0}")]
+    CycleLimit(usize),
+    #[error("memory access {0:#x} out of bounds (ram_base={1:#x}, words={2})")]
+    MemoryOutOfBounds(u64, u64, usize),
+    #[error("RAM base {0:#x} must be aligned to RAM byte size {1:#x}")]
+    UnalignedRamBase(u64, u64),
+    #[error("program too large ({0} virtual instructions > 65535)")]
+    ProgramTooLarge(usize),
+    #[error("ROM range [{0:#x}, {1:#x}] crosses 128 KiB alignment boundary")]
+    RomCrosses128KiB(u64, u64),
+}
+
+fn flag_bit(b: usize) -> u32 {
+    1u32 << b
+}
+
+/// Deterministically preprocess an RV64I `ProgramImage` into the public virtual bytecode table.
+pub fn preprocess_rv64i(
+    program: &ProgramImage,
+    config: &MachineConfig,
+    ram_addr_bits: usize,
+) -> Result<PreprocessedRom, Rv64Error> {
+    let ram_bytes = 1u64 << (ram_addr_bits + 3);
+    if config.ram_base & (ram_bytes - 1) != 0 {
+        return Err(Rv64Error::UnalignedRamBase(config.ram_base, ram_bytes));
+    }
+
+    let n_arch = program.rom.len();
+    if n_arch > 0 {
+        let last_pc = config.rom_base + ((n_arch - 1) as u64) * 4;
+        if (last_pc >> 17) != (config.rom_base >> 17) {
+            return Err(Rv64Error::RomCrosses128KiB(config.rom_base, last_pc));
+        }
+    }
+    let mut decoded = Vec::with_capacity(n_arch);
+    for (idx, &word) in program.rom.iter().enumerate() {
+        let instr = decode(word).map_err(|e| Rv64Error::Decode(idx, e.to_string()))?;
+        decoded.push(instr);
+    }
+
+    // Pass 1: count virtual instructions per architectural instruction to build `arch_to_mpc`.
+    let mut arch_to_mpc = Vec::with_capacity(n_arch);
+    let mut mpc_cursor = 0usize;
+    for instr in &decoded {
+        arch_to_mpc.push(mpc_cursor as u16);
+        let count = match instr.op {
+            Op::Sll | Op::Srl | Op::Sra => 6,
+            Op::Sllw => 6,
+            Op::Srlw | Op::Sraw => 8,
+            Op::Jalr if instr.rd != 0 && instr.imm != 0 => 2,
+            _ => 1,
+        };
+        mpc_cursor += count;
+    }
+    let halt_mpc = mpc_cursor as u16;
+    mpc_cursor += 1; // dedicated self-looping HALT_NOP row
+    if mpc_cursor > u16::MAX as usize {
+        return Err(Rv64Error::ProgramTooLarge(mpc_cursor));
+    }
+
+    let target_mpc = |arch_pc: u64, offset: i64| -> Result<u16, Rv64Error> {
+        let tgt = arch_pc.wrapping_add(offset as u64);
+        let rel = tgt
+            .checked_sub(config.rom_base)
+            .ok_or(Rv64Error::InvalidTarget(tgt))?;
+        if rel % 4 != 0 {
+            return Err(Rv64Error::InvalidTarget(tgt));
+        }
+        let idx = (rel / 4) as usize;
+        arch_to_mpc
+            .get(idx)
+            .copied()
+            .ok_or(Rv64Error::InvalidTarget(tgt))
+    };
+
+    // Pass 2: emit all virtual instructions.
+    let mut entries = Vec::with_capacity(mpc_cursor);
+    for (idx, &instr) in decoded.iter().enumerate() {
+        let pc = config.rom_base + (idx as u64) * 4;
+        let arch_word = ((pc >> 2) & 0x7fff) as u16;
+        let start_mpc = arch_to_mpc[idx];
+        let next_arch_mpc = if idx + 1 < n_arch {
+            arch_to_mpc[idx + 1]
+        } else {
+            halt_mpc
+        };
+
+        let rd_eff = if instr.op.writes_rd() && instr.rd != 0 {
+            instr.rd
+        } else {
+            0
+        };
+        let writes = rd_eff != 0;
+
+        let make_row = |mpc: u16,
+                        fall: u16,
+                        br: u16,
+                        first: bool,
+                        rs1: u8,
+                        rs2: u8,
+                        rd: u8,
+                        imm: u64,
+                        flags: u32,
+                        shift_op: ShiftOp,
+                        shift_amt: u8,
+                        store_kind: StoreKind| BytecodeEntry {
+            micro_pc: mpc,
+            fallthrough_mpc: fall,
+            branch_mpc: br,
+            arch_pc_word: arch_word,
+            is_first_uop: first,
+            rs1,
+            rs2,
+            rd,
+            imm,
+            flags,
+            shift_op,
+            shift_amt,
+            store_kind,
+        };
+
+        match instr.op {
+            Op::Add => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_RS2);
+                if writes {
+                    f |= flag_bit(F_RD_SUM);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Sub => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_NOT_RS2) | flag_bit(F_CIN);
+                if writes {
+                    f |= flag_bit(F_RD_SUM);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Addw => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_RS2);
+                if writes {
+                    f |= flag_bit(F_RD_SUMW);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Subw => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_NOT_RS2) | flag_bit(F_CIN);
+                if writes {
+                    f |= flag_bit(F_RD_SUMW);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Addi => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM);
+                if writes {
+                    f |= flag_bit(F_RD_SUM);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, 0, rd_eff, instr.imm as u64, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Addiw => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM);
+                if writes {
+                    f |= flag_bit(F_RD_SUMW);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, 0, rd_eff, instr.imm as u64, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::And => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_RS2);
+                if writes {
+                    f |= flag_bit(F_RD_AND);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Andi => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM);
+                if writes {
+                    f |= flag_bit(F_RD_AND);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, 0, rd_eff, instr.imm as u64, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Xor => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_RS2);
+                if writes {
+                    f |= flag_bit(F_RD_XOR);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Xori => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM);
+                if writes {
+                    f |= flag_bit(F_RD_XOR);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, 0, rd_eff, instr.imm as u64, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Or => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_RS2);
+                if writes {
+                    f |= flag_bit(F_RD_OR);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Ori => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM);
+                if writes {
+                    f |= flag_bit(F_RD_OR);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, 0, rd_eff, instr.imm as u64, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Slt => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_NOT_RS2) | flag_bit(F_CIN);
+                if writes {
+                    f |= flag_bit(F_RD_LTS);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Sltu => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_NOT_RS2) | flag_bit(F_CIN);
+                if writes {
+                    f |= flag_bit(F_RD_LTU);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, instr.rs2, rd_eff, 0, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Slti => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_NOT_IMM) | flag_bit(F_CIN);
+                if writes {
+                    f |= flag_bit(F_RD_LTS);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, 0, rd_eff, instr.imm as u64, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Sltiu => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_NOT_IMM) | flag_bit(F_CIN);
+                if writes {
+                    f |= flag_bit(F_RD_LTU);
+                }
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, instr.rs1, 0, rd_eff, instr.imm as u64, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Lui => {
+                let f = if writes { flag_bit(F_RD_IMM) } else { 0 };
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, 0, 0, rd_eff, instr.imm as u64, f,
+                    ShiftOp::None, 0, StoreKind::None,
+                ));
+            }
+            Op::Auipc => {
+                let val = pc.wrapping_add(instr.imm as u64);
+                let f = if writes { flag_bit(F_RD_IMM) } else { 0 };
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, 0, 0, rd_eff, val, f, ShiftOp::None, 0,
+                    StoreKind::None,
+                ));
+            }
+            Op::Jal => {
+                let br = target_mpc(pc, instr.imm)?;
+                let mut f = flag_bit(F_IS_JAL);
+                if writes {
+                    f |= flag_bit(F_RD_IMM);
+                }
+                entries.push(make_row(
+                    start_mpc,
+                    next_arch_mpc,
+                    br,
+                    true,
+                    0,
+                    0,
+                    rd_eff,
+                    pc.wrapping_add(4),
+                    f,
+                    ShiftOp::None,
+                    0,
+                    StoreKind::None,
+                ));
+            }
+            Op::Jalr => {
+                if writes && instr.imm != 0 {
+                    // 2-uop expansion when both `rd != 0` and `imm != 0`:
+                    //   uop 0: ADDI x32, rs1, imm
+                    //   uop 1: JALR rd, x32, 0   (bc_imm = pc + 4)
+                    entries.push(make_row(
+                        start_mpc,
+                        start_mpc + 1,
+                        0,
+                        true,
+                        instr.rs1,
+                        0,
+                        SCRATCH_REG,
+                        instr.imm as u64,
+                        flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_RD_SUM),
+                        ShiftOp::None,
+                        0,
+                        StoreKind::None,
+                    ));
+                    entries.push(make_row(
+                        start_mpc + 1,
+                        next_arch_mpc,
+                        0,
+                        false,
+                        SCRATCH_REG,
+                        0,
+                        rd_eff,
+                        pc.wrapping_add(4),
+                        flag_bit(F_A_RS1) | flag_bit(F_IS_JALR) | flag_bit(F_RD_IMM),
+                        ShiftOp::None,
+                        0,
+                        StoreKind::None,
+                    ));
+                } else {
+                    let mut f = flag_bit(F_A_RS1) | flag_bit(F_IS_JALR);
+                    let imm_val = if writes {
+                        f |= flag_bit(F_RD_IMM);
+                        pc.wrapping_add(4)
+                    } else {
+                        f |= flag_bit(F_B_IMM);
+                        instr.imm as u64
+                    };
+                    entries.push(make_row(
+                        start_mpc,
+                        next_arch_mpc,
+                        0,
+                        true,
+                        instr.rs1,
+                        0,
+                        rd_eff,
+                        imm_val,
+                        f,
+                        ShiftOp::None,
+                        0,
+                        StoreKind::None,
+                    ));
+                }
+            }
+            Op::Beq | Op::Bne | Op::Blt | Op::Bge | Op::Bltu | Op::Bgeu => {
+                let br = target_mpc(pc, instr.imm)?;
+                let f = match instr.op {
+                    Op::Beq => flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY),
+                    Op::Bne => flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_NOT_CARRY),
+                    Op::Blt => {
+                        flag_bit(F_A_RS1)
+                            | flag_bit(F_B_NOT_RS2)
+                            | flag_bit(F_CIN)
+                            | flag_bit(F_BR_LTS)
+                    }
+                    Op::Bge => {
+                        flag_bit(F_A_RS1)
+                            | flag_bit(F_B_NOT_RS2)
+                            | flag_bit(F_CIN)
+                            | flag_bit(F_BR_GES)
+                    }
+                    Op::Bltu => {
+                        flag_bit(F_A_RS1)
+                            | flag_bit(F_B_NOT_RS2)
+                            | flag_bit(F_CIN)
+                            | flag_bit(F_BR_NOT_CARRY)
+                    }
+                    Op::Bgeu => {
+                        flag_bit(F_A_RS1)
+                            | flag_bit(F_B_NOT_RS2)
+                            | flag_bit(F_CIN)
+                            | flag_bit(F_BR_CARRY)
+                    }
+                    _ => unreachable!(),
+                };
+                entries.push(make_row(
+                    start_mpc,
+                    next_arch_mpc,
+                    br,
+                    true,
+                    instr.rs1,
+                    instr.rs2,
+                    0,
+                    0,
+                    f,
+                    ShiftOp::None,
+                    0,
+                    StoreKind::None,
+                ));
+            }
+            Op::Ld | Op::Lw | Op::Lwu | Op::Lh | Op::Lhu | Op::Lb | Op::Lbu => {
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_MEM);
+                if writes {
+                    match instr.op {
+                        Op::Ld => f |= flag_bit(F_RD_LD),
+                        Op::Lw => f |= flag_bit(F_RD_LW) | flag_bit(F_SEXT_W32),
+                        Op::Lwu => f |= flag_bit(F_RD_LW),
+                        Op::Lh => f |= flag_bit(F_RD_LH) | flag_bit(F_SEXT_W16),
+                        Op::Lhu => f |= flag_bit(F_RD_LH),
+                        Op::Lb => f |= flag_bit(F_RD_LB) | flag_bit(F_SEXT_W8),
+                        Op::Lbu => f |= flag_bit(F_RD_LB),
+                        _ => unreachable!(),
+                    }
+                }
+                entries.push(make_row(
+                    start_mpc,
+                    next_arch_mpc,
+                    0,
+                    true,
+                    instr.rs1,
+                    0,
+                    rd_eff,
+                    instr.imm as u64,
+                    f,
+                    ShiftOp::None,
+                    0,
+                    StoreKind::None,
+                ));
+            }
+            Op::Sb | Op::Sh | Op::Sw | Op::Sd => {
+                let sk = match instr.op {
+                    Op::Sb => StoreKind::Sb,
+                    Op::Sh => StoreKind::Sh,
+                    Op::Sw => StoreKind::Sw,
+                    Op::Sd => StoreKind::Sd,
+                    _ => unreachable!(),
+                };
+                let f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_MEM);
+                entries.push(make_row(
+                    start_mpc,
+                    next_arch_mpc,
+                    0,
+                    true,
+                    instr.rs1,
+                    instr.rs2,
+                    0,
+                    instr.imm as u64,
+                    f,
+                    ShiftOp::None,
+                    0,
+                    sk,
+                ));
+            }
+            Op::Slli | Op::Srli | Op::Srai | Op::Slliw | Op::Srliw | Op::Sraiw => {
+                let sop = match instr.op {
+                    Op::Slli => ShiftOp::Sll64,
+                    Op::Srli => ShiftOp::Srl64,
+                    Op::Srai => ShiftOp::Sra64,
+                    Op::Slliw => ShiftOp::Sll32,
+                    Op::Srliw => ShiftOp::Srl32,
+                    Op::Sraiw => ShiftOp::Sra32,
+                    _ => unreachable!(),
+                };
+                let mut f = flag_bit(F_A_RS1);
+                if writes {
+                    f |= flag_bit(F_RD_SHIFT);
+                }
+                entries.push(make_row(
+                    start_mpc,
+                    next_arch_mpc,
+                    0,
+                    true,
+                    instr.rs1,
+                    0,
+                    rd_eff,
+                    0,
+                    f,
+                    sop,
+                    instr.shamt,
+                    StoreKind::None,
+                ));
+            }
+            Op::Sll | Op::Srl | Op::Sra => {
+                let sop = match instr.op {
+                    Op::Sll => ShiftOp::Sll64,
+                    Op::Srl => ShiftOp::Srl64,
+                    Op::Sra => ShiftOp::Sra64,
+                    _ => unreachable!(),
+                };
+                for s in 0..6u8 {
+                    let mpc = start_mpc + s as u16;
+                    let fall = if s == 5 { next_arch_mpc } else { mpc + 1 };
+                    let src = if s == 0 { instr.rs1 } else { SCRATCH_REG };
+                    let dst = if s == 5 { rd_eff } else { SCRATCH_REG };
+                    let mut f = flag_bit(F_A_RS1);
+                    if dst != 0 {
+                        f |= flag_bit(F_RD_COND_SHIFT);
+                    }
+                    entries.push(make_row(
+                        mpc,
+                        fall,
+                        1u16 << s,
+                        s == 0,
+                        src,
+                        instr.rs2,
+                        dst,
+                        0,
+                        f,
+                        sop,
+                        1u8 << s,
+                        StoreKind::None,
+                    ));
+                }
+            }
+            Op::Sllw => {
+                // 5 conditional Sll64 (1, 2, 4, 8, 16) + 1 Addiw(rd, x32, 0)
+                for s in 0..5u8 {
+                    let mpc = start_mpc + s as u16;
+                    let src = if s == 0 { instr.rs1 } else { SCRATCH_REG };
+                    let f = flag_bit(F_A_RS1) | flag_bit(F_RD_COND_SHIFT);
+                    entries.push(make_row(
+                        mpc,
+                        mpc + 1,
+                        1u16 << s,
+                        s == 0,
+                        src,
+                        instr.rs2,
+                        SCRATCH_REG,
+                        0,
+                        f,
+                        ShiftOp::Sll64,
+                        1u8 << s,
+                        StoreKind::None,
+                    ));
+                }
+                let mpc = start_mpc + 5;
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM);
+                if writes {
+                    f |= flag_bit(F_RD_SUMW);
+                }
+                entries.push(make_row(
+                    mpc,
+                    next_arch_mpc,
+                    0,
+                    false,
+                    SCRATCH_REG,
+                    0,
+                    rd_eff,
+                    0,
+                    f,
+                    ShiftOp::None,
+                    0,
+                    StoreKind::None,
+                ));
+            }
+            Op::Srlw | Op::Sraw => {
+                // Step 0: SLLI x32, rs1, 32
+                // Step 1: SRLI/SRAI x32, x32, 32 (zero- or sign-extends low 32 bits)
+                // Steps 2..7: 5 conditional SRLI/SRAI by 1,2,4,8,16
+                // Step 7: ADDIW rd, x32, 0 (sign-extends bit 31)
+                let r_op = if instr.op == Op::Srlw {
+                    ShiftOp::Srl64
+                } else {
+                    ShiftOp::Sra64
+                };
+                entries.push(make_row(
+                    start_mpc,
+                    start_mpc + 1,
+                    0,
+                    true,
+                    instr.rs1,
+                    0,
+                    SCRATCH_REG,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_RD_SHIFT),
+                    ShiftOp::Sll64,
+                    32,
+                    StoreKind::None,
+                ));
+                entries.push(make_row(
+                    start_mpc + 1,
+                    start_mpc + 2,
+                    0,
+                    false,
+                    SCRATCH_REG,
+                    0,
+                    SCRATCH_REG,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_RD_SHIFT),
+                    r_op,
+                    32,
+                    StoreKind::None,
+                ));
+                for s in 0..5u8 {
+                    let mpc = start_mpc + 2 + s as u16;
+                    entries.push(make_row(
+                        mpc,
+                        mpc + 1,
+                        1u16 << s,
+                        false,
+                        SCRATCH_REG,
+                        instr.rs2,
+                        SCRATCH_REG,
+                        0,
+                        flag_bit(F_A_RS1) | flag_bit(F_RD_COND_SHIFT),
+                        r_op,
+                        1u8 << s,
+                        StoreKind::None,
+                    ));
+                }
+                let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM);
+                if writes {
+                    f |= flag_bit(F_RD_SUMW);
+                }
+                entries.push(make_row(
+                    start_mpc + 7,
+                    next_arch_mpc,
+                    0,
+                    false,
+                    SCRATCH_REG,
+                    0,
+                    rd_eff,
+                    0,
+                    f,
+                    ShiftOp::None,
+                    0,
+                    StoreKind::None,
+                ));
+            }
+            Op::Fence => {
+                entries.push(make_row(
+                    start_mpc, next_arch_mpc, 0, true, 0, 0, 0, 0, 0, ShiftOp::None, 0,
+                    StoreKind::None,
+                ));
+            }
+            Op::Ecall | Op::Ebreak => {
+                // Halt: transition to self-looping `halt_mpc`.
+                entries.push(make_row(
+                    start_mpc,
+                    halt_mpc,
+                    0,
+                    true,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ShiftOp::None,
+                    0,
+                    StoreKind::None,
+                ));
+            }
+            other => return Err(Rv64Error::UnsupportedOp(other, pc)),
+        }
+    }
+
+    // Dedicated terminal self-looping HALT_NOP row at `halt_mpc`.
+    entries.push(BytecodeEntry {
+        micro_pc: halt_mpc,
+        fallthrough_mpc: halt_mpc,
+        branch_mpc: 0,
+        arch_pc_word: 0,
+        is_first_uop: false,
+        rs1: 0,
+        rs2: 0,
+        rd: 0,
+        imm: 0,
+        flags: flag_bit(F_IS_HALT),
+        shift_op: ShiftOp::None,
+        shift_amt: 0,
+        store_kind: StoreKind::None,
+    });
+
+    // Pad ROM to a power of two (minimum 16 rows so `rom_addr_bits >= 4`).
+    let padded_len = entries.len().max(16).next_power_of_two();
+    let rom_addr_bits = padded_len.trailing_zeros() as usize;
+    while entries.len() < padded_len {
+        let mpc = entries.len() as u16;
+        entries.push(BytecodeEntry {
+            micro_pc: mpc,
+            fallthrough_mpc: halt_mpc,
+            branch_mpc: 0,
+            arch_pc_word: 0,
+            is_first_uop: false,
+            rs1: 0,
+            rs2: 0,
+            rd: 0,
+            imm: 0,
+            flags: flag_bit(F_IS_HALT),
+            shift_op: ShiftOp::None,
+            shift_amt: 0,
+            store_kind: StoreKind::None,
+        });
+    }
+
+    let entry_rel = config
+        .entry
+        .checked_sub(config.rom_base)
+        .ok_or(Rv64Error::InvalidTarget(config.entry))?;
+    let entry_mpc = *arch_to_mpc
+        .get((entry_rel / 4) as usize)
+        .ok_or(Rv64Error::InvalidTarget(config.entry))?;
+
+    Ok(PreprocessedRom {
+        rom_base: config.rom_base,
+        ram_base: config.ram_base,
+        ram_addr_bits,
+        entry_mpc,
+        halt_mpc,
+        entries,
+        rom_addr_bits,
+        arch_to_mpc,
+    })
+}
+
+/// Ultra-compact per-cycle execution record (56 bytes/cycle — 234 MiB at 2^22 cycles,
+/// dropped immediately once the packed witness is built!).
+///
+/// Actually stored in Structure-of-Arrays (SoA) for maximum cache locality and
+/// zero-overhead feeding into Virtual Spartan, BinaryTwist, BinaryShout, BinaryRouter!
+#[derive(Clone, Debug)]
+pub struct CompactTrace {
+    pub num_cycles: usize,
+    pub log_cycles: usize,
+    /// Per-cycle `micro_pc` fetched from `PreprocessedRom`.
+    pub mpc: Vec<u16>,
+    /// Per-cycle register values read/written.
+    pub rs1_val: Vec<u64>,
+    pub rs2_val: Vec<u64>,
+    pub rd_val: Vec<u64>,
+    /// Per-cycle register increment (`old_rd ^ new_rd`).
+    pub reg_inc: Vec<u64>,
+    /// Per-cycle RAM word address (`0` when `f_is_mem == 0`).
+    pub ram_addr: Vec<u16>,
+    /// Per-cycle RAM old word read before write.
+    pub ram_old: Vec<u64>,
+    /// Per-cycle RAM write increment (`old ^ new`; `0` on non-stores).
+    pub ram_inc: Vec<u64>,
+    /// Final architectural registers `x0..x31` (public output / checkable).
+    pub final_regs: [u64; 32],
+    /// Initial RAM words (public initial state `M_0`, sparse or dense).
+    pub initial_ram: Vec<u64>,
+    /// Actual non-padding virtual cycles executed before entering `halt_mpc`.
+    pub executed_cycles: usize,
+}
+
+/// Compute 64-bit ripple-carry adder carries `c_1..c_64` (`c_64` at bit 63) and `sum`.
+#[inline(always)]
+pub fn compute_adder(a: u64, b: u64, cin: bool) -> (u64, u64) {
+    // Full 65-bit sum: carries `c_1..c_63` equal `(a ^ b ^ sum) >> 1` and `c_64` is overflow!
+    let (s1, ov1) = a.overflowing_add(b);
+    let (sum, ov2) = s1.overflowing_add(cin as u64);
+    let cout = (ov1 || ov2) as u64;
+    // Notice: bit i of `sum` is `a[i] ^ b[i] ^ c_i`, so `c_i = a[i] ^ b[i] ^ sum[i]` for i = 0..63!
+    // Therefore `c_1..c_63` live in bits `1..64` of `a ^ b ^ sum`, and shifting right by 1
+    // puts `c_1..c_63` in bits `0..62`, and `cout` (`c_64`) goes in bit `63`!
+    let carries = ((a ^ b ^ sum) >> 1) | (cout << 63);
+    (sum, carries)
+}
+
+/// Execute a preprocessed RV64I program directly into a compact SoA trace
+/// padded to `target_cycles` (a power of two >= executed cycles).
+pub fn execute_compact(
+    rom: &PreprocessedRom,
+    initial_ram_bytes: &[u8],
+    target_cycles: usize,
+) -> Result<CompactTrace, Rv64Error> {
+    assert!(target_cycles.is_power_of_two() && target_cycles >= 2);
+    let ram_words = 1usize << rom.ram_addr_bits;
+    let mut ram = vec![0u64; ram_words];
+    for (i, chunk) in initial_ram_bytes.chunks(8).enumerate() {
+        if i >= ram_words {
+            break;
+        }
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        ram[i] = u64::from_le_bytes(buf);
+    }
+    let initial_ram = ram.clone();
+
+    let mut regs = [0u64; NUM_VIRTUAL_REGS];
+    let mut cur_mpc = rom.entry_mpc;
+
+    let mut mpc = vec![0u16; target_cycles];
+    let mut rs1_val = vec![0u64; target_cycles];
+    let mut rs2_val = vec![0u64; target_cycles];
+    let mut rd_val = vec![0u64; target_cycles];
+    let mut reg_inc = vec![0u64; target_cycles];
+    let mut ram_addr = vec![0u16; target_cycles];
+    let mut ram_old = vec![0u64; target_cycles];
+    let mut ram_inc = vec![0u64; target_cycles];
+
+    let mut executed_cycles = target_cycles;
+    let mut halted_recorded = false;
+
+    for cyc in 0..target_cycles {
+        let e = rom.entries[cur_mpc as usize];
+        let f = e.flags;
+        if (f & flag_bit(F_IS_HALT)) != 0 && !halted_recorded {
+            executed_cycles = cyc;
+            halted_recorded = true;
+        }
+
+        let r1 = regs[e.rs1 as usize];
+        let r2 = regs[e.rs2 as usize];
+
+        let alu_a = if (f & flag_bit(F_A_RS1)) != 0 {
+            r1
+        } else if (f & flag_bit(F_A_EQ)) != 0 {
+            !(r1 ^ r2)
+        } else {
+            0
+        };
+        let alu_b = if (f & flag_bit(F_B_RS2)) != 0 {
+            r2
+        } else if (f & flag_bit(F_B_NOT_RS2)) != 0 {
+            !r2
+        } else if (f & flag_bit(F_B_IMM)) != 0 {
+            e.imm
+        } else if (f & flag_bit(F_B_NOT_IMM)) != 0 {
+            !e.imm
+        } else {
+            0
+        };
+        let cin = (f & flag_bit(F_CIN)) != 0;
+        let (adder_sum, carries) = compute_adder(alu_a, alu_b, cin);
+        let cout = (carries >> 63) & 1;
+        let a_sign = (alu_a >> 63) & 1;
+        let b_sign = (alu_b >> 63) & 1;
+        let lt_signed = a_sign ^ ((a_sign ^ b_sign) & (a_sign ^ 1 ^ cout));
+
+        // Memory
+        let (r_addr, r_old, r_inc) = if (f & flag_bit(F_IS_MEM)) != 0 {
+            let off = adder_sum
+                .checked_sub(rom.ram_base)
+                .ok_or(Rv64Error::MemoryOutOfBounds(
+                    adder_sum,
+                    rom.ram_base,
+                    ram_words,
+                ))?;
+            let word_idx = (off >> 3) as usize;
+            if word_idx >= ram_words {
+                return Err(Rv64Error::MemoryOutOfBounds(
+                    adder_sum,
+                    rom.ram_base,
+                    ram_words,
+                ));
+            }
+            let old = ram[word_idx];
+            let lane = (adder_sum & 7) as usize;
+            let inc = match e.store_kind {
+                StoreKind::None => 0u64,
+                StoreKind::Sb => {
+                    let mask = 0xffu64 << (lane * 8);
+                    (old ^ (r2 << (lane * 8))) & mask
+                }
+                StoreKind::Sh => {
+                    let mask = 0xffffu64 << (lane * 8);
+                    (old ^ (r2 << (lane * 8))) & mask
+                }
+                StoreKind::Sw => {
+                    let mask = 0xffff_ffffu64 << (lane * 8);
+                    (old ^ (r2 << (lane * 8))) & mask
+                }
+                StoreKind::Sd => old ^ r2,
+            };
+            ram[word_idx] = old ^ inc;
+            (word_idx as u16, old, inc)
+        } else {
+            (0u16, ram[0], 0u64)
+        };
+
+        // Load lanes
+        let low_addr = (adder_sum & 7) as usize;
+        let w32 = if (low_addr & 4) != 0 {
+            (r_old >> 32) as u32
+        } else {
+            r_old as u32
+        };
+        let w16 = if (low_addr & 2) != 0 {
+            (w32 >> 16) as u16
+        } else {
+            w32 as u16
+        };
+        let w8 = if (low_addr & 1) != 0 {
+            (w16 >> 8) as u8
+        } else {
+            w16 as u8
+        };
+
+        // Shift
+        let shift_out = e.shift_op.apply(alu_a, e.shift_amt);
+
+        // RD value
+        let rd_v = if (f & flag_bit(F_RD_SUM)) != 0 {
+            adder_sum
+        } else if (f & flag_bit(F_RD_SUMW)) != 0 {
+            (adder_sum as i32 as i64) as u64
+        } else if (f & flag_bit(F_RD_AND)) != 0 {
+            alu_a & alu_b
+        } else if (f & flag_bit(F_RD_XOR)) != 0 {
+            alu_a ^ alu_b
+        } else if (f & flag_bit(F_RD_OR)) != 0 {
+            alu_a | alu_b
+        } else if (f & flag_bit(F_RD_LTU)) != 0 {
+            1 ^ cout
+        } else if (f & flag_bit(F_RD_LTS)) != 0 {
+            lt_signed
+        } else if (f & flag_bit(F_RD_SHIFT)) != 0 {
+            shift_out
+        } else if (f & flag_bit(F_RD_COND_SHIFT)) != 0 {
+            let bit_idx = e.branch_mpc.trailing_zeros() as usize;
+            if ((r2 >> bit_idx) & 1) != 0 {
+                shift_out
+            } else {
+                r1
+            }
+        } else if (f & flag_bit(F_RD_IMM)) != 0 {
+            e.imm
+        } else if (f & flag_bit(F_RD_LD)) != 0 {
+            r_old
+        } else if (f & flag_bit(F_RD_LW)) != 0 {
+            if (f & flag_bit(F_SEXT_W32)) != 0 {
+                (w32 as i32 as i64) as u64
+            } else {
+                w32 as u64
+            }
+        } else if (f & flag_bit(F_RD_LH)) != 0 {
+            if (f & flag_bit(F_SEXT_W16)) != 0 {
+                (w16 as i16 as i64) as u64
+            } else {
+                w16 as u64
+            }
+        } else if (f & flag_bit(F_RD_LB)) != 0 {
+            if (f & flag_bit(F_SEXT_W8)) != 0 {
+                (w8 as i8 as i64) as u64
+            } else {
+                w8 as u64
+            }
+        } else {
+            0
+        };
+
+        // Write register
+        let old_rd = regs[e.rd as usize];
+        let r_reg_inc = if e.rd != 0 {
+            regs[e.rd as usize] = rd_v;
+            old_rd ^ rd_v
+        } else {
+            0
+        };
+
+        // Next micro-PC
+        let branch_taken = if (f & flag_bit(F_BR_CARRY)) != 0 {
+            cout != 0
+        } else if (f & flag_bit(F_BR_NOT_CARRY)) != 0 {
+            cout == 0
+        } else if (f & flag_bit(F_BR_LTS)) != 0 {
+            lt_signed != 0
+        } else if (f & flag_bit(F_BR_GES)) != 0 {
+            lt_signed == 0
+        } else {
+            (f & flag_bit(F_IS_JAL)) != 0
+        };
+        let next_mpc = if (f & flag_bit(F_IS_JALR)) != 0 {
+            let tgt = adder_sum & !1;
+            let rel = tgt
+                .checked_sub(rom.rom_base)
+                .ok_or(Rv64Error::InvalidTarget(tgt))?;
+            if rel % 4 != 0 {
+                return Err(Rv64Error::InvalidTarget(tgt));
+            }
+            *rom.arch_to_mpc
+                .get((rel / 4) as usize)
+                .ok_or(Rv64Error::InvalidTarget(tgt))?
+        } else if branch_taken {
+            e.branch_mpc
+        } else {
+            e.fallthrough_mpc
+        };
+
+        mpc[cyc] = cur_mpc;
+        rs1_val[cyc] = r1;
+        rs2_val[cyc] = r2;
+        rd_val[cyc] = rd_v;
+        reg_inc[cyc] = r_reg_inc;
+        ram_addr[cyc] = r_addr;
+        ram_old[cyc] = r_old;
+        ram_inc[cyc] = r_inc;
+
+        cur_mpc = next_mpc;
+    }
+
+    if !halted_recorded && rom.entries[cur_mpc as usize].flags & flag_bit(F_IS_HALT) == 0 {
+        return Err(Rv64Error::CycleLimit(target_cycles));
+    }
+
+    let mut final_regs = [0u64; 32];
+    final_regs.copy_from_slice(&regs[..32]);
+
+    Ok(CompactTrace {
+        num_cycles: target_cycles,
+        log_cycles: target_cycles.trailing_zeros() as usize,
+        mpc,
+        rs1_val,
+        rs2_val,
+        rd_val,
+        reg_inc,
+        ram_addr,
+        ram_old,
+        ram_inc,
+        final_regs,
+        initial_ram,
+        executed_cycles,
+    })
+}
+
+/// Compute all 16 64-bit witness words (`[u64; 16]` = 1,024 bits) for cycle `cyc`.
+///
+/// Words `0..8` are the Direct segments; words `8..16` are the Virtual segments.
+#[inline]
+pub fn cycle_witness_words(rom: &PreprocessedRom, trace: &CompactTrace, cyc: usize) -> [u64; 16] {
+    let e = rom.entries[trace.mpc[cyc] as usize];
+    let f = e.flags;
+    let r1 = trace.rs1_val[cyc];
+    let r2 = trace.rs2_val[cyc];
+    let rd = trace.rd_val[cyc];
+    let r_old = trace.ram_old[cyc];
+    let r_addr = trace.ram_addr[cyc];
+
+    let alu_a = if (f & flag_bit(F_A_RS1)) != 0 {
+        r1
+    } else if (f & flag_bit(F_A_EQ)) != 0 {
+        !(r1 ^ r2)
+    } else {
+        0
+    };
+    let alu_b = if (f & flag_bit(F_B_RS2)) != 0 {
+        r2
+    } else if (f & flag_bit(F_B_NOT_RS2)) != 0 {
+        !r2
+    } else if (f & flag_bit(F_B_IMM)) != 0 {
+        e.imm
+    } else if (f & flag_bit(F_B_NOT_IMM)) != 0 {
+        !e.imm
+    } else {
+        0
+    };
+    let cin = (f & flag_bit(F_CIN)) != 0;
+    let (adder_sum, carries) = compute_adder(alu_a, alu_b, cin);
+    let and_out = alu_a & alu_b;
+    let cout = (carries >> 63) & 1;
+    let a_sign = (alu_a >> 63) & 1;
+    let b_sign = (alu_b >> 63) & 1;
+    let lt_signed = a_sign ^ ((a_sign ^ b_sign) & (a_sign ^ 1 ^ cout));
+
+    let low_addr = (adder_sum & 7) as u64;
+    let w32 = if (low_addr & 4) != 0 {
+        (r_old >> 32) as u32
+    } else {
+        r_old as u32
+    };
+    let w16 = if (low_addr & 2) != 0 {
+        (w32 >> 16) as u16
+    } else {
+        w32 as u16
+    };
+    let w8 = if (low_addr & 1) != 0 {
+        (w16 >> 8) as u8
+    } else {
+        w16 as u8
+    };
+
+    let branch_taken = if (f & flag_bit(F_BR_CARRY)) != 0 {
+        cout
+    } else if (f & flag_bit(F_BR_NOT_CARRY)) != 0 {
+        1 ^ cout
+    } else if (f & flag_bit(F_BR_LTS)) != 0 {
+        lt_signed
+    } else if (f & flag_bit(F_BR_GES)) != 0 {
+        1 ^ lt_signed
+    } else {
+        ((f & flag_bit(F_IS_JAL)) != 0) as u64
+    };
+
+    let is_cshift = (f & flag_bit(F_RD_COND_SHIFT)) != 0;
+    let cshift_mask = if is_cshift { (e.branch_mpc & 0x3f) as u64 } else { 0 };
+    let cond_shift_bit = if is_cshift {
+        let s = e.branch_mpc.trailing_zeros() as usize;
+        (r2 >> s) & 1
+    } else {
+        0
+    };
+    let cshift_en = (is_cshift as u64) & cond_shift_bit;
+
+    let rd_sign_bit = if (f & flag_bit(F_RD_SUMW)) != 0 {
+        (adder_sum >> 31) & 1
+    } else if (f & flag_bit(F_SEXT_W32)) != 0 {
+        ((w32 >> 31) & 1) as u64
+    } else if (f & flag_bit(F_SEXT_W16)) != 0 {
+        ((w16 >> 15) & 1) as u64
+    } else if (f & flag_bit(F_SEXT_W8)) != 0 {
+        ((w8 >> 7) & 1) as u64
+    } else {
+        0
+    };
+
+    let load_lanes_flags = (w32 as u64)
+        | ((w16 as u64) << 32)
+        | ((w8 as u64) << 48)
+        | (low_addr << 56)
+        | (lt_signed << 59)
+        | (branch_taken << 60)
+        | (cond_shift_bit << 61)
+        | (rd_sign_bit << 62)
+        | (cshift_en << 63);
+
+    let next_mpc = if branch_taken != 0 {
+        e.branch_mpc
+    } else {
+        e.fallthrough_mpc
+    };
+    let jalr_target_word = if (f & flag_bit(F_IS_JALR)) != 0 {
+        ((adder_sum & !1) >> 2) & 0x7fff
+    } else {
+        0
+    };
+    let ctrl_pc = (next_mpc as u64) | (jalr_target_word << 16) | (cshift_mask << 32);
+
+    let shift_out = e.shift_op.apply(alu_a, e.shift_amt);
+    let bc_meta = e.meta_word();
+    let bc_flags_and_ram_addr = (f as u64) | ((r_addr as u64) << 32);
+
+    [
+        alu_a,
+        alu_b,
+        carries,
+        and_out,
+        r_old,
+        r2,
+        load_lanes_flags,
+        ctrl_pc,
+        r1,
+        r2,
+        rd,
+        r_old,
+        shift_out,
+        e.imm,
+        bc_meta,
+        bc_flags_and_ram_addr,
+    ]
+}
+
+// =============================================================================
+// Dual SIMD R1CS Base Matrix Definitions (`s1` over F_2, `s2` over GF(2^128))
+// =============================================================================
+
+/// Sparse entry `(col_idx, coeff)` in a base R1CS matrix row.
+/// `col_idx in 0..1024` indexes the shared witness `W`; `col_idx == 1024` is the constant `1`!
+pub const COL_CONST_ONE: usize = 1024;
+pub const BASE_Z_COLS: usize = 2048; // power-of-two padded: 0..1024 = W, 1024 = 1, 1025..2048 = 0
+pub const LOG_BASE_Z_COLS: usize = 11;
+
+/// Sparse R1CS row: `sum (col, coeff)` for A, B, C.
+#[derive(Clone, Debug, Default)]
+pub struct SparseRow {
+    pub a: Vec<(u16, Gf128)>,
+    pub b: Vec<(u16, Gf128)>,
+    pub c: Vec<(u16, Gf128)>,
+}
+
+/// Complete Dual SIMD R1CS base matrices (`s1`: 128 bit rows, `s2`: 64 packed rows).
+/// Depends ONLY on `rom_base` and `ram_base` (public machine config!).
+#[derive(Clone, Debug)]
+pub struct DualCpuR1cs {
+    pub s1_rows: Vec<SparseRow>,
+    pub s2_rows: Vec<SparseRow>,
+}
+
+fn push_packed_word(terms: &mut Vec<(u16, Gf128)>, start_col: usize, bits: usize, shift: usize) {
+    for i in 0..bits {
+        terms.push(((start_col + i) as u16, Gf128(1u128 << (shift + i))));
+    }
+}
+
+fn push_adder_sum_packed(terms: &mut Vec<(u16, Gf128)>, start_bit: usize, num_bits: usize) {
+    // adder_sum[b] = alu_a[b] ^ alu_b[b] ^ c_b, where c_0 = f_cin and c_b = adder_carry[b-1] for b>=1.
+    for i in 0..num_bits {
+        let b = start_bit + i;
+        let w = Gf128(1u128 << i);
+        terms.push(((COL_ALU_A + b) as u16, w));
+        terms.push(((COL_ALU_B + b) as u16, w));
+        if b == 0 {
+            terms.push(((COL_BC_FLAGS + F_CIN) as u16, w));
+        } else {
+            terms.push(((COL_ADDER_CARRY + b - 1) as u16, w));
+        }
+    }
+}
+
+fn mask_bits_gf128(from_bit: usize, to_bit: usize) -> Gf128 {
+    let mut m = 0u128;
+    for i in from_bit..to_bit {
+        m |= 1u128 << i;
+    }
+    Gf128(m)
+}
+
+/// Build the public Dual SIMD R1CS base matrices `(s1, s2)` for the RV64I CPU.
+pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
+    let one = Gf128::ONE;
+    let c1 = COL_CONST_ONE as u16;
+    let all_ones_64 = Gf128(u64::MAX as u128);
+
+    // -------------------------------------------------------------------------
+    // s1 (over F_2): EXACTLY 128 constraints
+    // -------------------------------------------------------------------------
+    let mut s1_rows = Vec::with_capacity(S1_NUM_ROWS);
+    // Rows 0..64: 64-bit ripple-carry adder carries
+    // (alu_a[i] + c_i) * (alu_b[i] + c_i) = c_{i+1} + c_i
+    for i in 0..64 {
+        let cin_col = if i == 0 {
+            (COL_BC_FLAGS + F_CIN) as u16
+        } else {
+            (COL_ADDER_CARRY + i - 1) as u16
+        };
+        let cout_col = (COL_ADDER_CARRY + i) as u16;
+        s1_rows.push(SparseRow {
+            a: vec![((COL_ALU_A + i) as u16, one), (cin_col, one)],
+            b: vec![((COL_ALU_B + i) as u16, one), (cin_col, one)],
+            c: vec![(cout_col, one), (cin_col, one)],
+        });
+    }
+    // Rows 64..128: 64-bit bitwise AND
+    for i in 0..64 {
+        s1_rows.push(SparseRow {
+            a: vec![((COL_ALU_A + i) as u16, one)],
+            b: vec![((COL_ALU_B + i) as u16, one)],
+            c: vec![((COL_AND_OUT + i) as u16, one)],
+        });
+    }
+    debug_assert_eq!(s1_rows.len(), S1_NUM_ROWS);
+
+    // -------------------------------------------------------------------------
+    // s2 (over GF(2^128)): 51 live packed constraints, padded to 64
+    // -------------------------------------------------------------------------
+    let mut s2 = Vec::with_capacity(S2_NUM_ROWS);
+    let fl = |bit: usize| (COL_BC_FLAGS + bit) as u16;
+    let cout_col = (COL_ADDER_CARRY + 63) as u16;
+
+    // 1. ALU A selection (3 rows)
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_ALU_A, 64, 0);
+        push_packed_word(&mut b, COL_REG_RS1, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_A_RS1), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(c1, all_ones_64)];
+        push_packed_word(&mut b, COL_ALU_A, 64, 0);
+        push_packed_word(&mut b, COL_REG_RS1, 64, 0);
+        push_packed_word(&mut b, COL_REG_RS2, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_A_EQ), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_ALU_A, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(c1, one), (fl(F_A_RS1), one), (fl(F_A_EQ), one)],
+            b,
+            c: vec![],
+        });
+    }
+
+    // 2. ALU B selection (5 rows)
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_ALU_B, 64, 0);
+        push_packed_word(&mut b, COL_REG_RS2, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_B_RS2), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(c1, all_ones_64)];
+        push_packed_word(&mut b, COL_ALU_B, 64, 0);
+        push_packed_word(&mut b, COL_REG_RS2, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_B_NOT_RS2), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_ALU_B, 64, 0);
+        push_packed_word(&mut b, COL_BC_IMM, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_B_IMM), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(c1, all_ones_64)];
+        push_packed_word(&mut b, COL_ALU_B, 64, 0);
+        push_packed_word(&mut b, COL_BC_IMM, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_B_NOT_IMM), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_ALU_B, 64, 0);
+        s2.push(SparseRow {
+            a: vec![
+                (c1, one),
+                (fl(F_B_RS2), one),
+                (fl(F_B_NOT_RS2), one),
+                (fl(F_B_IMM), one),
+                (fl(F_B_NOT_IMM), one),
+            ],
+            b,
+            c: vec![],
+        });
+    }
+
+    // 3. Direct copies + low_addr + RAM address binding (5 rows)
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_MEM_OLD_COPY, 64, 0);
+        push_packed_word(&mut b, COL_RAM_OLD, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_RS2_COPY, 64, 0);
+        push_packed_word(&mut b, COL_REG_RS2, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_LOW_ADDR, 3, 0);
+        push_adder_sum_packed(&mut b, 0, 3);
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        // f_is_mem * (pack16(ram_addr) + pack61(adder_sum[3..64]) + (ram_base >> 3)) = 0
+        // Note: valid because `ram_base` is aligned to 2^(ram_addr_bits + 3) so subtraction
+        // `(adder_sum >> 3) - (ram_base >> 3)` is bitwise XOR for every in-bounds address!
+        let mut b = vec![(c1, Gf128((ram_base >> 3) as u128))];
+        push_packed_word(&mut b, COL_RAM_ADDR, 16, 0);
+        push_adder_sum_packed(&mut b, 3, 61);
+        s2.push(SparseRow {
+            a: vec![(fl(F_IS_MEM), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_RAM_ADDR, 16, 0);
+        s2.push(SparseRow {
+            a: vec![(c1, one), (fl(F_IS_MEM), one)],
+            b,
+            c: vec![],
+        });
+    }
+
+    // 4. Sub-word load lane extraction muxes (3 rows)
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_MEM_OLD_COPY, 32, 0);
+        push_packed_word(&mut b, COL_MEM_OLD_COPY + 32, 32, 0);
+        let mut c = Vec::new();
+        push_packed_word(&mut c, COL_W32, 32, 0);
+        push_packed_word(&mut c, COL_MEM_OLD_COPY, 32, 0);
+        s2.push(SparseRow {
+            a: vec![((COL_LOW_ADDR + 2) as u16, one)],
+            b,
+            c,
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_W32, 16, 0);
+        push_packed_word(&mut b, COL_W32 + 16, 16, 0);
+        let mut c = Vec::new();
+        push_packed_word(&mut c, COL_W16, 16, 0);
+        push_packed_word(&mut c, COL_W32, 16, 0);
+        s2.push(SparseRow {
+            a: vec![((COL_LOW_ADDR + 1) as u16, one)],
+            b,
+            c,
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_W16, 8, 0);
+        push_packed_word(&mut b, COL_W16 + 8, 8, 0);
+        let mut c = Vec::new();
+        push_packed_word(&mut c, COL_W8, 8, 0);
+        push_packed_word(&mut c, COL_W16, 8, 0);
+        s2.push(SparseRow {
+            a: vec![(COL_LOW_ADDR as u16, one)],
+            b,
+            c,
+        });
+    }
+
+    // 5. Sign extension bit `rd_sign_bit` (5 rows)
+    {
+        // f_rd_sumw * (rd_sign_bit + adder_sum[31]) = 0
+        let mut b = vec![(COL_RD_SIGN_BIT as u16, one)];
+        push_adder_sum_packed(&mut b, 31, 1);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_SUMW), one)],
+            b,
+            c: vec![],
+        });
+    }
+    s2.push(SparseRow {
+        a: vec![(fl(F_SEXT_W32), one)],
+        b: vec![(COL_RD_SIGN_BIT as u16, one), ((COL_W32 + 31) as u16, one)],
+        c: vec![],
+    });
+    s2.push(SparseRow {
+        a: vec![(fl(F_SEXT_W16), one)],
+        b: vec![(COL_RD_SIGN_BIT as u16, one), ((COL_W16 + 15) as u16, one)],
+        c: vec![],
+    });
+    s2.push(SparseRow {
+        a: vec![(fl(F_SEXT_W8), one)],
+        b: vec![(COL_RD_SIGN_BIT as u16, one), ((COL_W8 + 7) as u16, one)],
+        c: vec![],
+    });
+    s2.push(SparseRow {
+        a: vec![
+            (c1, one),
+            (fl(F_RD_SUMW), one),
+            (fl(F_SEXT_W32), one),
+            (fl(F_SEXT_W16), one),
+            (fl(F_SEXT_W8), one),
+        ],
+        b: vec![(COL_RD_SIGN_BIT as u16, one)],
+        c: vec![],
+    });
+
+    // 6. Signed comparison `lt_signed` (1 row)
+    // (alu_a[63] + alu_b[63]) * (alu_a[63] + 1 + cout) = lt_signed + alu_a[63]
+    s2.push(SparseRow {
+        a: vec![
+            ((COL_ALU_A + 63) as u16, one),
+            ((COL_ALU_B + 63) as u16, one),
+        ],
+        b: vec![
+            ((COL_ALU_A + 63) as u16, one),
+            (c1, one),
+            (cout_col, one),
+        ],
+        c: vec![
+            (COL_LT_SIGNED as u16, one),
+            ((COL_ALU_A + 63) as u16, one),
+        ],
+    });
+
+    // 7. Branch condition `branch_taken` (3 rows)
+    s2.push(SparseRow {
+        a: vec![(fl(F_BR_CARRY), one), (fl(F_BR_NOT_CARRY), one)],
+        b: vec![
+            (COL_BRANCH_TAKEN as u16, one),
+            (cout_col, one),
+            (fl(F_BR_NOT_CARRY), one),
+        ],
+        c: vec![],
+    });
+    s2.push(SparseRow {
+        a: vec![(fl(F_BR_LTS), one), (fl(F_BR_GES), one)],
+        b: vec![
+            (COL_BRANCH_TAKEN as u16, one),
+            (COL_LT_SIGNED as u16, one),
+            (fl(F_BR_GES), one),
+        ],
+        c: vec![],
+    });
+    s2.push(SparseRow {
+        a: vec![
+            (c1, one),
+            (fl(F_BR_CARRY), one),
+            (fl(F_BR_NOT_CARRY), one),
+            (fl(F_BR_LTS), one),
+            (fl(F_BR_GES), one),
+        ],
+        b: vec![(COL_BRANCH_TAKEN as u16, one), (fl(F_IS_JAL), one)],
+        c: vec![],
+    });
+
+    // 8. `next_mpc` and `jalr_target` (2 rows)
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_FALLTHROUGH_MPC, 16, 0);
+        push_packed_word(&mut b, COL_BRANCH_MPC, 16, 0);
+        let mut c = Vec::new();
+        push_packed_word(&mut c, COL_NEXT_MPC, 16, 0);
+        push_packed_word(&mut c, COL_FALLTHROUGH_MPC, 16, 0);
+        s2.push(SparseRow {
+            a: vec![(COL_BRANCH_TAKEN as u16, one)],
+            b,
+            c,
+        });
+    }
+    {
+        // Full 63-bit JALR target check + ctrl_pc[31] == 0:
+        //   bit 0: adder_sum[1] == 0 (4-byte alignment of `adder_sum & !1`)
+        //   bits 1..16: adder_sum[2..17] == jalr_target[0..15] (15-bit `arch_pc_word`)
+        //   bits 16..63: adder_sum[17..64] == (rom_base >> 17) (47-bit ROM page)
+        //   bit 63: ctrl_pc[31] == 0 (guarantees packed 16-bit jalr_target has bit 15 == 0)
+        let mut b = vec![
+            (c1, Gf128(((rom_base >> 17) as u128) << 16)),
+            ((COL_JALR_TARGET + 15) as u16, Gf128(1u128 << 63)),
+        ];
+        push_packed_word(&mut b, COL_JALR_TARGET, 15, 1);
+        push_adder_sum_packed(&mut b, 1, 63);
+        s2.push(SparseRow {
+            a: vec![(fl(F_IS_JALR), one)],
+            b,
+            c: vec![],
+        });
+    }
+
+    // 9. `rd_val` selection (16 rows: 14 ops + cshift_en + none)
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_adder_sum_packed(&mut b, 0, 64);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_SUM), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(COL_RD_SIGN_BIT as u16, mask_bits_gf128(32, 64))];
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_adder_sum_packed(&mut b, 0, 32);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_SUMW), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_AND_OUT, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_AND), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_ALU_A, 64, 0);
+        push_packed_word(&mut b, COL_ALU_B, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_XOR), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_ALU_A, 64, 0);
+        push_packed_word(&mut b, COL_ALU_B, 64, 0);
+        push_packed_word(&mut b, COL_AND_OUT, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_OR), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(c1, one), (cout_col, one)];
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_LTU), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(COL_LT_SIGNED as u16, one)];
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_LTS), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_SHIFT_OUT, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_SHIFT), one)],
+            b,
+            c: vec![],
+        });
+    }
+    // cshift_en = f_rd_cond_shift * cond_shift_bit
+    s2.push(SparseRow {
+        a: vec![(fl(F_RD_COND_SHIFT), one)],
+        b: vec![(COL_COND_SHIFT_BIT as u16, one)],
+        c: vec![(COL_CSHIFT_EN as u16, one)],
+    });
+    // f_rd_cond_shift * (rd + rs1) = cshift_en * (shift_out + rs1)
+    // Wait: both sides are products! Rewrite cleanly as TWO rows or `cshift_en`:
+    // Notice when `f_rd_cond_shift == 0`, `cshift_en == 0`, so:
+    //   Row A: `cshift_en * (rd + shift_out) = 0`
+    //   Row B: `(f_rd_cond_shift + cshift_en) * (rd + rs1) = 0`!
+    // CHECK THAT!
+    // - `f_rd_cond_shift = 0`: `cshift_en = 0` -> both rows `0 = 0`!
+    // - `f_rd_cond_shift = 1, cond_shift_bit = 1`: `cshift_en = 1` -> Row A forces `rd = shift_out`, Row B `0 = 0`!
+    // - `f_rd_cond_shift = 1, cond_shift_bit = 0`: `cshift_en = 0` -> Row A `0 = 0`, Row B forces `rd = rs1`!
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_SHIFT_OUT, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(COL_CSHIFT_EN as u16, one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_REG_RS1, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_COND_SHIFT), one), (COL_CSHIFT_EN as u16, one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_BC_IMM, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_IMM), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_MEM_OLD_COPY, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_LD), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(COL_RD_SIGN_BIT as u16, mask_bits_gf128(32, 64))];
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_W32, 32, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_LW), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(COL_RD_SIGN_BIT as u16, mask_bits_gf128(16, 64))];
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_W16, 16, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_LH), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = vec![(COL_RD_SIGN_BIT as u16, mask_bits_gf128(8, 64))];
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_W8, 8, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_LB), one)],
+            b,
+            c: vec![],
+        });
+    }
+    // No RD write -> `rd_val == 0`
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        s2.push(SparseRow {
+            a: vec![
+                (c1, one),
+                (fl(F_RD_SUM), one),
+                (fl(F_RD_SUMW), one),
+                (fl(F_RD_AND), one),
+                (fl(F_RD_XOR), one),
+                (fl(F_RD_OR), one),
+                (fl(F_RD_LTU), one),
+                (fl(F_RD_LTS), one),
+                (fl(F_RD_SHIFT), one),
+                (fl(F_RD_COND_SHIFT), one),
+                (fl(F_RD_IMM), one),
+                (fl(F_RD_LD), one),
+                (fl(F_RD_LW), one),
+                (fl(F_RD_LH), one),
+                (fl(F_RD_LB), one),
+            ],
+            b,
+            c: vec![],
+        });
+    }
+
+    // 10. Conditional shift selector mask & `cond_shift_bit` (8 rows)
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_CSHIFT_MASK, 6, 0);
+        push_packed_word(&mut b, COL_BRANCH_MPC, 6, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_COND_SHIFT), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_CSHIFT_MASK, 6, 0);
+        s2.push(SparseRow {
+            a: vec![(c1, one), (fl(F_RD_COND_SHIFT), one)],
+            b,
+            c: vec![],
+        });
+    }
+    for s in 0..6 {
+        s2.push(SparseRow {
+            a: vec![((COL_CSHIFT_MASK + s) as u16, one)],
+            b: vec![
+                (COL_COND_SHIFT_BIT as u16, one),
+                ((COL_REG_RS2 + s) as u16, one),
+            ],
+            c: vec![],
+        });
+    }
+
+    assert!(s2.len() <= S2_NUM_ROWS, "s2 rows {} > 64", s2.len());
+    while s2.len() < S2_NUM_ROWS {
+        s2.push(SparseRow::default());
+    }
+
+    DualCpuR1cs {
+        s1_rows,
+        s2_rows: s2,
+    }
+}
+
+/// Evaluate `(A*z, B*z, C*z)` for one `s2` row on a cycle's `[u64; 16]` witness.
+#[inline]
+pub fn eval_sparse_row(row: &SparseRow, w: &[u64; 16]) -> (Gf128, Gf128, Gf128) {
+    let eval_vec = |terms: &[(u16, Gf128)]| -> Gf128 {
+        let mut acc = Gf128::ZERO;
+        for &(col, coeff) in terms {
+            let bit = if (col as usize) == COL_CONST_ONE {
+                1u64
+            } else {
+                let c = col as usize;
+                (w[c >> 6] >> (c & 63)) & 1
+            };
+            if bit != 0 {
+                acc += coeff;
+            }
+        }
+        acc
+    };
+    (eval_vec(&row.a), eval_vec(&row.b), eval_vec(&row.c))
+}
+
+/// Fast direct evaluator for ALL 64 rows of `s2` on a cycle's `[u64; 16]` witness!
+///
+/// Replaces sparse bit-by-bit loops with direct `u64` word arithmetic (~30x faster!)
+/// and is unit-tested to match `eval_sparse_row` bit-for-bit on EVERY row!
+#[inline]
+pub fn eval_s2_cycle_fast(
+    w: &[u64; 16],
+    rom_base: u64,
+    ram_base: u64,
+    out_a: &mut [Gf128; S2_NUM_ROWS],
+    out_b: &mut [Gf128; S2_NUM_ROWS],
+    out_c: &mut [Gf128; S2_NUM_ROWS],
+) {
+    let alu_a = w[0];
+    let alu_b = w[1];
+    let carries = w[2];
+    let and_out = w[3];
+    let mem_old_copy = w[4];
+    let rs2_copy = w[5];
+    let llf = w[6];
+    let ctrl_pc = w[7];
+    let rs1 = w[8];
+    let rs2 = w[9];
+    let rd = w[10];
+    let ram_old = w[11];
+    let shift_out = w[12];
+    let imm = w[13];
+    let bc_meta = w[14];
+    let bc_fl_ram = w[15];
+
+    let f = bc_fl_ram as u32;
+    let ram_addr = (bc_fl_ram >> 32) & 0xffff;
+    let cin = ((f >> F_CIN) & 1) as u64;
+    let adder_sum = alu_a ^ alu_b ^ ((carries << 1) | cin);
+    let cout = (carries >> 63) & 1;
+
+    let w32 = llf & 0xffff_ffff;
+    let w16 = (llf >> 32) & 0xffff;
+    let w8 = (llf >> 48) & 0xff;
+    let low_addr = (llf >> 56) & 7;
+    let lt_signed = (llf >> 59) & 1;
+    let branch_taken = (llf >> 60) & 1;
+    let cond_shift_bit = (llf >> 61) & 1;
+    let rd_sign_bit = (llf >> 62) & 1;
+    let cshift_en = (llf >> 63) & 1;
+
+    let next_mpc = ctrl_pc & 0xffff;
+    let jalr_target = (ctrl_pc >> 16) & 0x7fff;
+    let cshift_mask = (ctrl_pc >> 32) & 0x3f;
+
+    let fall_mpc = (bc_meta >> 16) & 0xffff;
+    let br_mpc = (bc_meta >> 32) & 0xffff;
+
+    let fb = |bit: usize| ((f >> bit) & 1) as u64;
+    let g = |v: u64| Gf128(v as u128);
+    let sign32 = if rd_sign_bit != 0 { 0xffff_ffff_0000_0000u64 } else { 0 };
+    let sign16 = if rd_sign_bit != 0 { 0xffff_ffff_ffff_0000u64 } else { 0 };
+    let sign8 = if rd_sign_bit != 0 { 0xffff_ffff_ffff_ff00u64 } else { 0 };
+
+    macro_rules! set_row {
+        ($idx:expr, $a:expr, $b:expr, $c:expr) => {
+            out_a[$idx] = g($a);
+            out_b[$idx] = g($b);
+            out_c[$idx] = g($c);
+        };
+    }
+
+    // 0..3: ALU A
+    set_row!(0, fb(F_A_RS1), alu_a ^ rs1, 0);
+    set_row!(1, fb(F_A_EQ), u64::MAX ^ alu_a ^ rs1 ^ rs2, 0);
+    set_row!(2, 1 ^ fb(F_A_RS1) ^ fb(F_A_EQ), alu_a, 0);
+
+    // 3..8: ALU B
+    set_row!(3, fb(F_B_RS2), alu_b ^ rs2, 0);
+    set_row!(4, fb(F_B_NOT_RS2), u64::MAX ^ alu_b ^ rs2, 0);
+    set_row!(5, fb(F_B_IMM), alu_b ^ imm, 0);
+    set_row!(6, fb(F_B_NOT_IMM), u64::MAX ^ alu_b ^ imm, 0);
+    set_row!(
+        7,
+        1 ^ fb(F_B_RS2) ^ fb(F_B_NOT_RS2) ^ fb(F_B_IMM) ^ fb(F_B_NOT_IMM),
+        alu_b,
+        0
+    );
+
+    // 8..13: copies + low_addr + RAM addr
+    set_row!(8, 1, mem_old_copy ^ ram_old, 0);
+    set_row!(9, 1, rs2_copy ^ rs2, 0);
+    set_row!(10, 1, low_addr ^ (adder_sum & 7), 0);
+    set_row!(11, fb(F_IS_MEM), ram_addr ^ (adder_sum >> 3) ^ (ram_base >> 3), 0);
+    set_row!(12, 1 ^ fb(F_IS_MEM), ram_addr, 0);
+
+    // 13..16: load lane muxes
+    set_row!(
+        13,
+        (low_addr >> 2) & 1,
+        (mem_old_copy & 0xffff_ffff) ^ (mem_old_copy >> 32),
+        w32 ^ (mem_old_copy & 0xffff_ffff)
+    );
+    set_row!(
+        14,
+        (low_addr >> 1) & 1,
+        (w32 & 0xffff) ^ (w32 >> 16),
+        w16 ^ (w32 & 0xffff)
+    );
+    set_row!(
+        15,
+        low_addr & 1,
+        (w16 & 0xff) ^ (w16 >> 8),
+        w8 ^ (w16 & 0xff)
+    );
+
+    // 16..21: rd_sign_bit
+    set_row!(16, fb(F_RD_SUMW), rd_sign_bit ^ ((adder_sum >> 31) & 1), 0);
+    set_row!(17, fb(F_SEXT_W32), rd_sign_bit ^ ((w32 >> 31) & 1), 0);
+    set_row!(18, fb(F_SEXT_W16), rd_sign_bit ^ ((w16 >> 15) & 1), 0);
+    set_row!(19, fb(F_SEXT_W8), rd_sign_bit ^ ((w8 >> 7) & 1), 0);
+    set_row!(
+        20,
+        1 ^ fb(F_RD_SUMW) ^ fb(F_SEXT_W32) ^ fb(F_SEXT_W16) ^ fb(F_SEXT_W8),
+        rd_sign_bit,
+        0
+    );
+
+    // 21: lt_signed
+    let a63 = (alu_a >> 63) & 1;
+    let b63 = (alu_b >> 63) & 1;
+    set_row!(21, a63 ^ b63, a63 ^ 1 ^ cout, lt_signed ^ a63);
+
+    // 22..25: branch_taken
+    set_row!(
+        22,
+        fb(F_BR_CARRY) ^ fb(F_BR_NOT_CARRY),
+        branch_taken ^ cout ^ fb(F_BR_NOT_CARRY),
+        0
+    );
+    set_row!(
+        23,
+        fb(F_BR_LTS) ^ fb(F_BR_GES),
+        branch_taken ^ lt_signed ^ fb(F_BR_GES),
+        0
+    );
+    set_row!(
+        24,
+        1 ^ fb(F_BR_CARRY) ^ fb(F_BR_NOT_CARRY) ^ fb(F_BR_LTS) ^ fb(F_BR_GES),
+        branch_taken ^ fb(F_IS_JAL),
+        0
+    );
+
+    // 25..27: next_mpc, jalr_target
+    set_row!(25, branch_taken, fall_mpc ^ br_mpc, next_mpc ^ fall_mpc);
+    set_row!(
+        26,
+        fb(F_IS_JALR),
+        (adder_sum >> 1)
+            ^ (jalr_target << 1)
+            ^ ((rom_base >> 17) << 16)
+            ^ (((ctrl_pc >> 31) & 1) << 63),
+        0
+    );
+
+    // 27..44: rd_val selection
+    set_row!(27, fb(F_RD_SUM), rd ^ adder_sum, 0);
+    set_row!(28, fb(F_RD_SUMW), rd ^ (adder_sum & 0xffff_ffff) ^ sign32, 0);
+    set_row!(29, fb(F_RD_AND), rd ^ and_out, 0);
+    set_row!(30, fb(F_RD_XOR), rd ^ alu_a ^ alu_b, 0);
+    set_row!(31, fb(F_RD_OR), rd ^ alu_a ^ alu_b ^ and_out, 0);
+    set_row!(32, fb(F_RD_LTU), rd ^ 1 ^ cout, 0);
+    set_row!(33, fb(F_RD_LTS), rd ^ lt_signed, 0);
+    set_row!(34, fb(F_RD_SHIFT), rd ^ shift_out, 0);
+    set_row!(35, fb(F_RD_COND_SHIFT), cond_shift_bit, cshift_en);
+    set_row!(36, cshift_en, rd ^ shift_out, 0);
+    set_row!(37, fb(F_RD_COND_SHIFT) ^ cshift_en, rd ^ rs1, 0);
+    set_row!(38, fb(F_RD_IMM), rd ^ imm, 0);
+    set_row!(39, fb(F_RD_LD), rd ^ mem_old_copy, 0);
+    set_row!(40, fb(F_RD_LW), rd ^ w32 ^ sign32, 0);
+    set_row!(41, fb(F_RD_LH), rd ^ w16 ^ sign16, 0);
+    set_row!(42, fb(F_RD_LB), rd ^ w8 ^ sign8, 0);
+    let any_rd = fb(F_RD_SUM)
+        ^ fb(F_RD_SUMW)
+        ^ fb(F_RD_AND)
+        ^ fb(F_RD_XOR)
+        ^ fb(F_RD_OR)
+        ^ fb(F_RD_LTU)
+        ^ fb(F_RD_LTS)
+        ^ fb(F_RD_SHIFT)
+        ^ fb(F_RD_COND_SHIFT)
+        ^ fb(F_RD_IMM)
+        ^ fb(F_RD_LD)
+        ^ fb(F_RD_LW)
+        ^ fb(F_RD_LH)
+        ^ fb(F_RD_LB);
+    set_row!(43, 1 ^ any_rd, rd, 0);
+
+    // 44..52: cshift_mask & cond_shift_bit
+    set_row!(44, fb(F_RD_COND_SHIFT), cshift_mask ^ (br_mpc & 0x3f), 0);
+    set_row!(45, 1 ^ fb(F_RD_COND_SHIFT), cshift_mask, 0);
+    for s in 0..6 {
+        set_row!(
+            46 + s,
+            (cshift_mask >> s) & 1,
+            cond_shift_bit ^ ((rs2 >> s) & 1),
+            0
+        );
+    }
+
+    for r in 52..S2_NUM_ROWS {
+        out_a[r] = Gf128::ZERO;
+        out_b[r] = Gf128::ZERO;
+        out_c[r] = Gf128::ZERO;
+    }
+}
+
+/// Number of non-empty rows in `s2` (`52..64` are identically zero).
+pub const S2_LIVE_ROWS: usize = 52;
+/// The ONLY 6 row indices in `s2` with non-zero `C` entries.
+pub const S2_C_ROWS: [usize; 6] = [13, 14, 15, 21, 25, 35];
+
+/// Fast bit-packed evaluator for `s1` (128 bit rows) on a cycle's `[u64; 16]` witness.
+/// Returns `(a1, b1, c1)` as `u128` bitmasks where bit `r` is row `r` (`0..128`).
+#[inline(always)]
+pub fn eval_s1_cycle_bits(w: &[u64; 16]) -> (u128, u128, u128) {
+    let alu_a = w[0];
+    let alu_b = w[1];
+    let carries = w[2];
+    let and_out = w[3];
+    let cin = (w[15] >> F_CIN) & 1;
+    let c_in_word = (carries << 1) | cin;
+    let a1 = ((alu_a ^ c_in_word) as u128) | ((alu_a as u128) << 64);
+    let b1 = ((alu_b ^ c_in_word) as u128) | ((alu_b as u128) << 64);
+    let c1 = ((carries ^ c_in_word) as u128) | ((and_out as u128) << 64);
+    (a1, b1, c1)
+}
+
+/// Ultra-fast 1-bit `A2` mask evaluator for `s2` (skips computing all 52 `B2` words!).
+#[inline(always)]
+pub fn eval_s2_a_mask_and_c(w: &[u64; 16]) -> (u64, [u64; 6]) {
+    let alu_a = w[0];
+    let alu_b = w[1];
+    let mem_old_copy = w[4];
+    let llf = w[6];
+    let ctrl_pc = w[7];
+    let bc_meta = w[14];
+    let f = w[15] as u32;
+
+    let w32 = llf & 0xffff_ffff;
+    let w16 = (llf >> 32) & 0xffff;
+    let w8 = (llf >> 48) & 0xff;
+    let low_addr = (llf >> 56) & 7;
+    let lt_signed = (llf >> 59) & 1;
+    let branch_taken = (llf >> 60) & 1;
+    let cshift_en = (llf >> 63) & 1;
+
+    let next_mpc = ctrl_pc & 0xffff;
+    let cshift_mask = (ctrl_pc >> 32) & 0x3f;
+    let fall_mpc = (bc_meta >> 16) & 0xffff;
+
+    let fb = |bit: usize| ((f >> bit) & 1) as u64;
+    let a63 = (alu_a >> 63) & 1;
+    let b63 = (alu_b >> 63) & 1;
+
+    let any_rd = fb(F_RD_SUM)
+        ^ fb(F_RD_SUMW)
+        ^ fb(F_RD_AND)
+        ^ fb(F_RD_XOR)
+        ^ fb(F_RD_OR)
+        ^ fb(F_RD_LTU)
+        ^ fb(F_RD_LTS)
+        ^ fb(F_RD_SHIFT)
+        ^ fb(F_RD_COND_SHIFT)
+        ^ fb(F_RD_IMM)
+        ^ fb(F_RD_LD)
+        ^ fb(F_RD_LW)
+        ^ fb(F_RD_LH)
+        ^ fb(F_RD_LB);
+
+    let a_mask: u64 = (fb(F_A_RS1) << 0)
+        | (fb(F_A_EQ) << 1)
+        | ((1 ^ fb(F_A_RS1) ^ fb(F_A_EQ)) << 2)
+        | (fb(F_B_RS2) << 3)
+        | (fb(F_B_NOT_RS2) << 4)
+        | (fb(F_B_IMM) << 5)
+        | (fb(F_B_NOT_IMM) << 6)
+        | ((1 ^ fb(F_B_RS2) ^ fb(F_B_NOT_RS2) ^ fb(F_B_IMM) ^ fb(F_B_NOT_IMM)) << 7)
+        | (1u64 << 8)
+        | (1u64 << 9)
+        | (1u64 << 10)
+        | (fb(F_IS_MEM) << 11)
+        | ((1 ^ fb(F_IS_MEM)) << 12)
+        | (((low_addr >> 2) & 1) << 13)
+        | (((low_addr >> 1) & 1) << 14)
+        | ((low_addr & 1) << 15)
+        | (fb(F_RD_SUMW) << 16)
+        | (fb(F_SEXT_W32) << 17)
+        | (fb(F_SEXT_W16) << 18)
+        | (fb(F_SEXT_W8) << 19)
+        | ((1 ^ fb(F_RD_SUMW) ^ fb(F_SEXT_W32) ^ fb(F_SEXT_W16) ^ fb(F_SEXT_W8)) << 20)
+        | ((a63 ^ b63) << 21)
+        | ((fb(F_BR_CARRY) ^ fb(F_BR_NOT_CARRY)) << 22)
+        | ((fb(F_BR_LTS) ^ fb(F_BR_GES)) << 23)
+        | ((1 ^ fb(F_BR_CARRY) ^ fb(F_BR_NOT_CARRY) ^ fb(F_BR_LTS) ^ fb(F_BR_GES)) << 24)
+        | (branch_taken << 25)
+        | (fb(F_IS_JALR) << 26)
+        | (fb(F_RD_SUM) << 27)
+        | (fb(F_RD_SUMW) << 28)
+        | (fb(F_RD_AND) << 29)
+        | (fb(F_RD_XOR) << 30)
+        | (fb(F_RD_OR) << 31)
+        | (fb(F_RD_LTU) << 32)
+        | (fb(F_RD_LTS) << 33)
+        | (fb(F_RD_SHIFT) << 34)
+        | (fb(F_RD_COND_SHIFT) << 35)
+        | (cshift_en << 36)
+        | ((fb(F_RD_COND_SHIFT) ^ cshift_en) << 37)
+        | (fb(F_RD_IMM) << 38)
+        | (fb(F_RD_LD) << 39)
+        | (fb(F_RD_LW) << 40)
+        | (fb(F_RD_LH) << 41)
+        | (fb(F_RD_LB) << 42)
+        | ((1 ^ any_rd) << 43)
+        | (fb(F_RD_COND_SHIFT) << 44)
+        | ((1 ^ fb(F_RD_COND_SHIFT)) << 45)
+        | ((cshift_mask & 0x3f) << 46);
+
+    let c_vals = [
+        w32 ^ (mem_old_copy & 0xffff_ffff),
+        w16 ^ (w32 & 0xffff),
+        w8 ^ (w16 & 0xff),
+        lt_signed ^ a63,
+        next_mpc ^ fall_mpc,
+        cshift_en,
+    ];
+    (a_mask, c_vals)
+}
+
+/// Fast `u64`-native evaluator for ALL 52 live rows of `s2` on a cycle's `[u64; 16]` witness!
+///
+/// Returns `(a_mask, b_words, c_vals)` where:
+/// - bit `r` of `a_mask` is `A2[r] in {0, 1}` for `r in 0..52` (bits `52..64` are 0),
+/// - `b_words[r]` is `B2[r]` as a `u64` for `r in 0..52`,
+/// - `c_vals[i]` is `C2[S2_C_ROWS[i]]` as a `u64` for `i in 0..6`.
+#[inline]
+pub fn eval_s2_cycle_u64(
+    w: &[u64; 16],
+    rom_base: u64,
+    ram_base: u64,
+) -> (u64, [u64; S2_LIVE_ROWS], [u64; 6]) {
+    let alu_a = w[0];
+    let alu_b = w[1];
+    let carries = w[2];
+    let and_out = w[3];
+    let mem_old_copy = w[4];
+    let rs2_copy = w[5];
+    let llf = w[6];
+    let ctrl_pc = w[7];
+    let rs1 = w[8];
+    let rs2 = w[9];
+    let rd = w[10];
+    let ram_old = w[11];
+    let shift_out = w[12];
+    let imm = w[13];
+    let bc_meta = w[14];
+    let bc_fl_ram = w[15];
+
+    let f = bc_fl_ram as u32;
+    let ram_addr = (bc_fl_ram >> 32) & 0xffff;
+    let cin = ((f >> F_CIN) & 1) as u64;
+    let adder_sum = alu_a ^ alu_b ^ ((carries << 1) | cin);
+    let cout = (carries >> 63) & 1;
+
+    let w32 = llf & 0xffff_ffff;
+    let w16 = (llf >> 32) & 0xffff;
+    let w8 = (llf >> 48) & 0xff;
+    let low_addr = (llf >> 56) & 7;
+    let lt_signed = (llf >> 59) & 1;
+    let branch_taken = (llf >> 60) & 1;
+    let cond_shift_bit = (llf >> 61) & 1;
+    let rd_sign_bit = (llf >> 62) & 1;
+    let cshift_en = (llf >> 63) & 1;
+
+    let next_mpc = ctrl_pc & 0xffff;
+    let jalr_target = (ctrl_pc >> 16) & 0x7fff;
+    let cshift_mask = (ctrl_pc >> 32) & 0x3f;
+
+    let fall_mpc = (bc_meta >> 16) & 0xffff;
+    let br_mpc = (bc_meta >> 32) & 0xffff;
+
+    let fb = |bit: usize| ((f >> bit) & 1) as u64;
+    let sign32 = if rd_sign_bit != 0 { 0xffff_ffff_0000_0000u64 } else { 0 };
+    let sign16 = if rd_sign_bit != 0 { 0xffff_ffff_ffff_0000u64 } else { 0 };
+    let sign8 = if rd_sign_bit != 0 { 0xffff_ffff_ffff_ff00u64 } else { 0 };
+
+    let a63 = (alu_a >> 63) & 1;
+    let b63 = (alu_b >> 63) & 1;
+
+    let any_rd = fb(F_RD_SUM)
+        ^ fb(F_RD_SUMW)
+        ^ fb(F_RD_AND)
+        ^ fb(F_RD_XOR)
+        ^ fb(F_RD_OR)
+        ^ fb(F_RD_LTU)
+        ^ fb(F_RD_LTS)
+        ^ fb(F_RD_SHIFT)
+        ^ fb(F_RD_COND_SHIFT)
+        ^ fb(F_RD_IMM)
+        ^ fb(F_RD_LD)
+        ^ fb(F_RD_LW)
+        ^ fb(F_RD_LH)
+        ^ fb(F_RD_LB);
+
+    let a_mask: u64 = (fb(F_A_RS1) << 0)
+        | (fb(F_A_EQ) << 1)
+        | ((1 ^ fb(F_A_RS1) ^ fb(F_A_EQ)) << 2)
+        | (fb(F_B_RS2) << 3)
+        | (fb(F_B_NOT_RS2) << 4)
+        | (fb(F_B_IMM) << 5)
+        | (fb(F_B_NOT_IMM) << 6)
+        | ((1 ^ fb(F_B_RS2) ^ fb(F_B_NOT_RS2) ^ fb(F_B_IMM) ^ fb(F_B_NOT_IMM)) << 7)
+        | (1u64 << 8)
+        | (1u64 << 9)
+        | (1u64 << 10)
+        | (fb(F_IS_MEM) << 11)
+        | ((1 ^ fb(F_IS_MEM)) << 12)
+        | (((low_addr >> 2) & 1) << 13)
+        | (((low_addr >> 1) & 1) << 14)
+        | ((low_addr & 1) << 15)
+        | (fb(F_RD_SUMW) << 16)
+        | (fb(F_SEXT_W32) << 17)
+        | (fb(F_SEXT_W16) << 18)
+        | (fb(F_SEXT_W8) << 19)
+        | ((1 ^ fb(F_RD_SUMW) ^ fb(F_SEXT_W32) ^ fb(F_SEXT_W16) ^ fb(F_SEXT_W8)) << 20)
+        | ((a63 ^ b63) << 21)
+        | ((fb(F_BR_CARRY) ^ fb(F_BR_NOT_CARRY)) << 22)
+        | ((fb(F_BR_LTS) ^ fb(F_BR_GES)) << 23)
+        | ((1 ^ fb(F_BR_CARRY) ^ fb(F_BR_NOT_CARRY) ^ fb(F_BR_LTS) ^ fb(F_BR_GES)) << 24)
+        | (branch_taken << 25)
+        | (fb(F_IS_JALR) << 26)
+        | (fb(F_RD_SUM) << 27)
+        | (fb(F_RD_SUMW) << 28)
+        | (fb(F_RD_AND) << 29)
+        | (fb(F_RD_XOR) << 30)
+        | (fb(F_RD_OR) << 31)
+        | (fb(F_RD_LTU) << 32)
+        | (fb(F_RD_LTS) << 33)
+        | (fb(F_RD_SHIFT) << 34)
+        | (fb(F_RD_COND_SHIFT) << 35)
+        | (cshift_en << 36)
+        | ((fb(F_RD_COND_SHIFT) ^ cshift_en) << 37)
+        | (fb(F_RD_IMM) << 38)
+        | (fb(F_RD_LD) << 39)
+        | (fb(F_RD_LW) << 40)
+        | (fb(F_RD_LH) << 41)
+        | (fb(F_RD_LB) << 42)
+        | ((1 ^ any_rd) << 43)
+        | (fb(F_RD_COND_SHIFT) << 44)
+        | ((1 ^ fb(F_RD_COND_SHIFT)) << 45)
+        | ((cshift_mask & 0x3f) << 46);
+
+    let b: [u64; S2_LIVE_ROWS] = [
+        alu_a ^ rs1,
+        u64::MAX ^ alu_a ^ rs1 ^ rs2,
+        alu_a,
+        alu_b ^ rs2,
+        u64::MAX ^ alu_b ^ rs2,
+        alu_b ^ imm,
+        u64::MAX ^ alu_b ^ imm,
+        alu_b,
+        mem_old_copy ^ ram_old,
+        rs2_copy ^ rs2,
+        low_addr ^ (adder_sum & 7),
+        ram_addr ^ (adder_sum >> 3) ^ (ram_base >> 3),
+        ram_addr,
+        (mem_old_copy & 0xffff_ffff) ^ (mem_old_copy >> 32),
+        (w32 & 0xffff) ^ (w32 >> 16),
+        (w16 & 0xff) ^ (w16 >> 8),
+        rd_sign_bit ^ ((adder_sum >> 31) & 1),
+        rd_sign_bit ^ ((w32 >> 31) & 1),
+        rd_sign_bit ^ ((w16 >> 15) & 1),
+        rd_sign_bit ^ ((w8 >> 7) & 1),
+        rd_sign_bit,
+        a63 ^ 1 ^ cout,
+        branch_taken ^ cout ^ fb(F_BR_NOT_CARRY),
+        branch_taken ^ lt_signed ^ fb(F_BR_GES),
+        branch_taken ^ fb(F_IS_JAL),
+        fall_mpc ^ br_mpc,
+        (adder_sum >> 1)
+            ^ (jalr_target << 1)
+            ^ ((rom_base >> 17) << 16)
+            ^ (((ctrl_pc >> 31) & 1) << 63),
+        rd ^ adder_sum,
+        rd ^ (adder_sum & 0xffff_ffff) ^ sign32,
+        rd ^ and_out,
+        rd ^ alu_a ^ alu_b,
+        rd ^ alu_a ^ alu_b ^ and_out,
+        rd ^ 1 ^ cout,
+        rd ^ lt_signed,
+        rd ^ shift_out,
+        cond_shift_bit,
+        rd ^ shift_out,
+        rd ^ rs1,
+        rd ^ imm,
+        rd ^ mem_old_copy,
+        rd ^ w32 ^ sign32,
+        rd ^ w16 ^ sign16,
+        rd ^ w8 ^ sign8,
+        rd,
+        cshift_mask ^ (br_mpc & 0x3f),
+        cshift_mask,
+        cond_shift_bit ^ ((rs2 >> 0) & 1),
+        cond_shift_bit ^ ((rs2 >> 1) & 1),
+        cond_shift_bit ^ ((rs2 >> 2) & 1),
+        cond_shift_bit ^ ((rs2 >> 3) & 1),
+        cond_shift_bit ^ ((rs2 >> 4) & 1),
+        cond_shift_bit ^ ((rs2 >> 5) & 1),
+    ];
+
+    let c_vals: [u64; 6] = [
+        w32 ^ (mem_old_copy & 0xffff_ffff),
+        w16 ^ (w32 & 0xffff),
+        w8 ^ (w16 & 0xff),
+        lt_signed ^ a63,
+        next_mpc ^ fall_mpc,
+        cshift_en,
+    ];
+
+    (a_mask, b, c_vals)
+}
+
+/// Check that EVERY cycle of `trace` satisfies both `s1` (128 bit constraints)
+/// and `s2` (64 packed constraints), AND that `eval_s2_cycle_fast` matches the
+/// sparse matrix definition!
+pub fn check_dual_r1cs(rom: &PreprocessedRom, trace: &CompactTrace) -> Result<(), String> {
+    let r1cs = build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
+    let mut s2a = [Gf128::ZERO; S2_NUM_ROWS];
+    let mut s2b = [Gf128::ZERO; S2_NUM_ROWS];
+    let mut s2c = [Gf128::ZERO; S2_NUM_ROWS];
+
+    for cyc in 0..trace.num_cycles {
+        let w = cycle_witness_words(rom, trace, cyc);
+        // Check s1
+        let cin = ((w[15] >> F_CIN) & 1) as u64;
+        let c_in_word = (w[2] << 1) | cin;
+        let a1_lo = w[0] ^ c_in_word;
+        let b1_lo = w[1] ^ c_in_word;
+        let c1_lo = w[2] ^ c_in_word;
+        if (a1_lo & b1_lo) != c1_lo {
+            return Err(format!("s1 adder failed at cycle {cyc}"));
+        }
+        if (w[0] & w[1]) != w[3] {
+            return Err(format!("s1 AND failed at cycle {cyc}"));
+        }
+        // Check s2 fast vs sparse
+        eval_s2_cycle_fast(&w, rom.rom_base, rom.ram_base, &mut s2a, &mut s2b, &mut s2c);
+        for r in 0..S2_NUM_ROWS {
+            if s2a[r] * s2b[r] != s2c[r] {
+                return Err(format!("s2 row {r} failed at cycle {cyc} (mpc={})", trace.mpc[cyc]));
+            }
+            if cyc < 16 {
+                let (sa, sb, sc) = eval_sparse_row(&r1cs.s2_rows[r], &w);
+                if (sa, sb, sc) != (s2a[r], s2b[r], s2c[r]) {
+                    return Err(format!(
+                        "s2 fast/sparse mismatch at cycle {cyc}, row {r}: fast=({:?},{:?},{:?}) sparse=({:?},{:?},{:?})",
+                        s2a[r], s2b[r], s2c[r], sa, sb, sc
+                    ));
+                }
+            }
+        }
+        // Check cross-step PC continuity
+        if cyc + 1 < trace.num_cycles {
+            let e = rom.entries[trace.mpc[cyc] as usize];
+            let next_e = rom.entries[trace.mpc[cyc + 1] as usize];
+            if (e.flags & flag_bit(F_IS_JALR)) != 0 {
+                let target_word = ((w[7] >> 16) & 0x7fff) as u16;
+                if next_e.arch_pc_word != target_word || !next_e.is_first_uop {
+                    return Err(format!("jalr continuity failed at cycle {cyc}"));
+                }
+            } else {
+                let expected_mpc = (w[7] & 0xffff) as u16;
+                if next_e.micro_pc != expected_mpc {
+                    return Err(format!(
+                        "pc continuity failed at cycle {cyc}: expected mpc {expected_mpc}, got {}",
+                        next_e.micro_pc
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnetar_spec::Instruction;
+
+    fn enc(op: Op, rd: u8, rs1: u8, rs2: u8, imm: i64, shamt: u8) -> u32 {
+        Instruction {
+            op,
+            rd,
+            rs1,
+            rs2,
+            imm,
+            shamt,
+        }
+        .encode()
+    }
+
+    #[test]
+    fn rv64i_all_ops_satisfy_dual_simd_r1cs() {
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let prog = vec![
+            // Setup base address x10 = 0x1000_0000
+            enc(Op::Lui, 10, 0, 0, 0x1000_0000, 0),
+            // Arithmetic & bitwise & comparisons
+            enc(Op::Addi, 1, 0, 0, -5, 0),
+            enc(Op::Addi, 2, 0, 0, 17, 0),
+            enc(Op::Add, 3, 1, 2, 0, 0),       // 12
+            enc(Op::Sub, 4, 2, 1, 0, 0),       // 22
+            enc(Op::Addw, 5, 1, 2, 0, 0),      // 12
+            enc(Op::Subw, 6, 1, 2, 0, 0),      // -22
+            enc(Op::Addiw, 7, 2, 0, -100, 0),  // -83
+            enc(Op::And, 8, 1, 2, 0, 0),
+            enc(Op::Or, 9, 1, 2, 0, 0),
+            enc(Op::Xor, 11, 1, 2, 0, 0),
+            enc(Op::Andi, 12, 2, 0, 0xf, 0),
+            enc(Op::Ori, 13, 2, 0, 0x100, 0),
+            enc(Op::Xori, 14, 2, 0, 0xff, 0),
+            enc(Op::Slt, 15, 1, 2, 0, 0),      // -5 < 17 => 1
+            enc(Op::Sltu, 16, 1, 2, 0, 0),     // u64::MAX-4 < 17 => 0
+            enc(Op::Slti, 17, 1, 0, -10, 0),   // -5 < -10 => 0
+            enc(Op::Sltiu, 18, 2, 0, 20, 0),   // 17 < 20 => 1
+            enc(Op::Auipc, 19, 0, 0, 0x2000, 0),
+            // Immediate shifts
+            enc(Op::Slli, 20, 2, 0, 0, 5),
+            enc(Op::Srli, 21, 1, 0, 0, 4),
+            enc(Op::Srai, 22, 1, 0, 0, 2),
+            enc(Op::Slliw, 23, 2, 0, 0, 28),
+            enc(Op::Srliw, 24, 1, 0, 0, 1),
+            enc(Op::Sraiw, 25, 1, 0, 0, 1),
+            // Register shifts (expanded to virtual instructions!)
+            enc(Op::Addi, 26, 0, 0, 3, 0),
+            enc(Op::Sll, 27, 2, 26, 0, 0),
+            enc(Op::Srl, 28, 1, 26, 0, 0),
+            enc(Op::Sra, 29, 1, 26, 0, 0),
+            enc(Op::Sllw, 27, 2, 26, 0, 0),
+            enc(Op::Srlw, 28, 1, 26, 0, 0),
+            enc(Op::Sraw, 29, 1, 26, 0, 0),
+            // Sub-word stores & loads across all lanes
+            enc(Op::Sd, 0, 10, 1, 0, 0),
+            enc(Op::Sb, 0, 10, 2, 3, 0),
+            enc(Op::Sh, 0, 10, 4, 4, 0),
+            enc(Op::Sw, 0, 10, 13, 8, 0),
+            enc(Op::Ld, 20, 10, 0, 0, 0),
+            enc(Op::Lb, 21, 10, 0, 3, 0),
+            enc(Op::Lbu, 22, 10, 0, 3, 0),
+            enc(Op::Lh, 23, 10, 0, 4, 0),
+            enc(Op::Lhu, 24, 10, 0, 4, 0),
+            enc(Op::Lw, 25, 10, 0, 8, 0),
+            enc(Op::Lwu, 26, 10, 0, 8, 0),
+            // Branches (taken and not taken)
+            enc(Op::Beq, 0, 3, 5, 8, 0),       // 12 == 12 -> skip next
+            enc(Op::Addi, 30, 0, 0, 999, 0),   // skipped
+            enc(Op::Bne, 0, 1, 2, 8, 0),       // -5 != 17 -> skip next
+            enc(Op::Addi, 30, 0, 0, 999, 0),   // skipped
+            enc(Op::Blt, 0, 1, 2, 8, 0),       // -5 < 17 -> skip next
+            enc(Op::Addi, 30, 0, 0, 999, 0),   // skipped
+            enc(Op::Bge, 0, 2, 1, 8, 0),       // 17 >= -5 -> skip next
+            enc(Op::Addi, 30, 0, 0, 999, 0),   // skipped
+            enc(Op::Bltu, 0, 2, 1, 8, 0),      // 17 <u -5 -> skip next
+            enc(Op::Addi, 30, 0, 0, 999, 0),   // skipped
+            enc(Op::Bgeu, 0, 1, 2, 8, 0),      // -5 >=u 17 -> skip next
+            enc(Op::Addi, 30, 0, 0, 999, 0),   // skipped
+            // JAL + 2-uop JALR (rd != 0, imm != 0) + 1-uop JALR (return)
+            enc(Op::Jal, 20, 0, 0, 8, 0),      // skip next instruction, write return pc to x20
+            enc(Op::Addi, 30, 0, 0, 999, 0),   // skipped
+            enc(Op::Auipc, 31, 0, 0, 0, 0),    // x31 = pc of this Auipc
+            enc(Op::Jalr, 31, 31, 0, 12, 0),   // 2-uop JALR: jump to pc+12 (func), x31 = pc+8 (ecall)
+            enc(Op::Ecall, 0, 0, 0, 0, 0),     // halt upon return
+            // func: x30 = 42; jalr x0, x31, 0
+            enc(Op::Addi, 30, 0, 0, 42, 0),
+            enc(Op::Jalr, 0, 31, 0, 0, 0),
+        ];
+
+        let image = ProgramImage::new(rom_base, prog);
+        let config = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 256,
+        };
+        let rom = preprocess_rv64i(&image, &config, 16).unwrap();
+        let trace = execute_compact(&rom, &[], 128).unwrap();
+        check_dual_r1cs(&rom, &trace).unwrap();
+
+        assert_eq!(trace.final_regs[3], 12);
+        assert_eq!(trace.final_regs[4], 22);
+        assert_eq!(trace.final_regs[15], 1);
+        assert_eq!(trace.final_regs[16], 0);
+        assert_eq!(trace.final_regs[27], 17u64 << 3);
+        assert_eq!(trace.final_regs[28], ((-5i64 as u32) >> 3) as i32 as u64);
+        assert_eq!(trace.final_regs[29], ((-5i32) >> 3) as i64 as u64);
+        assert_eq!(trace.final_regs[30], 42);
+    }
+}

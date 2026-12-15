@@ -773,6 +773,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "magnetar-fast"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "bytemuck",
+ "libc",
+ "magnetar-spec",
+ "rayon",
+ "serde",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "magnetar-guest"
 version = "0.1.0"
 dependencies = [

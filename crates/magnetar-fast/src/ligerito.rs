@@ -1,0 +1,935 @@
+//! Multilinear Ligerito Polynomial Commitment Scheme over `Gf128`.
+//!
+//! Configured for **120-bit provable security** using only proven Reed–Solomon
+//! proximity gaps within the unique-decoding radius (`inv_rate = 4`, `Q = 178`
+//! queries => `(5/8)^178 < 2^(-120.7)` per level) and SHA-256 Merkle trees.
+//!
+//! Supports direct multilinear point evaluations `P_tilde(r) = v` for arbitrary
+//! `r in K^log_size` via rank-1 tensor reduction:
+//! 1. Commit `P` as an `m_0 x n_0` row-contiguous matrix (columns RS-encoded at rate 1/4,
+//!    rows SHA-256 Merkle-committed).
+//! 2. Given `(r_col, r_row)` and `v`, compute `u[col] = sum_row P[row, col] * eq(r_row, row)`
+//!    and run `log(n_0)` sumcheck rounds on `<u, eq(r_col)> = v` to obtain fresh
+//!    random column-folding challenges `rho_0` and residual claim `<v_1, eq(r_row)> = u_tilde(rho_0)`.
+//! 3. Fold `P` into `v_1[row] = sum_col P[row, col] * eq(rho_0, col)`, glue the
+//!    residual claim with the Level-0 Ligero query claim, and recurse down to small `yr`.
+
+use crate::field::{eq_eval, eq_table, Gf128};
+use crate::merkle::{
+    hash_leaf_batch, hash_leaf_bytes, verify_pruned, Hash, MerkleTree, PrunedMerkleProof,
+};
+use crate::ntt::BinaryRsCode;
+use crate::sumcheck::{prove_product2, prove_product2_rounds, verify_sumcheck, RoundPoly};
+use crate::transcript::Transcript;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Rate `1/4` (`log_inv_rate = 2`) => unique-decoding radius `delta/2 = 3/8`.
+/// `(1 - 3/8)^178 = (5/8)^178 = 2^(-120.7) < 2^(-120)`.
+pub const LIGERITO_LOG_INV_RATE: usize = 2;
+pub const LIGERITO_QUERIES_120BIT: usize = 178;
+
+#[derive(Debug, Error)]
+pub enum LigeritoError {
+    #[error("polynomial length {actual} does not match 2^{expected_log}")]
+    LengthMismatch { actual: usize, expected_log: usize },
+    #[error("evaluation point length {actual} does not match {expected}")]
+    PointMismatch { actual: usize, expected: usize },
+    #[error("Ligerito verification failed: {0}")]
+    Verify(&'static str),
+}
+
+/// Public shape parameters for a Ligerito instance of `2^log_size` `Gf128` elements.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LigeritoConfig {
+    pub log_size: usize,
+    /// Level 0 matrix: `2^initial_log_m` rows x `2^initial_k` columns.
+    pub initial_log_m: usize,
+    pub initial_k: usize,
+    /// Recursive levels `t = 0..recursive_steps`: `2^log_dims[t]` rows x `2^ks[t]` columns.
+    pub log_dims: Vec<usize>,
+    pub ks: Vec<usize>,
+    pub num_queries: usize,
+}
+
+impl LigeritoConfig {
+    /// Plan balanced dimensions for any `log_size` (typically 8..=28) with
+    /// 120-bit provable UDR security.
+    pub fn for_log_size(log_size: usize) -> Self {
+        Self::for_log_size_with_queries(log_size, LIGERITO_QUERIES_120BIT)
+    }
+
+    pub fn for_log_size_with_queries(log_size: usize, num_queries: usize) -> Self {
+        assert!(log_size >= 6, "Ligerito log_size must be >= 6");
+        // Choose `initial_k` so Level-0 Merkle tree memory, NTT coset size, and proof size
+        // stay balanced across scales: 64 cols (1 KiB/row) for 2^21..2^22 halves the Merkle
+        // tree RAM (256 MiB -> 128 MiB at 2^22) and saves 1 NTT layer!
+        let initial_k = if log_size >= 24 {
+            6 // 64 Gf128s = 1024 B/row
+        } else if log_size >= 14 {
+            5 // 32 Gf128s = 512 B/row
+        } else {
+            3.min(log_size - 3)
+        };
+        let initial_log_m = log_size - initial_k;
+
+        // Recursively fold by 4 variables per step (`16` columns = 256 B/row)
+        // until the remaining vector `yr` has length <= 256 (`log <= 8`).
+        let mut log_dims = Vec::new();
+        let mut ks = Vec::new();
+        let mut cur = initial_log_m;
+        loop {
+            if cur <= 8 {
+                let k = (cur / 2).max(1);
+                let next_m = cur - k;
+                log_dims.push(next_m);
+                ks.push(k);
+                break;
+            }
+            let k = 4.min(cur - 4);
+            let next_m = cur - k;
+            log_dims.push(next_m);
+            ks.push(k);
+            cur = next_m;
+            if cur <= 8 {
+                break;
+            }
+        }
+
+        Self {
+            log_size,
+            initial_log_m,
+            initial_k,
+            log_dims,
+            ks,
+            num_queries,
+        }
+    }
+
+    pub fn recursive_steps(&self) -> usize {
+        self.log_dims.len()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        if self.initial_log_m + self.initial_k != self.log_size {
+            return false;
+        }
+        if self.log_dims.is_empty() || self.log_dims.len() != self.ks.len() {
+            return false;
+        }
+        let mut expected = self.initial_log_m;
+        for (&lm, &k) in self.log_dims.iter().zip(&self.ks) {
+            if lm + k != expected || k == 0 {
+                return false;
+            }
+            expected = lm;
+        }
+        self.num_queries > 0
+    }
+}
+
+/// Public commitment root (32-byte SHA-256 Merkle root).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LigeritoCommitment {
+    pub root: Hash,
+    pub log_size: usize,
+}
+
+/// Prover state retained between Step 1 (Commit) and Step 7 (Open).
+///
+/// Stores the Level-0 encoded codeword column-major (`n_0` columns of length
+/// `4 * m_0`) and its Merkle tree so Step 7 opening requires ZERO re-encoding!
+pub struct LigeritoProverState {
+    pub config: LigeritoConfig,
+    pub rs0: BinaryRsCode,
+    /// Column-major encoded codeword: `n_0` columns of `4 * m_0` elements.
+    cols: Vec<Gf128>,
+    num_rows: usize,
+    num_cols: usize,
+    tree: MerkleTree,
+}
+
+impl LigeritoProverState {
+    #[inline]
+    pub fn commitment(&self) -> LigeritoCommitment {
+        LigeritoCommitment {
+            root: self.tree.root(),
+            log_size: self.config.log_size,
+        }
+    }
+
+    #[inline]
+    fn row(&self, q: usize) -> Vec<Gf128> {
+        let mut out = Vec::with_capacity(self.num_cols);
+        for c in 0..self.num_cols {
+            out.push(self.cols[c * self.num_rows + q]);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LevelProof {
+    pub opened_rows: Vec<Vec<Gf128>>,
+    pub merkle_proof: PrunedMerkleProof,
+}
+
+/// Complete multilinear evaluation proof for `P_tilde(point) = value`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LigeritoProof {
+    pub config: LigeritoConfig,
+    /// `initial_k` rounds of rank-1 column sumcheck binding `r_col` -> `rho_0`.
+    pub col_eval_rounds: Vec<RoundPoly>,
+    /// Recursive commitments `cm_1 .. cm_{steps}`.
+    pub recursive_commitments: Vec<Hash>,
+    /// Level 0 Ligero query proof.
+    pub initial_proof: LevelProof,
+    /// Claimed inner product `s_0` for Level 0 queries.
+    pub initial_s: Gf128,
+    /// Recursive level query proofs (`steps - 1` of them).
+    pub recursive_proofs: Vec<LevelProof>,
+    /// Claimed inner products `s_t` for recursive levels (`steps - 1`).
+    pub recursive_s: Vec<Gf128>,
+    /// All recursive sumcheck rounds concatenated across `steps` levels.
+    pub sumcheck_rounds: Vec<RoundPoly>,
+    /// Final small folded message `yr`.
+    pub yr: Vec<Gf128>,
+    /// Final Ligero query proof on the last committed level.
+    pub final_proof: LevelProof,
+}
+
+/// Commit a row-contiguous matrix `poly` (`m * n` elements) by RS-encoding its
+/// `n` columns to length `4 * m` and Merkle-committing the `4 * m` rows.
+fn commit_matrix(
+    poly: &[Gf128],
+    m: usize,
+    n: usize,
+    rs: &BinaryRsCode,
+) -> (Vec<Gf128>, usize, MerkleTree) {
+    let block = rs.block_len();
+    debug_assert_eq!(poly.len(), m * n);
+    debug_assert_eq!(rs.msg_len(), m);
+
+    let t_alloc = std::time::Instant::now();
+    // Allocate uninitialized column-major encoded buffer (every element is overwritten
+    // in steps 1 & 2 below in parallel before any read — avoids single-threaded 2 GiB memset!).
+    let total_elems = n * block;
+    let mut cols: Vec<Gf128> = Vec::with_capacity(total_elems);
+    unsafe {
+        cols.set_len(total_elems);
+    }
+    let alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
+
+    let t_ntt = std::time::Instant::now();
+    // 1. Tiled transpose `poly` (m x n row-major) into coset 0 of each column (sequential reads!).
+    const TILE_ROWS: usize = 1024;
+    struct ColsPtr(*mut Gf128);
+    unsafe impl Send for ColsPtr {}
+    unsafe impl Sync for ColsPtr {}
+    let dst_ptr = ColsPtr(cols.as_mut_ptr());
+    poly.par_chunks(TILE_ROWS * n)
+        .enumerate()
+        .for_each(|(tile_idx, tile)| {
+            let r0 = tile_idx * TILE_ROWS;
+            let p = &dst_ptr;
+            let base_ptr = p.0;
+            for (i, row) in tile.chunks_exact(n).enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    // SAFETY: each (tile, i, c) writes a unique index `c * block + r0 + i`.
+                    unsafe {
+                        *base_ptr.add(c * block + r0 + i) = v;
+                    }
+                }
+            }
+        });
+
+    // 2. Replicate coset 0 into cosets 1..4 in parallel per column.
+    let num_cosets = block / m;
+    cols.par_chunks_mut(block).for_each(|col| {
+        for coset in 1..num_cosets {
+            col.copy_within(0..m, coset * m);
+        }
+    });
+
+    // 3. Encode ALL `n * num_cosets` cosets in parallel (4x finer work-stealing granularity,
+    //    eliminating E-core tail latency on heterogeneous Apple Silicon!).
+    cols.par_chunks_mut(m).enumerate().for_each(|(idx, coset_buf)| {
+        let coset_idx = idx % num_cosets;
+        rs.ntt_coset_slice(coset_buf, coset_idx);
+    });
+    let ntt_ms = t_ntt.elapsed().as_secs_f64() * 1000.0;
+
+    let t_merkle = std::time::Instant::now();
+    // Hash rows in cache-friendly tiles of 256 rows directly into the Merkle tree leaves!
+    let tree = MerkleTree::build_with(block, |r0, out_hashes| {
+        let rows = out_hashes.len();
+        let mut tile_buf = vec![Gf128::ZERO; rows * n];
+        for c in 0..n {
+            let src = &cols[c * block + r0..c * block + r0 + rows];
+            for (i, &v) in src.iter().enumerate() {
+                tile_buf[i * n + c] = v;
+            }
+        }
+        hash_leaf_batch(bytemuck::cast_slice(&tile_buf), n * 16, out_hashes);
+    });
+    let merkle_ms = t_merkle.elapsed().as_secs_f64() * 1000.0;
+    if std::env::var_os("MAGNETAR_PROFILE_LIGERITO").is_some() && m >= 16384 {
+        eprintln!(
+            "  ligerito commit ({m}x{n}, cw={} MiB): alloc={alloc_ms:.1}ms ntt={ntt_ms:.1}ms merkle={merkle_ms:.1}ms",
+            (n * block * 16) / (1024 * 1024)
+        );
+    }
+
+    (cols, block, tree)
+}
+
+/// Commit to a multilinear polynomial `poly` of `2^log_size` `Gf128` elements.
+pub fn commit(poly: &[Gf128]) -> Result<LigeritoProverState, LigeritoError> {
+    assert!(poly.len().is_power_of_two());
+    let log_size = poly.len().trailing_zeros() as usize;
+    let config = LigeritoConfig::for_log_size(log_size);
+    commit_with_config(poly, config)
+}
+
+pub fn commit_with_config(
+    poly: &[Gf128],
+    config: LigeritoConfig,
+) -> Result<LigeritoProverState, LigeritoError> {
+    if poly.len() != 1usize << config.log_size {
+        return Err(LigeritoError::LengthMismatch {
+            actual: poly.len(),
+            expected_log: config.log_size,
+        });
+    }
+    let m0 = 1usize << config.initial_log_m;
+    let n0 = 1usize << config.initial_k;
+    let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
+    let (cols, num_rows, tree) = commit_matrix(poly, m0, n0, &rs0);
+    Ok(LigeritoProverState {
+        config,
+        rs0,
+        cols,
+        num_rows,
+        num_cols: n0,
+        tree,
+    })
+}
+
+/// Induce the length-`2^log_m` batched generator vector `b` and inner product `s`:
+/// `b[i] = sum_{t=0}^{Q-1} alpha^t * G[queries[t], i]`,
+/// `s    = sum_{t=0}^{Q-1} alpha^t * <opened_rows[t], eq(rho)>`.
+fn induce_sumcheck_poly(
+    rs: &BinaryRsCode,
+    opened_rows: &[Vec<Gf128>],
+    rho: &[Gf128],
+    queries: &[usize],
+    alpha: Gf128,
+) -> (Vec<Gf128>, Gf128) {
+    let m = rs.msg_len();
+    let eq_rho = eq_table(rho);
+    let q_count = queries.len();
+
+    // Precompute powers `alpha^0, alpha^1, ..., alpha^(Q-1)`
+    let mut alphas = Vec::with_capacity(q_count);
+    let mut cur = Gf128::ONE;
+    for _ in 0..q_count {
+        alphas.push(cur);
+        cur *= alpha;
+    }
+
+    // Compute `s = sum_t alpha^t * <opened_rows[t], eq_rho>`
+    let mut s = Gf128::ZERO;
+    for (row, &at) in opened_rows.iter().zip(&alphas) {
+        s += at * Gf128::dot(row, &eq_rho);
+    }
+
+    // Compute `b[i] = sum_t alpha^t * prod_{j=0}^{log_m-1} (1, a_t[j])[i_j]`
+    // Parallelize over queries when `m` is large? Better: split `b` into chunks or
+    // compute per-query tensor products into thread-local accumulators!
+    let log_m = rs.log_msg;
+    let b = if m >= 4096 {
+        // Split each query's `log_m` variables into low `half_b` and high `log_m - half_b`
+        // so we parallelize across chunks of `b` with zero contention!
+        let lo_bits = log_m / 2;
+        let hi_bits = log_m - lo_bits;
+        let lo_len = 1usize << lo_bits;
+        let hi_len = 1usize << hi_bits;
+
+        let query_factors: Vec<(Vec<Gf128>, Vec<Gf128>)> = queries
+            .iter()
+            .zip(&alphas)
+            .map(|(&q, &at)| {
+                let a = rs.subspace_evals(q);
+                let lo = tensor_1_a(&a[..lo_bits], Gf128::ONE);
+                let hi = tensor_1_a(&a[lo_bits..], at);
+                (lo, hi)
+            })
+            .collect();
+
+        let mut b = vec![Gf128::ZERO; m];
+        b.par_chunks_mut(lo_len)
+            .enumerate()
+            .for_each(|(hi_idx, slice)| {
+                for (lo_vec, hi_vec) in &query_factors {
+                    let h = hi_vec[hi_idx];
+                    Gf128::axpy_slice(slice, lo_vec, h);
+                }
+            });
+        let _ = hi_len;
+        b
+    } else {
+        let mut b = vec![Gf128::ZERO; m];
+        for (&q, &at) in queries.iter().zip(&alphas) {
+            let a = rs.subspace_evals(q);
+            let row = tensor_1_a(&a, at);
+            Gf128::xor_assign_slice(&mut b, &row);
+        }
+        b
+    };
+
+    (b, s)
+}
+
+/// Build `scale * bigotimes_{j=0}^{k-1} (1, a[j])` (LSB-first: `a[0]` is bit 0).
+fn tensor_1_a(a: &[Gf128], scale: Gf128) -> Vec<Gf128> {
+    let mut out = vec![Gf128::ZERO; 1usize << a.len()];
+    out[0] = scale;
+    for (bit, &aj) in a.iter().enumerate() {
+        let half = 1usize << bit;
+        for i in 0..half {
+            out[i + half] = out[i] * aj;
+        }
+    }
+    out
+}
+
+/// Open a committed polynomial `poly` at an arbitrary multilinear point `point`
+/// (`point[0]` is LSB, matching `mle_eval`).
+///
+/// Consumes `state` so the large Level-0 codeword is freed immediately after
+/// Level-0 queries are extracted!
+pub fn open_multilinear(
+    state: LigeritoProverState,
+    poly: &[Gf128],
+    point: &[Gf128],
+    value: Gf128,
+    transcript: &mut Transcript,
+) -> Result<LigeritoProof, LigeritoError> {
+    let cfg = state.config.clone();
+    if poly.len() != 1usize << cfg.log_size {
+        return Err(LigeritoError::LengthMismatch {
+            actual: poly.len(),
+            expected_log: cfg.log_size,
+        });
+    }
+    if point.len() != cfg.log_size {
+        return Err(LigeritoError::PointMismatch {
+            actual: point.len(),
+            expected: cfg.log_size,
+        });
+    }
+
+    let m0 = 1usize << cfg.initial_log_m;
+    let n0 = 1usize << cfg.initial_k;
+    let (r_col, r_row) = point.split_at(cfg.initial_k);
+
+    // Absorb commitment, point, and claimed value into transcript.
+    let cm0 = state.tree.root();
+    transcript.absorb_hash(b"ligerito-cm0", &cm0);
+    transcript.absorb_gf128_slice(b"ligerito-point", point);
+    transcript.absorb_gf128(b"ligerito-value", value);
+
+    // Step 1: Compute `u[col] = sum_row poly[row * n0 + col] * eq(r_row, row)`
+    // in parallel across rows (O(m0 * n0), zero extra full-size buffers!).
+    let eq_r_row = eq_table(r_row);
+    let u = compute_row_folded_cols(poly, &eq_r_row, m0, n0);
+
+    // Run `initial_k` product sumcheck rounds on `<u, eq(r_col)> = value`.
+    let eq_r_col = eq_table(r_col);
+    let (col_sc, rho_0, u_at_rho0, _eq_col_at_rho0) =
+        prove_product2(u, eq_r_col, cfg.initial_k, transcript);
+
+    // Step 2: Compute `v_1[row] = sum_col poly[row * n0 + col] * eq(rho_0, col)`.
+    let eq_rho0 = eq_table(&rho_0);
+    let mut v: Vec<Gf128> = poly
+        .par_chunks_exact(n0)
+        .map(|row| Gf128::dot(row, &eq_rho0))
+        .collect();
+
+    // Commit `v_1` as Level 1 (`dims[0]`).
+    let mut rs_prev = BinaryRsCode::new(
+        cfg.log_dims[0],
+        cfg.log_dims[0] + LIGERITO_LOG_INV_RATE,
+    );
+    let m1 = 1usize << cfg.log_dims[0];
+    let n1 = 1usize << cfg.ks[0];
+    let (mut cols_prev, mut rows_prev, mut tree_prev) = commit_matrix(&v, m1, n1, &rs_prev);
+    let cm1 = tree_prev.root();
+    let mut recursive_commitments = vec![cm1];
+    transcript.absorb_hash(b"ligerito-cm", &cm1);
+
+    // Step 3: Level-0 Ligero queries + induce `b_0` and `s_0`, then DROP Level-0 codeword!
+    let queries0 = transcript.challenge_distinct_queries(state.num_rows, cfg.num_queries);
+    let alpha0 = transcript.challenge_gf128();
+    let opened_rows0: Vec<Vec<Gf128>> = queries0.iter().map(|&q| state.row(q)).collect();
+    let merkle_proof0 = state.tree.prove(&queries0);
+    let (b0, initial_s) = induce_sumcheck_poly(&state.rs0, &opened_rows0, &rho_0, &queries0, alpha0);
+    // Free the large Level-0 codeword and Merkle tree right away!
+    drop(state);
+
+    transcript.absorb_gf128(b"ligerito-s0", initial_s);
+    let initial_proof = LevelProof {
+        opened_rows: opened_rows0,
+        merkle_proof: merkle_proof0,
+    };
+
+    // Glue residual evaluation claim `<v_1, eq(r_row)> = u_at_rho0` with
+    // Level-0 query claim `<v_1, b0> = initial_s` using random `beta0`.
+    let beta0 = transcript.challenge_gf128();
+    let mut basis = eq_r_row;
+    Gf128::axpy_slice(&mut basis, &b0, beta0);
+    let _running_claim = u_at_rho0 + beta0 * initial_s;
+
+    // Step 4: Recursive folding levels.
+    let steps = cfg.recursive_steps();
+    let mut sumcheck_rounds = Vec::new();
+    let mut recursive_proofs = Vec::with_capacity(steps.saturating_sub(1));
+    let mut recursive_s = Vec::with_capacity(steps.saturating_sub(1));
+
+    for step in 0..steps {
+        let (step_rounds, rs_chal) =
+            prove_product2_rounds(&mut v, &mut basis, cfg.ks[step], transcript);
+        sumcheck_rounds.extend(step_rounds);
+
+        if step == steps - 1 {
+            transcript.absorb_gf128_slice(b"ligerito-yr", &v);
+            let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
+            let n_cur = 1usize << cfg.ks[step];
+            let opened_rows: Vec<Vec<Gf128>> = queries
+                .iter()
+                .map(|&q| {
+                    (0..n_cur)
+                        .map(|c| cols_prev[c * rows_prev + q])
+                        .collect()
+                })
+                .collect();
+            let merkle_proof = tree_prev.prove(&queries);
+            let final_proof = LevelProof {
+                opened_rows,
+                merkle_proof,
+            };
+            return Ok(LigeritoProof {
+                config: cfg,
+                col_eval_rounds: col_sc.rounds,
+                recursive_commitments,
+                initial_proof,
+                initial_s,
+                recursive_proofs,
+                recursive_s,
+                sumcheck_rounds,
+                yr: v,
+                final_proof,
+            });
+        }
+
+        // Commit folded `v` as next level `step + 1`.
+        let next_rs = BinaryRsCode::new(
+            cfg.log_dims[step + 1],
+            cfg.log_dims[step + 1] + LIGERITO_LOG_INV_RATE,
+        );
+        let m_next = 1usize << cfg.log_dims[step + 1];
+        let n_next = 1usize << cfg.ks[step + 1];
+        let (cols_next, rows_next, tree_next) = commit_matrix(&v, m_next, n_next, &next_rs);
+        let cm_next = tree_next.root();
+        recursive_commitments.push(cm_next);
+        transcript.absorb_hash(b"ligerito-cm", &cm_next);
+
+        // Open previous level (`step`).
+        let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
+        let alpha = transcript.challenge_gf128();
+        let n_cur = 1usize << cfg.ks[step];
+        let opened_rows: Vec<Vec<Gf128>> = queries
+            .iter()
+            .map(|&q| {
+                (0..n_cur)
+                    .map(|c| cols_prev[c * rows_prev + q])
+                    .collect()
+            })
+            .collect();
+        let merkle_proof = tree_prev.prove(&queries);
+        let (b_step, s_step) =
+            induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, alpha);
+        transcript.absorb_gf128(b"ligerito-s", s_step);
+        recursive_proofs.push(LevelProof {
+            opened_rows,
+            merkle_proof,
+        });
+        recursive_s.push(s_step);
+
+        let beta = transcript.challenge_gf128();
+        Gf128::axpy_slice(&mut basis, &b_step, beta);
+
+        cols_prev = cols_next;
+        rows_prev = rows_next;
+        tree_prev = tree_next;
+        rs_prev = next_rs;
+    }
+
+    unreachable!()
+}
+
+fn compute_row_folded_cols(
+    poly: &[Gf128],
+    eq_r_row: &[Gf128],
+    m0: usize,
+    n0: usize,
+) -> Vec<Gf128> {
+    if m0 >= 2048 {
+        (0..m0)
+            .into_par_iter()
+            .chunks(1024)
+            .map(|chunk| {
+                let mut acc = vec![Gf128::ZERO; n0];
+                for row in chunk {
+                    let w = eq_r_row[row];
+                    let row_slice = &poly[row * n0..(row + 1) * n0];
+                    Gf128::axpy_slice(&mut acc, row_slice, w);
+                }
+                acc
+            })
+            .reduce(
+                || vec![Gf128::ZERO; n0],
+                |mut a, b| {
+                    Gf128::xor_assign_slice(&mut a, &b);
+                    a
+                },
+            )
+    } else {
+        let mut acc = vec![Gf128::ZERO; n0];
+        for row in 0..m0 {
+            let w = eq_r_row[row];
+            let row_slice = &poly[row * n0..(row + 1) * n0];
+            Gf128::axpy_slice(&mut acc, row_slice, w);
+        }
+        acc
+    }
+}
+
+/// Factored representation of the verifier's running basis `B`:
+/// - `eq_term`: `(scale, r_row, offset)` representing `scale * eq(r_row[offset..], ·)`
+/// - `rows`: list of `(coeff, a_vec, offset)` representing `coeff * bigotimes_{j>=off} (1, a[j])`
+struct VerifierBasis {
+    eq_scale: Gf128,
+    eq_point: Vec<Gf128>,
+    eq_off: usize,
+    rows: Vec<(Gf128, Vec<Gf128>, usize)>,
+}
+
+impl VerifierBasis {
+    fn new(r_row: &[Gf128]) -> Self {
+        Self {
+            eq_scale: Gf128::ONE,
+            eq_point: r_row.to_vec(),
+            eq_off: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    fn add_queries(
+        &mut self,
+        rs: &BinaryRsCode,
+        opened_rows: &[Vec<Gf128>],
+        queries: &[usize],
+        rho: &[Gf128],
+        alpha: Gf128,
+        scale: Gf128,
+    ) -> Gf128 {
+        let eq_rho = eq_table(rho);
+        let mut cur_alpha = Gf128::ONE;
+        let mut s = Gf128::ZERO;
+        for (row, &q) in opened_rows.iter().zip(queries) {
+            s += cur_alpha * Gf128::dot(row, &eq_rho);
+            let a = rs.subspace_evals(q);
+            self.rows.push((scale * cur_alpha, a, 0));
+            cur_alpha *= alpha;
+        }
+        s
+    }
+
+    fn fold(&mut self, r: Gf128) {
+        // Fold eq term: `(1+r)*(1+p) + r*p = 1 + p + r` in char 2!
+        self.eq_scale *= Gf128::ONE + self.eq_point[self.eq_off] + r;
+        self.eq_off += 1;
+        // Fold each tensor row: `(1+r)*1 + r*a = 1 + r*(a + 1)`
+        for (c, a, off) in &mut self.rows {
+            *c *= Gf128::ONE + r * (a[*off] + Gf128::ONE);
+            *off += 1;
+        }
+    }
+
+    fn eval_inner(&self, yr: &[Gf128]) -> Gf128 {
+        let eq_rem = eq_table(&self.eq_point[self.eq_off..]);
+        let mut total = self.eq_scale * Gf128::dot(yr, &eq_rem);
+        let row_sum: Gf128 = self
+            .rows
+            .par_iter()
+            .map(|(c, a, off)| *c * tensor_dot_1_a(yr, &a[*off..]))
+            .reduce(|| Gf128::ZERO, |x, y| x + y);
+        total += row_sum;
+        total
+    }
+}
+
+#[inline]
+fn tensor_dot_1_a(yr: &[Gf128], a: &[Gf128]) -> Gf128 {
+    debug_assert_eq!(yr.len(), 1usize << a.len());
+    if a.is_empty() {
+        return yr[0];
+    }
+    let mut cur = yr.to_vec();
+    for &aj in a {
+        let half = cur.len() / 2;
+        for i in 0..half {
+            cur[i] = cur[2 * i] + aj * cur[2 * i + 1];
+        }
+        cur.truncate(half);
+    }
+    cur[0]
+}
+
+fn verify_level_openings(
+    root: &Hash,
+    log_rows: usize,
+    row_len: usize,
+    queries: &[usize],
+    level: &LevelProof,
+) -> bool {
+    if level.opened_rows.len() != queries.len() {
+        return false;
+    }
+    if level.opened_rows.iter().any(|r| r.len() != row_len) {
+        return false;
+    }
+    let leaf_hashes: Vec<Hash> = level
+        .opened_rows
+        .iter()
+        .map(|row| hash_leaf_bytes(bytemuck::cast_slice(row)))
+        .collect();
+    verify_pruned(root, log_rows, queries, &leaf_hashes, &level.merkle_proof)
+}
+
+/// Verify a multilinear Ligerito opening `P_tilde(point) = value` against `commitment`.
+pub fn verify_multilinear(
+    commitment: &LigeritoCommitment,
+    point: &[Gf128],
+    value: Gf128,
+    proof: &LigeritoProof,
+    transcript: &mut Transcript,
+) -> Result<(), LigeritoError> {
+    let cfg = &proof.config;
+    if !cfg.is_valid() || cfg.log_size != commitment.log_size {
+        return Err(LigeritoError::Verify("invalid Ligerito config"));
+    }
+    if point.len() != cfg.log_size {
+        return Err(LigeritoError::Verify("point length mismatch"));
+    }
+    let steps = cfg.recursive_steps();
+    if proof.recursive_commitments.len() != steps
+        || proof.recursive_proofs.len() != steps - 1
+        || proof.recursive_s.len() != steps - 1
+    {
+        return Err(LigeritoError::Verify("proof level count mismatch"));
+    }
+
+    let (r_col, r_row) = point.split_at(cfg.initial_k);
+    transcript.absorb_hash(b"ligerito-cm0", &commitment.root);
+    transcript.absorb_gf128_slice(b"ligerito-point", point);
+    transcript.absorb_gf128(b"ligerito-value", value);
+
+    // Step 1: Verify column sumcheck `<u, eq(r_col)> = value`.
+    let col_sc = crate::sumcheck::SumcheckProof {
+        rounds: proof.col_eval_rounds.clone(),
+    };
+    let (rho_0, col_final) = verify_sumcheck(&col_sc, value, cfg.initial_k, 2, transcript)
+        .ok_or(LigeritoError::Verify("column sumcheck failed"))?;
+    let eq_col_val = eq_eval(r_col, &rho_0);
+    let inv_eq_col = eq_col_val
+        .inv()
+        .ok_or(LigeritoError::Verify("degenerate eq(r_col, rho_0)"))?;
+    let u_at_rho0 = col_final * inv_eq_col;
+
+    // Absorb `cm_1`.
+    transcript.absorb_hash(b"ligerito-cm", &proof.recursive_commitments[0]);
+
+    // Step 2: Verify Level-0 Ligero queries.
+    let log_rows0 = cfg.initial_log_m + LIGERITO_LOG_INV_RATE;
+    let queries0 = transcript.challenge_distinct_queries(1usize << log_rows0, cfg.num_queries);
+    let alpha0 = transcript.challenge_gf128();
+    if !verify_level_openings(
+        &commitment.root,
+        log_rows0,
+        1usize << cfg.initial_k,
+        &queries0,
+        &proof.initial_proof,
+    ) {
+        return Err(LigeritoError::Verify("level 0 Merkle check failed"));
+    }
+    transcript.absorb_gf128(b"ligerito-s0", proof.initial_s);
+    let beta0 = transcript.challenge_gf128();
+
+    let rs0 = BinaryRsCode::new(cfg.initial_log_m, log_rows0);
+    let mut basis = VerifierBasis::new(r_row);
+    let s0_expected = basis.add_queries(
+        &rs0,
+        &proof.initial_proof.opened_rows,
+        &queries0,
+        &rho_0,
+        alpha0,
+        beta0,
+    );
+    if s0_expected != proof.initial_s {
+        return Err(LigeritoError::Verify("level 0 s0 mismatch"));
+    }
+
+    let mut running_claim = u_at_rho0 + beta0 * proof.initial_s;
+    let mut sc_cursor = 0usize;
+
+    for step in 0..steps {
+        let k = cfg.ks[step];
+        if sc_cursor + k > proof.sumcheck_rounds.len() {
+            return Err(LigeritoError::Verify("truncated sumcheck rounds"));
+        }
+        let mut rs_chal = Vec::with_capacity(k);
+        for round in &proof.sumcheck_rounds[sc_cursor..sc_cursor + k] {
+            if round.coeffs.len() != 2 {
+                return Err(LigeritoError::Verify("bad sumcheck round degree"));
+            }
+            transcript.absorb_gf128_slice(b"sc-round", &round.coeffs);
+            let r = transcript.challenge_gf128();
+            running_claim = round.eval_at(running_claim, r);
+            basis.fold(r);
+            rs_chal.push(r);
+        }
+        sc_cursor += k;
+
+        let log_m_cur = cfg.log_dims[step];
+        let log_rows_cur = log_m_cur + LIGERITO_LOG_INV_RATE;
+        let rs_cur = BinaryRsCode::new(log_m_cur, log_rows_cur);
+        let cm_cur = &proof.recursive_commitments[step];
+
+        if step == steps - 1 {
+            if proof.yr.len() != 1usize << log_m_cur {
+                return Err(LigeritoError::Verify("yr length mismatch"));
+            }
+            transcript.absorb_gf128_slice(b"ligerito-yr", &proof.yr);
+            let queries =
+                transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
+            if !verify_level_openings(
+                cm_cur,
+                log_rows_cur,
+                1usize << k,
+                &queries,
+                &proof.final_proof,
+            ) {
+                return Err(LigeritoError::Verify("final Merkle check failed"));
+            }
+            // Check 1: `<yr, B> == running_claim`
+            let expected_claim = basis.eval_inner(&proof.yr);
+            if expected_claim != running_claim {
+                return Err(LigeritoError::Verify("final inner product mismatch"));
+            }
+            // Check 2: For every final query `q`, `<opened_row, eq(rs_chal)> == Enc(yr)[q]`
+            let eq_final = eq_table(&rs_chal);
+            let mut cw_yr = vec![Gf128::ZERO; rs_cur.block_len()];
+            rs_cur.encode_into(&proof.yr, &mut cw_yr);
+            for (row, &q) in proof.final_proof.opened_rows.iter().zip(&queries) {
+                if Gf128::dot(row, &eq_final) != cw_yr[q] {
+                    return Err(LigeritoError::Verify("final Ligero row check failed"));
+                }
+            }
+            if sc_cursor != proof.sumcheck_rounds.len() {
+                return Err(LigeritoError::Verify("trailing sumcheck rounds"));
+            }
+            return Ok(());
+        }
+
+        // Intermediate recursive level.
+        let cm_next = &proof.recursive_commitments[step + 1];
+        transcript.absorb_hash(b"ligerito-cm", cm_next);
+
+        let queries =
+            transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
+        let alpha = transcript.challenge_gf128();
+        if !verify_level_openings(
+            cm_cur,
+            log_rows_cur,
+            1usize << k,
+            &queries,
+            &proof.recursive_proofs[step],
+        ) {
+            return Err(LigeritoError::Verify("recursive Merkle check failed"));
+        }
+        transcript.absorb_gf128(b"ligerito-s", proof.recursive_s[step]);
+        let beta = transcript.challenge_gf128();
+
+        let s_expected = basis.add_queries(
+            &rs_cur,
+            &proof.recursive_proofs[step].opened_rows,
+            &queries,
+            &rs_chal,
+            alpha,
+            beta,
+        );
+        if s_expected != proof.recursive_s[step] {
+            return Err(LigeritoError::Verify("recursive s mismatch"));
+        }
+        running_claim += beta * proof.recursive_s[step];
+    }
+
+    unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::mle_eval;
+
+    #[test]
+    fn ligerito_multilinear_round_trip_and_tamper() {
+        for log_size in [10usize, 14, 16] {
+            let n = 1usize << log_size;
+            let poly: Vec<Gf128> = (0..n)
+                .map(|i| Gf128(((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x1234_5678))
+                .collect();
+            let point: Vec<Gf128> = (0..log_size)
+                .map(|i| Gf128(0xabc0 + (i as u128) * 0x10101))
+                .collect();
+            let value = mle_eval(&poly, &point);
+
+            let state = commit(&poly).unwrap();
+            let cm = state.commitment();
+            let mut pt = Transcript::new(b"test-ligerito");
+            let proof = open_multilinear(state, &poly, &point, value, &mut pt).unwrap();
+
+            let mut vt = Transcript::new(b"test-ligerito");
+            verify_multilinear(&cm, &point, value, &proof, &mut vt).unwrap();
+
+            // Tamper value -> must reject
+            let mut vt_bad = Transcript::new(b"test-ligerito");
+            assert!(verify_multilinear(&cm, &point, value + Gf128::ONE, &proof, &mut vt_bad).is_err());
+
+            // Tamper yr -> must reject
+            let mut bad_proof = proof.clone();
+            bad_proof.yr[0] += Gf128::ONE;
+            let mut vt_bad2 = Transcript::new(b"test-ligerito");
+            assert!(verify_multilinear(&cm, &point, value, &bad_proof, &mut vt_bad2).is_err());
+
+            // Tamper opened row -> must reject
+            let mut bad_proof3 = proof.clone();
+            bad_proof3.initial_proof.opened_rows[0][0] += Gf128::ONE;
+            let mut vt_bad3 = Transcript::new(b"test-ligerito");
+            assert!(verify_multilinear(&cm, &point, value, &bad_proof3, &mut vt_bad3).is_err());
+        }
+    }
+}
