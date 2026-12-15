@@ -1,9 +1,0 @@
-[package]
-name = "magnetar-transcript"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-sha2.workspace = true
-sha3.workspace = true
