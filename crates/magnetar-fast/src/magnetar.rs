@@ -112,13 +112,18 @@ pub fn padded_bc_addr_bits(rom_addr_bits: usize) -> usize {
 /// - `10..16`: 6 Register Twist one-hot components (`8 * T` bits each)
 /// - `16 .. 16 + ram_d`: RAM Twist one-hot components (`16 * T` bits each)
 /// - `16 + ram_d .. 16 + ram_d + bc_d`: Bytecode Shout one-hot components (`16 * T` bits each)
+/// Maximum supported `log_cycles` (prevents shift overflows and guarantees `Ligerito` stays within `2^30` rows).
+pub const MAX_LOG_CYCLES: usize = 28;
+
 pub fn magnetar_mosaic_layout(
     log_cycles: usize,
     ram_addr_bits: usize,
     bc_addr_bits: usize,
 ) -> Result<MosaicLayout, MagnetarError> {
-    if log_cycles < 4 {
-        return Err(MagnetarError::InvalidParams("log_cycles must be >= 4"));
+    if log_cycles < 4 || log_cycles > MAX_LOG_CYCLES {
+        return Err(MagnetarError::InvalidParams(
+            "log_cycles must be in 4..=28",
+        ));
     }
     if ram_addr_bits == 0 || ram_addr_bits > 16 || ram_addr_bits % 4 != 0 {
         return Err(MagnetarError::InvalidParams(
@@ -158,6 +163,7 @@ fn rom_digest(rom: &PreprocessedRom) -> [u8; 32] {
     h.update((rom.ram_addr_bits as u64).to_le_bytes());
     h.update(rom.entry_mpc.to_le_bytes());
     h.update(rom.halt_mpc.to_le_bytes());
+    h.update(rom.trap_mpc.to_le_bytes());
     h.update((rom.entries.len() as u64).to_le_bytes());
     for e in &rom.entries {
         h.update(e.meta_word().to_le_bytes());
@@ -594,7 +600,6 @@ pub fn prove_magnetar(
     // Bind Reg Twist's `(ra1, ra2, wa)` to Bytecode Shout's `(rs1, rs2, rd)`!
     let r_reg_idx_bit = transcript.challenge_vec(3);
     let r_reg_idx_cyc = transcript.challenge_vec(n);
-    let reg_idx_eta = transcript.challenge_gf128();
     let eq_idx_b = eq_table(&r_reg_idx_bit);
     let eq_idx_c = eq_table(&r_reg_idx_cyc);
     let eval_reg_idx = |addrs: &[u16]| -> Gf128 {
@@ -637,6 +642,7 @@ pub fn prove_magnetar(
     ];
     drop(eq_idx_c);
     transcript.absorb_gf128_slice(b"reg-idx-evals", &reg_idx_evals);
+    let reg_idx_eta = transcript.challenge_gf128();
 
     let (reg_idx_bits_proof, reg_idx_oh_claims) = prove_addr_bits_consistency(
         &reg_drefs,
@@ -832,13 +838,24 @@ pub fn verify_magnetar(
     r1cs: Option<&DualCpuR1cs>,
 ) -> Result<(), MagnetarError> {
     warm_up_ring_switch();
+    rom.validate().map_err(MagnetarError::InvalidParams)?;
     let n = proof.log_cycles;
     let ram_addr_bits = rom.ram_addr_bits;
+    if initial_ram.len() > (1usize << ram_addr_bits) {
+        return Err(MagnetarError::InvalidParams(
+            "initial_ram length exceeds 2^ram_addr_bits",
+        ));
+    }
     let bc_addr_bits = padded_bc_addr_bits(rom.rom_addr_bits);
     let ram_d = ram_addr_bits / 4;
     let bc_d = bc_addr_bits / 4;
 
     let layout = magnetar_mosaic_layout(n, ram_addr_bits, bc_addr_bits)?;
+    if proof.commitment.log_size != layout.packed_log_len {
+        return Err(MagnetarError::InvalidParams(
+            "commitment log_size does not match layout",
+        ));
+    }
     let mut transcript = init_magnetar_transcript(rom, initial_ram, n, bc_addr_bits);
     transcript.absorb_bytes(b"mosaic-root", &proof.commitment.root);
 
@@ -910,8 +927,8 @@ pub fn verify_magnetar(
 
     let r_reg_idx_bit = transcript.challenge_vec(3);
     let r_reg_idx_cyc = transcript.challenge_vec(n);
-    let reg_idx_eta = transcript.challenge_gf128();
     transcript.absorb_gf128_slice(b"reg-idx-evals", &proof.reg_idx_evals);
+    let reg_idx_eta = transcript.challenge_gf128();
     let reg_idx_comb = proof.reg_idx_evals[0]
         + reg_idx_eta * proof.reg_idx_evals[1]
         + reg_idx_eta.square() * proof.reg_idx_evals[2];
@@ -1161,5 +1178,108 @@ mod tests {
         let mut bad_proof5 = proof.clone();
         bad_proof5.bytecode_shout.group_fetch_evals[0] += Gf128::ONE;
         assert!(verify_magnetar(&rom, &initial_ram, &bad_proof5, Some(&r1cs)).is_err());
+
+        // Adversarial F-1: forged LigeritoConfig (`num_queries = 1`) must fail!
+        let mut bad_proof6 = proof.clone();
+        bad_proof6.mosaic_proof.ligerito_proof.config.num_queries = 1;
+        assert!(verify_magnetar(&rom, &initial_ram, &bad_proof6, Some(&r1cs)).is_err());
+
+        // Adversarial F-4: out-of-range `proof.log_cycles`, oversized `initial_ram`,
+        // and mismatched cached `DualCpuR1cs` must return Err cleanly (ZERO panics)!
+        for bad_log in [0usize, 3, 29, 64, 100] {
+            let mut bad_lc = proof.clone();
+            bad_lc.log_cycles = bad_log;
+            assert!(verify_magnetar(&rom, &initial_ram, &bad_lc, Some(&r1cs)).is_err());
+        }
+        let oversized_ram = vec![1u64; (1usize << rom.ram_addr_bits) + 1];
+        assert!(verify_magnetar(&rom, &oversized_ram, &proof, Some(&r1cs)).is_err());
+        let wrong_r1cs = build_dual_cpu_r1cs(rom.rom_base + 4, rom.ram_base);
+        assert!(verify_magnetar(&rom, &initial_ram, &proof, Some(&wrong_r1cs)).is_err());
+    }
+
+    #[test]
+    fn adversarial_misaligned_memory_traps_and_illegal_shift_rejected() {
+        use crate::rv64i::{eval_s2_cycle_fast, eval_sparse_row, Rv64Error, S2_NUM_ROWS};
+
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let make_cfg = || MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 64,
+        };
+
+        // 1. F-2: Misaligned loads & stores (`LH/SH` off 1, `LW/SW` off 2, `LD/SD` off 4)
+        // MUST fail both execution AND s2 R1CS alignment rows!
+        let bad_mem_ops = [
+            (Op::Lh, 1i64, 2u64),
+            (Op::Lhu, 3, 2),
+            (Op::Sh, 1, 2),
+            (Op::Lw, 2, 4),
+            (Op::Lwu, 1, 4),
+            (Op::Sw, 3, 4),
+            (Op::Ld, 4, 8),
+            (Op::Sd, 2, 8),
+        ];
+        for (op, off, expected_align) in bad_mem_ops {
+            let prog = vec![
+                enc(Op::Lui, 10, 0, 0, 0x1000_0000, 0),
+                enc(op, 1, 10, 2, off, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+            ];
+            let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &make_cfg(), 16).unwrap();
+            let err = execute_compact(&rom, &[], 16).unwrap_err();
+            match err {
+                Rv64Error::MisalignedMemoryAccess { align, .. } => assert_eq!(align, expected_align),
+                other => panic!("expected MisalignedMemoryAccess for {op:?} off={off}, got {other:?}"),
+            }
+
+            // Also verify directly that a malicious prover crafting a misaligned witness violates s2 R1CS!
+            let e = rom.entries[1];
+            let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+            let mut w = [0u64; 16];
+            w[0] = ram_base; // alu_a
+            w[1] = off as u64; // alu_b
+            let (_sum, carries) = crate::rv64i::compute_adder(w[0], w[1], false);
+            w[2] = carries;
+            w[6] = ((off as u64) & 7) << 56; // low_addr = off & 7
+            let align_mask = (e.branch_mpc & 7) as u64;
+            w[7] = (e.fallthrough_mpc as u64) | (align_mask << 38);
+            w[14] = e.meta_word();
+            w[15] = e.flags as u64;
+            let mut s2a = [Gf128::ZERO; S2_NUM_ROWS];
+            let mut s2b = [Gf128::ZERO; S2_NUM_ROWS];
+            let mut s2c = [Gf128::ZERO; S2_NUM_ROWS];
+            eval_s2_cycle_fast(&w, rom_base, ram_base, &mut s2a, &mut s2b, &mut s2c);
+            let align_violated = (54..57).any(|r| {
+                let (sa, sb, sc) = eval_sparse_row(&r1cs.s2_rows[r], &w);
+                assert_eq!((sa, sb, sc), (s2a[r], s2b[r], s2c[r]));
+                sa * sb != sc
+            });
+            assert!(
+                align_violated,
+                "s2 alignment rows MUST reject misaligned {op:?} at off={off}"
+            );
+        }
+
+        // 2. F-4: EBREAK and ROM fall-through MUST trap (never halt cleanly at `halt_mpc`)!
+        let ebreak_prog = vec![enc(Op::Ebreak, 0, 0, 0, 0, 0)];
+        let rom_eb = preprocess_rv64i(&ProgramImage::new(rom_base, ebreak_prog), &make_cfg(), 16).unwrap();
+        assert!(matches!(execute_compact(&rom_eb, &[], 16), Err(Rv64Error::Trap(_))));
+        assert_eq!(rom_eb.entries[0].fallthrough_mpc, rom_eb.trap_mpc);
+        assert_ne!(rom_eb.trap_mpc, rom_eb.halt_mpc);
+
+        let fallthrough_prog = vec![enc(Op::Addi, 1, 0, 0, 5, 0)];
+        let rom_ft =
+            preprocess_rv64i(&ProgramImage::new(rom_base, fallthrough_prog), &make_cfg(), 16).unwrap();
+        assert!(matches!(execute_compact(&rom_ft, &[], 16), Err(Rv64Error::Trap(_))));
+
+        // 3. F-5: Illegal 32-bit shift-imm encoding with bit 25 set MUST fail decode!
+        let legal_slliw = enc(Op::Slliw, 1, 2, 0, 0, 5);
+        assert!(magnetar_spec::decode(legal_slliw).is_ok());
+        assert!(magnetar_spec::decode(legal_slliw | (1u32 << 25)).is_err());
     }
 }

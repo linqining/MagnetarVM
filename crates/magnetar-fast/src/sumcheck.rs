@@ -144,7 +144,7 @@ pub fn verify_sumcheck(
     max_degree: usize,
     transcript: &mut Transcript,
 ) -> Option<(Vec<Gf128>, Gf128)> {
-    if proof.rounds.len() != num_rounds {
+    if max_degree == 0 || proof.rounds.len() != num_rounds {
         return None;
     }
     let mut claim = initial_claim;

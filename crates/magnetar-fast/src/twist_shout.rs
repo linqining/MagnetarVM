@@ -1114,6 +1114,13 @@ pub fn verify_addr_virtualization(
     proof: &AddrVirtProof,
     transcript: &mut Transcript,
 ) -> Result<Vec<OneHotClaim>, TwistShoutError> {
+    if d == 0 || c_bits == 0 || r_js.is_empty() || r_js.len() != mus.len() || r_k.len() != d * c_bits {
+        return Err(TwistShoutError::Verify("invalid addr virt parameters"));
+    }
+    let n = r_js[0].len();
+    if r_js.iter().any(|rj| rj.len() != n) {
+        return Err(TwistShoutError::Verify("addr virt r_j length mismatch"));
+    }
     if d == 1 && r_js.len() == 1 {
         if !proof.sumcheck.rounds.is_empty() || !proof.comp_evals.is_empty() {
             return Err(TwistShoutError::Verify("unexpected rounds for d=1"));
@@ -1129,7 +1136,6 @@ pub fn verify_addr_virtualization(
     if proof.comp_evals.len() != d {
         return Err(TwistShoutError::Verify("addr virt comp_evals len mismatch"));
     }
-    let n = r_js[0].len();
     let (r_jp, final_claim) =
         verify_sumcheck(&proof.sumcheck, initial_claim, n, d + 1, transcript)
             .ok_or(TwistShoutError::Verify("addr virt sumcheck failed"))?;
@@ -1209,6 +1215,16 @@ pub fn prove_addr_bits_consistency(
     port_etas: &[Gf128],
     transcript: &mut Transcript,
 ) -> (AddrBitsProof, Vec<OneHotClaim>) {
+    assert!(
+        num_ports > 0
+            && d > 0
+            && c_bits > 0
+            && port_etas.len() == num_ports
+            && r_bit.len() < usize::BITS as usize
+            && d * c_bits <= active_addr_bits
+            && d * c_bits <= (1usize << r_bit.len()),
+        "invalid addr bits parameters"
+    );
     let total_comps = num_ports * d;
     debug_assert_eq!(comp_digits.len(), total_comps);
     debug_assert_eq!(port_etas.len(), num_ports);
@@ -1317,6 +1333,16 @@ pub fn verify_addr_bits_consistency(
     proof: &AddrBitsProof,
     transcript: &mut Transcript,
 ) -> Result<Vec<OneHotClaim>, TwistShoutError> {
+    if num_ports == 0
+        || d == 0
+        || c_bits == 0
+        || port_etas.len() != num_ports
+        || r_bit.len() >= usize::BITS as usize
+        || d * c_bits > active_addr_bits
+        || d * c_bits > (1usize << r_bit.len())
+    {
+        return Err(TwistShoutError::Verify("invalid addr bits parameters"));
+    }
     let total_comps = num_ports * d;
     if proof.comp_evals.len() != total_comps {
         return Err(TwistShoutError::Verify("addr bits comp_evals len mismatch"));
@@ -1529,12 +1555,16 @@ fn rw_round0_and_build_sparse(
                         p0 += 1;
                         let v0 = bit_lut.eval_u64(a.2);
                         t0 += a.1 * v0;
-                        if a.2 != a.3 {
-                            let dv = v0 + bit_lut.eval_u64(a.3);
+                        let v1 = if a.2 == a.3 {
+                            v0
+                        } else {
+                            let v1 = bit_lut.eval_u64(a.3);
+                            let dv = v0 + v1;
                             t2 += a.1 * dv;
-                            if need_q1_0 {
-                                t1 += a.1 * dv;
-                            }
+                            v1
+                        };
+                        if need_q1_0 {
+                            t1 += a.1 * v1;
                         }
                     } else {
                         // `r0 == 0` and `v0 == v1 == bv` -> `dv == 0`, so `t0` and `t2` are 0!
@@ -1684,9 +1714,9 @@ fn eval_sparse_pair(
             t0 += a.r_val * a.val_folded;
             if !dv.is_zero() {
                 t2 += a.r_val * dv;
-                if need_q1 {
-                    t1 += a.r_val * dv;
-                }
+            }
+            if need_q1 {
+                t1 += a.r_val * v1;
             }
         } else {
             let b = &right[i1];
@@ -2491,6 +2521,16 @@ pub fn verify_binary_twist(
     proof: &BinaryTwistProof,
     transcript: &mut Transcript,
 ) -> Result<BinaryTwistClaims, TwistShoutError> {
+    if cfg.num_addr_ports == 0
+        || cfg.d == 0
+        || cfg.c_bits == 0
+        || cfg.addr_bits != cfg.d * cfg.c_bits
+        || cfg.addr_bits >= usize::BITS as usize
+        || r_bit.len() != 6
+        || initial_mem.len() > (1usize << cfg.addr_bits)
+    {
+        return Err(TwistShoutError::Verify("invalid twist config or input lengths"));
+    }
     let n = r_cyc.len();
     let p_cnt = cfg.num_addr_ports;
     let wa_port = p_cnt - 1;
@@ -2816,8 +2856,20 @@ pub fn verify_binary_shout(
     transcript: &mut Transcript,
 ) -> Result<Vec<OneHotClaim>, TwistShoutError> {
     let g_cnt = groups.len();
-    if proof.group_fetch_evals.len() != g_cnt {
-        return Err(TwistShoutError::Verify("shout group count mismatch"));
+    if g_cnt == 0
+        || d == 0
+        || c_bits == 0
+        || d * c_bits != rom_addr_bits
+        || rom_addr_bits >= usize::BITS as usize
+        || proof.group_fetch_evals.len() != g_cnt
+    {
+        return Err(TwistShoutError::Verify("shout group or dimension mismatch"));
+    }
+    let rom_len = 1usize << rom_addr_bits;
+    for g in groups {
+        if g.r_j.len() != log_cycles || g.val_table.len() != rom_len {
+            return Err(TwistShoutError::Verify("shout group table or r_j mismatch"));
+        }
     }
 
     let lams = transcript.challenge_vec(g_cnt);

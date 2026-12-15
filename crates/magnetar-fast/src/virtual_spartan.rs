@@ -306,6 +306,10 @@ struct S2B2Combiner {
     w44: Gf128,
     w46_51: [Gf128; 6],
     has_46_51: bool,
+    w_align_mask: Gf128,
+    w52: Gf128,
+    w54_56: [Gf128; 3],
+    has_54_56: bool,
 }
 
 impl S2B2Combiner {
@@ -388,6 +392,10 @@ impl S2B2Combiner {
             w44: w[44],
             w46_51,
             has_46_51,
+            w_align_mask: w[52] + w[53],
+            w52: w[52],
+            w54_56: [w[54], w[55], w[56]],
+            has_54_56: !w[54].is_zero() || !w[55].is_zero() || !w[56].is_zero(),
         }
     }
 
@@ -578,6 +586,25 @@ impl S2B2Combiner {
             for s in 0..6 {
                 if ((rs2 >> s) & 1) != 0 {
                     acc += self.w46_51[s];
+                }
+            }
+        }
+        if !self.w_align_mask.is_zero() {
+            let am = (ctrl_pc >> 38) & 0x7;
+            if am != 0 {
+                acc += self.w_align_mask.mul_u64(am);
+            }
+        }
+        if !self.w52.is_zero() {
+            let bm = (bc_meta >> 32) & 0x7;
+            if bm != 0 {
+                acc += self.w52.mul_u64(bm);
+            }
+        }
+        if self.has_54_56 {
+            for s in 0..3 {
+                if ((low_addr >> s) & 1) != 0 {
+                    acc += self.w54_56[s];
                 }
             }
         }
@@ -1000,7 +1027,9 @@ fn prove_s2_row_rounds(
                                 c_acc[i] += ew.mul_u64(c_vals[i]);
                             }
                         }
-                        let active_pairs = (a_mask | (a_mask >> 1)) & 0x0005_5555_5555_5555u64;
+                        const S2_PAIR_MASK: u64 =
+                            0x5555_5555_5555_5555u64 & ((1u64 << S2_LIVE_ROWS) - 1);
+                        let active_pairs = (a_mask | (a_mask >> 1)) & S2_PAIR_MASK;
                         let mut rem = active_pairs;
                         let mut t0 = Gf128::ZERO;
                         let mut t1 = Gf128::ZERO;
@@ -2247,9 +2276,19 @@ pub fn verify_virtual_spartan(
     proof: &VirtualSpartanProof,
     transcript: &mut Transcript,
 ) -> Result<VirtualSpartanClaims, VirtualSpartanError> {
+    if log_cycles == 0 || log_cycles > 30 {
+        return Err(VirtualSpartanError::Verify("log_cycles out of valid range"));
+    }
     let owned_r1cs;
     let r1cs = match r1cs {
-        Some(r) => r,
+        Some(r) => {
+            if r.rom_base != rom_base || r.ram_base != ram_base {
+                return Err(VirtualSpartanError::Verify(
+                    "cached DualCpuR1cs base address mismatch",
+                ));
+            }
+            r
+        }
         None => {
             owned_r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
             &owned_r1cs

@@ -26,6 +26,7 @@ impl Transcript {
         let mut h = Sha256::new();
         h.update(self.state);
         h.update([0x01]);
+        h.update(self.counter.to_le_bytes());
         h.update((label.len() as u32).to_le_bytes());
         h.update(label);
         h.update((data.len() as u64).to_le_bytes());
@@ -51,8 +52,19 @@ impl Transcript {
 
     #[inline]
     pub fn absorb_gf128_slice(&mut self, label: &[u8], elems: &[Gf128]) {
-        let bytes: &[u8] = bytemuck::cast_slice(elems);
-        self.absorb_bytes(label, bytes);
+        #[cfg(target_endian = "little")]
+        {
+            let bytes: &[u8] = bytemuck::cast_slice(elems);
+            self.absorb_bytes(label, bytes);
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let mut bytes = Vec::with_capacity(elems.len() * 16);
+            for e in elems {
+                bytes.extend_from_slice(&e.to_le_bytes());
+            }
+            self.absorb_bytes(label, &bytes);
+        }
     }
 
     #[inline]

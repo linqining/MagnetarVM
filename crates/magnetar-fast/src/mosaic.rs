@@ -419,7 +419,8 @@ pub fn open_mosaic(
         }
     }
 
-    // Absorb all claims & sample batching weights `alpha_k`.
+    // Absorb claim count + all claims & sample batching weights `alpha_k`.
+    transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
     for claim in claims {
         transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);
         transcript.absorb_gf128_slice(b"mosaic-pt", &claim.point);
@@ -746,7 +747,7 @@ pub fn open_mosaic(
     // Reuse `p_half_buf`'s already-faulted physical memory with pure-NEON `fold_lsb_from_slice`!
     p_half_buf.clear();
     if p_half_buf.capacity() < half_words {
-        p_half_buf.reserve_exact(half_words - p_half_buf.capacity());
+        p_half_buf.reserve_exact(half_words);
     }
     unsafe {
         p_half_buf.set_len(half_words);
@@ -816,6 +817,9 @@ pub fn verify_mosaic(
     if claims.is_empty() {
         return Err(MosaicError::Verify("empty claim list"));
     }
+    if layout.total_log_bits != layout.packed_log_len + 7 || layout.packed_log_len < 6 {
+        return Err(MosaicError::Verify("invalid Mosaic layout dimensions"));
+    }
     if commitment.log_size != layout.packed_log_len {
         return Err(MosaicError::Verify("commitment log_size mismatch"));
     }
@@ -832,7 +836,8 @@ pub fn verify_mosaic(
         }
     }
 
-    // 1. Absorb claims and derive batching challenges `alpha_k`.
+    // 1. Absorb claim count + claims and derive batching challenges `alpha_k`.
+    transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
     for claim in claims {
         transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);
         transcript.absorb_gf128_slice(b"mosaic-pt", &claim.point);

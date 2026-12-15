@@ -910,7 +910,7 @@ pub fn eq_table_scaled_into(table: &mut Vec<Gf128>, point: &[Gf128], scale: Gf12
     let len = 1usize << point.len();
     table.clear();
     if table.capacity() < len {
-        table.reserve_exact(len - table.capacity());
+        table.reserve_exact(len);
     }
     // SAFETY: `table[0]` is written immediately, and each doubling iteration writes every
     // element of `table[half..2*half]` from `table[0..half]` before it is read.

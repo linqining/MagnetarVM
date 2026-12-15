@@ -362,6 +362,9 @@ pub fn verify_pruned(
     leaf_hashes: &[Hash],
     proof: &PrunedMerkleProof,
 ) -> bool {
+    if log_leaves >= usize::BITS as usize {
+        return false;
+    }
     if queries.len() != leaf_hashes.len() || queries.is_empty() {
         return false;
     }

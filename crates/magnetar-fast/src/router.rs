@@ -6,8 +6,9 @@
 //!   routing-table sum-check over `(u, h_lo, h_hi) in {0,1}^6 x {0,1}^4 x {0,1}^5`,
 //!   followed by an `n`-round degree-4 cycle sum-check reducing to ONE committed claim
 //!   on `alu_a` (`Seg 0`) + TWO virtual bytecode claims (`Q_lo, Q_hi`) for Bytecode Shout!
-//! - **Store BinaryRouter**: authenticates `Inc_ram(r_st_bit, r_st_cyc)` via a 13-round
-//!   routing-table sum-check over `(u, sel, h_st, off) in {0,1}^6 x {0,1} x {0,1}^3 x {0,1}^3`,
+//! - **Store BinaryRouter**: authenticates `Inc_ram(r_st_bit, r_st_cyc)` via a 12-round
+//!   routing-table sum-check over `(u, sel, h_st, off) in {0,1}^6 x {0,1} x {0,1}^2 x {0,1}^3`
+//!   (`StoreKind::None` maps to `Q_st = 0`, forcing `Inc_ram = 0` on non-stores),
 //!   followed by an `n`-round degree-6 cycle sum-check reducing to committed claims on
 //!   `Inc_ram`, `mem_old_copy` (`Seg 4`), `rs2_copy` (`Seg 5`), `low_addr[0..3]` (`Seg 6[56..59]`)
 //!   + ONE virtual bytecode claim (`Q_st`) for Bytecode Shout!
@@ -96,7 +97,7 @@ fn build_shift_table(r_bit: &[Gf128]) -> Vec<Gf128> {
     tbl
 }
 
-/// Verifier's `O(289 * 64)` direct evaluation of `M_rb(r_u, r_hlo, r_hhi)` (~25 us!).
+/// Verifier's `O(288 * 64)` direct evaluation of `M_rb(r_u, r_hlo, r_hhi)` (~25 us!).
 pub fn eval_shift_table_at(
     r_bit: &[Gf128],
     r_u: &[Gf128],
@@ -325,8 +326,11 @@ pub fn prove_shift_router(
                 let l1 = rom_qlo[m1];
                 if !l0.is_zero() || !l1.is_zero() {
                     cl[k] = l0 + r0 * (l0 + l1);
-                    let h0 = rom_qhi[m0];
-                    ch[k] = h0 + r0 * (h0 + rom_qhi[m1]);
+                }
+                let h0 = rom_qhi[m0];
+                let h1 = rom_qhi[m1];
+                if !h0.is_zero() || !h1.is_zero() {
+                    ch[k] = h0 + r0 * (h0 + h1);
                 }
             }
         });
@@ -416,6 +420,9 @@ pub fn verify_shift_router(
     proof: &ShiftRouterProof,
     transcript: &mut Transcript,
 ) -> Result<ShiftRouterClaims, RouterError> {
+    if r_bit.len() != 6 {
+        return Err(RouterError::Verify("shift r_bit length must be 6"));
+    }
     let n = r_cyc.len();
     let (stage1_r, s1_final) =
         verify_sumcheck(&proof.stage1_proof, shift_out_claim, 15, 2, transcript)

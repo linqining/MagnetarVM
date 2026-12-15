@@ -715,13 +715,13 @@ pub fn decode(word: u32) -> Result<Instruction, DecodeError> {
             inst.rs2 = rs2;
         }
         0x1b => {
-            let funct6 = (word >> 26) & 0x3f;
+            let funct7 = (word >> 25) & 0x7f;
             let shamt = ((word >> 20) & 0x1f) as u8;
             let op = match funct3 {
                 0 => Op::Addiw,
-                1 if funct6 == 0 => Op::Slliw,
-                5 if funct6 == 0 => Op::Srliw,
-                5 if funct6 == 0b010000 => Op::Sraiw,
+                1 if funct7 == 0x00 => Op::Slliw,
+                5 if funct7 == 0x00 => Op::Srliw,
+                5 if funct7 == 0x20 => Op::Sraiw,
                 _ => return Err(DecodeError::Illegal(word)),
             };
             inst.op = op;

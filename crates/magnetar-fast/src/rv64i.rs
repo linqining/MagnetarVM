@@ -17,7 +17,7 @@
 //!   - `62`: `rd_sign_bit`, `63`: `cshift_en` (`f_rd_cond_shift & cond_shift_bit`)
 //! - `7`: `ctrl_pc` (64b):
 //!   - `0..16`: `next_mpc`, `16..32`: `jalr_target_word` (16b `(target - rom_base) >> 2`),
-//!   - `32..38`: `cshift_mask[0..6]` (6b), `38..64`: 0
+//!   - `32..38`: `cshift_mask[0..6]` (6b), `38..41`: `align_mask[0..3]` (3b), `41..64`: 0
 //!
 //! **Virtual (uncommitted) segments (`8..16`, 512 bits/cycle):**
 //! - `8`:  `reg_rs1_val` (64b) — Register BinaryTwist (read 0)
@@ -39,9 +39,9 @@
 //! - `s1` (over `F_2`, **128 constraints = 2^7**):
 //!   - rows `0..64`: 64-bit adder carry `(a_i + c_i)(b_i + c_i) = c_{i+1} + c_i`
 //!   - rows `64..128`: 64-bit bitwise AND `a_i * b_i = and_i`
-//! - `s2` (over `GF(2^128)`, **51 live constraints, padded to 64 = 2^6**):
+//! - `s2` (over `GF(2^128)`, **57 live constraints, padded to 64 = 2^6**):
 //!   - packed word selections, linear copies, load lane muxes, sign extension,
-//!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`!
+//!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`, and load/store alignment!
 
 use crate::field::Gf128;
 use magnetar_spec::{decode, MachineConfig, Op, ProgramImage};
@@ -116,6 +116,7 @@ pub const COL_CTRL_PC: usize = 448;
 pub const COL_NEXT_MPC: usize = 448;
 pub const COL_JALR_TARGET: usize = 448 + 16;
 pub const COL_CSHIFT_MASK: usize = 448 + 32;
+pub const COL_ALIGN_MASK: usize = 448 + 38;
 
 pub const COL_REG_RS1: usize = 512;
 pub const COL_REG_RS2: usize = 576;
@@ -318,11 +319,45 @@ pub struct PreprocessedRom {
     pub ram_addr_bits: usize,
     pub entry_mpc: u16,
     pub halt_mpc: u16,
+    /// Dedicated self-looping trap micro-PC (`trap_mpc != halt_mpc`, reached by `EBREAK` or ROM fall-through).
+    pub trap_mpc: u16,
     /// Power-of-two padded bytecode rows (`len = 2^rom_addr_bits`).
     pub entries: Vec<BytecodeEntry>,
     pub rom_addr_bits: usize,
     /// Map from architectural word offset `(pc - rom_base) / 4` -> first `micro_pc` (for fast execution & JALR).
     pub arch_to_mpc: Vec<u16>,
+}
+
+impl PreprocessedRom {
+    /// Validate all structural and alignment invariants required for sound verification.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.ram_addr_bits == 0 || self.ram_addr_bits > 16 || self.ram_addr_bits % 4 != 0 {
+            return Err("ram_addr_bits must be a multiple of 4 in 4..=16");
+        }
+        if self.rom_addr_bits < 4 || self.rom_addr_bits > 16 {
+            return Err("rom_addr_bits must be in 4..=16");
+        }
+        if self.entries.len() != (1usize << self.rom_addr_bits) {
+            return Err("rom entries length does not match 2^rom_addr_bits");
+        }
+        if self.rom_base % 4 != 0 {
+            return Err("rom_base must be 4-byte aligned");
+        }
+        let ram_bytes = 1u64 << (self.ram_addr_bits + 3);
+        if self.ram_base & (ram_bytes - 1) != 0 {
+            return Err("ram_base must be aligned to RAM byte size");
+        }
+        if (self.entry_mpc as usize) >= self.entries.len()
+            || (self.halt_mpc as usize) >= self.entries.len()
+            || (self.trap_mpc as usize) >= self.entries.len()
+        {
+            return Err("entry/halt/trap mpc out of ROM bounds");
+        }
+        if self.halt_mpc == self.trap_mpc {
+            return Err("halt_mpc must differ from trap_mpc");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -337,8 +372,16 @@ pub enum Rv64Error {
     CycleLimit(usize),
     #[error("memory access {0:#x} out of bounds (ram_base={1:#x}, words={2})")]
     MemoryOutOfBounds(u64, u64, usize),
+    #[error("misaligned memory access at {addr:#x} (required {align}-byte alignment)")]
+    MisalignedMemoryAccess { addr: u64, align: u64 },
+    #[error("execution trapped at micro-PC {0} (EBREAK or ROM fall-through)")]
+    Trap(u16),
     #[error("RAM base {0:#x} must be aligned to RAM byte size {1:#x}")]
     UnalignedRamBase(u64, u64),
+    #[error("ROM base {0:#x} must be 4-byte aligned")]
+    UnalignedRomBase(u64),
+    #[error("ram_addr_bits {0} must be a multiple of 4 in 4..=16")]
+    InvalidRamAddrBits(usize),
     #[error("program too large ({0} virtual instructions > 65535)")]
     ProgramTooLarge(usize),
     #[error("ROM range [{0:#x}, {1:#x}] crosses 128 KiB alignment boundary")]
@@ -355,6 +398,12 @@ pub fn preprocess_rv64i(
     config: &MachineConfig,
     ram_addr_bits: usize,
 ) -> Result<PreprocessedRom, Rv64Error> {
+    if ram_addr_bits == 0 || ram_addr_bits > 16 || ram_addr_bits % 4 != 0 {
+        return Err(Rv64Error::InvalidRamAddrBits(ram_addr_bits));
+    }
+    if config.rom_base % 4 != 0 {
+        return Err(Rv64Error::UnalignedRomBase(config.rom_base));
+    }
     let ram_bytes = 1u64 << (ram_addr_bits + 3);
     if config.ram_base & (ram_bytes - 1) != 0 {
         return Err(Rv64Error::UnalignedRamBase(config.ram_base, ram_bytes));
@@ -362,7 +411,13 @@ pub fn preprocess_rv64i(
 
     let n_arch = program.rom.len();
     if n_arch > 0 {
-        let last_pc = config.rom_base + ((n_arch - 1) as u64) * 4;
+        let span = ((n_arch - 1) as u64)
+            .checked_mul(4)
+            .ok_or(Rv64Error::ProgramTooLarge(n_arch))?;
+        let last_pc = config
+            .rom_base
+            .checked_add(span)
+            .ok_or(Rv64Error::ProgramTooLarge(n_arch))?;
         if (last_pc >> 17) != (config.rom_base >> 17) {
             return Err(Rv64Error::RomCrosses128KiB(config.rom_base, last_pc));
         }
@@ -388,7 +443,8 @@ pub fn preprocess_rv64i(
         mpc_cursor += count;
     }
     let halt_mpc = mpc_cursor as u16;
-    mpc_cursor += 1; // dedicated self-looping HALT_NOP row
+    let trap_mpc = (mpc_cursor + 1) as u16;
+    mpc_cursor += 2; // dedicated self-looping HALT_NOP + TRAP_NOP rows
     if mpc_cursor > u16::MAX as usize {
         return Err(Rv64Error::ProgramTooLarge(mpc_cursor));
     }
@@ -414,10 +470,11 @@ pub fn preprocess_rv64i(
         let pc = config.rom_base + (idx as u64) * 4;
         let arch_word = ((pc >> 2) & 0x7fff) as u16;
         let start_mpc = arch_to_mpc[idx];
+        // Falling off the end of ROM traps into `trap_mpc` (cannot satisfy `mpc[T-1] == halt_mpc`).
         let next_arch_mpc = if idx + 1 < n_arch {
             arch_to_mpc[idx + 1]
         } else {
-            halt_mpc
+            trap_mpc
         };
 
         let rd_eff = if instr.op.writes_rd() && instr.rd != 0 {
@@ -757,6 +814,13 @@ pub fn preprocess_rv64i(
             }
             Op::Ld | Op::Lw | Op::Lwu | Op::Lh | Op::Lhu | Op::Lb | Op::Lbu => {
                 let mut f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_MEM);
+                let align_mask: u16 = match instr.op {
+                    Op::Ld => 0b111,
+                    Op::Lw | Op::Lwu => 0b011,
+                    Op::Lh | Op::Lhu => 0b001,
+                    Op::Lb | Op::Lbu => 0b000,
+                    _ => unreachable!(),
+                };
                 if writes {
                     match instr.op {
                         Op::Ld => f |= flag_bit(F_RD_LD),
@@ -772,7 +836,7 @@ pub fn preprocess_rv64i(
                 entries.push(make_row(
                     start_mpc,
                     next_arch_mpc,
-                    0,
+                    align_mask,
                     true,
                     instr.rs1,
                     0,
@@ -785,18 +849,18 @@ pub fn preprocess_rv64i(
                 ));
             }
             Op::Sb | Op::Sh | Op::Sw | Op::Sd => {
-                let sk = match instr.op {
-                    Op::Sb => StoreKind::Sb,
-                    Op::Sh => StoreKind::Sh,
-                    Op::Sw => StoreKind::Sw,
-                    Op::Sd => StoreKind::Sd,
+                let (sk, align_mask): (StoreKind, u16) = match instr.op {
+                    Op::Sb => (StoreKind::Sb, 0b000),
+                    Op::Sh => (StoreKind::Sh, 0b001),
+                    Op::Sw => (StoreKind::Sw, 0b011),
+                    Op::Sd => (StoreKind::Sd, 0b111),
                     _ => unreachable!(),
                 };
                 let f = flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_MEM);
                 entries.push(make_row(
                     start_mpc,
                     next_arch_mpc,
-                    0,
+                    align_mask,
                     true,
                     instr.rs1,
                     instr.rs2,
@@ -990,11 +1054,28 @@ pub fn preprocess_rv64i(
                     StoreKind::None,
                 ));
             }
-            Op::Ecall | Op::Ebreak => {
-                // Halt: transition to self-looping `halt_mpc`.
+            Op::Ecall => {
+                // Clean halt: transition to self-looping `halt_mpc`.
                 entries.push(make_row(
                     start_mpc,
                     halt_mpc,
+                    0,
+                    true,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ShiftOp::None,
+                    0,
+                    StoreKind::None,
+                ));
+            }
+            Op::Ebreak => {
+                // Trap: transition to self-looping `trap_mpc != halt_mpc` (unprovable!).
+                entries.push(make_row(
+                    start_mpc,
+                    trap_mpc,
                     0,
                     true,
                     0,
@@ -1028,14 +1109,32 @@ pub fn preprocess_rv64i(
         store_kind: StoreKind::None,
     });
 
+    // Dedicated self-looping TRAP_NOP row at `trap_mpc` (cannot reach `halt_mpc`).
+    entries.push(BytecodeEntry {
+        micro_pc: trap_mpc,
+        fallthrough_mpc: trap_mpc,
+        branch_mpc: 0,
+        arch_pc_word: 0,
+        is_first_uop: false,
+        rs1: 0,
+        rs2: 0,
+        rd: 0,
+        imm: 0,
+        flags: 0,
+        shift_op: ShiftOp::None,
+        shift_amt: 0,
+        store_kind: StoreKind::None,
+    });
+
     // Pad ROM to a power of two (minimum 16 rows so `rom_addr_bits >= 4`).
+    // All unused padding rows route to `trap_mpc` (never `halt_mpc`).
     let padded_len = entries.len().max(16).next_power_of_two();
     let rom_addr_bits = padded_len.trailing_zeros() as usize;
     while entries.len() < padded_len {
         let mpc = entries.len() as u16;
         entries.push(BytecodeEntry {
             micro_pc: mpc,
-            fallthrough_mpc: halt_mpc,
+            fallthrough_mpc: trap_mpc,
             branch_mpc: 0,
             arch_pc_word: 0,
             is_first_uop: false,
@@ -1043,7 +1142,7 @@ pub fn preprocess_rv64i(
             rs2: 0,
             rd: 0,
             imm: 0,
-            flags: flag_bit(F_IS_HALT),
+            flags: 0,
             shift_op: ShiftOp::None,
             shift_amt: 0,
             store_kind: StoreKind::None,
@@ -1054,6 +1153,9 @@ pub fn preprocess_rv64i(
         .entry
         .checked_sub(config.rom_base)
         .ok_or(Rv64Error::InvalidTarget(config.entry))?;
+    if entry_rel % 4 != 0 {
+        return Err(Rv64Error::InvalidTarget(config.entry));
+    }
     let entry_mpc = *arch_to_mpc
         .get((entry_rel / 4) as usize)
         .ok_or(Rv64Error::InvalidTarget(config.entry))?;
@@ -1064,6 +1166,7 @@ pub fn preprocess_rv64i(
         ram_addr_bits,
         entry_mpc,
         halt_mpc,
+        trap_mpc,
         entries,
         rom_addr_bits,
         arch_to_mpc,
@@ -1151,9 +1254,12 @@ pub fn execute_compact(
     let mut halted_recorded = false;
 
     for cyc in 0..target_cycles {
+        if cur_mpc == rom.trap_mpc {
+            return Err(Rv64Error::Trap(cur_mpc));
+        }
         let e = rom.entries[cur_mpc as usize];
         let f = e.flags;
-        if (f & flag_bit(F_IS_HALT)) != 0 && !halted_recorded {
+        if cur_mpc == rom.halt_mpc && !halted_recorded {
             executed_cycles = cyc;
             halted_recorded = true;
         }
@@ -1188,6 +1294,13 @@ pub fn execute_compact(
 
         // Memory
         let (r_addr, r_old, r_inc) = if (f & flag_bit(F_IS_MEM)) != 0 {
+            let align_mask = (e.branch_mpc & 7) as u64;
+            if (adder_sum & align_mask) != 0 {
+                return Err(Rv64Error::MisalignedMemoryAccess {
+                    addr: adder_sum,
+                    align: align_mask + 1,
+                });
+            }
             let off = adder_sum
                 .checked_sub(rom.ram_base)
                 .ok_or(Rv64Error::MemoryOutOfBounds(
@@ -1482,7 +1595,15 @@ pub fn cycle_witness_words(rom: &PreprocessedRom, trace: &CompactTrace, cyc: usi
     } else {
         0
     };
-    let ctrl_pc = (next_mpc as u64) | (jalr_target_word << 16) | (cshift_mask << 32);
+    let align_mask = if (f & flag_bit(F_IS_MEM)) != 0 {
+        (e.branch_mpc & 7) as u64
+    } else {
+        0
+    };
+    let ctrl_pc = (next_mpc as u64)
+        | (jalr_target_word << 16)
+        | (cshift_mask << 32)
+        | (align_mask << 38);
 
     let shift_out = e.shift_op.apply(alu_a, e.shift_amt);
     let bc_meta = e.meta_word();
@@ -1530,6 +1651,8 @@ pub struct SparseRow {
 /// Depends ONLY on `rom_base` and `ram_base` (public machine config!).
 #[derive(Clone, Debug)]
 pub struct DualCpuR1cs {
+    pub rom_base: u64,
+    pub ram_base: u64,
     pub s1_rows: Vec<SparseRow>,
     pub s2_rows: Vec<SparseRow>,
 }
@@ -1599,7 +1722,7 @@ pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
     debug_assert_eq!(s1_rows.len(), S1_NUM_ROWS);
 
     // -------------------------------------------------------------------------
-    // s2 (over GF(2^128)): 51 live packed constraints, padded to 64
+    // s2 (over GF(2^128)): 57 live packed constraints, padded to 64
     // -------------------------------------------------------------------------
     let mut s2 = Vec::with_capacity(S2_NUM_ROWS);
     let fl = |bit: usize| (COL_BC_FLAGS + bit) as u16;
@@ -2134,12 +2257,43 @@ pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
         });
     }
 
+    // 11. Memory alignment enforcement (`LH/LHU/SH`: 2B, `LW/LWU/SW`: 4B, `LD/SD`: 8B) (5 rows: 52..57)
+    // On `F_IS_MEM = 1`, ROM's `branch_mpc[0..3]` holds the 3-bit alignment mask copied into `ctrl_pc[38..41]`.
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_ALIGN_MASK, 3, 0);
+        push_packed_word(&mut b, COL_BRANCH_MPC, 3, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_IS_MEM), one)],
+            b,
+            c: vec![],
+        });
+    }
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_ALIGN_MASK, 3, 0);
+        s2.push(SparseRow {
+            a: vec![(c1, one), (fl(F_IS_MEM), one)],
+            b,
+            c: vec![],
+        });
+    }
+    for s in 0..3 {
+        s2.push(SparseRow {
+            a: vec![((COL_ALIGN_MASK + s) as u16, one)],
+            b: vec![((COL_LOW_ADDR + s) as u16, one)],
+            c: vec![],
+        });
+    }
+
     assert!(s2.len() <= S2_NUM_ROWS, "s2 rows {} > 64", s2.len());
     while s2.len() < S2_NUM_ROWS {
         s2.push(SparseRow::default());
     }
 
     DualCpuR1cs {
+        rom_base,
+        ram_base,
         s1_rows,
         s2_rows: s2,
     }
@@ -2215,6 +2369,7 @@ pub fn eval_s2_cycle_fast(
     let next_mpc = ctrl_pc & 0xffff;
     let jalr_target = (ctrl_pc >> 16) & 0x7fff;
     let cshift_mask = (ctrl_pc >> 32) & 0x3f;
+    let align_mask = (ctrl_pc >> 38) & 0x7;
 
     let fall_mpc = (bc_meta >> 16) & 0xffff;
     let br_mpc = (bc_meta >> 32) & 0xffff;
@@ -2371,15 +2526,22 @@ pub fn eval_s2_cycle_fast(
         );
     }
 
-    for r in 52..S2_NUM_ROWS {
+    // 52..57: memory alignment constraints
+    set_row!(52, fb(F_IS_MEM), align_mask ^ (br_mpc & 0x7), 0);
+    set_row!(53, 1 ^ fb(F_IS_MEM), align_mask, 0);
+    for s in 0..3 {
+        set_row!(54 + s, (align_mask >> s) & 1, (low_addr >> s) & 1, 0);
+    }
+
+    for r in 57..S2_NUM_ROWS {
         out_a[r] = Gf128::ZERO;
         out_b[r] = Gf128::ZERO;
         out_c[r] = Gf128::ZERO;
     }
 }
 
-/// Number of non-empty rows in `s2` (`52..64` are identically zero).
-pub const S2_LIVE_ROWS: usize = 52;
+/// Number of active/paired rows in `s2` (57 live rows `0..57`, padded to even `58`; `58..64` are zero).
+pub const S2_LIVE_ROWS: usize = 58;
 /// The ONLY 6 row indices in `s2` with non-zero `C` entries.
 pub const S2_C_ROWS: [usize; 6] = [13, 14, 15, 21, 25, 35];
 
@@ -2420,6 +2582,7 @@ pub fn eval_s2_a_mask_and_c(w: &[u64; 16]) -> (u64, [u64; 6]) {
 
     let next_mpc = ctrl_pc & 0xffff;
     let cshift_mask = (ctrl_pc >> 32) & 0x3f;
+    let align_mask = (ctrl_pc >> 38) & 0x7;
     let fall_mpc = (bc_meta >> 16) & 0xffff;
 
     let fb = |bit: usize| ((f >> bit) & 1) as u64;
@@ -2487,7 +2650,10 @@ pub fn eval_s2_a_mask_and_c(w: &[u64; 16]) -> (u64, [u64; 6]) {
         | ((1 ^ any_rd) << 43)
         | (fb(F_RD_COND_SHIFT) << 44)
         | ((1 ^ fb(F_RD_COND_SHIFT)) << 45)
-        | ((cshift_mask & 0x3f) << 46);
+        | ((cshift_mask & 0x3f) << 46)
+        | (fb(F_IS_MEM) << 52)
+        | ((1 ^ fb(F_IS_MEM)) << 53)
+        | ((align_mask & 0x7) << 54);
 
     let c_vals = [
         w32 ^ (mem_old_copy & 0xffff_ffff),
@@ -2548,6 +2714,7 @@ pub fn eval_s2_cycle_u64(
     let next_mpc = ctrl_pc & 0xffff;
     let jalr_target = (ctrl_pc >> 16) & 0x7fff;
     let cshift_mask = (ctrl_pc >> 32) & 0x3f;
+    let align_mask = (ctrl_pc >> 38) & 0x7;
 
     let fall_mpc = (bc_meta >> 16) & 0xffff;
     let br_mpc = (bc_meta >> 32) & 0xffff;
@@ -2621,7 +2788,10 @@ pub fn eval_s2_cycle_u64(
         | ((1 ^ any_rd) << 43)
         | (fb(F_RD_COND_SHIFT) << 44)
         | ((1 ^ fb(F_RD_COND_SHIFT)) << 45)
-        | ((cshift_mask & 0x3f) << 46);
+        | ((cshift_mask & 0x3f) << 46)
+        | (fb(F_IS_MEM) << 52)
+        | ((1 ^ fb(F_IS_MEM)) << 53)
+        | ((align_mask & 0x7) << 54);
 
     let b: [u64; S2_LIVE_ROWS] = [
         alu_a ^ rs1,
@@ -2679,6 +2849,12 @@ pub fn eval_s2_cycle_u64(
         cond_shift_bit ^ ((rs2 >> 3) & 1),
         cond_shift_bit ^ ((rs2 >> 4) & 1),
         cond_shift_bit ^ ((rs2 >> 5) & 1),
+        align_mask ^ (br_mpc & 0x7),
+        align_mask,
+        (low_addr >> 0) & 1,
+        (low_addr >> 1) & 1,
+        (low_addr >> 2) & 1,
+        0,
     ];
 
     let c_vals: [u64; 6] = [

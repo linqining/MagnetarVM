@@ -26,9 +26,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Rate `1/4` (`log_inv_rate = 2`) => unique-decoding radius `delta/2 = 3/8`.
-/// `(1 - 3/8)^178 = (5/8)^178 = 2^(-120.7) < 2^(-120)`.
+/// `Q = 182` queries gives `(5/8)^182 = 2^(-123.41)` per level, so even union-bounded
+/// across 4 recursive levels, query soundness error is `< 2^(-121.4) < 2^(-120)`.
+/// Note on BCIKS20 proven UDR proximity gap over `GF(2^128)`: the additive field-size
+/// term `k_0 * (3/8) * N_0 / 2^128` yields ~104–110 bits of *strictly provable* UDR
+/// soundness at `log_size = 20..25` alongside >121-bit query soundness.
 pub const LIGERITO_LOG_INV_RATE: usize = 2;
-pub const LIGERITO_QUERIES_120BIT: usize = 178;
+pub const LIGERITO_QUERIES_120BIT: usize = 182;
+pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
+pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 
 #[derive(Debug, Error)]
 pub enum LigeritoError {
@@ -112,7 +118,20 @@ impl LigeritoConfig {
     }
 
     pub fn is_valid(&self) -> bool {
-        if self.initial_log_m + self.initial_k != self.log_size {
+        if self.log_size < LIGERITO_MIN_LOG_SIZE
+            || self.log_size > LIGERITO_MAX_LOG_SIZE
+            || self.initial_k == 0
+        {
+            return false;
+        }
+        if self.initial_log_m.checked_add(self.initial_k) != Some(self.log_size) {
+            return false;
+        }
+        if self
+            .initial_log_m
+            .checked_add(LIGERITO_LOG_INV_RATE)
+            .map_or(true, |b| b > 30)
+        {
             return false;
         }
         if self.log_dims.is_empty() || self.log_dims.len() != self.ks.len() {
@@ -120,12 +139,24 @@ impl LigeritoConfig {
         }
         let mut expected = self.initial_log_m;
         for (&lm, &k) in self.log_dims.iter().zip(&self.ks) {
-            if lm + k != expected || k == 0 {
+            if k == 0 || lm.checked_add(k) != Some(expected) {
                 return false;
             }
             expected = lm;
         }
         self.num_queries > 0
+    }
+
+    /// Bind all Ligerito shape and security parameters into the Fiat–Shamir transcript.
+    pub fn absorb_into(&self, transcript: &mut Transcript) {
+        transcript.absorb_u64(b"ligerito-cfg-log-size", self.log_size as u64);
+        transcript.absorb_u64(b"ligerito-cfg-init-m", self.initial_log_m as u64);
+        transcript.absorb_u64(b"ligerito-cfg-init-k", self.initial_k as u64);
+        transcript.absorb_u64(b"ligerito-cfg-queries", self.num_queries as u64);
+        transcript.absorb_u64(b"ligerito-cfg-steps", self.log_dims.len() as u64);
+        for (&lm, &k) in self.log_dims.iter().zip(&self.ks) {
+            transcript.absorb_u64(b"ligerito-cfg-step", ((lm as u64) << 32) | (k as u64));
+        }
     }
 }
 
@@ -316,37 +347,29 @@ pub fn commit_with_config(
     })
 }
 
-/// Induce the length-`2^log_m` batched generator vector `b` and inner product `s`:
-/// `b[i] = sum_{t=0}^{Q-1} alpha^t * G[queries[t], i]`,
-/// `s    = sum_{t=0}^{Q-1} alpha^t * <opened_rows[t], eq(rho)>`.
+/// Induce the length-`2^log_m` batched generator vector `b` and inner product `s`
+/// using independent random query weights `alphas[0..Q]` (error `2^(-128)` per level!):
+/// `b[i] = sum_{t=0}^{Q-1} alphas[t] * G[queries[t], i]`,
+/// `s    = sum_{t=0}^{Q-1} alphas[t] * <opened_rows[t], eq(rho)>`.
 fn induce_sumcheck_poly(
     rs: &BinaryRsCode,
     opened_rows: &[Vec<Gf128>],
     rho: &[Gf128],
     queries: &[usize],
-    alpha: Gf128,
+    alphas: &[Gf128],
 ) -> (Vec<Gf128>, Gf128) {
     let m = rs.msg_len();
     let eq_rho = eq_table(rho);
-    let q_count = queries.len();
+    debug_assert_eq!(queries.len(), alphas.len());
+    debug_assert_eq!(opened_rows.len(), alphas.len());
 
-    // Precompute powers `alpha^0, alpha^1, ..., alpha^(Q-1)`
-    let mut alphas = Vec::with_capacity(q_count);
-    let mut cur = Gf128::ONE;
-    for _ in 0..q_count {
-        alphas.push(cur);
-        cur *= alpha;
-    }
-
-    // Compute `s = sum_t alpha^t * <opened_rows[t], eq_rho>`
+    // Compute `s = sum_t alphas[t] * <opened_rows[t], eq_rho>`
     let mut s = Gf128::ZERO;
-    for (row, &at) in opened_rows.iter().zip(&alphas) {
+    for (row, &at) in opened_rows.iter().zip(alphas) {
         s += at * Gf128::dot(row, &eq_rho);
     }
 
-    // Compute `b[i] = sum_t alpha^t * prod_{j=0}^{log_m-1} (1, a_t[j])[i_j]`
-    // Parallelize over queries when `m` is large? Better: split `b` into chunks or
-    // compute per-query tensor products into thread-local accumulators!
+    // Compute `b[i] = sum_t alphas[t] * prod_{j=0}^{log_m-1} (1, a_t[j])[i_j]`
     let log_m = rs.log_msg;
     let b = if m >= 4096 {
         // Split each query's `log_m` variables into low `half_b` and high `log_m - half_b`
@@ -358,7 +381,7 @@ fn induce_sumcheck_poly(
 
         let query_factors: Vec<(Vec<Gf128>, Vec<Gf128>)> = queries
             .iter()
-            .zip(&alphas)
+            .zip(alphas)
             .map(|(&q, &at)| {
                 let a = rs.subspace_evals(q);
                 let lo = tensor_1_a(&a[..lo_bits], Gf128::ONE);
@@ -380,7 +403,7 @@ fn induce_sumcheck_poly(
         b
     } else {
         let mut b = vec![Gf128::ZERO; m];
-        for (&q, &at) in queries.iter().zip(&alphas) {
+        for (&q, &at) in queries.iter().zip(alphas) {
             let a = rs.subspace_evals(q);
             let row = tensor_1_a(&a, at);
             Gf128::xor_assign_slice(&mut b, &row);
@@ -434,7 +457,8 @@ pub fn open_multilinear(
     let n0 = 1usize << cfg.initial_k;
     let (r_col, r_row) = point.split_at(cfg.initial_k);
 
-    // Absorb commitment, point, and claimed value into transcript.
+    // Absorb config, commitment, point, and claimed value into transcript.
+    cfg.absorb_into(transcript);
     let cm0 = state.tree.root();
     transcript.absorb_hash(b"ligerito-cm0", &cm0);
     transcript.absorb_gf128_slice(b"ligerito-point", point);
@@ -471,10 +495,11 @@ pub fn open_multilinear(
 
     // Step 3: Level-0 Ligero queries + induce `b_0` and `s_0`, then DROP Level-0 codeword!
     let queries0 = transcript.challenge_distinct_queries(state.num_rows, cfg.num_queries);
-    let alpha0 = transcript.challenge_gf128();
+    let alphas0 = transcript.challenge_vec(queries0.len());
     let opened_rows0: Vec<Vec<Gf128>> = queries0.iter().map(|&q| state.row(q)).collect();
     let merkle_proof0 = state.tree.prove(&queries0);
-    let (b0, initial_s) = induce_sumcheck_poly(&state.rs0, &opened_rows0, &rho_0, &queries0, alpha0);
+    let (b0, initial_s) =
+        induce_sumcheck_poly(&state.rs0, &opened_rows0, &rho_0, &queries0, &alphas0);
     // Free the large Level-0 codeword and Merkle tree right away!
     drop(state);
 
@@ -547,7 +572,7 @@ pub fn open_multilinear(
 
         // Open previous level (`step`).
         let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
-        let alpha = transcript.challenge_gf128();
+        let alphas = transcript.challenge_vec(queries.len());
         let n_cur = 1usize << cfg.ks[step];
         let opened_rows: Vec<Vec<Gf128>> = queries
             .iter()
@@ -559,7 +584,7 @@ pub fn open_multilinear(
             .collect();
         let merkle_proof = tree_prev.prove(&queries);
         let (b_step, s_step) =
-            induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, alpha);
+            induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, &alphas);
         transcript.absorb_gf128(b"ligerito-s", s_step);
         recursive_proofs.push(LevelProof {
             opened_rows,
@@ -642,17 +667,15 @@ impl VerifierBasis {
         opened_rows: &[Vec<Gf128>],
         queries: &[usize],
         rho: &[Gf128],
-        alpha: Gf128,
+        alphas: &[Gf128],
         scale: Gf128,
     ) -> Gf128 {
         let eq_rho = eq_table(rho);
-        let mut cur_alpha = Gf128::ONE;
         let mut s = Gf128::ZERO;
-        for (row, &q) in opened_rows.iter().zip(queries) {
-            s += cur_alpha * Gf128::dot(row, &eq_rho);
+        for ((row, &q), &at) in opened_rows.iter().zip(queries).zip(alphas) {
+            s += at * Gf128::dot(row, &eq_rho);
             let a = rs.subspace_evals(q);
-            self.rows.push((scale * cur_alpha, a, 0));
-            cur_alpha *= alpha;
+            self.rows.push((scale * at, a, 0));
         }
         s
     }
@@ -719,7 +742,8 @@ fn verify_level_openings(
     verify_pruned(root, log_rows, queries, &leaf_hashes, &level.merkle_proof)
 }
 
-/// Verify a multilinear Ligerito opening `P_tilde(point) = value` against `commitment`.
+/// Verify a multilinear Ligerito opening `P_tilde(point) = value` against `commitment`,
+/// strictly enforcing the canonical `LigeritoConfig::for_log_size(commitment.log_size)`.
 pub fn verify_multilinear(
     commitment: &LigeritoCommitment,
     point: &[Gf128],
@@ -727,9 +751,28 @@ pub fn verify_multilinear(
     proof: &LigeritoProof,
     transcript: &mut Transcript,
 ) -> Result<(), LigeritoError> {
+    if commitment.log_size < LIGERITO_MIN_LOG_SIZE || commitment.log_size > LIGERITO_MAX_LOG_SIZE {
+        return Err(LigeritoError::Verify("commitment log_size out of range"));
+    }
+    let expected_cfg = LigeritoConfig::for_log_size(commitment.log_size);
+    verify_multilinear_with_config(commitment, &expected_cfg, point, value, proof, transcript)
+}
+
+/// Verify a multilinear Ligerito opening against an explicit trusted `expected_cfg`.
+pub fn verify_multilinear_with_config(
+    commitment: &LigeritoCommitment,
+    expected_cfg: &LigeritoConfig,
+    point: &[Gf128],
+    value: Gf128,
+    proof: &LigeritoProof,
+    transcript: &mut Transcript,
+) -> Result<(), LigeritoError> {
     let cfg = &proof.config;
-    if !cfg.is_valid() || cfg.log_size != commitment.log_size {
-        return Err(LigeritoError::Verify("invalid Ligerito config"));
+    if !expected_cfg.is_valid()
+        || cfg != expected_cfg
+        || cfg.log_size != commitment.log_size
+    {
+        return Err(LigeritoError::Verify("invalid or mismatched Ligerito config"));
     }
     if point.len() != cfg.log_size {
         return Err(LigeritoError::Verify("point length mismatch"));
@@ -743,6 +786,7 @@ pub fn verify_multilinear(
     }
 
     let (r_col, r_row) = point.split_at(cfg.initial_k);
+    cfg.absorb_into(transcript);
     transcript.absorb_hash(b"ligerito-cm0", &commitment.root);
     transcript.absorb_gf128_slice(b"ligerito-point", point);
     transcript.absorb_gf128(b"ligerito-value", value);
@@ -765,7 +809,7 @@ pub fn verify_multilinear(
     // Step 2: Verify Level-0 Ligero queries.
     let log_rows0 = cfg.initial_log_m + LIGERITO_LOG_INV_RATE;
     let queries0 = transcript.challenge_distinct_queries(1usize << log_rows0, cfg.num_queries);
-    let alpha0 = transcript.challenge_gf128();
+    let alphas0 = transcript.challenge_vec(queries0.len());
     if !verify_level_openings(
         &commitment.root,
         log_rows0,
@@ -785,7 +829,7 @@ pub fn verify_multilinear(
         &proof.initial_proof.opened_rows,
         &queries0,
         &rho_0,
-        alpha0,
+        &alphas0,
         beta0,
     );
     if s0_expected != proof.initial_s {
@@ -860,7 +904,7 @@ pub fn verify_multilinear(
 
         let queries =
             transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
-        let alpha = transcript.challenge_gf128();
+        let alphas = transcript.challenge_vec(queries.len());
         if !verify_level_openings(
             cm_cur,
             log_rows_cur,
@@ -878,7 +922,7 @@ pub fn verify_multilinear(
             &proof.recursive_proofs[step].opened_rows,
             &queries,
             &rs_chal,
-            alpha,
+            &alphas,
             beta,
         );
         if s_expected != proof.recursive_s[step] {
@@ -930,6 +974,24 @@ mod tests {
             bad_proof3.initial_proof.opened_rows[0][0] += Gf128::ONE;
             let mut vt_bad3 = Transcript::new(b"test-ligerito");
             assert!(verify_multilinear(&cm, &point, value, &bad_proof3, &mut vt_bad3).is_err());
+
+            // Adversarial F-1 test: prover forging `num_queries = 1` with matching proof MUST reject!
+            let weak_cfg = LigeritoConfig::for_log_size_with_queries(log_size, 1);
+            let weak_state = commit_with_config(&poly, weak_cfg).unwrap();
+            let weak_cm = weak_state.commitment();
+            let mut pt_weak = Transcript::new(b"test-ligerito");
+            let weak_proof = open_multilinear(weak_state, &poly, &point, value, &mut pt_weak).unwrap();
+            let mut vt_weak = Transcript::new(b"test-ligerito");
+            assert!(
+                verify_multilinear(&weak_cm, &point, value, &weak_proof, &mut vt_weak).is_err(),
+                "verify_multilinear MUST reject forged num_queries=1 config!"
+            );
+
+            // Adversarial F-1 test: tampering `config.initial_k` / `log_dims` MUST reject!
+            let mut bad_cfg_proof = proof.clone();
+            bad_cfg_proof.config.num_queries = 1;
+            let mut vt_bad4 = Transcript::new(b"test-ligerito");
+            assert!(verify_multilinear(&cm, &point, value, &bad_cfg_proof, &mut vt_bad4).is_err());
         }
     }
 }
