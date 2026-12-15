@@ -1,13 +1,20 @@
 //! High-speed, paper-faithful Magnetar RV64I zkVM engine (ePrint 2026/2423).
 
+pub mod bus;
+pub mod continuation;
+pub mod elf;
 pub mod field;
 pub mod ligerito;
 pub mod magnetar;
 pub mod merkle;
 pub mod mosaic;
+pub mod muldiv;
 pub mod ntt;
+pub mod precompile;
+pub mod profiler;
 pub mod router;
 pub mod rv64i;
+pub mod sparse_ram;
 pub mod sumcheck;
 pub mod transcript;
 pub mod twist_shout;

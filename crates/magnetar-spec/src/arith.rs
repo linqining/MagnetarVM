@@ -6,6 +6,58 @@
 
 use crate::Word;
 
+pub fn mul(a: Word, b: Word) -> Word {
+    a.wrapping_mul(b)
+}
+
+pub fn mulw(a: Word, b: Word) -> Word {
+    sext32((a as u32).wrapping_mul(b as u32))
+}
+
+pub fn divw(a: Word, b: Word) -> Word {
+    let a = a as i32;
+    let b = b as i32;
+    if b == 0 {
+        Word::MAX
+    } else if a == i32::MIN && b == -1 {
+        (i32::MIN as i64) as Word
+    } else {
+        sext32((a / b) as u32)
+    }
+}
+
+pub fn divuw(a: Word, b: Word) -> Word {
+    let a = a as u32;
+    let b = b as u32;
+    if b == 0 {
+        Word::MAX
+    } else {
+        sext32(a / b)
+    }
+}
+
+pub fn remw(a: Word, b: Word) -> Word {
+    let a = a as i32;
+    let b = b as i32;
+    if b == 0 {
+        sext32(a as u32)
+    } else if a == i32::MIN && b == -1 {
+        0
+    } else {
+        sext32((a % b) as u32)
+    }
+}
+
+pub fn remuw(a: Word, b: Word) -> Word {
+    let a = a as u32;
+    let b = b as u32;
+    if b == 0 {
+        sext32(a)
+    } else {
+        sext32(a % b)
+    }
+}
+
 pub fn mulh(a: Word, b: Word) -> Word {
     ((i128::from(a as i64) * i128::from(b as i64)) >> 64) as Word
 }
@@ -119,5 +171,15 @@ mod tests {
         assert_eq!(sraw(0x8000_0000, 31), Word::MAX);
         assert_eq!(addw(1, 2), 3);
         assert_eq!(sllw(1, 32), 1);
+        assert_eq!(mulw(0x1_0000_0002u64, 0xffff_ffff_8000_0000u64), 0);
+        assert_eq!(mulw(0x4000_0000, 2), 0xffff_ffff_8000_0000);
+        assert_eq!(divw(i32::MIN as u32 as u64, u64::MAX), 0xffff_ffff_8000_0000);
+        assert_eq!(divw(7, 0), Word::MAX);
+        assert_eq!(divuw(0x8000_0000, 2), 0x4000_0000);
+        assert_eq!(divuw(7, 0), Word::MAX);
+        assert_eq!(remw(i32::MIN as u32 as u64, u64::MAX), 0);
+        assert_eq!(remw(7, 0), 7);
+        assert_eq!(remuw(0x8000_0003, 2), 1);
+        assert_eq!(remuw(0x8000_0001, 0), 0xffff_ffff_8000_0001);
     }
 }

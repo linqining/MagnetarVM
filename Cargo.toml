@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/magnetar-spec",
     "crates/magnetar-fast",
+    "crates/magnetar-verifier-guest",
 ]
 
 [workspace.package]

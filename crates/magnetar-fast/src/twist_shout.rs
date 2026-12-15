@@ -7,7 +7,10 @@
 use crate::field::{
     eq_eval, eq_table, fold_lsb_in_place, lt_eval, lt_table, mle_eval, ByteBitLut, Gf128,
 };
-use crate::sumcheck::{prove_product2, verify_sumcheck, RoundPoly, SumcheckProof};
+use crate::sparse_ram::{SparseInitialRam, SplitEqLookup};
+use crate::sumcheck::{
+    prove_product2, prove_product2_rounds, verify_sumcheck, RoundPoly, SumcheckProof,
+};
 use crate::transcript::Transcript;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -603,26 +606,29 @@ pub struct AddrVirtProof {
     pub comp_evals: Vec<Gf128>,
 }
 
-/// Fast char-2 product accumulator for `d` factors + weight `w` at `{0, inf, X, X+1, X^2}`
+/// Maximum supported number of tensor address components in Address Virtualization (`d = 8` -> 32-bit addresses at `c = 4`).
+pub const MAX_AV_D: usize = 8;
+
+/// Fast char-2 product accumulator for `d` factors (`1..=8`) + weight `w` at `{0, inf, X, ...}`
 /// (ZERO `pmull`s to evaluate linear factors; skips `t = 1` via `claim`!).
 #[inline(always)]
 fn accum_addr_virt(
-    acc: &mut [Gf128; 5],
+    acc: &mut [Gf128; MAX_AV_D + 1],
     d: usize,
     w0: Gf128,
     dw: Gf128,
-    f0: &[Gf128; 4],
-    df: &[Gf128; 4],
+    f0: &[Gf128; MAX_AV_D],
+    df: &[Gf128; MAX_AV_D],
 ) {
     match d {
         1 => {
             acc[0] += w0 * f0[0];
-            acc[4] += dw * df[0];
+            acc[MAX_AV_D] += dw * df[0];
         }
         2 => {
             // Degree 3: `{0, inf, X}` -> ONLY 6 muls/pair!
             acc[0] += (w0 * f0[0]) * f0[1];
-            acc[4] += (dw * df[0]) * df[1];
+            acc[MAX_AV_D] += (dw * df[0]) * df[1];
             let wx = w0 + dw.mul_x();
             let f0x = f0[0] + df[0].mul_x();
             let f1x = f0[1] + df[1].mul_x();
@@ -631,7 +637,7 @@ fn accum_addr_virt(
         3 => {
             // Degree 4: `{0, inf, X, X+1}` -> ONLY 12 muls/pair!
             acc[0] += (w0 * f0[0]) * (f0[1] * f0[2]);
-            acc[4] += (dw * df[0]) * (df[1] * df[2]);
+            acc[MAX_AV_D] += (dw * df[0]) * (df[1] * df[2]);
             let wx = w0 + dw.mul_x();
             let f0x = f0[0] + df[0].mul_x();
             let f1x = f0[1] + df[1].mul_x();
@@ -642,7 +648,7 @@ fn accum_addr_virt(
         4 => {
             // Degree 5: `{0, inf, X, X+1, X^2}` -> ONLY 20 muls/pair!
             acc[0] += (w0 * f0[0]) * (f0[1] * f0[2]) * f0[3];
-            acc[4] += (dw * df[0]) * (df[1] * df[2]) * df[3];
+            acc[MAX_AV_D] += (dw * df[0]) * (df[1] * df[2]) * df[3];
             let dwx = dw.mul_x();
             let d0x = df[0].mul_x();
             let d1x = df[1].mul_x();
@@ -662,31 +668,66 @@ fn accum_addr_virt(
             let f3x2 = f0[3] + d3x.mul_x();
             acc[3] += (wx2 * f0x2) * (f1x2 * f2x2) * f3x2;
         }
-        _ => unreachable!("unsupported d={d}"),
+        5..=MAX_AV_D => {
+            let mut p0 = w0;
+            let mut pinf = dw;
+            for c in 0..d {
+                p0 *= f0[c];
+                pinf *= df[c];
+            }
+            acc[0] += p0;
+            acc[MAX_AV_D] += pinf;
+            // Extra interpolation points `Gf128(k)` for `k in 2..=d` (`d - 1` points, stored at `acc[k - 1]`).
+            for k in 2..=d {
+                let x = Gf128(k as u128);
+                let mut prod = w0 + dw * x;
+                for c in 0..d {
+                    prod *= f0[c] + df[c] * x;
+                }
+                acc[k - 1] += prod;
+            }
+        }
+        _ => unreachable!("unsupported d={d} (max {MAX_AV_D})"),
     }
 }
 
 #[inline]
-fn round_poly_from_av_acc(d: usize, claim: Gf128, acc: &[Gf128; 5]) -> RoundPoly {
+fn round_poly_from_av_acc(d: usize, claim: Gf128, acc: &[Gf128; MAX_AV_D + 1]) -> RoundPoly {
     match d {
         1 => RoundPoly {
-            coeffs: vec![acc[0], acc[4]],
+            coeffs: vec![acc[0], acc[MAX_AV_D]],
         },
-        2 => RoundPoly::from_claim_evals_and_inf(claim, acc[0], &[Gf128(2)], &[acc[1]], acc[4]),
+        2 => RoundPoly::from_claim_evals_and_inf(
+            claim,
+            acc[0],
+            &[Gf128(2)],
+            &[acc[1]],
+            acc[MAX_AV_D],
+        ),
         3 => RoundPoly::from_claim_evals_and_inf(
             claim,
             acc[0],
             &[Gf128(2), Gf128(3)],
             &[acc[1], acc[2]],
-            acc[4],
+            acc[MAX_AV_D],
         ),
         4 => RoundPoly::from_claim_evals_and_inf(
             claim,
             acc[0],
             &[Gf128(2), Gf128(3), Gf128(4)],
             &[acc[1], acc[2], acc[3]],
-            acc[4],
+            acc[MAX_AV_D],
         ),
+        5..=MAX_AV_D => {
+            let pts: Vec<Gf128> = (2..=d).map(|k| Gf128(k as u128)).collect();
+            RoundPoly::from_claim_evals_and_inf(
+                claim,
+                acc[0],
+                &pts,
+                &acc[1..d],
+                acc[MAX_AV_D],
+            )
+        }
         _ => unreachable!("unsupported d={d}"),
     }
 }
@@ -751,12 +792,12 @@ pub fn prove_addr_virtualization(
         .into_par_iter()
         .chunks(1024)
         .map(|chunk| {
-            let mut acc = [Gf128::ZERO; 5];
+            let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
             for i in chunk {
                 let w0 = w_full[2 * i];
                 let dw = w0 + w_full[2 * i + 1];
-                let mut f0 = [Gf128::ZERO; 4];
-                let mut df = [Gf128::ZERO; 4];
+                let mut f0 = [Gf128::ZERO; MAX_AV_D];
+                let mut df = [Gf128::ZERO; MAX_AV_D];
                 for c in 0..d {
                     let a0 = eq_ks[c][comp_digits[c][2 * i] as usize];
                     let a1 = eq_ks[c][comp_digits[c][2 * i + 1] as usize];
@@ -768,8 +809,13 @@ pub fn prove_addr_virtualization(
             acc
         })
         .reduce(
-            || [Gf128::ZERO; 5],
-            |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]],
+            || [Gf128::ZERO; MAX_AV_D + 1],
+            |mut a, b| {
+                for i in 0..=MAX_AV_D {
+                    a[i] += b[i];
+                }
+                a
+            },
         );
     let rp0 = round_poly_from_av_acc(d, claim, &acc0);
     transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
@@ -805,12 +851,12 @@ pub fn prove_addr_virtualization(
     for _ in 1..n {
         let half = w_full.len() / 2;
         let eval_chunk = |range: std::ops::Range<usize>| {
-            let mut acc = [Gf128::ZERO; 5];
+            let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
             for i in range {
                 let w0 = w_full[2 * i];
                 let dw = w0 + w_full[2 * i + 1];
-                let mut f0 = [Gf128::ZERO; 4];
-                let mut df = [Gf128::ZERO; 4];
+                let mut f0 = [Gf128::ZERO; MAX_AV_D];
+                let mut df = [Gf128::ZERO; MAX_AV_D];
                 for c in 0..d {
                     let a0 = f_arrs[c][2 * i];
                     f0[c] = a0;
@@ -826,8 +872,13 @@ pub fn prove_addr_virtualization(
                 .chunks(1024)
                 .map(|c| eval_chunk(c[0]..c[c.len() - 1] + 1))
                 .reduce(
-                    || [Gf128::ZERO; 5],
-                    |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]],
+                    || [Gf128::ZERO; MAX_AV_D + 1],
+                    |mut a, b| {
+                        for i in 0..=MAX_AV_D {
+                            a[i] += b[i];
+                        }
+                        a
+                    },
                 )
         } else {
             eval_chunk(0..half)
@@ -906,7 +957,7 @@ pub fn prove_multi_port_virt(
         .into_par_iter()
         .chunks(1024)
         .map(|chunk| {
-            let mut acc = [Gf128::ZERO; 5];
+            let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
             for i in chunk {
                 let wr0 = w_rj[2 * i];
                 let dwr = wr0 + w_rj[2 * i + 1];
@@ -918,8 +969,8 @@ pub fn prove_multi_port_virt(
                         let lp = port_lams[p];
                         (lp * wr0, lp * dwr)
                     };
-                    let mut f0 = [Gf128::ZERO; 4];
-                    let mut df = [Gf128::ZERO; 4];
+                    let mut f0 = [Gf128::ZERO; MAX_AV_D];
+                    let mut df = [Gf128::ZERO; MAX_AV_D];
                     for c in 0..d {
                         let dig = comp_digits[p * d + c];
                         let a0 = eq_ks[c][dig[2 * i] as usize];
@@ -933,8 +984,13 @@ pub fn prove_multi_port_virt(
             acc
         })
         .reduce(
-            || [Gf128::ZERO; 5],
-            |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]],
+            || [Gf128::ZERO; MAX_AV_D + 1],
+            |mut a, b| {
+                for i in 0..=MAX_AV_D {
+                    a[i] += b[i];
+                }
+                a
+            },
         );
     let rp0 = round_poly_from_av_acc(d, claim, &acc0);
     transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
@@ -974,7 +1030,7 @@ pub fn prove_multi_port_virt(
     for _ in 1..n {
         let half = w_rj.len() / 2;
         let eval_c = |range: std::ops::Range<usize>| {
-            let mut acc = [Gf128::ZERO; 5];
+            let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
             for i in range {
                 let wr0 = w_rj[2 * i];
                 let dwr = wr0 + w_rj[2 * i + 1];
@@ -986,8 +1042,8 @@ pub fn prove_multi_port_virt(
                         let lp = port_lams[p];
                         (lp * wr0, lp * dwr)
                     };
-                    let mut f0 = [Gf128::ZERO; 4];
-                    let mut df = [Gf128::ZERO; 4];
+                    let mut f0 = [Gf128::ZERO; MAX_AV_D];
+                    let mut df = [Gf128::ZERO; MAX_AV_D];
                     for c in 0..d {
                         let a0 = f_arrs[p * d + c][2 * i];
                         f0[c] = a0;
@@ -1004,8 +1060,13 @@ pub fn prove_multi_port_virt(
                 .chunks(1024)
                 .map(|c| eval_c(c[0]..c[c.len() - 1] + 1))
                 .reduce(
-                    || [Gf128::ZERO; 5],
-                    |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]],
+                    || [Gf128::ZERO; MAX_AV_D + 1],
+                    |mut a, b| {
+                        for i in 0..=MAX_AV_D {
+                            a[i] += b[i];
+                        }
+                        a
+                    },
                 )
         } else {
             eval_c(0..half)
@@ -1420,6 +1481,38 @@ pub struct BinaryTwistClaims {
     pub onehot_claims: Vec<OneHotClaim>,
     /// Committed 64-bit `Inc` word claims (1 for RAM, 2 for Reg).
     pub inc_claims: Vec<WordClaim>,
+    /// Random address-evaluation point `r_k` (`addr_bits` elements) from Step 2.
+    pub r_k: Vec<Gf128>,
+}
+
+/// Port address slice abstraction: supports zero-copy `&[u16]` (Registers) and `&[u32]` (28-bit RAM).
+#[derive(Clone, Copy)]
+pub enum PortAddrs<'a> {
+    U16(&'a [u16]),
+    U32(&'a [u32]),
+}
+
+impl<'a> PortAddrs<'a> {
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        match self {
+            PortAddrs::U16(s) => s.len(),
+            PortAddrs::U32(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub fn get(self, idx: usize) -> u32 {
+        match self {
+            PortAddrs::U16(s) => s[idx] as u32,
+            PortAddrs::U32(s) => s[idx],
+        }
+    }
 }
 
 /// Configuration for one BinaryTwist memory instance.
@@ -1446,11 +1539,11 @@ type SparseChunk = (Vec<SparseCellEntry>, Vec<u32>);
 /// Works uniformly for BOTH RAM (`num_addr_ports = 1`) and Registers (`num_addr_ports = 3`)!
 fn rw_round0_and_build_sparse(
     cfg: TwistConfig,
-    port_addrs: &[&[u16]], // length `num_addr_ports`; last one is `wa`!
-    wa_old_words: &[u64],  // `Val(wa[j], j)` BEFORE cycle `j`'s write
-    wa_inc_words: &[u64],  // `Inc[j]` XOR delta at cycle `j`
-    port_read_words: &[&[u64]], // length `num_addr_ports - 1`: `Val(ra_m[j], j)` BEFORE write
-    port_betas: &[Gf128],  // length `num_addr_ports`
+    port_addrs: &[PortAddrs<'_>], // length `num_addr_ports`; last one is `wa`!
+    wa_old_words: &[u64],         // `Val(wa[j], j)` BEFORE cycle `j`'s write
+    wa_inc_words: &[u64],         // `Inc[j]` XOR delta at cycle `j`
+    port_read_words: &[&[u64]],   // length `num_addr_ports - 1`: `Val(ra_m[j], j)` BEFORE write
+    port_betas: &[Gf128],         // length `num_addr_ports`
     bit_lut: &ByteBitLut,
     tau: &[Gf128],
     claim: &mut Gf128,
@@ -1473,7 +1566,7 @@ fn rw_round0_and_build_sparse(
 
     // Helper: build the <= `p_cnt` sorted unique cell entries for a single cycle `j`.
     let cycle_entries = |j: usize, out: &mut [(u32, Gf128, u64, u64); 4]| -> usize {
-        let wa_cell = port_addrs[wa_port][j] as u32;
+        let wa_cell = port_addrs[wa_port].get(j);
         let wa_old = wa_old_words[j];
         let wa_end = wa_old ^ wa_inc_words[j];
 
@@ -1483,7 +1576,7 @@ fn rw_round0_and_build_sparse(
 
         // Push read ports (merging if same cell as an already-inserted port!)
         for m in 0..wa_port {
-            let cell = port_addrs[m][j] as u32;
+            let cell = port_addrs[m].get(j);
             let beta = port_betas[m];
             let mut found = false;
             for idx in 0..len {
@@ -1922,21 +2015,22 @@ fn rw_sparse_round_chunked(
 
 /// Convert chunked sparse blocks `(num_blocks, K)` into exact dense `(r_dense, v_dense)` arrays
 /// (`len = num_blocks * K`), filling untouched cells from `initial_mem`!
+/// Caller must ensure `num_blocks * k_size` is bounded (e.g. `<= 1 << 21`).
 fn sparse_to_dense_chunked(
     chunks: &[SparseChunk],
     k_size: usize,
-    initial_mem: &[u64],
+    initial_mem: &SparseInitialRam,
     bit_lut: &ByteBitLut,
 ) -> (Vec<Gf128>, Vec<Gf128>) {
     let num_blocks: usize = chunks.iter().map(|(_, o)| o.len() - 1).sum();
     let mut r_dense = vec![Gf128::ZERO; num_blocks * k_size];
     let mut v_dense = vec![Gf128::ZERO; num_blocks * k_size];
-    let mut cur_val: Vec<Gf128> = (0..k_size)
-        .map(|k| {
-            let w = initial_mem.get(k).copied().unwrap_or(0);
-            bit_lut.eval_u64(w)
-        })
-        .collect();
+    let mut cur_val = vec![Gf128::ZERO; k_size];
+    for &(idx, w) in &initial_mem.entries {
+        if (idx as usize) < k_size {
+            cur_val[idx as usize] = bit_lut.eval_u64(w);
+        }
+    }
 
     let mut gb = 0usize;
     for (entries, offsets) in chunks {
@@ -1956,6 +2050,134 @@ fn sparse_to_dense_chunked(
     (r_dense, v_dense)
 }
 
+/// Merge the final single-block touched cells `touched` with `initial_mem` and run
+/// `addr_bits` rounds of LSB-first degree-2 product sum-check in `O(|S_touch U S_init|)` memory!
+///
+/// Any cell absent from both `touched` and `initial_mem` has `(R, V) = (0, 0)`, which stays
+/// `(0, 0)` across all LSB folding rounds. Once remaining dimension `<= 2^15` and density is
+/// high, switches seamlessly to `prove_product2_rounds`.
+fn prove_sparse_addr_sumcheck(
+    chunks: Vec<SparseChunk>,
+    initial_mem: &SparseInitialRam,
+    bit_lut: &ByteBitLut,
+    addr_bits: usize,
+    transcript: &mut Transcript,
+) -> (SumcheckProof, Vec<Gf128>, Gf128) {
+    // Flatten single-block sparse entries (1 block remains after all `n` cycle rounds).
+    let touched = if chunks.len() == 1 {
+        chunks.into_iter().next().unwrap().0
+    } else {
+        chunks.into_iter().flat_map(|(e, _)| e.into_iter()).collect()
+    };
+
+    // Merge sorted `touched` with sorted `initial_mem.entries` into `(cell, r_val, v_val)`.
+    let init = &initial_mem.entries;
+    let mut items: Vec<(u32, Gf128, Gf128)> = Vec::with_capacity(touched.len() + init.len());
+    let (mut i0, mut i1) = (0usize, 0usize);
+    while i0 < touched.len() || i1 < init.len() {
+        let take0 = i0 < touched.len() && (i1 == init.len() || touched[i0].cell <= init[i1].0);
+        let take1 = i1 < init.len() && (i0 == touched.len() || init[i1].0 <= touched[i0].cell);
+        if take0 && take1 {
+            // `touched[i0].val_folded` already includes `initial_mem` at `cell`!
+            items.push((touched[i0].cell, touched[i0].r_val, touched[i0].val_folded));
+            i0 += 1;
+            i1 += 1;
+        } else if take0 {
+            items.push((touched[i0].cell, touched[i0].r_val, touched[i0].val_folded));
+            i0 += 1;
+        } else {
+            items.push((init[i1].0, Gf128::ZERO, bit_lut.eval_u64(init[i1].1)));
+            i1 += 1;
+        }
+    }
+    drop(touched);
+
+    let mut rounds = Vec::with_capacity(addr_bits);
+    let mut r_k = Vec::with_capacity(addr_bits);
+
+    for round_idx in 0..addr_bits {
+        let rem_bits = addr_bits - round_idx;
+        if rem_bits <= 15 && (1usize << rem_bits) <= items.len().saturating_mul(3) {
+            let dense_len = 1usize << rem_bits;
+            let mut r_dense = vec![Gf128::ZERO; dense_len];
+            let mut v_dense = vec![Gf128::ZERO; dense_len];
+            for (idx, rv, vv) in items {
+                r_dense[idx as usize] = rv;
+                v_dense[idx as usize] = vv;
+            }
+            let (d_rounds, d_ch) =
+                prove_product2_rounds(&mut r_dense, &mut v_dense, rem_bits, transcript);
+            rounds.extend(d_rounds);
+            r_k.extend(d_ch);
+            return (SumcheckProof { rounds }, r_k, v_dense[0]);
+        }
+
+        let mut c0 = Gf128::ZERO;
+        let mut c2 = Gf128::ZERO;
+        let len = items.len();
+        let mut i = 0usize;
+        while i < len {
+            let cell = items[i].0;
+            let pair_odd = cell | 1;
+            if (cell & 1) == 0 && i + 1 < len && items[i + 1].0 == pair_odd {
+                let r0 = items[i].1;
+                let v0 = items[i].2;
+                let r1 = items[i + 1].1;
+                let v1 = items[i + 1].2;
+                c0 += r0 * v0;
+                c2 += (r0 + r1) * (v0 + v1);
+                i += 2;
+            } else if (cell & 1) == 0 {
+                let p = items[i].1 * items[i].2;
+                c0 += p;
+                c2 += p;
+                i += 1;
+            } else {
+                c2 += items[i].1 * items[i].2;
+                i += 1;
+            }
+        }
+
+        let rp = RoundPoly {
+            coeffs: vec![c0, c2],
+        };
+        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+        let rc = transcript.challenge_gf128();
+        let rc1 = Gf128::ONE + rc;
+        rounds.push(rp);
+        r_k.push(rc);
+
+        let mut write = 0usize;
+        let mut i = 0usize;
+        while i < len {
+            let cell = items[i].0;
+            let pair_odd = cell | 1;
+            let parent = cell >> 1;
+            if (cell & 1) == 0 && i + 1 < len && items[i + 1].0 == pair_odd {
+                let r0 = items[i].1;
+                let v0 = items[i].2;
+                let r1 = items[i + 1].1;
+                let v1 = items[i + 1].2;
+                items[write] = (parent, r0 + rc * (r0 + r1), v0 + rc * (v0 + v1));
+                write += 1;
+                i += 2;
+            } else if (cell & 1) == 0 {
+                items[write] = (parent, rc1 * items[i].1, rc1 * items[i].2);
+                write += 1;
+                i += 1;
+            } else {
+                items[write] = (parent, rc * items[i].1, rc * items[i].2);
+                write += 1;
+                i += 1;
+            }
+        }
+        items.truncate(write);
+    }
+
+    let rw_val_eval = items.first().map(|x| x.2).unwrap_or(Gf128::ZERO);
+    (SumcheckProof { rounds }, r_k, rw_val_eval)
+}
+
 /// Prove one complete BinaryTwist instance (Registers OR RAM)!
 ///
 /// Arguments:
@@ -1964,18 +2186,18 @@ fn sparse_to_dense_chunked(
 /// - `port_read_words`: `num_addr_ports - 1` slices of length `T` (`Val(ra_m[j], j)`).
 /// - `wa_old_words`: length `T` (`Val(wa[j], j)` before write).
 /// - `wa_inc_words`: length `T` (`Inc[j]` XOR delta).
-/// - `initial_mem`: `M_0[0..K]` (empty slice treated as all-zero, e.g. for Registers).
+/// - `initial_mem`: sparse `M_0` (empty treated as all-zero, e.g. for Registers).
 /// - `r_bit`: 6-var bit point from Virtual Spartan.
 /// - `r_cyc`: `n`-var cycle point from Virtual Spartan.
 /// - `port_claims`: claimed MLE values at `(r_bit, r_cyc)` for each port (for Reg: `[reg_rs1, reg_rs2, reg_rd]`; for RAM: `[ram_old]`).
 pub fn prove_binary_twist(
     cfg: TwistConfig,
-    port_addrs: &[&[u16]],
+    port_addrs: &[PortAddrs<'_>],
     comp_digits: &[&[u8]],
     port_read_words: &[&[u64]],
     wa_old_words: &[u64],
     wa_inc_words: &[u64],
-    initial_mem: &[u64],
+    initial_mem: &SparseInitialRam,
     r_bit: &[Gf128],
     r_cyc: &[Gf128],
     port_claims: &[Gf128],
@@ -2222,22 +2444,37 @@ pub fn prove_binary_twist(
         }
     }
 
-    // Finalize length-K arrays `(r_final, v_final)` after all `n` cycle rounds!
-    let (r_final, v_final) = match dense_state {
-        Some((rd, vd)) => (rd, vd),
-        None => sparse_to_dense_chunked(&sp_chunks, k_size, initial_mem, &bit_lut),
+    // --- Step 2: `a`-round Address Sumcheck (dense when compact, sparse when K > 2^18) ---
+    let (rw_addr_proof, r_k, rw_val_eval) = match dense_state {
+        Some((r_final, v_final)) => {
+            drop(sp_chunks);
+            let (p, rk, _re, ve) = prove_product2(r_final, v_final, cfg.addr_bits, transcript);
+            (p, rk, ve)
+        }
+        None if k_size <= (1usize << 18) && cfg.addr_bits <= 18 => {
+            let (r_final, v_final) =
+                sparse_to_dense_chunked(&sp_chunks, k_size, initial_mem, &bit_lut);
+            drop(sp_chunks);
+            let (p, rk, _re, ve) = prove_product2(r_final, v_final, cfg.addr_bits, transcript);
+            (p, rk, ve)
+        }
+        None => prove_sparse_addr_sumcheck(
+            sp_chunks,
+            initial_mem,
+            &bit_lut,
+            cfg.addr_bits,
+            transcript,
+        ),
     };
-    drop(sp_chunks);
-
-    // --- Step 2: `a`-round Address Sumcheck (`prove_product2` on length `K`) ---
-    let (rw_addr_proof, r_k, _r_eval, rw_val_eval) =
-        prove_product2(r_final, v_final, cfg.addr_bits, transcript);
 
     // Evaluate each distinct port's full address `A_p(r_k, r_j)`.
     // For small tables (`k_size <= 256`, e.g. Registers), run ONE zero-mul L1 histogram pass!
-    let eq_rk = eq_table(&r_k);
+    let eq_rk = SplitEqLookup::new(&r_k);
     let eq_rj = eq_table(&r_j);
     let rw_port_evals: Vec<Gf128> = if k_size <= 256 {
+        let SplitEqLookup::Flat(ref eq_rk_flat) = eq_rk else {
+            unreachable!()
+        };
         let hist = (0..t)
             .into_par_iter()
             .chunks(2048)
@@ -2247,7 +2484,7 @@ pub fn prove_binary_twist(
                     for j in chunk {
                         let w = eq_rj[j];
                         for p in 0..p_cnt {
-                            h[p * k_size + port_addrs[p][j] as usize] += w;
+                            h[p * k_size + port_addrs[p].get(j) as usize] += w;
                         }
                     }
                     h
@@ -2263,7 +2500,7 @@ pub fn prove_binary_twist(
                 },
             );
         (0..p_cnt)
-            .map(|p| Gf128::dot(&hist[p * k_size..(p + 1) * k_size], &eq_rk))
+            .map(|p| Gf128::dot(&hist[p * k_size..(p + 1) * k_size], eq_rk_flat))
             .collect()
     } else {
         (0..p_cnt)
@@ -2275,7 +2512,7 @@ pub fn prove_binary_twist(
                     .map(|chunk| {
                         let mut acc = Gf128::ZERO;
                         for j in chunk {
-                            acc += eq_rj[j] * eq_rk[addrs[j] as usize];
+                            acc += eq_rj[j] * eq_rk.get(addrs.get(j) as usize);
                         }
                         acc
                     })
@@ -2295,10 +2532,8 @@ pub fn prove_binary_twist(
         Gf128::ZERO
     } else {
         let mut acc = Gf128::ZERO;
-        for (k, &w) in initial_mem.iter().enumerate() {
-            if w != 0 {
-                acc += eq_rk[k] * bit_lut.eval_u64(w);
-            }
+        for &(k, w) in &initial_mem.entries {
+            acc += eq_rk.get(k as usize) * bit_lut.eval_u64(w);
         }
         acc
     };
@@ -2329,8 +2564,8 @@ pub fn prove_binary_twist(
                 let di = i0 + bit_lut.eval_u64(w_inc1);
                 let l0 = lt_arr[2 * i];
                 let dl = l0 + lt_arr[2 * i + 1];
-                let w0 = eq_rk[wa_addrs[2 * i] as usize];
-                let dw = w0 + eq_rk[wa_addrs[2 * i + 1] as usize];
+                let w0 = eq_rk.get(wa_addrs.get(2 * i) as usize);
+                let dw = w0 + eq_rk.get(wa_addrs.get(2 * i + 1) as usize);
                 s0 += (l0 * w0) * i0;
                 sinf += (dl * dw) * di;
                 sx += ((l0 + dl.mul_x()) * (w0 + dw.mul_x())) * (i0 + di.mul_x());
@@ -2358,8 +2593,8 @@ pub fn prove_binary_twist(
             let base = blk * 1024;
             for k in 0..cw.len() {
                 let i = base + k;
-                let w0 = eq_rk[wa_addrs[2 * i] as usize];
-                let w1 = eq_rk[wa_addrs[2 * i + 1] as usize];
+                let w0 = eq_rk.get(wa_addrs.get(2 * i) as usize);
+                let w1 = eq_rk.get(wa_addrs.get(2 * i + 1) as usize);
                 cw[k] = w0 + vr0 * (w0 + w1);
                 let w_inc0 = wa_inc_words[2 * i];
                 let w_inc1 = wa_inc_words[2 * i + 1];
@@ -2507,6 +2742,7 @@ pub fn prove_binary_twist(
         BinaryTwistClaims {
             onehot_claims,
             inc_claims,
+            r_k,
         },
     )
 }
@@ -2514,7 +2750,31 @@ pub fn prove_binary_twist(
 /// Statement-only verifier for `BinaryTwistProof`!
 pub fn verify_binary_twist(
     cfg: TwistConfig,
-    initial_mem: &[u64],
+    initial_mem: &SparseInitialRam,
+    r_bit: &[Gf128],
+    r_cyc: &[Gf128],
+    port_claims: &[Gf128],
+    proof: &BinaryTwistProof,
+    transcript: &mut Transcript,
+) -> Result<BinaryTwistClaims, TwistShoutError> {
+    verify_binary_twist_with_m0_eval(
+        cfg,
+        Some(initial_mem),
+        None,
+        r_bit,
+        r_cyc,
+        port_claims,
+        proof,
+        transcript,
+    )
+}
+
+/// Statement-only verifier for `BinaryTwistProof` supporting a dynamic `m0_resolver`
+/// `(r_bit, r_k) -> M_0(r_bit, r_k)` (used by chained multi-segment continuations).
+pub fn verify_binary_twist_with_m0_eval(
+    cfg: TwistConfig,
+    initial_mem: Option<&SparseInitialRam>,
+    mut m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
     r_bit: &[Gf128],
     r_cyc: &[Gf128],
     port_claims: &[Gf128],
@@ -2524,12 +2784,18 @@ pub fn verify_binary_twist(
     if cfg.num_addr_ports == 0
         || cfg.d == 0
         || cfg.c_bits == 0
+        || cfg.d > MAX_AV_D
         || cfg.addr_bits != cfg.d * cfg.c_bits
         || cfg.addr_bits >= usize::BITS as usize
         || r_bit.len() != 6
-        || initial_mem.len() > (1usize << cfg.addr_bits)
     {
         return Err(TwistShoutError::Verify("invalid twist config or input lengths"));
+    }
+    if m0_resolver.is_none() {
+        let mem = initial_mem.ok_or(TwistShoutError::Verify("missing initial_mem"))?;
+        if mem.validate(cfg.addr_bits).is_err() {
+            return Err(TwistShoutError::Verify("invalid initial_mem"));
+        }
     }
     let n = r_cyc.len();
     let p_cnt = cfg.num_addr_ports;
@@ -2602,20 +2868,18 @@ pub fn verify_binary_twist(
     transcript.absorb_gf128_slice(b"twist-rw-ports", &proof.rw_port_evals);
     transcript.absorb_gf128(b"twist-rw-val", proof.rw_val_eval);
 
-    // Step 3: Val-evaluation sumcheck
-    let m0_eval = if initial_mem.is_empty() {
-        Gf128::ZERO
+    // Step 3: Val-evaluation sumcheck (`O(|initial_mem.entries|)` sparse evaluation or resolver!)
+    let m0_eval = if let Some(resolver) = m0_resolver.as_deref_mut() {
+        resolver(r_bit, &r_k)?
     } else {
-        let eq_bit = eq_table(r_bit);
-        let bit_lut = ByteBitLut::from_weights(&eq_bit);
-        let eq_rk = eq_table(&r_k);
-        let mut acc = Gf128::ZERO;
-        for (k, &w) in initial_mem.iter().enumerate() {
-            if w != 0 {
-                acc += eq_rk[k] * bit_lut.eval_u64(w);
-            }
+        let mem = initial_mem.unwrap();
+        if mem.is_empty() {
+            Gf128::ZERO
+        } else {
+            let eq_bit = eq_table(r_bit);
+            let bit_lut = ByteBitLut::from_weights(&eq_bit);
+            mem.eval_mle(&bit_lut, &r_k)
         }
-        acc
     };
     let val_sc_claim = proof.rw_val_eval + m0_eval;
     let (r_jp, val_final) =
@@ -2683,6 +2947,7 @@ pub fn verify_binary_twist(
     Ok(BinaryTwistClaims {
         onehot_claims,
         inc_claims,
+        r_k,
     })
 }
 
@@ -2926,9 +3191,20 @@ pub fn eval_onehot_digits(digits: &[u8], r_u: &[Gf128], r_j: &[Gf128]) -> Gf128 
     acc
 }
 
-/// Helper: split an address slice `addrs[0..T]` into `d` digit slices of `c_bits` bits each.
+/// Helper: split a `u16` address slice `addrs[0..T]` into `d` digit slices of `c_bits` bits each.
 pub fn split_addr_digits(addrs: &[u16], d: usize, c_bits: usize) -> Vec<Vec<u8>> {
     let mask = ((1u16 << c_bits) - 1) as u16;
+    (0..d)
+        .map(|c| {
+            let shift = c * c_bits;
+            addrs.iter().map(|&a| ((a >> shift) & mask) as u8).collect()
+        })
+        .collect()
+}
+
+/// Helper: split a `u32` address slice `addrs[0..T]` into `d` digit slices of `c_bits` bits each.
+pub fn split_addr_digits_u32(addrs: &[u32], d: usize, c_bits: usize) -> Vec<Vec<u8>> {
+    let mask = (1u32 << c_bits) - 1;
     (0..d)
         .map(|c| {
             let shift = c * c_bits;
@@ -3024,15 +3300,17 @@ mod tests {
             has_write_val_claim: false,
         };
 
+        let sp_init = SparseInitialRam::from_words_slice(&init_ram);
+
         let mut pt = Transcript::new(b"twist-ram");
         let (proof, p_claims) = prove_binary_twist(
             cfg,
-            &[&wa],
+            &[PortAddrs::U16(&wa)],
             &digit_refs,
             &[],
             &old_w,
             &inc_w,
-            &init_ram,
+            &sp_init,
             &r_bit,
             &r_cyc,
             &[ram_old_claim],
@@ -3042,7 +3320,7 @@ mod tests {
         let mut vt = Transcript::new(b"twist-ram");
         let v_claims = verify_binary_twist(
             cfg,
-            &init_ram,
+            &sp_init,
             &r_bit,
             &r_cyc,
             &[ram_old_claim],
@@ -3068,7 +3346,7 @@ mod tests {
         let mut vt_bad = Transcript::new(b"twist-ram");
         assert!(verify_binary_twist(
             cfg,
-            &init_ram,
+            &sp_init,
             &r_bit,
             &r_cyc,
             &[ram_old_claim + Gf128::ONE],
@@ -3123,15 +3401,20 @@ mod tests {
             num_addr_ports: 3,
             has_write_val_claim: true,
         };
+        let empty_init = SparseInitialRam::new();
         let mut rpt = Transcript::new(b"twist-reg");
         let (rproof, rp_claims) = prove_binary_twist(
             reg_cfg,
-            &[&ra1, &ra2, &wa_r],
+            &[
+                PortAddrs::U16(&ra1),
+                PortAddrs::U16(&ra2),
+                PortAddrs::U16(&wa_r),
+            ],
             &reg_drefs,
             &[&r1_v, &r2_v],
             &wa_old,
             &reg_inc,
-            &[],
+            &empty_init,
             &r_bit,
             &r_cyc,
             &reg_claims,
@@ -3140,7 +3423,7 @@ mod tests {
         let mut rvt = Transcript::new(b"twist-reg");
         let rv_claims = verify_binary_twist(
             reg_cfg,
-            &[],
+            &empty_init,
             &r_bit,
             &r_cyc,
             &reg_claims,
@@ -3269,5 +3552,110 @@ mod tests {
         bad_groups[0].claim += Gf128::ONE;
         let mut vt_bad = Transcript::new(b"shout-test");
         assert!(verify_binary_shout(rom_bits, 2, 4, n, &bad_groups, &proof, &mut vt_bad).is_err());
+    }
+
+    #[test]
+    fn binary_twist_28bit_sparse_ram_prove_verify_and_tamper() {
+        // Exercises K = 2^28 (2 GiB address space!), d = 7, c = 4 without dense K allocation!
+        let n = 6usize; // T = 64 cycles
+        let t = 1usize << n;
+        let k_bits = 28usize;
+        let mut init_pairs = vec![
+            (0u32, 0x1111_2222_3333_4444u64),
+            (1u32 << 20, 0xdead_beef_cafe_babeu64),
+            ((1u32 << 28) - 1, 0x0123_4567_89ab_cdefu64), // top of 2 GiB RAM!
+        ];
+        let sp_init = SparseInitialRam::from_pairs(init_pairs.drain(..));
+
+        let mut mem = std::collections::HashMap::<u32, u64>::new();
+        for &(k, v) in &sp_init.entries {
+            mem.insert(k, v);
+        }
+        let mut wa = vec![0u32; t];
+        let mut old_w = vec![0u64; t];
+        let mut inc_w = vec![0u64; t];
+        for j in 0..t {
+            let cell = match j % 4 {
+                0 => 0u32,
+                1 => 1u32 << 20,
+                2 => (1u32 << 28) - 1,
+                _ => ((j as u32) * 0x0101_0001) & ((1u32 << 28) - 1),
+            };
+            wa[j] = cell;
+            let old = *mem.get(&cell).unwrap_or(&0);
+            old_w[j] = old;
+            let inc = if j % 2 == 0 {
+                (j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234
+            } else {
+                0
+            };
+            inc_w[j] = inc;
+            mem.insert(cell, old ^ inc);
+        }
+
+        let r_bit: Vec<Gf128> = (0..6u128).map(|i| Gf128(0x100 + i * 17)).collect();
+        let r_cyc: Vec<Gf128> = (0..n).map(|i| Gf128(0x200 + (i as u128) * 31)).collect();
+        let ram_old_claim = eval_words(&old_w, &r_bit, &r_cyc);
+
+        let digits = split_addr_digits_u32(&wa, 7, 4);
+        let digit_refs: Vec<&[u8]> = digits.iter().map(|v| v.as_slice()).collect();
+        let cfg = TwistConfig {
+            addr_bits: k_bits,
+            d: 7,
+            c_bits: 4,
+            num_addr_ports: 1,
+            has_write_val_claim: false,
+        };
+
+        let mut pt = Transcript::new(b"twist-ram-28");
+        let (proof, p_claims) = prove_binary_twist(
+            cfg,
+            &[PortAddrs::U32(&wa)],
+            &digit_refs,
+            &[],
+            &old_w,
+            &inc_w,
+            &sp_init,
+            &r_bit,
+            &r_cyc,
+            &[ram_old_claim],
+            &mut pt,
+        );
+
+        let mut vt = Transcript::new(b"twist-ram-28");
+        let v_claims = verify_binary_twist(
+            cfg,
+            &sp_init,
+            &r_bit,
+            &r_cyc,
+            &[ram_old_claim],
+            &proof,
+            &mut vt,
+        )
+        .expect("honest 28-bit sparse RAM Twist must verify");
+        assert_eq!(p_claims, v_claims);
+        for cl in &v_claims.onehot_claims {
+            assert_eq!(
+                cl.value,
+                eval_onehot_digits(&digits[cl.comp_idx], &cl.r_u, &cl.r_j)
+            );
+        }
+        for cl in &v_claims.inc_claims {
+            assert_eq!(cl.value, eval_words(&inc_w, &cl.r_bit, &cl.r_j));
+        }
+
+        // Tamper test: modify one initial RAM entry
+        let bad_init = SparseInitialRam::from_pairs([(0u32, 0x9999u64)]);
+        let mut vt_bad = Transcript::new(b"twist-ram-28");
+        assert!(verify_binary_twist(
+            cfg,
+            &bad_init,
+            &r_bit,
+            &r_cyc,
+            &[ram_old_claim],
+            &proof,
+            &mut vt_bad,
+        )
+        .is_err());
     }
 }

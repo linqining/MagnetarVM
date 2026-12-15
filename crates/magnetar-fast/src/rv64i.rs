@@ -43,7 +43,17 @@
 //!   - packed word selections, linear copies, load lane muxes, sign extension,
 //!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`, and load/store alignment!
 
+use crate::bus::{TAG_GF128, TAG_KECCAK, TAG_SHA256};
 use crate::field::Gf128;
+use crate::muldiv::{MulDivEvent, MulDivOp};
+use crate::precompile::gf128::Gf128Event;
+use crate::precompile::keccak::KeccakEvent;
+use crate::precompile::sha256::Sha256Event;
+use crate::precompile::PrecompileConfig;
+use crate::sparse_ram::{PagedRam, SparseInitialRam};
+use magnetar_spec::syscall::{
+    SYS_EXIT, SYS_GF128_MUL, SYS_KECCAK_PERMUTE, SYS_SHA256_COMPRESS,
+};
 use magnetar_spec::{decode, MachineConfig, Op, ProgramImage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -60,6 +70,29 @@ pub const S2_LOG_ROWS: usize = 6;
 pub const REG_ADDR_BITS: usize = 6;
 pub const NUM_VIRTUAL_REGS: usize = 1 << REG_ADDR_BITS;
 pub const SCRATCH_REG: u8 = 32;
+pub const REG_PRECOMPILE_CID: u8 = 33;
+pub const REG_DMA_TMP: u8 = 34;
+pub const REG_RET_PC: u8 = 35;
+
+/// Pack `(tag, is_out, beat_idx)` into a non-zero `u16` per ROM entry.
+#[inline]
+pub const fn encode_dma_op(tag: u64, is_out: bool, beat: usize) -> u16 {
+    ((tag as u16) << 8) | ((is_out as u16) << 7) | (beat as u16)
+}
+
+/// Unpack `(tag, is_out, beat_idx)` from a ROM entry's `dma_ops[mpc]` code (`0` -> `None`).
+#[inline]
+pub const fn decode_dma_op(code: u16) -> Option<(u64, bool, u8)> {
+    if code == 0 {
+        None
+    } else {
+        Some((
+            (code >> 8) as u64,
+            ((code >> 7) & 1) != 0,
+            (code & 0x7f) as u8,
+        ))
+    }
+}
 
 // Bit positions inside `bc_flags` (32 bits at witness cols 960..992)
 pub const F_A_RS1: usize = 0;
@@ -93,7 +126,7 @@ pub const F_BR_GES: usize = 27;
 pub const F_IS_JAL: usize = 28;
 pub const F_IS_JALR: usize = 29;
 pub const F_IS_MEM: usize = 30;
-pub const F_IS_HALT: usize = 31;
+pub const F_RD_MULDIV: usize = 31;
 
 // Column offsets in the 1024-bit shared witness `W`
 pub const COL_ALU_A: usize = 0;
@@ -326,19 +359,28 @@ pub struct PreprocessedRom {
     pub rom_addr_bits: usize,
     /// Map from architectural word offset `(pc - rom_base) / 4` -> first `micro_pc` (for fast execution & JALR).
     pub arch_to_mpc: Vec<u16>,
+    /// Static hardware crypto precompiles enabled in this preprocessed ROM.
+    #[serde(default)]
+    pub precompile_cfg: PrecompileConfig,
+    /// Optional per-`micro_pc` GKR-Bus DMA code (`0` = none, else `encode_dma_op`).
+    #[serde(default)]
+    pub dma_ops: Vec<u16>,
 }
 
 impl PreprocessedRom {
     /// Validate all structural and alignment invariants required for sound verification.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.ram_addr_bits == 0 || self.ram_addr_bits > 16 || self.ram_addr_bits % 4 != 0 {
-            return Err("ram_addr_bits must be a multiple of 4 in 4..=16");
+        if self.ram_addr_bits == 0 || self.ram_addr_bits > 28 || self.ram_addr_bits % 4 != 0 {
+            return Err("ram_addr_bits must be a multiple of 4 in 4..=28");
         }
         if self.rom_addr_bits < 4 || self.rom_addr_bits > 16 {
             return Err("rom_addr_bits must be in 4..=16");
         }
         if self.entries.len() != (1usize << self.rom_addr_bits) {
             return Err("rom entries length does not match 2^rom_addr_bits");
+        }
+        if !self.dma_ops.is_empty() && self.dma_ops.len() != self.entries.len() {
+            return Err("dma_ops length does not match rom entries");
         }
         if self.rom_base % 4 != 0 {
             return Err("rom_base must be 4-byte aligned");
@@ -357,6 +399,62 @@ impl PreprocessedRom {
             return Err("halt_mpc must differ from trap_mpc");
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn dma_op(&self, mpc: u16) -> u16 {
+        self.dma_ops.get(mpc as usize).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` iff any bytecode entry invokes the RV64M `MulDiv` coprocessor.
+    #[inline]
+    pub fn uses_muldiv(&self) -> bool {
+        self.entries
+            .iter()
+            .enumerate()
+            .any(|(i, e)| (e.flags & flag_bit(F_RD_MULDIV)) != 0 && self.dma_op(i as u16) == 0)
+    }
+
+    #[inline]
+    pub fn uses_precompiles(&self) -> bool {
+        self.precompile_cfg.any()
+    }
+
+    #[inline]
+    pub fn uses_bus_aux(&self) -> bool {
+        self.uses_muldiv() || self.uses_precompiles()
+    }
+
+    /// Returns `true` iff `mpc` lies inside a shared precompile dispatch/DMA stub
+    /// (which must not be split across a continuation segment boundary).
+    #[inline]
+    pub fn is_in_precompile_stub(&self, mpc: u16) -> bool {
+        if !self.precompile_cfg.any() {
+            return false;
+        }
+        let stub_len = stub_uop_count(self.precompile_cfg) as u16;
+        let start = self.halt_mpc.saturating_sub(stub_len);
+        mpc >= start && mpc < self.halt_mpc
+    }
+}
+
+#[inline]
+fn muldiv_op_for(op: Op) -> Option<MulDivOp> {
+    match op {
+        Op::Mul => Some(MulDivOp::Mul),
+        Op::Mulh => Some(MulDivOp::Mulh),
+        Op::Mulhsu => Some(MulDivOp::Mulhsu),
+        Op::Mulhu => Some(MulDivOp::Mulhu),
+        Op::Div => Some(MulDivOp::Div),
+        Op::Divu => Some(MulDivOp::Divu),
+        Op::Rem => Some(MulDivOp::Rem),
+        Op::Remu => Some(MulDivOp::Remu),
+        Op::Mulw => Some(MulDivOp::Mulw),
+        Op::Divw => Some(MulDivOp::Divw),
+        Op::Divuw => Some(MulDivOp::Divuw),
+        Op::Remw => Some(MulDivOp::Remw),
+        Op::Remuw => Some(MulDivOp::Remuw),
+        _ => None,
     }
 }
 
@@ -380,7 +478,7 @@ pub enum Rv64Error {
     UnalignedRamBase(u64, u64),
     #[error("ROM base {0:#x} must be 4-byte aligned")]
     UnalignedRomBase(u64),
-    #[error("ram_addr_bits {0} must be a multiple of 4 in 4..=16")]
+    #[error("ram_addr_bits {0} must be a multiple of 4 in 4..=28")]
     InvalidRamAddrBits(usize),
     #[error("program too large ({0} virtual instructions > 65535)")]
     ProgramTooLarge(usize),
@@ -392,13 +490,38 @@ fn flag_bit(b: usize) -> u32 {
     1u32 << b
 }
 
-/// Deterministically preprocess an RV64I `ProgramImage` into the public virtual bytecode table.
+/// Deterministically preprocess an RV64I `ProgramImage` into the public virtual bytecode table
+/// with automatic precompile syscall detection (`PrecompileConfig::auto`).
 pub fn preprocess_rv64i(
     program: &ProgramImage,
     config: &MachineConfig,
     ram_addr_bits: usize,
 ) -> Result<PreprocessedRom, Rv64Error> {
-    if ram_addr_bits == 0 || ram_addr_bits > 16 || ram_addr_bits % 4 != 0 {
+    let cfg = PrecompileConfig::auto(program);
+    preprocess_rv64i_with_precompiles(program, config, ram_addr_bits, cfg)
+}
+
+#[inline]
+fn stub_uop_count(cfg: PrecompileConfig) -> usize {
+    if !cfg.any() {
+        return 0;
+    }
+    let dispatch =
+        3 + 2 * (cfg.sha256 as usize + cfg.keccak as usize + cfg.gf128 as usize);
+    let sha = if cfg.sha256 { 22 } else { 0 };
+    let kec = if cfg.keccak { 77 } else { 0 };
+    let gf = if cfg.gf128 { 10 } else { 0 };
+    dispatch + sha + kec + gf
+}
+
+/// Deterministically preprocess an RV64IM `ProgramImage` with explicit [`PrecompileConfig`].
+pub fn preprocess_rv64i_with_precompiles(
+    program: &ProgramImage,
+    config: &MachineConfig,
+    ram_addr_bits: usize,
+    precompile_cfg: PrecompileConfig,
+) -> Result<PreprocessedRom, Rv64Error> {
+    if ram_addr_bits == 0 || ram_addr_bits > 28 || ram_addr_bits % 4 != 0 {
         return Err(Rv64Error::InvalidRamAddrBits(ram_addr_bits));
     }
     if config.rom_base % 4 != 0 {
@@ -438,10 +561,33 @@ pub fn preprocess_rv64i(
             Op::Sllw => 6,
             Op::Srlw | Op::Sraw => 8,
             Op::Jalr if instr.rd != 0 && instr.imm != 0 => 2,
+            Op::Ecall if precompile_cfg.any() && mpc_cursor < usize::MAX => {
+                // Handled accurately per index below
+                1
+            }
             _ => 1,
         };
         mpc_cursor += count;
     }
+    // Fix exact `Op::Ecall` uop counts (`2` when `idx + 1 < n_arch` under precompile_cfg.any()`)!
+    if precompile_cfg.any() {
+        mpc_cursor = 0;
+        for (idx, instr) in decoded.iter().enumerate() {
+            arch_to_mpc[idx] = mpc_cursor as u16;
+            let count = match instr.op {
+                Op::Sll | Op::Srl | Op::Sra => 6,
+                Op::Sllw => 6,
+                Op::Srlw | Op::Sraw => 8,
+                Op::Jalr if instr.rd != 0 && instr.imm != 0 => 2,
+                Op::Ecall if idx + 1 < n_arch => 2,
+                _ => 1,
+            };
+            mpc_cursor += count;
+        }
+    }
+    let dispatch_mpc = mpc_cursor as u16;
+    let stub_len = stub_uop_count(precompile_cfg);
+    mpc_cursor += stub_len;
     let halt_mpc = mpc_cursor as u16;
     let trap_mpc = (mpc_cursor + 1) as u16;
     mpc_cursor += 2; // dedicated self-looping HALT_NOP + TRAP_NOP rows
@@ -1055,21 +1201,53 @@ pub fn preprocess_rv64i(
                 ));
             }
             Op::Ecall => {
-                // Clean halt: transition to self-looping `halt_mpc`.
-                entries.push(make_row(
-                    start_mpc,
-                    halt_mpc,
-                    0,
-                    true,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    ShiftOp::None,
-                    0,
-                    StoreKind::None,
-                ));
+                if precompile_cfg.any() && idx + 1 < n_arch {
+                    // Save `pc + 4` in REG_RET_PC and jump to shared precompile/exit dispatcher!
+                    entries.push(make_row(
+                        start_mpc,
+                        start_mpc + 1,
+                        0,
+                        true,
+                        0,
+                        0,
+                        REG_RET_PC,
+                        pc.wrapping_add(4),
+                        flag_bit(F_RD_IMM),
+                        ShiftOp::None,
+                        0,
+                        StoreKind::None,
+                    ));
+                    entries.push(make_row(
+                        start_mpc + 1,
+                        start_mpc + 1,
+                        dispatch_mpc,
+                        false,
+                        0,
+                        0,
+                        0,
+                        0,
+                        flag_bit(F_IS_JAL),
+                        ShiftOp::None,
+                        0,
+                        StoreKind::None,
+                    ));
+                } else {
+                    // Clean halt: transition to self-looping `halt_mpc`.
+                    entries.push(make_row(
+                        start_mpc,
+                        halt_mpc,
+                        0,
+                        true,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        ShiftOp::None,
+                        0,
+                        StoreKind::None,
+                    ));
+                }
             }
             Op::Ebreak => {
                 // Trap: transition to self-looping `trap_mpc != halt_mpc` (unprovable!).
@@ -1088,9 +1266,195 @@ pub fn preprocess_rv64i(
                     StoreKind::None,
                 ));
             }
+            op if muldiv_op_for(op).is_some() => {
+                let md_op = muldiv_op_for(op).unwrap();
+                let (flags, br) = if writes {
+                    (
+                        flag_bit(F_A_RS1) | flag_bit(F_B_RS2) | flag_bit(F_RD_MULDIV),
+                        md_op as u16,
+                    )
+                } else {
+                    (0, 0)
+                };
+                entries.push(make_row(
+                    start_mpc,
+                    next_arch_mpc,
+                    br,
+                    true,
+                    instr.rs1,
+                    instr.rs2,
+                    rd_eff,
+                    0,
+                    flags,
+                    ShiftOp::None,
+                    0,
+                    StoreKind::None,
+                ));
+            }
             other => return Err(Rv64Error::UnsupportedOp(other, pc)),
         }
     }
+
+    // Shared hardware precompile dispatcher + DMA micro-op stubs (only when precompiles enabled!)
+    let mut dma_ops: Vec<u16> = if precompile_cfg.any() {
+        vec![0u16; entries.len()]
+    } else {
+        Vec::new()
+    };
+    if precompile_cfg.any() {
+        let dispatch_uops =
+            3 + 2 * (precompile_cfg.sha256 as usize + precompile_cfg.keccak as usize + precompile_cfg.gf128 as usize);
+        let sha_stub_mpc = dispatch_mpc + dispatch_uops as u16;
+        let kec_stub_mpc = sha_stub_mpc + if precompile_cfg.sha256 { 22 } else { 0 };
+        let gf_stub_mpc = kec_stub_mpc + if precompile_cfg.keccak { 77 } else { 0 };
+        let mut push_stub = |row: BytecodeEntry, dma: u16| {
+            entries.push(row);
+            dma_ops.push(dma);
+        };
+        let stub_row = |mpc: u16,
+                        fall: u16,
+                        br: u16,
+                        rs1: u8,
+                        rs2: u8,
+                        rd: u8,
+                        imm: u64,
+                        flags: u32,
+                        sk: StoreKind| BytecodeEntry {
+            micro_pc: mpc,
+            fallthrough_mpc: fall,
+            branch_mpc: br,
+            arch_pc_word: 0,
+            is_first_uop: false,
+            rs1,
+            rs2,
+            rd,
+            imm,
+            flags,
+            shift_op: ShiftOp::None,
+            shift_amt: 0,
+            store_kind: sk,
+        };
+        let mut m = dispatch_mpc;
+        if precompile_cfg.sha256 {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_SHA256_COMPRESS, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, sha_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        if precompile_cfg.keccak {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_KECCAK_PERMUTE, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, kec_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        if precompile_cfg.gf128 {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_GF128_MUL, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, gf_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        // Check a7 == 0 -> halt_mpc; a7 == SYS_EXIT (93) -> halt_mpc; else -> trap_mpc
+        push_stub(
+            stub_row(m, m + 1, halt_mpc, 17, 0, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+            0,
+        );
+        push_stub(
+            stub_row(m + 1, m + 2, 0, 0, 0, REG_DMA_TMP, SYS_EXIT, flag_bit(F_RD_IMM), StoreKind::None),
+            0,
+        );
+        push_stub(
+            stub_row(m + 2, trap_mpc, halt_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+            0,
+        );
+
+        let emit_dma_block = |push_stub: &mut dyn FnMut(BytecodeEntry, u16),
+                              start_m: u16,
+                              tag: u64,
+                              in_ptrs: &[(u8, usize)],
+                              n_out: usize| {
+            let mut cur = start_m;
+            // call_id += 1
+            push_stub(
+                stub_row(cur, cur + 1, 0, REG_PRECOMPILE_CID, 0, REG_PRECOMPILE_CID, 1, flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_RD_SUM), StoreKind::None),
+                0,
+            );
+            cur += 1;
+            let mut beat_in = 0usize;
+            for &(ptr_reg, n_words) in in_ptrs {
+                for off in 0..n_words {
+                    push_stub(
+                        stub_row(
+                            cur,
+                            cur + 1,
+                            0b111,
+                            ptr_reg,
+                            REG_PRECOMPILE_CID,
+                            REG_DMA_TMP,
+                            (off * 8) as u64,
+                            flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_MEM) | flag_bit(F_RD_LD),
+                            StoreKind::None,
+                        ),
+                        encode_dma_op(tag, false, beat_in),
+                    );
+                    cur += 1;
+                    beat_in += 1;
+                }
+            }
+            for b_out in 0..n_out {
+                push_stub(
+                    stub_row(cur, cur + 1, 0, 0, REG_PRECOMPILE_CID, REG_DMA_TMP, 0, flag_bit(F_RD_MULDIV), StoreKind::None),
+                    encode_dma_op(tag, true, b_out),
+                );
+                cur += 1;
+                push_stub(
+                    stub_row(
+                        cur,
+                        cur + 1,
+                        0b111,
+                        10,
+                        REG_DMA_TMP,
+                        0,
+                        (b_out * 8) as u64,
+                        flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_MEM),
+                        StoreKind::Sd,
+                    ),
+                    0,
+                );
+                cur += 1;
+            }
+            // Return via JALR x0, x35, 0
+            push_stub(
+                stub_row(cur, cur + 1, 0, REG_RET_PC, 0, 0, 0, flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR), StoreKind::None),
+                0,
+            );
+        };
+
+        if precompile_cfg.sha256 {
+            emit_dma_block(&mut push_stub, sha_stub_mpc, TAG_SHA256, &[(10, 4), (11, 8)], 4);
+        }
+        if precompile_cfg.keccak {
+            emit_dma_block(&mut push_stub, kec_stub_mpc, TAG_KECCAK, &[(10, 25)], 25);
+        }
+        if precompile_cfg.gf128 {
+            emit_dma_block(&mut push_stub, gf_stub_mpc, TAG_GF128, &[(10, 2), (11, 2)], 2);
+        }
+    }
+    debug_assert_eq!(entries.len(), halt_mpc as usize);
 
     // Dedicated terminal self-looping HALT_NOP row at `halt_mpc`.
     entries.push(BytecodeEntry {
@@ -1103,7 +1467,7 @@ pub fn preprocess_rv64i(
         rs2: 0,
         rd: 0,
         imm: 0,
-        flags: flag_bit(F_IS_HALT),
+        flags: 0,
         shift_op: ShiftOp::None,
         shift_amt: 0,
         store_kind: StoreKind::None,
@@ -1148,6 +1512,9 @@ pub fn preprocess_rv64i(
             store_kind: StoreKind::None,
         });
     }
+    if !dma_ops.is_empty() {
+        dma_ops.resize(padded_len, 0);
+    }
 
     let entry_rel = config
         .entry
@@ -1170,6 +1537,8 @@ pub fn preprocess_rv64i(
         entries,
         rom_addr_bits,
         arch_to_mpc,
+        precompile_cfg,
+        dma_ops,
     })
 }
 
@@ -1190,18 +1559,26 @@ pub struct CompactTrace {
     pub rd_val: Vec<u64>,
     /// Per-cycle register increment (`old_rd ^ new_rd`).
     pub reg_inc: Vec<u64>,
-    /// Per-cycle RAM word address (`0` when `f_is_mem == 0`).
-    pub ram_addr: Vec<u16>,
+    /// Per-cycle RAM word address (`0` when `f_is_mem == 0`, up to 28 bits used).
+    pub ram_addr: Vec<u32>,
     /// Per-cycle RAM old word read before write.
     pub ram_old: Vec<u64>,
     /// Per-cycle RAM write increment (`old ^ new`; `0` on non-stores).
     pub ram_inc: Vec<u64>,
     /// Final architectural registers `x0..x31` (public output / checkable).
     pub final_regs: [u64; 32],
-    /// Initial RAM words (public initial state `M_0`, sparse or dense).
-    pub initial_ram: Vec<u64>,
+    /// Initial RAM words (public sparse non-zero initial state `M_0`).
+    pub initial_ram: SparseInitialRam,
     /// Actual non-padding virtual cycles executed before entering `halt_mpc`.
     pub executed_cycles: usize,
+    /// Ordered active `MulDiv` coprocessor events (`rd != 0` cycles with `F_RD_MULDIV`).
+    pub muldiv_events: Vec<MulDivEvent>,
+    /// Ordered active `SYS_SHA256_COMPRESS` coprocessor events.
+    pub sha256_events: Vec<Sha256Event>,
+    /// Ordered active `SYS_KECCAK_PERMUTE` coprocessor events.
+    pub keccak_events: Vec<KeccakEvent>,
+    /// Ordered active `SYS_GF128_MUL` coprocessor events.
+    pub gf128_events: Vec<Gf128Event>,
 }
 
 /// Compute 64-bit ripple-carry adder carries `c_1..c_64` (`c_64` at bit 63) and `sum`.
@@ -1219,45 +1596,90 @@ pub fn compute_adder(a: u64, b: u64, cin: bool) -> (u64, u64) {
 }
 
 /// Execute a preprocessed RV64I program directly into a compact SoA trace
-/// padded to `target_cycles` (a power of two >= executed cycles).
+/// using dense initial bytes at `ram_base`, padded to `target_cycles`.
 pub fn execute_compact(
     rom: &PreprocessedRom,
     initial_ram_bytes: &[u8],
     target_cycles: usize,
 ) -> Result<CompactTrace, Rv64Error> {
+    let initial_ram = SparseInitialRam::from_dense_bytes(initial_ram_bytes, rom.ram_addr_bits);
+    execute_compact_sparse(rom, &initial_ram, target_cycles)
+}
+
+/// Result of executing one fixed window (`target_cycles` virtual cycles) starting from
+/// an arbitrary `(start_mpc, start_regs, ram)` continuation state.
+#[derive(Clone, Debug)]
+pub struct SegmentExecution {
+    pub trace: CompactTrace,
+    pub halted: bool,
+    pub next_mpc: u16,
+    pub end_regs: [u64; NUM_VIRTUAL_REGS],
+}
+
+/// Execute a preprocessed RV64I program over sparse 4 KiB-paged RAM (`PagedRam`,
+/// supporting up to 28-bit word addresses = 2 GiB) directly into a compact SoA trace
+/// padded to `target_cycles` (a power of two >= executed cycles).
+pub fn execute_compact_sparse(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    target_cycles: usize,
+) -> Result<CompactTrace, Rv64Error> {
+    let mut ram = PagedRam::from_initial(initial_ram);
+    let seg = execute_segment_in_place(
+        rom,
+        &mut ram,
+        initial_ram.clone(),
+        rom.entry_mpc,
+        [0u64; NUM_VIRTUAL_REGS],
+        target_cycles,
+        true,
+    )?;
+    Ok(seg.trace)
+}
+
+/// Execute a single fixed window of `target_cycles` cycles in place on `ram`, returning
+/// the segment trace plus the exact continuation exit state `(halted, next_mpc, end_regs)`.
+pub fn execute_segment_in_place(
+    rom: &PreprocessedRom,
+    ram: &mut PagedRam,
+    initial_ram_snapshot: SparseInitialRam,
+    start_mpc: u16,
+    start_regs: [u64; NUM_VIRTUAL_REGS],
+    target_cycles: usize,
+    require_halt: bool,
+) -> Result<SegmentExecution, Rv64Error> {
     assert!(target_cycles.is_power_of_two() && target_cycles >= 2);
     let ram_words = 1usize << rom.ram_addr_bits;
-    let mut ram = vec![0u64; ram_words];
-    for (i, chunk) in initial_ram_bytes.chunks(8).enumerate() {
-        if i >= ram_words {
-            break;
-        }
-        let mut buf = [0u8; 8];
-        buf[..chunk.len()].copy_from_slice(chunk);
-        ram[i] = u64::from_le_bytes(buf);
-    }
-    let initial_ram = ram.clone();
+    let mut ram_word0 = ram.read_word(0);
+    let initial_ram_owned = initial_ram_snapshot;
 
-    let mut regs = [0u64; NUM_VIRTUAL_REGS];
-    let mut cur_mpc = rom.entry_mpc;
+    let mut regs = start_regs;
+    let mut cur_mpc = start_mpc;
 
     let mut mpc = vec![0u16; target_cycles];
     let mut rs1_val = vec![0u64; target_cycles];
     let mut rs2_val = vec![0u64; target_cycles];
     let mut rd_val = vec![0u64; target_cycles];
     let mut reg_inc = vec![0u64; target_cycles];
-    let mut ram_addr = vec![0u16; target_cycles];
+    let mut ram_addr = vec![0u32; target_cycles];
     let mut ram_old = vec![0u64; target_cycles];
     let mut ram_inc = vec![0u64; target_cycles];
 
     let mut executed_cycles = target_cycles;
     let mut halted_recorded = false;
+    let mut muldiv_events = Vec::new();
+    let mut sha256_events = Vec::new();
+    let mut keccak_events = Vec::new();
+    let mut gf128_events = Vec::new();
+    let mut dma_in_buf = [0u64; 25];
+    let mut dma_out_buf = [0u64; 25];
 
     for cyc in 0..target_cycles {
         if cur_mpc == rom.trap_mpc {
             return Err(Rv64Error::Trap(cur_mpc));
         }
         let e = rom.entries[cur_mpc as usize];
+        let dma_op = decode_dma_op(rom.dma_op(cur_mpc));
         let f = e.flags;
         if cur_mpc == rom.halt_mpc && !halted_recorded {
             executed_cycles = cyc;
@@ -1292,7 +1714,7 @@ pub fn execute_compact(
         let b_sign = (alu_b >> 63) & 1;
         let lt_signed = a_sign ^ ((a_sign ^ b_sign) & (a_sign ^ 1 ^ cout));
 
-        // Memory
+        // Memory (paged sparse lookup + cached word 0 for idle cycles)
         let (r_addr, r_old, r_inc) = if (f & flag_bit(F_IS_MEM)) != 0 {
             let align_mask = (e.branch_mpc & 7) as u64;
             if (adder_sum & align_mask) != 0 {
@@ -1308,15 +1730,16 @@ pub fn execute_compact(
                     rom.ram_base,
                     ram_words,
                 ))?;
-            let word_idx = (off >> 3) as usize;
-            if word_idx >= ram_words {
+            let word_idx_u64 = off >> 3;
+            if word_idx_u64 >= ram_words as u64 {
                 return Err(Rv64Error::MemoryOutOfBounds(
                     adder_sum,
                     rom.ram_base,
                     ram_words,
                 ));
             }
-            let old = ram[word_idx];
+            let word_idx = word_idx_u64 as u32;
+            let old = ram.read_word(word_idx);
             let lane = (adder_sum & 7) as usize;
             let inc = match e.store_kind {
                 StoreKind::None => 0u64,
@@ -1334,10 +1757,16 @@ pub fn execute_compact(
                 }
                 StoreKind::Sd => old ^ r2,
             };
-            ram[word_idx] = old ^ inc;
-            (word_idx as u16, old, inc)
+            if inc != 0 {
+                let new_w = old ^ inc;
+                ram.write_word(word_idx, new_w);
+                if word_idx == 0 {
+                    ram_word0 = new_w;
+                }
+            }
+            (word_idx, old, inc)
         } else {
-            (0u16, ram[0], 0u64)
+            (0u32, ram_word0, 0u64)
         };
 
         // Load lanes
@@ -1361,8 +1790,51 @@ pub fn execute_compact(
         // Shift
         let shift_out = e.shift_op.apply(alu_a, e.shift_amt);
 
+        // Execute precompile DMA input capture / output fetch cleanly before `rd_v` mux!
+        let precompile_out_rd = if let Some((tag, is_out, beat)) = dma_op {
+            if !is_out {
+                dma_in_buf[beat as usize] = r_old;
+                match (tag, beat) {
+                    (TAG_SHA256, 11) => {
+                        let ev = Sha256Event::eval(
+                            r2,
+                            dma_in_buf[0..4].try_into().unwrap(),
+                            dma_in_buf[4..12].try_into().unwrap(),
+                        );
+                        dma_out_buf[..4].copy_from_slice(&ev.state_out);
+                        sha256_events.push(ev);
+                    }
+                    (TAG_KECCAK, 24) => {
+                        let ev = KeccakEvent::eval(r2, dma_in_buf);
+                        dma_out_buf.copy_from_slice(&ev.state_out);
+                        keccak_events.push(ev);
+                    }
+                    (TAG_GF128, 3) => {
+                        let ev = Gf128Event::eval(
+                            r2,
+                            dma_in_buf[0],
+                            dma_in_buf[1],
+                            dma_in_buf[2],
+                            dma_in_buf[3],
+                        );
+                        dma_out_buf[0] = ev.c_lo;
+                        dma_out_buf[1] = ev.c_hi;
+                        gf128_events.push(ev);
+                    }
+                    _ => {}
+                }
+                None
+            } else {
+                Some(dma_out_buf[beat as usize])
+            }
+        } else {
+            None
+        };
+
         // RD value
-        let rd_v = if (f & flag_bit(F_RD_SUM)) != 0 {
+        let rd_v = if let Some(out_v) = precompile_out_rd {
+            out_v
+        } else if (f & flag_bit(F_RD_SUM)) != 0 {
             adder_sum
         } else if (f & flag_bit(F_RD_SUMW)) != 0 {
             (adder_sum as i32 as i64) as u64
@@ -1407,6 +1879,17 @@ pub fn execute_compact(
             } else {
                 w8 as u64
             }
+        } else if (f & flag_bit(F_RD_MULDIV)) != 0 {
+            let md_op = MulDivOp::from_u8((e.branch_mpc & 0xf) as u8)
+                .expect("invalid MulDivOp in preprocessed ROM");
+            let out = md_op.eval(r1, r2);
+            muldiv_events.push(MulDivEvent {
+                op: md_op,
+                a: r1,
+                b: r2,
+                rd: out,
+            });
+            out
         } else {
             0
         };
@@ -1461,27 +1944,37 @@ pub fn execute_compact(
         cur_mpc = next_mpc;
     }
 
-    if !halted_recorded && rom.entries[cur_mpc as usize].flags & flag_bit(F_IS_HALT) == 0 {
+    let halted = halted_recorded || cur_mpc == rom.halt_mpc;
+    if require_halt && !halted {
         return Err(Rv64Error::CycleLimit(target_cycles));
     }
 
     let mut final_regs = [0u64; 32];
     final_regs.copy_from_slice(&regs[..32]);
 
-    Ok(CompactTrace {
-        num_cycles: target_cycles,
-        log_cycles: target_cycles.trailing_zeros() as usize,
-        mpc,
-        rs1_val,
-        rs2_val,
-        rd_val,
-        reg_inc,
-        ram_addr,
-        ram_old,
-        ram_inc,
-        final_regs,
-        initial_ram,
-        executed_cycles,
+    Ok(SegmentExecution {
+        trace: CompactTrace {
+            num_cycles: target_cycles,
+            log_cycles: target_cycles.trailing_zeros() as usize,
+            mpc,
+            rs1_val,
+            rs2_val,
+            rd_val,
+            reg_inc,
+            ram_addr,
+            ram_old,
+            ram_inc,
+            final_regs,
+            initial_ram: initial_ram_owned,
+            executed_cycles,
+            muldiv_events,
+            sha256_events,
+            keccak_events,
+            gf128_events,
+        },
+        halted,
+        next_mpc: cur_mpc,
+        end_regs: regs,
     })
 }
 
@@ -1634,10 +2127,12 @@ pub fn cycle_witness_words(rom: &PreprocessedRom, trace: &CompactTrace, cyc: usi
 // =============================================================================
 
 /// Sparse entry `(col_idx, coeff)` in a base R1CS matrix row.
-/// `col_idx in 0..1024` indexes the shared witness `W`; `col_idx == 1024` is the constant `1`!
-pub const COL_CONST_ONE: usize = 1024;
-pub const BASE_Z_COLS: usize = 2048; // power-of-two padded: 0..1024 = W, 1024 = 1, 1025..2048 = 0
-pub const LOG_BASE_Z_COLS: usize = 11;
+/// `col_idx in 0..1024` indexes the base witness `W`, `1024..1088` indexes optional
+/// `bus_aux` (`seg 16`), and `col_idx == 2048` is the constant `1`.
+pub const COL_BUS_AUX: usize = 1024;
+pub const COL_CONST_ONE: usize = 2048;
+pub const BASE_Z_COLS: usize = 4096; // 0..1024 = W, 1024..1088 = bus_aux, 1088..2048 = 0, 2048 = 1
+pub const LOG_BASE_Z_COLS: usize = 12;
 
 /// Sparse R1CS row: `sum (col, coeff)` for A, B, C.
 #[derive(Clone, Debug, Default)]
@@ -1849,11 +2344,12 @@ pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
         });
     }
     {
-        // f_is_mem * (pack16(ram_addr) + pack61(adder_sum[3..64]) + (ram_base >> 3)) = 0
-        // Note: valid because `ram_base` is aligned to 2^(ram_addr_bits + 3) so subtraction
-        // `(adder_sum >> 3) - (ram_base >> 3)` is bitwise XOR for every in-bounds address!
+        // f_is_mem * (pack32(ram_addr) + pack61(adder_sum[3..64]) + (ram_base >> 3)) = 0
+        // Valid because `ram_base` is aligned to 2^(ram_addr_bits + 3) so subtraction
+        // `(adder_sum >> 3) - (ram_base >> 3)` equals bitwise XOR for every in-bounds address,
+        // and any >32-bit word address makes bits 32..61 non-zero and unsatisfiable!
         let mut b = vec![(c1, Gf128((ram_base >> 3) as u128))];
-        push_packed_word(&mut b, COL_RAM_ADDR, 16, 0);
+        push_packed_word(&mut b, COL_RAM_ADDR, 32, 0);
         push_adder_sum_packed(&mut b, 3, 61);
         s2.push(SparseRow {
             a: vec![(fl(F_IS_MEM), one)],
@@ -1863,7 +2359,7 @@ pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
     }
     {
         let mut b = Vec::new();
-        push_packed_word(&mut b, COL_RAM_ADDR, 16, 0);
+        push_packed_word(&mut b, COL_RAM_ADDR, 32, 0);
         s2.push(SparseRow {
             a: vec![(c1, one), (fl(F_IS_MEM), one)],
             b,
@@ -2220,6 +2716,7 @@ pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
                 (fl(F_RD_LW), one),
                 (fl(F_RD_LH), one),
                 (fl(F_RD_LB), one),
+                (fl(F_RD_MULDIV), one),
             ],
             b,
             c: vec![],
@@ -2286,6 +2783,18 @@ pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
         });
     }
 
+    // 12. RV64M GKR bus output bridge (row 57): `F_RD_MULDIV * (reg_rd + bus_aux) = 0`
+    {
+        let mut b = Vec::new();
+        push_packed_word(&mut b, COL_REG_RD, 64, 0);
+        push_packed_word(&mut b, COL_BUS_AUX, 64, 0);
+        s2.push(SparseRow {
+            a: vec![(fl(F_RD_MULDIV), one)],
+            b,
+            c: vec![],
+        });
+    }
+
     assert!(s2.len() <= S2_NUM_ROWS, "s2 rows {} > 64", s2.len());
     while s2.len() < S2_NUM_ROWS {
         s2.push(SparseRow::default());
@@ -2299,16 +2808,23 @@ pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
     }
 }
 
-/// Evaluate `(A*z, B*z, C*z)` for one `s2` row on a cycle's `[u64; 16]` witness.
+/// Evaluate `(A*z, B*z, C*z)` for one `s2` row on a cycle's `[u64; 16]` witness
+/// and `bus_aux` word (`seg 16`, `0` when unused).
 #[inline]
-pub fn eval_sparse_row(row: &SparseRow, w: &[u64; 16]) -> (Gf128, Gf128, Gf128) {
+pub fn eval_sparse_row_with_aux(
+    row: &SparseRow,
+    w: &[u64; 16],
+    bus_aux: u64,
+) -> (Gf128, Gf128, Gf128) {
     let eval_vec = |terms: &[(u16, Gf128)]| -> Gf128 {
         let mut acc = Gf128::ZERO;
         for &(col, coeff) in terms {
-            let bit = if (col as usize) == COL_CONST_ONE {
+            let c = col as usize;
+            let bit = if c == COL_CONST_ONE {
                 1u64
+            } else if c >= COL_BUS_AUX && c < COL_BUS_AUX + 64 {
+                (bus_aux >> (c - COL_BUS_AUX)) & 1
             } else {
-                let c = col as usize;
                 (w[c >> 6] >> (c & 63)) & 1
             };
             if bit != 0 {
@@ -2320,13 +2836,20 @@ pub fn eval_sparse_row(row: &SparseRow, w: &[u64; 16]) -> (Gf128, Gf128, Gf128) 
     (eval_vec(&row.a), eval_vec(&row.b), eval_vec(&row.c))
 }
 
+/// Evaluate `(A*z, B*z, C*z)` for one `s2` row on a cycle's `[u64; 16]` witness (`bus_aux = 0`).
+#[inline]
+pub fn eval_sparse_row(row: &SparseRow, w: &[u64; 16]) -> (Gf128, Gf128, Gf128) {
+    eval_sparse_row_with_aux(row, w, 0)
+}
+
 /// Fast direct evaluator for ALL 64 rows of `s2` on a cycle's `[u64; 16]` witness!
 ///
 /// Replaces sparse bit-by-bit loops with direct `u64` word arithmetic (~30x faster!)
-/// and is unit-tested to match `eval_sparse_row` bit-for-bit on EVERY row!
+/// and is unit-tested to match `eval_sparse_row_with_aux` bit-for-bit on EVERY row!
 #[inline]
 pub fn eval_s2_cycle_fast(
     w: &[u64; 16],
+    bus_aux: u64,
     rom_base: u64,
     ram_base: u64,
     out_a: &mut [Gf128; S2_NUM_ROWS],
@@ -2351,7 +2874,7 @@ pub fn eval_s2_cycle_fast(
     let bc_fl_ram = w[15];
 
     let f = bc_fl_ram as u32;
-    let ram_addr = (bc_fl_ram >> 32) & 0xffff;
+    let ram_addr = bc_fl_ram >> 32;
     let cin = ((f >> F_CIN) & 1) as u64;
     let adder_sum = alu_a ^ alu_b ^ ((carries << 1) | cin);
     let cout = (carries >> 63) & 1;
@@ -2511,7 +3034,8 @@ pub fn eval_s2_cycle_fast(
         ^ fb(F_RD_LD)
         ^ fb(F_RD_LW)
         ^ fb(F_RD_LH)
-        ^ fb(F_RD_LB);
+        ^ fb(F_RD_LB)
+        ^ fb(F_RD_MULDIV);
     set_row!(43, 1 ^ any_rd, rd, 0);
 
     // 44..52: cshift_mask & cond_shift_bit
@@ -2532,15 +3056,16 @@ pub fn eval_s2_cycle_fast(
     for s in 0..3 {
         set_row!(54 + s, (align_mask >> s) & 1, (low_addr >> s) & 1, 0);
     }
+    set_row!(57, fb(F_RD_MULDIV), rd ^ bus_aux, 0);
 
-    for r in 57..S2_NUM_ROWS {
+    for r in 58..S2_NUM_ROWS {
         out_a[r] = Gf128::ZERO;
         out_b[r] = Gf128::ZERO;
         out_c[r] = Gf128::ZERO;
     }
 }
 
-/// Number of active/paired rows in `s2` (57 live rows `0..57`, padded to even `58`; `58..64` are zero).
+/// Number of active/paired rows in `s2` (58 live rows `0..58`; `58..64` are zero).
 pub const S2_LIVE_ROWS: usize = 58;
 /// The ONLY 6 row indices in `s2` with non-zero `C` entries.
 pub const S2_C_ROWS: [usize; 6] = [13, 14, 15, 21, 25, 35];
@@ -2602,7 +3127,8 @@ pub fn eval_s2_a_mask_and_c(w: &[u64; 16]) -> (u64, [u64; 6]) {
         ^ fb(F_RD_LD)
         ^ fb(F_RD_LW)
         ^ fb(F_RD_LH)
-        ^ fb(F_RD_LB);
+        ^ fb(F_RD_LB)
+        ^ fb(F_RD_MULDIV);
 
     let a_mask: u64 = (fb(F_A_RS1) << 0)
         | (fb(F_A_EQ) << 1)
@@ -2653,7 +3179,8 @@ pub fn eval_s2_a_mask_and_c(w: &[u64; 16]) -> (u64, [u64; 6]) {
         | ((cshift_mask & 0x3f) << 46)
         | (fb(F_IS_MEM) << 52)
         | ((1 ^ fb(F_IS_MEM)) << 53)
-        | ((align_mask & 0x7) << 54);
+        | ((align_mask & 0x7) << 54)
+        | (fb(F_RD_MULDIV) << 57);
 
     let c_vals = [
         w32 ^ (mem_old_copy & 0xffff_ffff),
@@ -2675,6 +3202,7 @@ pub fn eval_s2_a_mask_and_c(w: &[u64; 16]) -> (u64, [u64; 6]) {
 #[inline]
 pub fn eval_s2_cycle_u64(
     w: &[u64; 16],
+    bus_aux: u64,
     rom_base: u64,
     ram_base: u64,
 ) -> (u64, [u64; S2_LIVE_ROWS], [u64; 6]) {
@@ -2696,7 +3224,7 @@ pub fn eval_s2_cycle_u64(
     let bc_fl_ram = w[15];
 
     let f = bc_fl_ram as u32;
-    let ram_addr = (bc_fl_ram >> 32) & 0xffff;
+    let ram_addr = bc_fl_ram >> 32;
     let cin = ((f >> F_CIN) & 1) as u64;
     let adder_sum = alu_a ^ alu_b ^ ((carries << 1) | cin);
     let cout = (carries >> 63) & 1;
@@ -2740,7 +3268,8 @@ pub fn eval_s2_cycle_u64(
         ^ fb(F_RD_LD)
         ^ fb(F_RD_LW)
         ^ fb(F_RD_LH)
-        ^ fb(F_RD_LB);
+        ^ fb(F_RD_LB)
+        ^ fb(F_RD_MULDIV);
 
     let a_mask: u64 = (fb(F_A_RS1) << 0)
         | (fb(F_A_EQ) << 1)
@@ -2791,7 +3320,8 @@ pub fn eval_s2_cycle_u64(
         | ((cshift_mask & 0x3f) << 46)
         | (fb(F_IS_MEM) << 52)
         | ((1 ^ fb(F_IS_MEM)) << 53)
-        | ((align_mask & 0x7) << 54);
+        | ((align_mask & 0x7) << 54)
+        | (fb(F_RD_MULDIV) << 57);
 
     let b: [u64; S2_LIVE_ROWS] = [
         alu_a ^ rs1,
@@ -2854,7 +3384,7 @@ pub fn eval_s2_cycle_u64(
         (low_addr >> 0) & 1,
         (low_addr >> 1) & 1,
         (low_addr >> 2) & 1,
-        0,
+        rd ^ bus_aux,
     ];
 
     let c_vals: [u64; 6] = [
@@ -2893,13 +3423,18 @@ pub fn check_dual_r1cs(rom: &PreprocessedRom, trace: &CompactTrace) -> Result<()
             return Err(format!("s1 AND failed at cycle {cyc}"));
         }
         // Check s2 fast vs sparse
-        eval_s2_cycle_fast(&w, rom.rom_base, rom.ram_base, &mut s2a, &mut s2b, &mut s2c);
+        let bus_aux = if ((w[15] as u32) & flag_bit(F_RD_MULDIV)) != 0 {
+            trace.rd_val[cyc]
+        } else {
+            0
+        };
+        eval_s2_cycle_fast(&w, bus_aux, rom.rom_base, rom.ram_base, &mut s2a, &mut s2b, &mut s2c);
         for r in 0..S2_NUM_ROWS {
             if s2a[r] * s2b[r] != s2c[r] {
                 return Err(format!("s2 row {r} failed at cycle {cyc} (mpc={})", trace.mpc[cyc]));
             }
             if cyc < 16 {
-                let (sa, sb, sc) = eval_sparse_row(&r1cs.s2_rows[r], &w);
+                let (sa, sb, sc) = eval_sparse_row_with_aux(&r1cs.s2_rows[r], &w, bus_aux);
                 if (sa, sb, sc) != (s2a[r], s2b[r], s2c[r]) {
                     return Err(format!(
                         "s2 fast/sparse mismatch at cycle {cyc}, row {r}: fast=({:?},{:?},{:?}) sparse=({:?},{:?},{:?})",
@@ -3046,5 +3581,56 @@ mod tests {
         assert_eq!(trace.final_regs[28], ((-5i64 as u32) >> 3) as i32 as u64);
         assert_eq!(trace.final_regs[29], ((-5i32) >> 3) as i64 as u64);
         assert_eq!(trace.final_regs[30], 42);
+    }
+
+    #[test]
+    fn rv64im_all_13_ops_satisfy_dual_simd_r1cs() {
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let prog = vec![
+            enc(Op::Addi, 1, 0, 0, -25, 0),
+            enc(Op::Addi, 2, 0, 0, 7, 0),
+            enc(Op::Mul, 3, 1, 2, 0, 0),     // -175
+            enc(Op::Mulh, 4, 1, 2, 0, 0),    // -1
+            enc(Op::Mulhsu, 5, 1, 2, 0, 0),  // -1
+            enc(Op::Mulhu, 6, 1, 2, 0, 0),   // 6
+            enc(Op::Div, 7, 1, 2, 0, 0),     // -3
+            enc(Op::Divu, 8, 1, 2, 0, 0),
+            enc(Op::Rem, 9, 1, 2, 0, 0),     // -4
+            enc(Op::Remu, 10, 1, 2, 0, 0),
+            enc(Op::Mulw, 11, 1, 2, 0, 0),   // -175
+            enc(Op::Divw, 12, 1, 2, 0, 0),   // -3
+            enc(Op::Divuw, 13, 1, 2, 0, 0),
+            enc(Op::Remw, 14, 1, 2, 0, 0),   // -4
+            enc(Op::Remuw, 15, 1, 2, 0, 0),
+            // Edge cases: div-by-zero and signed overflow
+            enc(Op::Div, 16, 1, 0, 0, 0),    // -1
+            enc(Op::Rem, 17, 1, 0, 0, 0),    // x1 (-25)
+            // rd == x0 must suppress event emission
+            enc(Op::Mul, 0, 1, 2, 0, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+
+        let image = ProgramImage::new(rom_base, prog);
+        let config = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 128,
+        };
+        let rom = preprocess_rv64i(&image, &config, 16).unwrap();
+        assert!(rom.uses_muldiv());
+        let trace = execute_compact(&rom, &[], 64).unwrap();
+        check_dual_r1cs(&rom, &trace).unwrap();
+
+        assert_eq!(trace.muldiv_events.len(), 15);
+        assert_eq!(trace.final_regs[3], (-175i64) as u64);
+        assert_eq!(trace.final_regs[4], (-1i64) as u64);
+        assert_eq!(trace.final_regs[7], (-3i64) as u64);
+        assert_eq!(trace.final_regs[9], (-4i64) as u64);
+        assert_eq!(trace.final_regs[16], u64::MAX);
+        assert_eq!(trace.final_regs[17], (-25i64) as u64);
     }
 }

@@ -27,6 +27,11 @@ pub enum Op {
     Divu,
     Rem,
     Remu,
+    Mulw,
+    Divw,
+    Divuw,
+    Remw,
+    Remuw,
     AmoswapW,
     AmoswapD,
     AmoaddW,
@@ -134,6 +139,11 @@ impl Op {
                 | Op::Divu
                 | Op::Rem
                 | Op::Remu
+                | Op::Mulw
+                | Op::Divw
+                | Op::Divuw
+                | Op::Remw
+                | Op::Remuw
                 | Op::AmoswapW
                 | Op::AmoswapD
                 | Op::AmoaddW
@@ -216,6 +226,11 @@ impl Op {
                 | Op::Divu
                 | Op::Rem
                 | Op::Remu
+                | Op::Mulw
+                | Op::Divw
+                | Op::Divuw
+                | Op::Remw
+                | Op::Remuw
                 | Op::AmoswapW
                 | Op::AmoswapD
                 | Op::AmoaddW
@@ -368,6 +383,11 @@ impl Op {
             Op::Divu => "divu",
             Op::Rem => "rem",
             Op::Remu => "remu",
+            Op::Mulw => "mulw",
+            Op::Divw => "divw",
+            Op::Divuw => "divuw",
+            Op::Remw => "remw",
+            Op::Remuw => "remuw",
             Op::AmoswapW => "amoswap.w",
             Op::AmoswapD => "amoswap.d",
             Op::AmoaddW => "amoadd.w",
@@ -560,6 +580,11 @@ impl Instruction {
             Op::Divu => r(5, 0x01),
             Op::Rem => r(6, 0x01),
             Op::Remu => r(7, 0x01),
+            Op::Mulw => r_w(0, 0x01),
+            Op::Divw => r_w(4, 0x01),
+            Op::Divuw => r_w(5, 0x01),
+            Op::Remw => r_w(6, 0x01),
+            Op::Remuw => r_w(7, 0x01),
             Op::AmoswapW => amo(0x01, 2),
             Op::AmoswapD => amo(0x01, 3),
             Op::AmoaddW => amo(0x00, 2),
@@ -704,9 +729,14 @@ pub fn decode(word: u32) -> Result<Instruction, DecodeError> {
             let op = match funct3 {
                 0 if funct7 == 0x00 => Op::Addw,
                 0 if funct7 == 0x20 => Op::Subw,
+                0 if funct7 == 0x01 => Op::Mulw,
                 1 if funct7 == 0x00 => Op::Sllw,
+                4 if funct7 == 0x01 => Op::Divw,
                 5 if funct7 == 0x00 => Op::Srlw,
                 5 if funct7 == 0x20 => Op::Sraw,
+                5 if funct7 == 0x01 => Op::Divuw,
+                6 if funct7 == 0x01 => Op::Remw,
+                7 if funct7 == 0x01 => Op::Remuw,
                 _ => return Err(DecodeError::Illegal(word)),
             };
             inst.op = op;
@@ -881,6 +911,11 @@ mod tests {
         Op::Divu,
         Op::Rem,
         Op::Remu,
+        Op::Mulw,
+        Op::Divw,
+        Op::Divuw,
+        Op::Remw,
+        Op::Remuw,
         Op::AmoswapW,
         Op::AmoswapD,
         Op::AmoaddW,

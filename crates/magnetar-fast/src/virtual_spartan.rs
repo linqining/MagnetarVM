@@ -59,8 +59,10 @@ pub struct VirtualSpartanProof {
     pub seg_evals: [Gf128; 15],
     /// `bc_flags(r_bit[0..5], r_cyc)`.
     pub bc_flags_eval: Gf128,
-    /// `ram_addr(r_bit[0..4], r_cyc)`.
+    /// `ram_addr(r_bit[0..5], r_cyc)` (32-bit subcube `seg 15b`).
     pub ram_addr_eval: Gf128,
+    /// Optional `bus_aux(r_bit[0..6], r_cyc)` (`seg 16`, present iff coprocessor active).
+    pub bus_aux_eval: Option<Gf128>,
     /// `n`-round degree-3 cross-step PC continuity sum-check.
     pub pc_cont_proof: SumcheckProof,
     /// `[v_is_jalr, v_next_mpc, v_jalr_tgt, v_sh_mpc, v_sh_af]` at `r_pc`.
@@ -89,8 +91,10 @@ pub struct VirtualSpartanClaims {
     pub bc_meta: Gf128,
     /// `bc_flags` at `(r_bit[0..5], r_cyc)` -> Bytecode Shout.
     pub bc_flags: Gf128,
-    /// `ram_addr` at `(r_bit[0..4], r_cyc)` -> RAM Twist addr-bit check.
+    /// `ram_addr` at `(r_bit[0..5], r_cyc)` -> RAM Twist addr-bit check (up to 28-bit active).
     pub ram_addr: Gf128,
+    /// Optional `bus_aux` (`seg 16`) at `(r_bit[0..6], r_cyc)` -> MosaicPCS (`comp_bus_aux`).
+    pub bus_aux: Option<Gf128>,
     /// Cross-step PC claims on `seg 7` (`ctrl_pc`) and `bc_flags` at `r_pc`.
     pub r_pc: Vec<Gf128>,
     /// Claim on `Seg_7([R_PACK16, 0, 0], r_pc)` -> MosaicPCS.
@@ -310,6 +314,7 @@ struct S2B2Combiner {
     w52: Gf128,
     w54_56: [Gf128; 3],
     has_54_56: bool,
+    w_bus_aux: Gf128,
 }
 
 impl S2B2Combiner {
@@ -324,7 +329,7 @@ impl S2B2Combiner {
             + w[21]
             + w[32]
             + w[26].mul_u64((rom_base >> 17) << 16);
-        let mut w_rd = Gf128::ZERO;
+        let mut w_rd = w[57];
         for r in 27..44 {
             if r != 35 {
                 w_rd += w[r];
@@ -396,11 +401,12 @@ impl S2B2Combiner {
             w52: w[52],
             w54_56: [w[54], w[55], w[56]],
             has_54_56: !w[54].is_zero() || !w[55].is_zero() || !w[56].is_zero(),
+            w_bus_aux: w[57],
         }
     }
 
     #[inline]
-    fn eval(&self, w: &[u64; 16]) -> Gf128 {
+    fn eval(&self, w: &[u64; 16], bus_aux: u64) -> Gf128 {
         let alu_a = w[0];
         let alu_b = w[1];
         let carries = w[2];
@@ -484,7 +490,7 @@ impl S2B2Combiner {
             }
         }
         if !self.w_ram_addr.is_zero() {
-            let ra = (bc_fl_ram >> 32) & 0xffff;
+            let ra = bc_fl_ram >> 32;
             if ra != 0 {
                 acc += self.w_ram_addr.mul_u64(ra);
             }
@@ -607,6 +613,9 @@ impl S2B2Combiner {
                     acc += self.w54_56[s];
                 }
             }
+        }
+        if !self.w_bus_aux.is_zero() && bus_aux != 0 {
+            acc += self.w_bus_aux.mul_u64(bus_aux);
         }
         acc
     }
@@ -986,6 +995,7 @@ fn prove_s2_row_rounds(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
+    bus_aux: Option<&[u64]>,
     eq_cyc: &[Gf128],
     tau_row_2: &[Gf128],
     transcript: &mut Transcript,
@@ -1020,7 +1030,8 @@ fn prove_s2_row_rounds(
                     let mut c_acc = [Gf128::ZERO; 6];
                     for cyc in chunk {
                         let w = load_cycle_words(rom, trace, direct_segs, cyc);
-                        let (a_mask, b, c_vals) = eval_s2_cycle_u64(&w, rom_base, ram_base);
+                        let ba = bus_aux.map_or(0, |v| v[cyc]);
+                        let (a_mask, b, c_vals) = eval_s2_cycle_u64(&w, ba, rom_base, ram_base);
                         let ew = eq_cyc[cyc];
                         for i in 0..6 {
                             if c_vals[i] != 0 {
@@ -1135,8 +1146,9 @@ fn prove_s2_row_rounds(
                                 if a0.is_zero() && a1.is_zero() {
                                     continue;
                                 }
-                                let b0 = combiners[p].0.eval(&w);
-                                let b1 = combiners[p].1.eval(&w);
+                                let ba = bus_aux.map_or(0, |v| v[cyc]);
+                                let b0 = combiners[p].0.eval(&w, ba);
+                                let b1 = combiners[p].1.eval(&w, ba);
                                 let da = a0 + a1;
                                 let db = b0 + b1;
                                 t0 += a0 * b0;
@@ -1167,7 +1179,8 @@ fn prove_s2_row_rounds(
                         let mut s2 = Gf128::ZERO;
                         for cyc in chunk {
                             let w = load_cycle_words(rom, trace, direct_segs, cyc);
-                            let (a_mask, b, _) = eval_s2_cycle_u64(&w, rom_base, ram_base);
+                            let ba = bus_aux.map_or(0, |v| v[cyc]);
+                            let (a_mask, b, _) = eval_s2_cycle_u64(&w, ba, rom_base, ram_base);
                             let ew = eq_cyc[cyc];
                             let mut a_grp = [Gf128::ZERO; 32];
                             let mut m = a_mask;
@@ -1261,6 +1274,7 @@ fn eval_cycle_outer_scalars(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
+    bus_aux: Option<&[u64]>,
     s1_lut: &ByteBitLut,
     eq_r2: &[Gf128],
     b2_comb: &S2B2Combiner,
@@ -1281,7 +1295,8 @@ fn eval_cycle_outer_scalars(
         m &= m - 1;
         a2 += eq_r2[r];
     }
-    let b2 = b2_comb.eval(&w);
+    let ba = bus_aux.map_or(0, |v| v[cyc]);
+    let b2 = b2_comb.eval(&w, ba);
     let mut c2 = Gf128::ZERO;
     for (i, &row_idx) in S2_C_ROWS.iter().enumerate() {
         if c2_six[i] != 0 {
@@ -1299,6 +1314,7 @@ fn prove_combined_cycle_rounds(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
+    bus_aux: Option<&[u64]>,
     r_row_1: &[Gf128],
     r_row_2: &[Gf128],
     gamma: Gf128,
@@ -1343,6 +1359,7 @@ fn prove_combined_cycle_rounds(
                         rom,
                         trace,
                         direct_segs,
+                        bus_aux,
                         &s1_lut,
                         &eq_r2,
                         &b2_comb,
@@ -1380,6 +1397,7 @@ fn prove_combined_cycle_rounds(
                         rom,
                         trace,
                         direct_segs,
+                        bus_aux,
                         &s1_lut,
                         &eq_r2,
                         &b2_comb,
@@ -1390,6 +1408,7 @@ fn prove_combined_cycle_rounds(
                         rom,
                         trace,
                         direct_segs,
+                        bus_aux,
                         &s1_lut,
                         &eq_r2,
                         &b2_comb,
@@ -1446,6 +1465,7 @@ fn prove_combined_cycle_rounds(
                         rom,
                         trace,
                         direct_segs,
+                        bus_aux,
                         &s1_lut,
                         &eq_r2,
                         &b2_comb,
@@ -1456,6 +1476,7 @@ fn prove_combined_cycle_rounds(
                         rom,
                         trace,
                         direct_segs,
+                        bus_aux,
                         &s1_lut,
                         &eq_r2,
                         &b2_comb,
@@ -1582,10 +1603,12 @@ pub fn eval_combined_base_matrices(
     r_row_2: &[Gf128],
     alpha: &[Gf128; 5],
     gamma: Gf128,
+    with_bus_aux: bool,
 ) -> (Vec<Gf128>, Gf128) {
     let eq_r1 = eq_table(r_row_1);
     let eq_r2 = eq_table(r_row_2);
-    let mut m_comb = vec![Gf128::ZERO; TOTAL_WITNESS_BITS];
+    let out_len = if with_bus_aux { 2048 } else { TOTAL_WITNESS_BITS };
+    let mut m_comb = vec![Gf128::ZERO; out_len];
     let mut c_const = Gf128::ZERO;
 
     let mut acc_terms = |terms: &[(u16, Gf128)], scale: Gf128| {
@@ -1598,10 +1621,11 @@ pub fn eval_combined_base_matrices(
             } else {
                 scale * coeff
             };
-            if (col as usize) == COL_CONST_ONE {
+            let c = col as usize;
+            if c == COL_CONST_ONE {
                 c_const += v;
-            } else {
-                m_comb[col as usize] += v;
+            } else if c < out_len {
+                m_comb[c] += v;
             }
         }
     };
@@ -1628,16 +1652,19 @@ fn fold_witness_at_r_cyc(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
+    bus_aux: Option<&[u64]>,
     r_cyc: &[Gf128],
 ) -> Vec<Gf128> {
     let t = trace.num_cycles;
     let eq_r = eq_table(r_cyc);
+    let n_segs = if bus_aux.is_some() { 17 } else { 16 };
+    let bucket_words = n_segs * 16;
 
-    // 16 segments * 16 nibbles = 256 nibble buckets * 16 values * 16 B = 64 KiB per thread!
+    // 16 (or 17) segments * 16 nibbles * 16 values * 16 B (~64 KiB per thread!)
     let buckets = (0..t)
         .into_par_iter()
         .fold(
-            || vec![[Gf128::ZERO; 16]; 16 * 16],
+            || vec![[Gf128::ZERO; 16]; bucket_words],
             |mut acc, cyc| {
                 let w = load_cycle_words(rom, trace, direct_segs, cyc);
                 let ew = eq_r[cyc];
@@ -1666,13 +1693,37 @@ fn fold_witness_at_r_cyc(
                         }
                     }
                 }
+                if let Some(ba) = bus_aux {
+                    let word = ba[cyc];
+                    if word != 0 {
+                        let base = 16 * 16;
+                        let lo = word as u32;
+                        if lo != 0 {
+                            for n in 0..8 {
+                                let nib = ((lo >> (n * 4)) & 0xf) as usize;
+                                if nib != 0 {
+                                    acc[base + n][nib] += ew;
+                                }
+                            }
+                        }
+                        let hi = (word >> 32) as u32;
+                        if hi != 0 {
+                            for n in 0..8 {
+                                let nib = ((hi >> (n * 4)) & 0xf) as usize;
+                                if nib != 0 {
+                                    acc[base + 8 + n][nib] += ew;
+                                }
+                            }
+                        }
+                    }
+                }
                 acc
             },
         )
         .reduce(
-            || vec![[Gf128::ZERO; 16]; 16 * 16],
+            || vec![[Gf128::ZERO; 16]; bucket_words],
             |mut a, b| {
-                for i in 0..256 {
+                for i in 0..bucket_words {
                     for nib in 0..16 {
                         a[i][nib] += b[i][nib];
                     }
@@ -1681,12 +1732,26 @@ fn fold_witness_at_r_cyc(
             },
         );
 
-    let mut w_eval = vec![Gf128::ZERO; TOTAL_WITNESS_BITS];
-    for seg in 0..16 {
+    let out_len = if bus_aux.is_some() { 2048 } else { TOTAL_WITNESS_BITS };
+    let mut w_eval = vec![Gf128::ZERO; out_len];
+    for seg in 0..n_segs {
         let b_seg: &[[Gf128; 16]; 16] = buckets[seg * 16..(seg + 1) * 16].try_into().unwrap();
         unpack_nibble_buckets_64(b_seg, &mut w_eval[seg * 64..(seg + 1) * 64]);
     }
     w_eval
+}
+
+/// Segment boundary constraints for `prove_virtual_spartan_with_boundaries`
+/// and `verify_virtual_spartan_with_boundaries`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualSpartanBoundaries {
+    /// Expected `micro_pc` at `j = 0`.
+    pub init_mpc: u16,
+    /// Expected `micro_pc` at `j = T - 1`.
+    pub final_mpc: u16,
+    /// Optional `(next_micro_pc, arch_first_u16)` constraining the transition OUT of `j = T - 1`
+    /// (`meta_word()` bits `0..16` and `48..64` of the next segment's `start_mpc`).
+    pub next_after_end: Option<(u16, u16)>,
 }
 
 /// Phase 4: Cross-step PC Continuity (`n`-round deg-3 + `n`-round deg-2 shift sum-check).
@@ -1694,6 +1759,7 @@ fn prove_pc_continuity(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
+    next_after_end: Option<(u16, u16)>,
     transcript: &mut Transcript,
 ) -> (
     SumcheckProof,
@@ -1709,7 +1775,9 @@ fn prove_pc_continuity(
 
     let tau_pc = transcript.challenge_vec(n);
     let mut w_pc_full = eq_table(&tau_pc);
-    w_pc_full[t - 1] = Gf128::ZERO; // zero out last cycle `j = T - 1`
+    if next_after_end.is_none() {
+        w_pc_full[t - 1] = Gf128::ZERO; // zero out last cycle `j = T - 1` when unconstrained
+    }
 
     let ctrl_pc = direct_segs[7];
     // Precompute tiny L1-resident ROM table: `(is_jalr, mpc_v, af_v)` to avoid `meta_word()` per cycle!
@@ -1723,6 +1791,7 @@ fn prove_pc_continuity(
         })
         .collect();
 
+    let (end_sm, end_sa) = next_after_end.unwrap_or((0, 0));
     let get_pc_quad = |cyc: usize| -> (u64, u64, u64) {
         let is_jalr = rom_meta[trace.mpc[cyc] as usize].0 as u64;
         let cp = ctrl_pc[cyc];
@@ -1732,7 +1801,7 @@ fn prove_pc_continuity(
             let (_, sm, sa) = rom_meta[trace.mpc[cyc + 1] as usize];
             (sm as u64, sa as u64)
         } else {
-            (0, 0)
+            (end_sm as u64, end_sa as u64)
         };
         let d0 = next_mpc ^ sh_mpc;
         let d1 = jalr_tgt ^ (1u64 << 15) ^ sh_af;
@@ -1759,7 +1828,7 @@ fn prove_pc_continuity(
                 let sh1_mpc = if c1_idx + 1 < t {
                     rom_meta[trace.mpc[c1_idx + 1] as usize].1 as u64
                 } else {
-                    0
+                    end_sm as u64
                 };
                 let d0_0 = (ctrl_pc[c0_idx] & 0xffff) ^ sh0_mpc;
                 let d0_1 = (ctrl_pc[c1_idx] & 0xffff) ^ sh1_mpc;
@@ -1783,7 +1852,7 @@ fn prove_pc_continuity(
                 let sh1_af = if c1_idx + 1 < t {
                     rom_meta[trace.mpc[c1_idx + 1] as usize].2 as u64
                 } else {
-                    0
+                    end_sa as u64
                 };
                 let g0 = d0_0 ^ ((ctrl_pc[c0_idx] >> 16) & 0xffff) ^ (1u64 << 15) ^ sh0_af;
                 let g1 = d0_1 ^ ((ctrl_pc[c1_idx] >> 16) & 0xffff) ^ (1u64 << 15) ^ sh1_af;
@@ -2136,9 +2205,39 @@ pub fn prove_virtual_spartan(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
+    bus_aux: Option<&[u64]>,
     r1cs: &DualCpuR1cs,
     transcript: &mut Transcript,
 ) -> (VirtualSpartanProof, VirtualSpartanClaims) {
+    prove_virtual_spartan_with_boundaries(
+        rom,
+        trace,
+        direct_segs,
+        bus_aux,
+        VirtualSpartanBoundaries {
+            init_mpc: rom.entry_mpc,
+            final_mpc: rom.halt_mpc,
+            next_after_end: None,
+        },
+        r1cs,
+        transcript,
+    )
+}
+
+/// Prove Virtual Spartan with explicit segment boundary constraints `(init_mpc, final_mpc, next_after_end)`.
+pub fn prove_virtual_spartan_with_boundaries(
+    rom: &PreprocessedRom,
+    trace: &CompactTrace,
+    direct_segs: &[&[u64]; 8],
+    bus_aux: Option<&[u64]>,
+    boundaries: VirtualSpartanBoundaries,
+    r1cs: &DualCpuR1cs,
+    transcript: &mut Transcript,
+) -> (VirtualSpartanProof, VirtualSpartanClaims) {
+    if let Some(ba) = bus_aux {
+        assert_eq!(ba.len(), trace.num_cycles);
+    }
+    let with_bus_aux = bus_aux.is_some();
     let n = trace.log_cycles;
     let tau_cyc = transcript.challenge_vec(n);
     let tau_row_1 = transcript.challenge_vec(S1_LOG_ROWS);
@@ -2153,7 +2252,7 @@ pub fn prove_virtual_spartan(
         prove_s1_row_rounds(rom, trace, direct_segs, &eq_cyc, &tau_row_1, transcript);
     let t2 = std::time::Instant::now();
     let (s2_row_proof, r_row_2, claim_2) =
-        prove_s2_row_rounds(rom, trace, direct_segs, &eq_cyc, &tau_row_2, transcript);
+        prove_s2_row_rounds(rom, trace, direct_segs, bus_aux, &eq_cyc, &tau_row_2, transcript);
     drop(eq_cyc);
     let t3 = std::time::Instant::now();
 
@@ -2164,6 +2263,7 @@ pub fn prove_virtual_spartan(
         rom,
         trace,
         direct_segs,
+        bus_aux,
         &r_row_1,
         &r_row_2,
         gamma,
@@ -2178,29 +2278,34 @@ pub fn prove_virtual_spartan(
     let alpha_v = transcript.challenge_vec(5);
     let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
     let (mut m_comb, _c_const) =
-        eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma);
-    let mut w_eval = fold_witness_at_r_cyc(rom, trace, direct_segs, &r_cyc);
+        eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma, with_bus_aux);
+    let mut w_eval = fold_witness_at_r_cyc(rom, trace, direct_segs, bus_aux, &r_cyc);
     let seg15_bits = w_eval[960..1024].to_vec();
 
-    // Run 6 LSB-first rounds on `(m_comb, w_eval)` (len 1024 -> len 16)
+    // Run 6 LSB-first rounds on `(m_comb, w_eval)` (len 1024->16 or len 2048->32)
     let (inner_rounds, r_bit) = prove_product2_rounds(&mut m_comb, &mut w_eval, 6, transcript);
     let inner_bit_proof = SumcheckProof {
         rounds: inner_rounds,
     };
 
-    // Extract the 15 full 64-bit segment evals + split `seg 15` into `bc_flags` (32b) & `ram_addr` (16b)
+    // Extract the 15 full 64-bit segment evals + split `seg 15` into `bc_flags` (32b) & `ram_addr` (32b)
+    // + optional `bus_aux` (`seg 16`, 64b) at `w_eval[16]`.
     let seg_evals: [Gf128; 15] = w_eval[0..15].try_into().unwrap();
     let bc_flags_eval = crate::field::mle_eval(&seg15_bits[0..32], &r_bit[0..5]);
-    let ram_addr_eval = crate::field::mle_eval(&seg15_bits[32..48], &r_bit[0..4]);
+    let ram_addr_eval = crate::field::mle_eval(&seg15_bits[32..64], &r_bit[0..5]);
+    let bus_aux_eval = if with_bus_aux { Some(w_eval[16]) } else { None };
 
     transcript.absorb_gf128_slice(b"vs-seg-evals", &seg_evals);
     transcript.absorb_gf128(b"vs-bc-flags", bc_flags_eval);
     transcript.absorb_gf128(b"vs-ram-addr", ram_addr_eval);
+    if let Some(ba) = bus_aux_eval {
+        transcript.absorb_gf128(b"vs-bus-aux", ba);
+    }
     let t5 = std::time::Instant::now();
 
     // Phase 4: Cross-step PC continuity + boundary PC claims
     let (pc_cont_proof, r_pc, pc_cont_evals, pc_shift_proof, r_sh, pc_shift_evals) =
-        prove_pc_continuity(rom, trace, direct_segs, transcript);
+        prove_pc_continuity(rom, trace, direct_segs, boundaries.next_after_end, transcript);
     let r_boundary_bit = transcript.challenge_vec(4);
     let t6 = std::time::Instant::now();
     if prof {
@@ -2231,6 +2336,7 @@ pub fn prove_virtual_spartan(
         bc_meta: seg_evals[14],
         bc_flags: bc_flags_eval,
         ram_addr: ram_addr_eval,
+        bus_aux: bus_aux_eval,
         r_pc,
         ctrl_next_mpc_claim: pc_cont_evals[1] * c16_inv,
         ctrl_jalr_tgt_claim: pc_cont_evals[2] * c16_inv,
@@ -2238,8 +2344,8 @@ pub fn prove_virtual_spartan(
         r_sh,
         sh_micro_pc_claim: pc_shift_evals[0] * c16_inv,
         sh_arch_first_claim: pc_shift_evals[1] * c16_inv,
-        init_mpc_claim: mle_u16_bits(rom.entry_mpc, &r_boundary_bit),
-        final_mpc_claim: mle_u16_bits(rom.halt_mpc, &r_boundary_bit),
+        init_mpc_claim: mle_u16_bits(boundaries.init_mpc, &r_boundary_bit),
+        final_mpc_claim: mle_u16_bits(boundaries.final_mpc, &r_boundary_bit),
         r_boundary_bit,
     };
 
@@ -2252,6 +2358,7 @@ pub fn prove_virtual_spartan(
         seg_evals,
         bc_flags_eval,
         ram_addr_eval,
+        bus_aux_eval,
         pc_cont_proof,
         pc_cont_evals,
         pc_shift_proof,
@@ -2262,22 +2369,51 @@ pub fn prove_virtual_spartan(
 }
 
 /// Statement-only verifier for Virtual Spartan + Cross-Step PC Continuity!
-///
-/// Touches ONLY public ROM config (`rom_base`, `ram_base`, `entry_mpc`, `halt_mpc`, `log_cycles`),
-/// `DualCpuR1cs`, and `proof` (~0.1 ms!). Returns the exact `VirtualSpartanClaims` that
-/// downstream verifiers (MosaicPCS, Twist, Shout, Router) must authenticate.
 pub fn verify_virtual_spartan(
     rom_base: u64,
     ram_base: u64,
     entry_mpc: u16,
     halt_mpc: u16,
     log_cycles: usize,
+    expect_bus_aux: bool,
+    r1cs: Option<&DualCpuR1cs>,
+    proof: &VirtualSpartanProof,
+    transcript: &mut Transcript,
+) -> Result<VirtualSpartanClaims, VirtualSpartanError> {
+    verify_virtual_spartan_with_boundaries(
+        rom_base,
+        ram_base,
+        VirtualSpartanBoundaries {
+            init_mpc: entry_mpc,
+            final_mpc: halt_mpc,
+            next_after_end: None,
+        },
+        log_cycles,
+        expect_bus_aux,
+        r1cs,
+        proof,
+        transcript,
+    )
+}
+
+/// Statement-only verifier for Virtual Spartan with explicit segment boundary constraints.
+pub fn verify_virtual_spartan_with_boundaries(
+    rom_base: u64,
+    ram_base: u64,
+    boundaries: VirtualSpartanBoundaries,
+    log_cycles: usize,
+    expect_bus_aux: bool,
     r1cs: Option<&DualCpuR1cs>,
     proof: &VirtualSpartanProof,
     transcript: &mut Transcript,
 ) -> Result<VirtualSpartanClaims, VirtualSpartanError> {
     if log_cycles == 0 || log_cycles > 30 {
         return Err(VirtualSpartanError::Verify("log_cycles out of valid range"));
+    }
+    if proof.bus_aux_eval.is_some() != expect_bus_aux {
+        return Err(VirtualSpartanError::Verify(
+            "bus_aux presence mismatch with public ROM",
+        ));
     }
     let owned_r1cs;
     let r1cs = match r1cs {
@@ -2347,7 +2483,7 @@ pub fn verify_virtual_spartan(
     let alpha_v = transcript.challenge_vec(5);
     let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
     let (mut m_comb, c_const) =
-        eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma);
+        eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma, expect_bus_aux);
 
     let mut inner_claim = c_const;
     for i in 0..5 {
@@ -2357,17 +2493,19 @@ pub fn verify_virtual_spartan(
         verify_sumcheck(&proof.inner_bit_proof, inner_claim, 6, 2, transcript)
             .ok_or(VirtualSpartanError::Verify("inner bit sumcheck failed"))?;
 
-    // Fold `m_comb` (len 1024 -> len 16) at `r_bit`
+    // Fold `m_comb` (len 1024 -> len 16, or len 2048 -> len 32) at `r_bit`
     for &r in &r_bit {
         fold_lsb_in_place(&mut m_comb, r);
     }
-    debug_assert_eq!(m_comb.len(), 16);
 
-    let seg15_eval = (Gf128::ONE + r_bit[5]) * proof.bc_flags_eval
-        + r_bit[5] * (Gf128::ONE + r_bit[4]) * proof.ram_addr_eval;
+    let seg15_eval =
+        (Gf128::ONE + r_bit[5]) * proof.bc_flags_eval + r_bit[5] * proof.ram_addr_eval;
     let mut expected_inner = m_comb[15] * seg15_eval;
     for s in 0..15 {
         expected_inner += m_comb[s] * proof.seg_evals[s];
+    }
+    if let Some(ba) = proof.bus_aux_eval {
+        expected_inner += m_comb[16] * ba;
     }
     if inner_final != expected_inner {
         return Err(VirtualSpartanError::Verify(
@@ -2378,6 +2516,9 @@ pub fn verify_virtual_spartan(
     transcript.absorb_gf128_slice(b"vs-seg-evals", &proof.seg_evals);
     transcript.absorb_gf128(b"vs-bc-flags", proof.bc_flags_eval);
     transcript.absorb_gf128(b"vs-ram-addr", proof.ram_addr_eval);
+    if let Some(ba) = proof.bus_aux_eval {
+        transcript.absorb_gf128(b"vs-bus-aux", ba);
+    }
 
     // Phase 4: Cross-step PC continuity + shift sum-check
     let tau_pc = transcript.challenge_vec(n);
@@ -2385,10 +2526,24 @@ pub fn verify_virtual_spartan(
         verify_sumcheck(&proof.pc_cont_proof, Gf128::ZERO, n, 3, transcript)
             .ok_or(VirtualSpartanError::Verify("pc continuity sumcheck failed"))?;
     let [v_is_jalr, v_next_mpc, v_jalr_tgt, v_sh_mpc, v_sh_af] = proof.pc_cont_evals;
-    let w_pc_eval = eq_eval(&tau_pc, &r_pc)
-        + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(&r_pc, t - 1);
-    let d0_eval = v_next_mpc + v_sh_mpc;
-    let d1_eval = v_jalr_tgt + Gf128(1u128 << 15) + v_sh_af;
+    let (w_pc_eval, end_sm_term, end_sa_term) =
+        if let Some((end_sm, end_sa)) = boundaries.next_after_end {
+            let eq_last = eq_eval_bool(&r_pc, t - 1);
+            (
+                eq_eval(&tau_pc, &r_pc),
+                eq_last.mul_u64(end_sm as u64),
+                eq_last.mul_u64(end_sa as u64),
+            )
+        } else {
+            (
+                eq_eval(&tau_pc, &r_pc)
+                    + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(&r_pc, t - 1),
+                Gf128::ZERO,
+                Gf128::ZERO,
+            )
+        };
+    let d0_eval = v_next_mpc + v_sh_mpc + end_sm_term;
+    let d1_eval = v_jalr_tgt + Gf128(1u128 << 15) + v_sh_af + end_sa_term;
     let expected_pc = w_pc_eval * (d0_eval + v_is_jalr * (d0_eval + d1_eval));
     if pc_final != expected_pc {
         return Err(VirtualSpartanError::Verify(
@@ -2426,6 +2581,7 @@ pub fn verify_virtual_spartan(
         bc_meta: proof.seg_evals[14],
         bc_flags: proof.bc_flags_eval,
         ram_addr: proof.ram_addr_eval,
+        bus_aux: proof.bus_aux_eval,
         r_pc,
         ctrl_next_mpc_claim: v_next_mpc * c16_inv,
         ctrl_jalr_tgt_claim: v_jalr_tgt * c16_inv,
@@ -2433,8 +2589,8 @@ pub fn verify_virtual_spartan(
         r_sh,
         sh_micro_pc_claim: v_micro_pc_sh * c16_inv,
         sh_arch_first_claim: v_arch_first_sh * c16_inv,
-        init_mpc_claim: mle_u16_bits(entry_mpc, &r_boundary_bit),
-        final_mpc_claim: mle_u16_bits(halt_mpc, &r_boundary_bit),
+        init_mpc_claim: mle_u16_bits(boundaries.init_mpc, &r_boundary_bit),
+        final_mpc_claim: mle_u16_bits(boundaries.final_mpc, &r_boundary_bit),
         r_boundary_bit,
     })
 }
@@ -2529,7 +2685,7 @@ mod tests {
         // 1. Honest prove + statement-only verify
         let mut pt = Transcript::new(b"vs-test");
         let (proof, p_claims) =
-            prove_virtual_spartan(&rom, &trace, &direct_refs, &r1cs, &mut pt);
+            prove_virtual_spartan(&rom, &trace, &direct_refs, None, &r1cs, &mut pt);
 
         let mut vt = Transcript::new(b"vs-test");
         let v_claims = verify_virtual_spartan(
@@ -2538,6 +2694,7 @@ mod tests {
             rom.entry_mpc,
             rom.halt_mpc,
             trace.log_cycles,
+            false,
             Some(&r1cs),
             &proof,
             &mut vt,
@@ -2570,7 +2727,7 @@ mod tests {
         let ram_addr_u64: Vec<u64> = trace.ram_addr.iter().map(|&a| a as u64).collect();
         assert_eq!(
             v_claims.ram_addr,
-            eval_bit_array(&ram_addr_u64, &v_claims.r_bit[0..4], &v_claims.r_cyc)
+            eval_bit_array(&ram_addr_u64, &v_claims.r_bit[0..5], &v_claims.r_cyc)
         );
 
         // Verify R_PACK16 bit-level claims on `seg 7` (`ctrl_pc`) and `bc_meta`!
@@ -2622,7 +2779,7 @@ mod tests {
         ];
         let mut pt_bad = Transcript::new(b"vs-bad-s1");
         let (bad_proof, _) =
-            prove_virtual_spartan(&rom, &trace, &bad_refs, &r1cs, &mut pt_bad);
+            prove_virtual_spartan(&rom, &trace, &bad_refs, None, &r1cs, &mut pt_bad);
         let mut vt_bad = Transcript::new(b"vs-bad-s1");
         assert!(verify_virtual_spartan(
             rom.rom_base,
@@ -2630,6 +2787,7 @@ mod tests {
             rom.entry_mpc,
             rom.halt_mpc,
             trace.log_cycles,
+            false,
             Some(&r1cs),
             &bad_proof,
             &mut vt_bad,
@@ -2651,7 +2809,7 @@ mod tests {
         ];
         let mut pt_bad2 = Transcript::new(b"vs-bad-s2");
         let (bad_proof2, _) =
-            prove_virtual_spartan(&rom, &trace, &bad_refs2, &r1cs, &mut pt_bad2);
+            prove_virtual_spartan(&rom, &trace, &bad_refs2, None, &r1cs, &mut pt_bad2);
         let mut vt_bad2 = Transcript::new(b"vs-bad-s2");
         assert!(verify_virtual_spartan(
             rom.rom_base,
@@ -2659,9 +2817,107 @@ mod tests {
             rom.entry_mpc,
             rom.halt_mpc,
             trace.log_cycles,
+            false,
             Some(&r1cs),
             &bad_proof2,
             &mut vt_bad2,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn virtual_spartan_rv64im_bus_aux_roundtrip() {
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let prog = vec![
+            enc(Op::Addi, 1, 0, 0, -19, 0),
+            enc(Op::Addi, 2, 0, 0, 11, 0),
+            enc(Op::Mul, 3, 1, 2, 0, 0),
+            enc(Op::Div, 4, 1, 2, 0, 0),
+            enc(Op::Remu, 5, 1, 2, 0, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let image = ProgramImage::new(rom_base, prog);
+        let config = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 64,
+        };
+        let rom = preprocess_rv64i(&image, &config, 16).unwrap();
+        assert!(rom.uses_muldiv());
+        let trace = execute_compact(&rom, &[], 32).unwrap();
+        let r1cs = build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
+
+        let mut direct_vecs: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; trace.num_cycles]).collect();
+        let mut bus_aux = vec![0u64; trace.num_cycles];
+        for cyc in 0..trace.num_cycles {
+            let w = cycle_witness_words(&rom, &trace, cyc);
+            for s in 0..8 {
+                direct_vecs[s][cyc] = w[s];
+            }
+            if (rom.entries[trace.mpc[cyc] as usize].flags & (1u32 << crate::rv64i::F_RD_MULDIV)) != 0 {
+                bus_aux[cyc] = trace.rd_val[cyc];
+            }
+        }
+        let direct_refs: [&[u64]; 8] = [
+            &direct_vecs[0],
+            &direct_vecs[1],
+            &direct_vecs[2],
+            &direct_vecs[3],
+            &direct_vecs[4],
+            &direct_vecs[5],
+            &direct_vecs[6],
+            &direct_vecs[7],
+        ];
+
+        let mut pt = Transcript::new(b"vs-rv64im");
+        let (proof, p_claims) =
+            prove_virtual_spartan(&rom, &trace, &direct_refs, Some(&bus_aux), &r1cs, &mut pt);
+        let mut vt = Transcript::new(b"vs-rv64im");
+        let v_claims = verify_virtual_spartan(
+            rom.rom_base,
+            rom.ram_base,
+            rom.entry_mpc,
+            rom.halt_mpc,
+            trace.log_cycles,
+            true,
+            Some(&r1cs),
+            &proof,
+            &mut vt,
+        )
+        .expect("honest RV64IM Virtual Spartan must verify");
+        assert_eq!(p_claims, v_claims);
+        assert_eq!(
+            v_claims.bus_aux.unwrap(),
+            eval_bit_array(&bus_aux, &v_claims.r_bit, &v_claims.r_cyc)
+        );
+
+        // Corrupting `bus_aux` must fail Row 57!
+        let mut bad_bus_aux = bus_aux.clone();
+        bad_bus_aux[2] ^= 1;
+        let mut pt_bad = Transcript::new(b"vs-rv64im-bad");
+        let (bad_proof, _) = prove_virtual_spartan(
+            &rom,
+            &trace,
+            &direct_refs,
+            Some(&bad_bus_aux),
+            &r1cs,
+            &mut pt_bad,
+        );
+        let mut vt_bad = Transcript::new(b"vs-rv64im-bad");
+        assert!(verify_virtual_spartan(
+            rom.rom_base,
+            rom.ram_base,
+            rom.entry_mpc,
+            rom.halt_mpc,
+            trace.log_cycles,
+            true,
+            Some(&r1cs),
+            &bad_proof,
+            &mut vt_bad,
         )
         .is_err());
     }
