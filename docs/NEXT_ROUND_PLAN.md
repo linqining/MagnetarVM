@@ -80,8 +80,11 @@ The prover side is implemented and measured. The verifier side splits in two:
   target. Correction to an earlier round's note: the `ADDS=1023` bench with
   `TRACE_SHOUT` unset calls `prove_unified_trace_paper`, which passes
   `split=false`, so that bench output was a union-v4 proof, not a split one;
-  the split-v4 evidence is the test above. Larger-scale measurement of the
-  claimed-segment split is pending.
+  the split-v4 evidence is the test above. Trace-path measurements of the
+  claimed-segment split: 2^14 proof 1,341,546 B / verify 8.23 s (plain split
+  1,095,366 B / 3.25 s), 2^16 proof 1,582,520 B (plain pre-claim 1,292,739 B;
+  the claim data is +289,781 B). Larger-scale statement-only measurement and
+  the batched block-table opening remain optimizations (§0.7).
 
 ### 0.4 T6: the table-wide pushforwards no longer travel, the opening still does
 
@@ -361,6 +364,25 @@ in `verify_access_committed_with_claims`) verifies the whole thing without the
 trace. `split_v4_statement_only_round_trip` covers the v4 path,
 `split_bundle_with_claim_binding_verifies` covers the trace path, and both
 reject a tampered target.
+
+Measured cost of the claimed-segment binding (trace path, same binary, same
+trace and flags; 2^14 plain vs claimed, 2^16 claimed):
+
+| run | proof | selected_cpu | prove wall / CPU | verify |
+| --- | ---: | ---: | ---: | ---: |
+| 2^14 plain split | 1,095,366 B | 491,363 B | 113.7 s / 382.7 s | 3.25 s |
+| 2^14 claimed split | 1,341,546 B | 737,543 B | 135.9 s / 403.7 s | 8.23 s |
+| 2^16 claimed split (`BENCH_SKIP_VERIFY=1`) | 1,582,520 B | 857,879 B | 461.6 s / 1,683.8 s | — |
+
+The claim data is the selected delta: **+246,180 B at 2^14** and **+289,781 B at
+2^16** (against the pre-claim 568,098 B selected from §0.5). The binding no
+longer carries a second copy of the segments — the old data+segments form would
+have added roughly `selected` again (~568 KB at 2^16) on top of the tables.
+The 2^14 verify delta is +4.99 s (3.25 -> 8.23 s): the per-block claim-table PCS
+verifications, the trace-side host-table rebuild/commit comparison, and the
+host statement table rebuild. It is a correctness cost, not a budget item; the
+optimizations are to batch the block-table openings (one commitment + a
+multi-point opening, §0.7) or to fold the claim tables into an existing PCS.
 
 Historical notes from the composed-claim draft (superseded by the per-block
 design above):
