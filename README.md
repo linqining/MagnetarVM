@@ -10,7 +10,7 @@ High-speed, post-quantum RV64IM zkVM implementing **Magnetar** ([papers/magnetar
   - **GKR Bus & Coprocessors**: `bus.rs` (characteristic-2 `GF(2^128)` GKR grand-product accumulator bus), `muldiv.rs` (native 13-op RV64M coprocessor), `precompile/{mod,sha256,keccak,gf128}.rs` (bit-level R1CS coprocessors for `SYS_SHA256_COMPRESS`, `SYS_KECCAK_PERMUTE`, `SYS_GF128_MUL`, and batched `SYS_GF128_DOT16`).
   - **Continuations & Recursion**: `mem_cont.rs` ($O(1)$-boundary cross-segment offline memory checking via `TAG_MEM_CONT`), `continuation.rs` (parallel fixed-window `prove_segmented` / `verify_segmented` + `SaltedBoundaryCommitment`), `guest_wire.rs` (compact wire encoder for guest verifier hints), `tree_recursion.rs` (`CommittedProof`, `CommittedZkProof`, and self-referential `RecursiveProver::{wrap_leaf, wrap_leaf_zk, merge_two, step_ivc, prove_tree}`).
   - **120-bit Zero-Knowledge Layer**: `rng.rs` (`ZkMode`, SHA-256 CTR DRBG `ZkRng`), `zk_sumcheck.rs` (`ZkSmallVectorPcs`, Libra-style masked sumchecks, Beaver `BlindedProductProof`, shared `ZkProverCtx` / `ZkVerifierCtx`), end-to-end `prove_magnetar_zk*` / `verify_magnetar_zk*` in `magnetar.rs`, and `tests/zk_e2e.rs`.
-  - **Benchmarks & Examples**: `workloads.rs`, `examples/bench_magnetar.rs`, `examples/bench_pcs.rs`, `examples/profile_guest.rs`.
+  - **Benchmarks & Examples**: `workloads.rs`, `examples/bench_magnetar.rs`, `examples/bench_pcs.rs`, `examples/bench_recursion.rs`, `examples/profile_guest.rs`.
 - `crates/magnetar-spec`: RV64I/M/A/C/F/D instruction codec, syscall ABI (`SYS_SHA256_COMPRESS`, `SYS_KECCAK_PERMUTE`, `SYS_GF128_MUL`, `SYS_GF128_DOT16`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`, `SYS_EXIT`), `ProgramImage`, and `MachineConfig`.
 - `crates/magnetar-verifier-guest`: Zero-dependency `#![no_std]` recursive verifier crate (`verify_magnetar_guest`, `verify_magnetar_guest_committed_rom`, `execute_recursion_step`) plus feature-gated ZK verifier parity (`zk.rs`, enabled by default feature `zk`).
 - `crates/magnetar-recursion-guest`: Bare-metal pure-RV64I (`riscv64i-unknown-none-elf`) self-referential recursive verifier binary (`build-elf.sh`, built with `default-features = false` to stay `<= 131,072` B `.text`).
@@ -18,7 +18,7 @@ High-speed, post-quantum RV64IM zkVM implementing **Magnetar** ([papers/magnetar
 
 ## Project Status & Progress
 
-All core protocol, engineering, recursion, and zero-knowledge phases (**Phases 0–8**) are implemented and verified across the workspace (debug + release tests passing with **0 failures, 0 compiler warnings**):
+All core protocol, engineering, recursion, zero-knowledge, and benchmark phases (**Phases 0–9**) are implemented and verified across the workspace (debug + release tests passing with **0 failures, 0 compiler warnings**):
 
 | Phase | Milestone | Status | Key Highlights |
 |---|---|---:|---|
@@ -30,12 +30,9 @@ All core protocol, engineering, recursion, and zero-knowledge phases (**Phases 0
 | **Phase 5 & 6** | Continuations, $O(1)$ RAM Linkage & `SYS_HINT` | Done | Parallel fixed-window continuations (`continuation.rs`), $O(1)$-boundary cross-segment offline memory checking (`mem_cont.rs`), private witness stream (`SYS_HINT` / `SYS_HINT_LEN`), and 32-byte `SYS_COMMIT` public outputs. |
 | **Phase 7** | Self-Referential Tree Recursion & IVC | Done | Full `#![no_std]` verifier (`magnetar-verifier-guest`), succinct `CommittedRom`, bare-metal pure-RV64I verifier ELF (`.text = 130,640 B <= 131,072 B`, `RVC=0 AMO=0 MULDIV=0 FP=0 MISC_MEM=0`), and end-to-end `wrap_leaf` / `merge_two` / `step_ivc` / `prove_tree`. |
 | **Phase 8** | Full 120-bit Zero-Knowledge Layer (`ZkMode::Standard`) | Done | `ZkRng`, ZK-Ligerito (256-row blinding + masked folding), `ZkSmallVectorPcs`, Libra-style masked sumchecks & Beaver products (`zk_sumcheck.rs`), `MosaicZkSharedProof`, `MagnetarZkProof`, `SaltedBoundaryCommitment`, `CommittedZkProof` (binds only `x36..x39`), `wrap_leaf_zk`, feature-gated guest ZK parity (`zk.rs`), and E2E ZK/HVZK/tamper suite (`zk_e2e.rs`). |
+| **Phase 9** | ZK Overhead & Recursion Benchmarks | Done | `bench_magnetar` (`none` / `zk` / `compare` modes) measuring `+5.8%–11.9%` ZK proving overhead at $2^{16}$ and `+18.8%` at $2^{20}$; `examples/bench_recursion.rs` measuring `7.63×` `SYS_GF128_DOT16` speedup, ELF hotspots, `wrap_leaf` vs `wrap_leaf_zk`, and self-referential `step_ivc`. |
 
 ## Roadmap
-
-### Next Up — Phase 9: ZK & Recursion Benchmarks
-- Benchmark `ZkMode::None` vs `ZkMode::Standard` across $2^{16}$–$2^{20}$ cycles (prove/verify latency, proof size, peak RSS; target ZK proving overhead `< 15%`).
-- Add `examples/bench_recursion.rs` to measure single-step recursion cycle counts, `SYS_GF128_DOT16` speedup, and multi-segment 2-to-1 tree recursion / IVC throughput.
 
 ### Future Engineering Directions
 - **Full Multi-Segment ZK Continuations**: End-to-end `prove_segmented_zk` / `verify_segmented_zk` combining `SaltedBoundaryCommitment`, ZK `mem_cont`, and `wrap_leaf_zk`.
@@ -74,6 +71,31 @@ All core protocol, engineering, recursion, and zero-knowledge phases (**Phases 0
 
 > *Note:* Subsequent canonical Ligerito configuration and verifier bounds hardening (`88c39c1`) adds ~5–10 KiB to proof size (`~279–512 KiB`) with negligible impact on runtime or memory.
 
+### Zero-Knowledge Overhead (`ZkMode::None` vs `ZkMode::Standard`, Apple M3 Pro)
+
+| Scale | Workload | None Prove | ZK Prove | Prove Overhead | None Verify | ZK Verify | None Size | ZK Size | Peak RSS (None / ZK) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| $2^{16}$ (6T) | `erc20-mixed-block` | 89.9 ms | **98.1 ms** | **+9.1%** | 1.15 ms | 3.32 ms | 283.0 KiB | 476.1 KiB | 97.8 / 104.2 MiB |
+| $2^{16}$ (6T) | `fibonacci` | 73.2 ms | **77.4 ms** | **+5.8%** | 1.01 ms | 2.98 ms | 282.8 KiB | 477.5 KiB | 105.3 / 105.7 MiB |
+| $2^{16}$ (6T) | `stream-copy` | 84.8 ms | **90.9 ms** | **+7.1%** | 1.87 ms | 3.98 ms | 283.0 KiB | 480.0 KiB | 109.1 / 109.6 MiB |
+| $2^{16}$ (6T) | `sha256-mix` | 84.1 ms | **94.2 ms** | **+11.9%** | 1.15 ms | 3.16 ms | 282.9 KiB | 480.6 KiB | 111.3 / 111.4 MiB |
+| $2^{20}$ (8T) | `erc20-mixed-block` | 955.4 ms | **1,135.2 ms** | **+18.8%** | 1.56 ms | 3.70 ms | 399.0 KiB | 603.7 KiB | 1.36 / 1.42 GiB |
+
+### Precompile Acceleration & Self-Referential Recursion (`bench_recursion`, Apple M3 Pro)
+
+- **`SYS_GF128_DOT16` vs Scalar `SYS_GF128_MUL`** (128 × 16-elem `GF(2^128)` dot products = 2,048 muls):
+  - Scalar `SYS_GF128_MUL`: `68,228` cyc ($2^{17}$), `2,048` calls, prove `510.4 ms`, proof `335.1 KiB`
+  - Batched `SYS_GF128_DOT16`: **`10,500` cyc** ($2^{14}$), `128` calls, prove **`66.9 ms`**, proof **`246.8 KiB`** (**`6.50×`** fewer cycles, **`7.63×`** faster proving)
+- **Bare-Metal Pure-RV64I Verifier ELF (`magnetar-recursion-guest`, `.text = 130,640 B`)**:
+
+| Operation | Guest Cycles (Padded) | Precompile Syscalls (`sha256` / `gf128` / `dot16`) | Prove | Verify | Proof Size | Peak RSS |
+|---|---:|---|---:|---:|---:|---:|
+| Base Leaf (`CommittedProof`) | $2^{8}$ | — | 4.7 ms | 0.70 ms | 34.9 KiB | — |
+| `wrap_leaf` (depth 1, Non-ZK) | 4,347,344 ($2^{23}$, 51.8%) | `2,387` / `43,503` / `1,565` | 27.21 s | 25.48 ms | 847.7 KiB | 4.66 GiB |
+| `wrap_leaf_zk` (depth 1, **120-bit ZK**) | 4,347,344 ($2^{23}$, 51.8%) | `2,387` / `43,503` / `1,565` | **20.63 s** | **30.70 ms** | **1,297.5 KiB** | 7.13 GiB |
+| `step_ivc` (depth 2, self-referential) | 31,725,250 ($2^{25}$, 94.5%) | `30,056` / `268,121` / `13,737` | 153.76 s | 29.96 ms | 953.7 KiB | 7.13 GiB |
+| `merge_two` (guest exec profile) | 54,191,553 ($2^{26}$, 80.8%) | `55,016` / `449,236` / `24,344` | — | — | — | — |
+
 ## Build, Test & Benchmark
 
 ```bash
@@ -89,8 +111,11 @@ RUSTFLAGS="-C target-cpu=native" cargo test -p magnetar-fast --test zk_e2e --rel
 # Profile guest workloads and cycle/padding utilization
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example profile_guest --offline -- --target 65536
 
-# Benchmark all 5 workloads at 2^16 cycles
-RAYON_NUM_THREADS=6 RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 16 all
+# Benchmark all 5 workloads at 2^16 cycles (Non-ZK vs 120-bit ZK side-by-side)
+RAYON_NUM_THREADS=6 RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 16 all compare
+
+# Benchmark SYS_GF128_DOT16 speedup, verifier ELF profile, wrap_leaf_zk, and self-referential IVC
+RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_recursion --offline -- --mode all --ivc-leaves 2
 
 # Benchmark 2^22 cycles with memory footprint measurement
 /usr/bin/time -l env RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 22 erc20

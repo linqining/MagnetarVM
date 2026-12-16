@@ -392,10 +392,10 @@ pub fn zk_aux_budget(
     let ram_d = ram_addr_bits / 4;
     let bc_d = bc_addr_bits / 4;
 
-    // Base non-GP cost (VirtualSpartan + RegTwist/Idx + RamTwist/AB + Routers + Shout + RomOpen + Mosaic):
+    // Base non-GP cost (VirtualSpartan + RegTwist/Idx + RamTwist/AB + Routers + Shout + RomOpen + DeltaLink + Mosaic):
+    // Exact per-n sumcheck mask coefficient is (69 + ram_d + bc_d); use (76 + ram_d + bc_d) for headroom.
     let mut rand = 512
-        + 256
-        + (28 + 2 * ram_d + bc_d) * n
+        + (76 + ram_d + bc_d) * n
         + 3 * (ram_addr_bits + bc_addr_bits)
         + 3 * (layout.total_log_bits + layout.packed_log_len);
     let mut prods = 40 + 4 * ram_d + 4 * bc_d;
@@ -409,7 +409,7 @@ pub fn zk_aux_budget(
         let (r, p) = gp_cost(ml);
         rand += r;
         prods += p;
-        rand += 4 * ml + 160;
+        rand += 4 * ml + 224;
         prods += 4;
     }
     for (opt_l, in_b, out_b) in [
@@ -425,7 +425,7 @@ pub fn zk_aux_budget(
             let (r, p) = gp_cost(pl + out_b);
             rand += r;
             prods += p;
-            rand += 4 * pl + 160;
+            rand += 4 * pl + 320;
             prods += 6;
         }
     }
