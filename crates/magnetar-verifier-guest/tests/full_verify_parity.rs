@@ -3,28 +3,43 @@ use magnetar_fast::guest_wire::{
     encode_committed_rom_header, encode_magnetar_proof, encode_preprocessed_rom,
     encode_sparse_initial_ram,
 };
+use magnetar_fast::ligerito::{LevelProof, LigeritoConfig, LigeritoProof, LigeritoZkProof};
 use magnetar_fast::magnetar::{
-    prove_magnetar, prove_magnetar_with_rom, verify_magnetar, verify_magnetar_committed_rom,
-    CommittedRom,
+    prove_magnetar, prove_magnetar_with_rom, prove_magnetar_zk, prove_magnetar_zk_with_rom,
+    verify_magnetar, verify_magnetar_committed_rom, verify_magnetar_zk,
+    verify_magnetar_zk_committed_rom, CommittedRom, MagnetarProof, MagnetarZkProof,
 };
+use magnetar_fast::merkle::PrunedMerkleProof;
+use magnetar_fast::mosaic::{MosaicProof, MosaicZkSharedProof};
+use magnetar_fast::rng::ZkRng as HostZkRng;
 use magnetar_fast::rv64i::{
     build_dual_cpu_r1cs, execute_compact_sparse, execute_compact_sparse_with_hints,
     preprocess_rv64i, HintTape, S1_LOG_ROWS, S2_LOG_ROWS,
 };
 use magnetar_fast::sparse_ram::SparseInitialRam;
+use magnetar_fast::sumcheck::SumcheckProof;
 use magnetar_fast::virtual_spartan::eval_combined_base_matrices;
+use magnetar_fast::zk_sumcheck::{ZkSmallVectorProof, ZkSumcheckProof};
 use magnetar_spec::syscall::{
     SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_HINT_LEN,
     SYS_KECCAK_PERMUTE, SYS_SHA256_COMPRESS,
 };
 use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+use magnetar_verifier_guest::ligerito::{GuestLigeritoConfig, GuestLevelProof};
+use magnetar_verifier_guest::merkle::GuestPrunedMerkleProof;
 use magnetar_verifier_guest::mosaic::{inv_moore_matrix, TRACE_DUAL_BASIS};
 use magnetar_verifier_guest::proof_types::{
     decode_committed_rom_header, decode_magnetar_proof, decode_preprocessed_rom,
     decode_sparse_initial_ram,
 };
 use magnetar_verifier_guest::r1cs::eval_dual_cpu_matrices;
+use magnetar_verifier_guest::transcript::{GuestSumcheckProof, GuestSumcheckRound};
 use magnetar_verifier_guest::vm_verify::{verify_magnetar_guest, verify_magnetar_guest_committed_rom};
+use magnetar_verifier_guest::zk::{
+    verify_magnetar_zk_guest, verify_magnetar_zk_guest_committed_rom, GuestBlindedProductProof,
+    GuestLigeritoZkProof, GuestMagnetarZkProof, GuestMosaicZkSharedProof, GuestZkSmallVectorProof,
+    GuestZkSumcheckProof,
+};
 use magnetar_verifier_guest::GuestGf128;
 
 fn enc(op: Op, rd: u8, rs1: u8, rs2: u8, imm: i64, shamt: u8) -> u32 {
@@ -555,4 +570,292 @@ fn committed_rom_parity_and_tamper() {
     let mut bad_hdr2 = g_hdr.clone();
     bad_hdr2.uses_muldiv = false;
     assert!(verify_magnetar_guest_committed_rom(&bad_hdr2, &g_ram, &g_proof).is_err());
+}
+
+fn to_guest_sc(s: &SumcheckProof) -> GuestSumcheckProof {
+    GuestSumcheckProof {
+        rounds: s
+            .rounds
+            .iter()
+            .map(|r| GuestSumcheckRound {
+                coeffs: to_guest_vec(&r.coeffs),
+            })
+            .collect(),
+    }
+}
+
+fn to_guest_zk_sc(s: &ZkSumcheckProof) -> GuestZkSumcheckProof {
+    GuestZkSumcheckProof {
+        mask_sum: GuestGf128::from_u128(s.mask_sum.0),
+        masked_rounds: to_guest_sc(&s.masked_rounds),
+        mask_eval: GuestGf128::from_u128(s.mask_eval.0),
+    }
+}
+
+fn to_guest_merkle(m: &PrunedMerkleProof) -> GuestPrunedMerkleProof {
+    GuestPrunedMerkleProof {
+        siblings: m.siblings.clone(),
+    }
+}
+
+fn to_guest_level(l: &LevelProof) -> GuestLevelProof {
+    GuestLevelProof {
+        opened_rows: l.opened_rows.iter().map(|r| to_guest_vec(r)).collect(),
+        merkle_proof: to_guest_merkle(&l.merkle_proof),
+    }
+}
+
+fn to_guest_small_vec(p: &ZkSmallVectorProof) -> GuestZkSmallVectorProof {
+    GuestZkSmallVectorProof {
+        cm_u: p.cm_u,
+        s_u: GuestGf128::from_u128(p.s_u.0),
+        m_masked: to_guest_vec(&p.m_masked),
+        m_openings: to_guest_vec(&p.m_openings),
+        m_merkle: to_guest_merkle(&p.m_merkle),
+        u_openings: to_guest_vec(&p.u_openings),
+        u_merkle: to_guest_merkle(&p.u_merkle),
+    }
+}
+
+fn to_guest_ligerito_zk(p: &LigeritoZkProof) -> GuestLigeritoZkProof {
+    GuestLigeritoZkProof {
+        config: GuestLigeritoConfig {
+            log_size: p.config.log_size,
+            initial_log_m: p.config.initial_log_m,
+            initial_k: p.config.initial_k,
+            log_dims: p.config.log_dims.clone(),
+            ks: p.config.ks.clone(),
+            num_queries: p.config.num_queries,
+        },
+        cm_sc_mask: p.cm_sc_mask,
+        sc_mask_log_m: p.sc_mask_log_m,
+        col_eval_sc: to_guest_zk_sc(&p.col_eval_sc),
+        step_sumchecks: p.step_sumchecks.iter().map(to_guest_zk_sc).collect(),
+        sc_mask_proof: to_guest_small_vec(&p.sc_mask_proof),
+        initial_proof: to_guest_level(&p.initial_proof),
+        initial_s: GuestGf128::from_u128(p.initial_s.0),
+        recursive_commitments: p.recursive_commitments.clone(),
+        recursive_proofs: p.recursive_proofs.iter().map(to_guest_level).collect(),
+        recursive_s: to_guest_vec(&p.recursive_s),
+        cm_yr_u: p.cm_yr_u,
+        yr_s_u: GuestGf128::from_u128(p.yr_s_u.0),
+        yr_masked: to_guest_vec(&p.yr_masked),
+        final_proof: to_guest_level(&p.final_proof),
+        yr_u_openings: to_guest_vec(&p.yr_u_openings),
+        yr_u_merkle: to_guest_merkle(&p.yr_u_merkle),
+    }
+}
+
+fn to_guest_mosaic_zk(p: &MosaicZkSharedProof) -> GuestMosaicZkSharedProof {
+    GuestMosaicZkSharedProof {
+        batch_sumcheck: to_guest_sc(&p.batch_sumcheck),
+        v_g: GuestGf128::from_u128(p.v_g.0),
+        rs_partials: to_guest_vec(&p.rs_partials),
+        rs_sumcheck: to_guest_sc(&p.rs_sumcheck),
+        v_star: GuestGf128::from_u128(p.v_star.0),
+        ligerito_proof: to_guest_ligerito_zk(&p.ligerito_proof),
+    }
+}
+
+fn to_guest_magnetar_zk(p: &MagnetarZkProof) -> GuestMagnetarZkProof {
+    let dummy_lvl = LevelProof {
+        opened_rows: Vec::new(),
+        merkle_proof: PrunedMerkleProof {
+            siblings: Vec::new(),
+        },
+    };
+    let dummy_mosaic = MosaicProof {
+        batch_sumcheck: SumcheckProof { rounds: Vec::new() },
+        v_g: Gf128::ZERO,
+        rs_partials: Vec::new(),
+        rs_sumcheck: SumcheckProof { rounds: Vec::new() },
+        v_star: Gf128::ZERO,
+        ligerito_proof: LigeritoProof {
+            config: LigeritoConfig::for_log_size(10),
+            col_eval_rounds: Vec::new(),
+            initial_proof: dummy_lvl.clone(),
+            initial_s: Gf128::ZERO,
+            recursive_commitments: Vec::new(),
+            sumcheck_rounds: Vec::new(),
+            recursive_proofs: Vec::new(),
+            recursive_s: Vec::new(),
+            yr: Vec::new(),
+            final_proof: dummy_lvl,
+        },
+    };
+    let shim = MagnetarProof {
+        log_cycles: p.log_cycles,
+        commitment: p.commitment,
+        virtual_spartan: p.virtual_spartan.clone(),
+        reg_twist: p.reg_twist.clone(),
+        reg_idx_evals: p.reg_idx_evals,
+        reg_idx_bits_proof: p.reg_idx_bits_proof.clone(),
+        ram_twist: p.ram_twist.clone(),
+        ram_addr_bits_proof: p.ram_addr_bits_proof.clone(),
+        shift_router: p.shift_router.clone(),
+        store_router: p.store_router.clone(),
+        muldiv: p.muldiv.clone(),
+        precompiles: p.precompiles.clone(),
+        bytecode_shout: p.bytecode_shout.clone(),
+        rom_opening: p.rom_opening.clone(),
+        mosaic_proof: dummy_mosaic,
+    };
+    let g_base = decode_magnetar_proof(&encode_magnetar_proof(&shim)).unwrap();
+    GuestMagnetarZkProof {
+        log_cycles: g_base.log_cycles,
+        commitment: g_base.commitment,
+        cm_zk_aux: p.cm_zk_aux,
+        zk_aux_log_m: p.zk_aux_log_m,
+        zk_num_rand_slots: p.zk_num_rand_slots,
+        zk_num_prods: p.zk_num_prods,
+        sc_masked_inits: to_guest_vec(&p.sc_masked_inits),
+        zk_products: p
+            .zk_products
+            .iter()
+            .map(|bp| GuestBlindedProductProof {
+                a_blind: GuestGf128::from_u128(bp.a_blind.0),
+                b_blind: GuestGf128::from_u128(bp.b_blind.0),
+                c_blind: GuestGf128::from_u128(bp.c_blind.0),
+                z: GuestGf128::from_u128(bp.z.0),
+            })
+            .collect(),
+        virtual_spartan: g_base.virtual_spartan,
+        reg_twist: g_base.reg_twist,
+        reg_idx_evals: g_base.reg_idx_evals,
+        reg_idx_bits_proof: g_base.reg_idx_bits_proof,
+        ram_twist: g_base.ram_twist,
+        ram_addr_bits_proof: g_base.ram_addr_bits_proof,
+        shift_router: g_base.shift_router,
+        store_router: g_base.store_router,
+        muldiv: g_base.muldiv,
+        precompiles: g_base.precompiles,
+        bytecode_shout: g_base.bytecode_shout,
+        rom_opening: g_base.rom_opening,
+        mosaic_zk_proof: to_guest_mosaic_zk(&p.mosaic_zk_proof),
+        zk_aux_proof: to_guest_small_vec(&p.zk_aux_proof),
+    }
+}
+
+#[test]
+fn magnetar_zk_guest_parity_inline_and_committed_rom() {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    let mut init_pairs = Vec::new();
+    const IV: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let msg = [0x42u8; 64];
+    for i in 0..4u32 {
+        init_pairs.push((
+            i,
+            (IV[2 * i as usize] as u64) | ((IV[2 * i as usize + 1] as u64) << 32),
+        ));
+    }
+    for i in 0..8u32 {
+        init_pairs.push((
+            4 + i,
+            u64::from_le_bytes(msg[(i as usize) * 8..(i as usize + 1) * 8].try_into().unwrap()),
+        ));
+    }
+    let gf_a = Gf128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128);
+    let gf_b = Gf128(0xa1b2_c3d4_e5f6_0718_192a_3b4c_5d6e_7f80u128);
+    init_pairs.push((38, gf_a.0 as u64));
+    init_pairs.push((39, (gf_a.0 >> 64) as u64));
+    init_pairs.push((40, gf_b.0 as u64));
+    init_pairs.push((41, (gf_b.0 >> 64) as u64));
+    for k in 0..16u32 {
+        init_pairs.push((44 + 2 * k, 0x100 + k as u64));
+        init_pairs.push((76 + 2 * k, 0x200 + k as u64));
+    }
+    for i in 0..4u32 {
+        init_pairs.push((110 + i, 0xaa00 + i as u64));
+    }
+
+    let init = SparseInitialRam::from_pairs(init_pairs);
+    let mut hint_tape1 = HintTape::new(vec![0x1122_3344_5566_7788]);
+    let mut hint_tape2 = HintTape::new(vec![0x1122_3344_5566_7788]);
+    let prog = vec![
+        enc(Op::Addi, 1, 0, 0, 7, 0),
+        enc(Op::Addi, 2, 0, 0, 13, 0),
+        enc(Op::Mul, 3, 1, 2, 0, 0),
+        enc(Op::Divu, 4, 2, 1, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT_LEN as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Lui, 5, 0, 0, 0x1000_0000, 0),
+        enc(Op::Addi, 10, 5, 0, 880, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Add, 10, 5, 0, 0, 0),
+        enc(Op::Addi, 11, 5, 0, 32, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_SHA256_COMPRESS as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 96, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_KECCAK_PERMUTE as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 304, 0),
+        enc(Op::Addi, 11, 5, 0, 320, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GF128_MUL as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 336, 0),
+        enc(Op::Addi, 11, 5, 0, 352, 0),
+        enc(Op::Addi, 12, 5, 0, 608, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GF128_DOT16 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 1024,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+    let crom = CommittedRom::from_rom(&rom).unwrap();
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+
+    let g_rom = decode_preprocessed_rom(&encode_preprocessed_rom(&rom)).unwrap();
+    let g_hdr = decode_committed_rom_header(&encode_committed_rom_header(&crom.header)).unwrap();
+    let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+
+    // 1. Inline ROM ZK host <-> guest parity
+    let trace1 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape1, 512).unwrap();
+    let mut rng1 = HostZkRng::from_seed([0x51u8; 32]);
+    let (proof1, _) = prove_magnetar_zk(&rom, trace1, Some(&r1cs), &mut rng1).unwrap();
+    verify_magnetar_zk(&rom, &init, &proof1, Some(&r1cs)).unwrap();
+    let g_zk1 = to_guest_magnetar_zk(&proof1);
+    verify_magnetar_zk_guest(&g_rom, &g_ram, &g_zk1)
+        .expect("guest ZK verifier MUST accept inline RV64IM + all precompiles proof");
+
+    // Tamper checks (inline)
+    let mut bad_cm = g_zk1.clone();
+    bad_cm.cm_zk_aux[0] ^= 1;
+    assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &bad_cm).is_err());
+
+    let mut bad_sc = g_zk1.clone();
+    bad_sc.sc_masked_inits[0] = bad_sc.sc_masked_inits[0] + GuestGf128::ONE;
+    assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &bad_sc).is_err());
+
+    let mut bad_bp = g_zk1.clone();
+    bad_bp.zk_products[0].c_blind = bad_bp.zk_products[0].c_blind + GuestGf128::ONE;
+    assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &bad_bp).is_err());
+
+    // 2. CommittedRom ZK host <-> guest parity
+    let trace2 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape2, 512).unwrap();
+    let mut rng2 = HostZkRng::from_seed([0x62u8; 32]);
+    let (proof2, _) = prove_magnetar_zk_with_rom(&rom, &crom, trace2, Some(&r1cs), &mut rng2).unwrap();
+    verify_magnetar_zk_committed_rom(&crom.header, &init, &proof2, Some(&r1cs)).unwrap();
+    let g_zk2 = to_guest_magnetar_zk(&proof2);
+    verify_magnetar_zk_guest_committed_rom(&g_hdr, &g_ram, &g_zk2)
+        .expect("guest ZK verifier MUST accept CommittedRom RV64IM + all precompiles proof");
+
+    let mut bad_rom_open = g_zk2.clone();
+    bad_rom_open.rom_opening.as_mut().unwrap().rom_point_eval =
+        bad_rom_open.rom_opening.as_ref().unwrap().rom_point_eval + GuestGf128::ONE;
+    assert!(verify_magnetar_zk_guest_committed_rom(&g_hdr, &g_ram, &bad_rom_open).is_err());
 }

@@ -8,10 +8,12 @@ use crate::field::{
     eq_eval, eq_table, fold_lsb_in_place, lt_eval, lt_table, mle_eval, ByteBitLut, Gf128,
 };
 use crate::sparse_ram::{SparseInitialRam, SplitEqLookup};
-use crate::sumcheck::{
-    prove_product2, prove_product2_rounds, verify_sumcheck, RoundPoly, SumcheckProof,
-};
+use crate::sumcheck::{verify_sumcheck, RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
+use crate::zk_sumcheck::{
+    prove_product2_rounds_opt, prove_product2_with_opt_masker, ZkLinear, ZkProverCtx,
+    ZkRoundMasker, ZkVal, ZkVerifierCtx,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,6 +40,40 @@ pub struct WordClaim {
     pub r_bit: Vec<Gf128>,
     pub r_j: Vec<Gf128>,
     pub value: Gf128,
+}
+
+/// Prover-side ZK one-hot claim carrying `(val, ZkLinear)`.
+#[derive(Clone, Debug)]
+pub struct ZkOneHotClaim {
+    pub comp_idx: usize,
+    pub r_u: Vec<Gf128>,
+    pub r_j: Vec<Gf128>,
+    pub value: ZkVal,
+}
+
+/// Verifier-side ZK one-hot claim carrying `ZkLinear`.
+#[derive(Clone, Debug)]
+pub struct ZkVerifyOneHotClaim {
+    pub comp_idx: usize,
+    pub r_u: Vec<Gf128>,
+    pub r_j: Vec<Gf128>,
+    pub value_lin: ZkLinear,
+}
+
+/// Prover-side ZK word claim carrying `(val, ZkLinear)`.
+#[derive(Clone, Debug)]
+pub struct ZkWordClaim {
+    pub r_bit: Vec<Gf128>,
+    pub r_j: Vec<Gf128>,
+    pub value: ZkVal,
+}
+
+/// Verifier-side ZK word claim carrying `ZkLinear`.
+#[derive(Clone, Debug)]
+pub struct ZkVerifyWordClaim {
+    pub r_bit: Vec<Gf128>,
+    pub r_j: Vec<Gf128>,
+    pub value_lin: ZkLinear,
 }
 
 // ============================================================================
@@ -116,6 +152,18 @@ pub fn prove_onehot_batch(
     log_cycles: usize,
     transcript: &mut Transcript,
 ) -> (OneHotProof, Vec<OneHotClaim>) {
+    let (proof, claims, _) =
+        prove_onehot_batch_inner(digits, c_bits, log_cycles, None, transcript);
+    (proof, claims)
+}
+
+pub(crate) fn prove_onehot_batch_inner(
+    digits: &[&[u8]],
+    c_bits: usize,
+    log_cycles: usize,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (OneHotProof, Vec<OneHotClaim>, Option<Vec<ZkOneHotClaim>>) {
     let m = digits.len();
     let w_size = 1usize << c_bits;
     let n = log_cycles;
@@ -130,6 +178,10 @@ pub fn prove_onehot_batch(
     let (r_prime, c_r) = frobenius_r_prime_and_c(&r).unwrap();
     let lam = transcript.challenge_vec(m);
     let tau = transcript.challenge_vec(n);
+
+    let mut coll_masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(n, 4, Gf128::ZERO, &ZkLinear::zero(), transcript));
 
     let eq_r = eq_table(&r);
     let eq_rp = eq_table(&r_prime);
@@ -238,11 +290,11 @@ pub fn prove_onehot_batch(
         );
 
     let rp0 = gruen_deg4_round(tau_0, claim, eq_prefix, q0_0, q2_0, q3_0, q1_0);
-    transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
-    let r0 = transcript.challenge_gf128();
+    let (sent_rp0, r0) =
+        ZkRoundMasker::opt_mask_round(coll_masker.as_mut(), 0, rp0.clone(), transcript);
     claim = rp0.eval_at(claim, r0);
     eq_prefix *= Gf128::ONE + tau_0 + r0;
-    rounds.push(rp0);
+    rounds.push(sent_rp0);
     r_coll.push(r0);
 
     // Fold into `M` half-size `a_arr[comp]` arrays + 1 combined half-size `lin_arr`!
@@ -352,11 +404,11 @@ pub fn prove_onehot_batch(
         };
 
         let rp = gruen_deg4_round(tau_i, claim, eq_prefix, q0, q2, q3, q1);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(coll_masker.as_mut(), round, rp.clone(), transcript);
         claim = rp.eval_at(claim, rc);
         eq_prefix *= Gf128::ONE + tau_i + rc;
-        rounds.push(rp);
+        rounds.push(sent_rp);
         r_coll.push(rc);
 
         for arr in &mut a_arrs {
@@ -365,6 +417,11 @@ pub fn prove_onehot_batch(
         fold_lsb_in_place(&mut lin_arr, rc);
     }
 
+    let coll_final_zv = coll_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_coll, claim)
+    });
     let evals_at_r: Vec<Gf128> = a_arrs.iter().map(|a| a[0]).collect();
     drop(a_arrs);
     drop(lin_arr);
@@ -406,8 +463,24 @@ pub fn prove_onehot_batch(
         })
         .collect();
 
-    transcript.absorb_gf128_slice(b"oh-evals-r", &evals_at_r);
-    transcript.absorb_gf128_slice(b"oh-evals-rp", &evals_at_r_prime);
+    let (r_sent, r_zvs, rp_sent, rp_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (rs, rz) = z.blind_wires(&evals_at_r, b"oh-evals-r", transcript);
+        let (rps, rpz) = z.blind_wires(&evals_at_r_prime, b"oh-evals-rp", transcript);
+        let mut rhs = ZkLinear::zero();
+        for comp in 0..m {
+            let sq = z.prove_product(&rz[comp], &rz[comp], transcript);
+            let cube = z.prove_product(&sq, &rz[comp], transcript);
+            rhs.add_scaled_in_place(&cube.lin, lam[comp]);
+            rhs.add_scaled_in_place(&rpz[comp].lin, lam[comp] * c_r);
+        }
+        rhs.simplify();
+        z.assert_eq(&coll_final_zv.unwrap().lin, &rhs.scale(eq_eval(&tau, &r_coll)));
+        (rs, Some(rz), rps, Some(rpz))
+    } else {
+        transcript.absorb_gf128_slice(b"oh-evals-r", &evals_at_r);
+        transcript.absorb_gf128_slice(b"oh-evals-rp", &evals_at_r_prime);
+        (evals_at_r.clone(), None, evals_at_r_prime.clone(), None)
+    };
 
     // 2. Row-Sum-1 Check at fresh random `rho` (`c`-round degree-1 sumcheck!)
     let rho = transcript.challenge_vec(n);
@@ -445,21 +518,31 @@ pub fn prove_onehot_batch(
             f_comb[u] += mu[comp] * hist_rho[comp][u];
         }
     }
+    let rs_init_sum: Gf128 = mu.iter().copied().fold(Gf128::ZERO, |a, b| a + b);
+    let mut rs_masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(c_bits, 1, rs_init_sum, &ZkLinear::public(rs_init_sum), transcript));
     let mut rs_rounds = Vec::with_capacity(c_bits);
     let mut r_u = Vec::with_capacity(c_bits);
-    for _ in 0..c_bits {
+    for round in 0..c_bits {
         let half = f_comb.len() / 2;
         let mut c0 = Gf128::ZERO;
         for i in 0..half {
             c0 += f_comb[2 * i];
         }
         let rp = RoundPoly { coeffs: vec![c0] };
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
-        rs_rounds.push(rp);
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(rs_masker.as_mut(), round, rp, transcript);
+        rs_rounds.push(sent_rp);
         r_u.push(rc);
         fold_lsb_in_place(&mut f_comb, rc);
     }
+    let rs_plain_final = f_comb[0];
+    let rs_final_zv = rs_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_u, rs_plain_final)
+    });
 
     let eq_ru = eq_table(&r_u);
     let evals_at_rho: Vec<Gf128> = (0..m)
@@ -471,7 +554,19 @@ pub fn prove_onehot_batch(
             acc
         })
         .collect();
-    transcript.absorb_gf128_slice(b"oh-evals-rho", &evals_at_rho);
+    let (rho_sent, rho_zvs) = if let Some(z) = zk {
+        let (rhos, rhoz) = z.blind_wires(&evals_at_rho, b"oh-evals-rho", transcript);
+        let mut rs_rhs = ZkLinear::zero();
+        for comp in 0..m {
+            rs_rhs.add_scaled_in_place(&rhoz[comp].lin, mu[comp]);
+        }
+        rs_rhs.simplify();
+        z.assert_eq(&rs_final_zv.unwrap().lin, &rs_rhs);
+        (rhos, Some(rhoz))
+    } else {
+        transcript.absorb_gf128_slice(b"oh-evals-rho", &evals_at_rho);
+        (evals_at_rho.clone(), None)
+    };
 
     let mut claims = Vec::with_capacity(3 * m);
     for comp in 0..m {
@@ -494,16 +589,42 @@ pub fn prove_onehot_batch(
             value: evals_at_rho[comp],
         });
     }
+    let zk_claims = if let (Some(rz), Some(rpz), Some(rhoz)) = (r_zvs, rp_zvs, rho_zvs) {
+        let mut out = Vec::with_capacity(3 * m);
+        for comp in 0..m {
+            out.push(ZkOneHotClaim {
+                comp_idx: comp,
+                r_u: r.clone(),
+                r_j: r_coll.clone(),
+                value: rz[comp].clone(),
+            });
+            out.push(ZkOneHotClaim {
+                comp_idx: comp,
+                r_u: r_prime.clone(),
+                r_j: r_coll.clone(),
+                value: rpz[comp].clone(),
+            });
+            out.push(ZkOneHotClaim {
+                comp_idx: comp,
+                r_u: r_u.clone(),
+                r_j: rho.clone(),
+                value: rhoz[comp].clone(),
+            });
+        }
+        Some(out)
+    } else {
+        None
+    };
 
     let proof = OneHotProof {
         collision_proof: SumcheckProof { rounds },
-        evals_at_r,
-        evals_at_r_prime,
+        evals_at_r: r_sent,
+        evals_at_r_prime: rp_sent,
         row_sum_proof: SumcheckProof { rounds: rs_rounds },
-        evals_at_rho,
+        evals_at_rho: rho_sent,
     };
 
-    (proof, claims)
+    (proof, claims, zk_claims)
 }
 
 /// Statement-only verifier for `OneHotProof`, returning the `3 * M` committed claims.
@@ -514,6 +635,25 @@ pub fn verify_onehot_batch(
     proof: &OneHotProof,
     transcript: &mut Transcript,
 ) -> Result<Vec<OneHotClaim>, TwistShoutError> {
+    let (claims_opt, _) = verify_onehot_batch_inner(
+        num_components,
+        c_bits,
+        log_cycles,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok(claims_opt.unwrap())
+}
+
+pub(crate) fn verify_onehot_batch_inner(
+    num_components: usize,
+    c_bits: usize,
+    log_cycles: usize,
+    proof: &OneHotProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(Option<Vec<OneHotClaim>>, Option<Vec<ZkVerifyOneHotClaim>>), TwistShoutError> {
     let m = num_components;
     if proof.evals_at_r.len() != m
         || proof.evals_at_r_prime.len() != m
@@ -530,66 +670,147 @@ pub fn verify_onehot_batch(
     let lam = transcript.challenge_vec(m);
     let tau = transcript.challenge_vec(log_cycles);
 
-    let (r_coll, coll_final) = verify_sumcheck(
-        &proof.collision_proof,
-        Gf128::ZERO,
-        log_cycles,
-        4,
-        transcript,
-    )
-    .ok_or(TwistShoutError::Verify("onehot collision sumcheck failed"))?;
+    let (r_coll, r_lins, rp_lins) = if let Some(z) = zk.as_deref_mut() {
+        let (rc, coll_final_lin) = z
+            .verify_sumcheck(
+                &proof.collision_proof,
+                &ZkLinear::zero(),
+                log_cycles,
+                4,
+                transcript,
+            )
+            .map_err(TwistShoutError::Verify)?;
+        let rlins = z
+            .unblind_wires(&proof.evals_at_r, b"oh-evals-r", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let rplins = z
+            .unblind_wires(&proof.evals_at_r_prime, b"oh-evals-rp", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let mut rhs = ZkLinear::zero();
+        for comp in 0..m {
+            let sq = z
+                .verify_product(&rlins[comp], &rlins[comp], transcript)
+                .map_err(TwistShoutError::Verify)?;
+            let cube = z
+                .verify_product(&sq, &rlins[comp], transcript)
+                .map_err(TwistShoutError::Verify)?;
+            rhs.add_scaled_in_place(&cube, lam[comp]);
+            rhs.add_scaled_in_place(&rplins[comp], lam[comp] * c_r);
+        }
+        rhs.simplify();
+        z.assert_eq(&coll_final_lin, &rhs.scale(eq_eval(&tau, &rc)));
+        (rc, Some(rlins), Some(rplins))
+    } else {
+        let (rc, coll_final) = verify_sumcheck(
+            &proof.collision_proof,
+            Gf128::ZERO,
+            log_cycles,
+            4,
+            transcript,
+        )
+        .ok_or(TwistShoutError::Verify("onehot collision sumcheck failed"))?;
 
-    let mut rhs = Gf128::ZERO;
-    for comp in 0..m {
-        let vr = proof.evals_at_r[comp];
-        let vrp = proof.evals_at_r_prime[comp];
-        rhs += lam[comp] * (vr.square() * vr + c_r * vrp);
-    }
-    if coll_final != eq_eval(&tau, &r_coll) * rhs {
-        return Err(TwistShoutError::Verify(
-            "onehot collision final check failed",
-        ));
-    }
-    transcript.absorb_gf128_slice(b"oh-evals-r", &proof.evals_at_r);
-    transcript.absorb_gf128_slice(b"oh-evals-rp", &proof.evals_at_r_prime);
+        let mut rhs = Gf128::ZERO;
+        for comp in 0..m {
+            let vr = proof.evals_at_r[comp];
+            let vrp = proof.evals_at_r_prime[comp];
+            rhs += lam[comp] * (vr.square() * vr + c_r * vrp);
+        }
+        if coll_final != eq_eval(&tau, &rc) * rhs {
+            return Err(TwistShoutError::Verify(
+                "onehot collision final check failed",
+            ));
+        }
+        transcript.absorb_gf128_slice(b"oh-evals-r", &proof.evals_at_r);
+        transcript.absorb_gf128_slice(b"oh-evals-rp", &proof.evals_at_r_prime);
+        (rc, None, None)
+    };
 
     let rho = transcript.challenge_vec(log_cycles);
     let mu = transcript.challenge_vec(m);
     let init_sum: Gf128 = mu.iter().copied().fold(Gf128::ZERO, |a, b| a + b);
-    let (r_u, rs_final) =
-        verify_sumcheck(&proof.row_sum_proof, init_sum, c_bits, 1, transcript)
-            .ok_or(TwistShoutError::Verify("onehot row-sum-1 sumcheck failed"))?;
-    let mut rs_rhs = Gf128::ZERO;
-    for comp in 0..m {
-        rs_rhs += mu[comp] * proof.evals_at_rho[comp];
-    }
-    if rs_final != rs_rhs {
-        return Err(TwistShoutError::Verify("onehot row-sum-1 final check failed"));
-    }
-    transcript.absorb_gf128_slice(b"oh-evals-rho", &proof.evals_at_rho);
+    let (r_u, rho_lins) = if let Some(z) = zk.as_deref_mut() {
+        let (ru, rs_final_lin) = z
+            .verify_sumcheck(
+                &proof.row_sum_proof,
+                &ZkLinear::public(init_sum),
+                c_bits,
+                1,
+                transcript,
+            )
+            .map_err(TwistShoutError::Verify)?;
+        let rholins = z
+            .unblind_wires(&proof.evals_at_rho, b"oh-evals-rho", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let mut rs_rhs = ZkLinear::zero();
+        for comp in 0..m {
+            rs_rhs.add_scaled_in_place(&rholins[comp], mu[comp]);
+        }
+        rs_rhs.simplify();
+        z.assert_eq(&rs_final_lin, &rs_rhs);
+        (ru, Some(rholins))
+    } else {
+        let (ru, rs_final) =
+            verify_sumcheck(&proof.row_sum_proof, init_sum, c_bits, 1, transcript)
+                .ok_or(TwistShoutError::Verify("onehot row-sum-1 sumcheck failed"))?;
+        let mut rs_rhs = Gf128::ZERO;
+        for comp in 0..m {
+            rs_rhs += mu[comp] * proof.evals_at_rho[comp];
+        }
+        if rs_final != rs_rhs {
+            return Err(TwistShoutError::Verify("onehot row-sum-1 final check failed"));
+        }
+        transcript.absorb_gf128_slice(b"oh-evals-rho", &proof.evals_at_rho);
+        (ru, None)
+    };
 
-    let mut claims = Vec::with_capacity(3 * m);
-    for comp in 0..m {
-        claims.push(OneHotClaim {
-            comp_idx: comp,
-            r_u: r.clone(),
-            r_j: r_coll.clone(),
-            value: proof.evals_at_r[comp],
-        });
-        claims.push(OneHotClaim {
-            comp_idx: comp,
-            r_u: r_prime.clone(),
-            r_j: r_coll.clone(),
-            value: proof.evals_at_r_prime[comp],
-        });
-        claims.push(OneHotClaim {
-            comp_idx: comp,
-            r_u: r_u.clone(),
-            r_j: rho.clone(),
-            value: proof.evals_at_rho[comp],
-        });
+    if let (Some(rl), Some(rpl), Some(rhol)) = (r_lins, rp_lins, rho_lins) {
+        let mut out = Vec::with_capacity(3 * m);
+        for comp in 0..m {
+            out.push(ZkVerifyOneHotClaim {
+                comp_idx: comp,
+                r_u: r.clone(),
+                r_j: r_coll.clone(),
+                value_lin: rl[comp].clone(),
+            });
+            out.push(ZkVerifyOneHotClaim {
+                comp_idx: comp,
+                r_u: r_prime.clone(),
+                r_j: r_coll.clone(),
+                value_lin: rpl[comp].clone(),
+            });
+            out.push(ZkVerifyOneHotClaim {
+                comp_idx: comp,
+                r_u: r_u.clone(),
+                r_j: rho.clone(),
+                value_lin: rhol[comp].clone(),
+            });
+        }
+        Ok((None, Some(out)))
+    } else {
+        let mut claims = Vec::with_capacity(3 * m);
+        for comp in 0..m {
+            claims.push(OneHotClaim {
+                comp_idx: comp,
+                r_u: r.clone(),
+                r_j: r_coll.clone(),
+                value: proof.evals_at_r[comp],
+            });
+            claims.push(OneHotClaim {
+                comp_idx: comp,
+                r_u: r_prime.clone(),
+                r_j: r_coll.clone(),
+                value: proof.evals_at_r_prime[comp],
+            });
+            claims.push(OneHotClaim {
+                comp_idx: comp,
+                r_u: r_u.clone(),
+                r_j: rho.clone(),
+                value: proof.evals_at_rho[comp],
+            });
+        }
+        Ok((Some(claims), None))
     }
-    Ok(claims)
 }
 
 // ============================================================================
@@ -732,6 +953,26 @@ fn round_poly_from_av_acc(d: usize, claim: Gf128, acc: &[Gf128; MAX_AV_D + 1]) -
     }
 }
 
+fn mul_chain_prover(items: &[ZkVal], zk: &mut ZkProverCtx, transcript: &mut Transcript) -> ZkVal {
+    let mut acc = items[0].clone();
+    for x in &items[1..] {
+        acc = zk.prove_product(&acc, x, transcript);
+    }
+    acc
+}
+
+fn mul_chain_verifier(
+    items: &[ZkLinear],
+    zk: &mut ZkVerifierCtx<'_>,
+    transcript: &mut Transcript,
+) -> Result<ZkLinear, &'static str> {
+    let mut acc = items[0].clone();
+    for x in &items[1..] {
+        acc = zk.verify_product(&acc, x, transcript)?;
+    }
+    Ok(acc)
+}
+
 /// Prove `sum_g mu_g * A(r_k, r_j^(g)) = initial_claim` for a `d`-component tensor address `A`
 /// (with `c_bits` per component, `r_k` length `d * c_bits`).
 ///
@@ -745,6 +986,32 @@ pub fn prove_addr_virtualization(
     initial_claim: Gf128,
     transcript: &mut Transcript,
 ) -> (AddrVirtProof, Vec<OneHotClaim>) {
+    let (proof, claims, _) = prove_addr_virtualization_inner(
+        comp_digits,
+        c_bits,
+        r_k,
+        r_js,
+        mus,
+        initial_claim,
+        None,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_addr_virtualization_inner(
+    comp_digits: &[&[u8]],
+    c_bits: usize,
+    r_k: &[Gf128],
+    r_js: &[&[Gf128]],
+    mus: &[Gf128],
+    initial_claim: Gf128,
+    init_lin: Option<&ZkLinear>,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (AddrVirtProof, Vec<OneHotClaim>, Option<Vec<ZkOneHotClaim>>) {
     let d = comp_digits.len();
     debug_assert_eq!(r_k.len(), d * c_bits);
     debug_assert_eq!(r_js.len(), mus.len());
@@ -753,7 +1020,19 @@ pub fn prove_addr_virtualization(
 
     // Fast path: `d == 1` and single `r_j` needs NO virtualization sumcheck!
     if d == 1 && r_js.len() == 1 {
-        let val = initial_claim * mus[0].inv().unwrap();
+        let mu_inv = mus[0].inv().unwrap();
+        let val = initial_claim * mu_inv;
+        let zk_claims = init_lin.map(|lin| {
+            vec![ZkOneHotClaim {
+                comp_idx: 0,
+                r_u: r_k.to_vec(),
+                r_j: r_js[0].to_vec(),
+                value: ZkVal {
+                    val,
+                    lin: lin.scale(mu_inv),
+                },
+            }]
+        });
         return (
             AddrVirtProof {
                 sumcheck: SumcheckProof { rounds: Vec::new() },
@@ -765,6 +1044,7 @@ pub fn prove_addr_virtualization(
                 r_j: r_js[0].to_vec(),
                 value: val,
             }],
+            zk_claims,
         );
     }
 
@@ -781,6 +1061,10 @@ pub fn prove_addr_virtualization(
         let eq_g = eq_table(rj);
         Gf128::axpy_slice(&mut w_full, &eq_g, mu);
     }
+
+    let mut masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(n, d + 1, initial_claim, init_lin.unwrap(), transcript));
 
     let half0 = t / 2;
     let mut rounds = Vec::with_capacity(n);
@@ -818,10 +1102,10 @@ pub fn prove_addr_virtualization(
             },
         );
     let rp0 = round_poly_from_av_acc(d, claim, &acc0);
-    transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
-    let r0 = transcript.challenge_gf128();
+    let (sent_rp0, r0) =
+        ZkRoundMasker::opt_mask_round(masker.as_mut(), 0, rp0.clone(), transcript);
     claim = rp0.eval_at(claim, r0);
-    rounds.push(rp0);
+    rounds.push(sent_rp0);
     r_jp.push(r0);
 
     // Fold into `d + 1` half-size (`T/2`) arrays (with zero-mul 256-entry pair LUTs!)
@@ -848,7 +1132,7 @@ pub fn prove_addr_virtualization(
         .collect();
 
     // --- Rounds 1..n ---
-    for _ in 1..n {
+    for round in 1..n {
         let half = w_full.len() / 2;
         let eval_chunk = |range: std::ops::Range<usize>| {
             let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
@@ -884,10 +1168,10 @@ pub fn prove_addr_virtualization(
             eval_chunk(0..half)
         };
         let rp = round_poly_from_av_acc(d, claim, &acc);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
         claim = rp.eval_at(claim, rc);
-        rounds.push(rp);
+        rounds.push(sent_rp);
         r_jp.push(rc);
         fold_lsb_in_place(&mut w_full, rc);
         for f in &mut f_arrs {
@@ -895,8 +1179,25 @@ pub fn prove_addr_virtualization(
         }
     }
 
+    let av_final_zv = masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_jp, claim)
+    });
     let comp_evals: Vec<Gf128> = f_arrs.iter().map(|f| f[0]).collect();
-    transcript.absorb_gf128_slice(b"av-comp-evals", &comp_evals);
+    let (comp_sent, comp_zvs) = if let Some(z) = zk {
+        let (sent, zvs) = z.blind_wires(&comp_evals, b"av-comp-evals", transcript);
+        let prod_zv = mul_chain_prover(&zvs, z, transcript);
+        let mut w_eval = Gf128::ZERO;
+        for (rj, &mu) in r_js.iter().zip(mus.iter()) {
+            w_eval += mu * eq_eval(rj, &r_jp);
+        }
+        z.assert_eq(&av_final_zv.unwrap().lin, &prod_zv.lin.scale(w_eval));
+        (sent, Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"av-comp-evals", &comp_evals);
+        (comp_evals.clone(), None)
+    };
 
     let claims: Vec<OneHotClaim> = (0..d)
         .map(|c| OneHotClaim {
@@ -906,13 +1207,24 @@ pub fn prove_addr_virtualization(
             value: comp_evals[c],
         })
         .collect();
+    let zk_claims = comp_zvs.map(|zvs| {
+        (0..d)
+            .map(|c| ZkOneHotClaim {
+                comp_idx: c,
+                r_u: r_k[c * c_bits..(c + 1) * c_bits].to_vec(),
+                r_j: r_jp.clone(),
+                value: zvs[c].clone(),
+            })
+            .collect()
+    });
 
     (
         AddrVirtProof {
             sumcheck: SumcheckProof { rounds },
-            comp_evals,
+            comp_evals: comp_sent,
         },
         claims,
+        zk_claims,
     )
 }
 
@@ -932,6 +1244,40 @@ pub fn prove_multi_port_virt(
     initial_claim: Gf128,
     transcript: &mut Transcript,
 ) -> (AddrVirtProof, Vec<OneHotClaim>) {
+    let (proof, claims, _) = prove_multi_port_virt_inner(
+        comp_digits,
+        p_cnt,
+        d,
+        c_bits,
+        r_k,
+        r_j,
+        r_jp,
+        port_lams,
+        mu_wa,
+        initial_claim,
+        None,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_multi_port_virt_inner(
+    comp_digits: &[&[u8]], // length `p_cnt * d`
+    p_cnt: usize,
+    d: usize,
+    c_bits: usize,
+    r_k: &[Gf128],
+    r_j: &[Gf128],
+    r_jp: &[Gf128],
+    port_lams: &[Gf128],
+    mu_wa: Gf128,
+    initial_claim: Gf128,
+    init_lin: Option<&ZkLinear>,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (AddrVirtProof, Vec<OneHotClaim>, Option<Vec<ZkOneHotClaim>>) {
     let wa_port = p_cnt - 1;
     let total_comps = p_cnt * d;
     let n = r_j.len();
@@ -947,6 +1293,10 @@ pub fn prove_multi_port_virt(
     let eq_rjp = eq_table(r_jp);
     Gf128::axpy_slice(&mut w_wa, &eq_rjp, mu_wa);
     drop(eq_rjp);
+
+    let mut masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(n, d + 1, initial_claim, init_lin.unwrap(), transcript));
 
     let mut rounds = Vec::with_capacity(n);
     let mut r_out = Vec::with_capacity(n);
@@ -993,10 +1343,10 @@ pub fn prove_multi_port_virt(
             },
         );
     let rp0 = round_poly_from_av_acc(d, claim, &acc0);
-    transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
-    let r0 = transcript.challenge_gf128();
+    let (sent_rp0, r0) =
+        ZkRoundMasker::opt_mask_round(masker.as_mut(), 0, rp0.clone(), transcript);
     claim = rp0.eval_at(claim, r0);
-    rounds.push(rp0);
+    rounds.push(sent_rp0);
     r_out.push(r0);
 
     fold_lsb_in_place(&mut w_rj, r0);
@@ -1027,7 +1377,7 @@ pub fn prove_multi_port_virt(
         })
         .collect();
 
-    for _ in 1..n {
+    for round in 1..n {
         let half = w_rj.len() / 2;
         let eval_c = |range: std::ops::Range<usize>| {
             let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
@@ -1072,10 +1422,10 @@ pub fn prove_multi_port_virt(
             eval_c(0..half)
         };
         let rp = round_poly_from_av_acc(d, claim, &acc);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
         claim = rp.eval_at(claim, rc);
-        rounds.push(rp);
+        rounds.push(sent_rp);
         r_out.push(rc);
         fold_lsb_in_place(&mut w_rj, rc);
         fold_lsb_in_place(&mut w_wa, rc);
@@ -1084,8 +1434,33 @@ pub fn prove_multi_port_virt(
         }
     }
 
+    let mpv_final_zv = masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_out, claim)
+    });
     let comp_evals: Vec<Gf128> = f_arrs.iter().map(|f| f[0]).collect();
-    transcript.absorb_gf128_slice(b"mpv-comp-evals", &comp_evals);
+    let (comp_sent, comp_zvs) = if let Some(z) = zk {
+        let (sent, zvs) = z.blind_wires(&comp_evals, b"mpv-comp-evals", transcript);
+        let w_rj_eval = eq_eval(r_j, &r_out);
+        let w_wa_eval = port_lams[wa_port] * w_rj_eval + mu_wa * eq_eval(r_jp, &r_out);
+        let mut rhs = ZkLinear::zero();
+        for p in 0..p_cnt {
+            let w_p = if p == wa_port {
+                w_wa_eval
+            } else {
+                port_lams[p] * w_rj_eval
+            };
+            let prod_p = mul_chain_prover(&zvs[p * d..(p + 1) * d], z, transcript);
+            rhs.add_scaled_in_place(&prod_p.lin, w_p);
+        }
+        rhs.simplify();
+        z.assert_eq(&mpv_final_zv.unwrap().lin, &rhs);
+        (sent, Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"mpv-comp-evals", &comp_evals);
+        (comp_evals.clone(), None)
+    };
 
     let claims: Vec<OneHotClaim> = (0..total_comps)
         .map(|idx| {
@@ -1098,13 +1473,27 @@ pub fn prove_multi_port_virt(
             }
         })
         .collect();
+    let zk_claims = comp_zvs.map(|zvs| {
+        (0..total_comps)
+            .map(|idx| {
+                let c = idx % d;
+                ZkOneHotClaim {
+                    comp_idx: idx,
+                    r_u: r_k[c * c_bits..(c + 1) * c_bits].to_vec(),
+                    r_j: r_out.clone(),
+                    value: zvs[idx].clone(),
+                }
+            })
+            .collect()
+    });
 
     (
         AddrVirtProof {
             sumcheck: SumcheckProof { rounds },
-            comp_evals,
+            comp_evals: comp_sent,
         },
         claims,
+        zk_claims,
     )
 }
 
@@ -1122,12 +1511,82 @@ pub fn verify_multi_port_virt(
     proof: &AddrVirtProof,
     transcript: &mut Transcript,
 ) -> Result<Vec<OneHotClaim>, TwistShoutError> {
+    let (claims_opt, _) = verify_multi_port_virt_inner(
+        p_cnt,
+        d,
+        c_bits,
+        r_k,
+        r_j,
+        r_jp,
+        port_lams,
+        mu_wa,
+        initial_claim,
+        None,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok(claims_opt.unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_multi_port_virt_inner(
+    p_cnt: usize,
+    d: usize,
+    c_bits: usize,
+    r_k: &[Gf128],
+    r_j: &[Gf128],
+    r_jp: &[Gf128],
+    port_lams: &[Gf128],
+    mu_wa: Gf128,
+    initial_claim: Gf128,
+    init_lin: Option<&ZkLinear>,
+    proof: &AddrVirtProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(Option<Vec<OneHotClaim>>, Option<Vec<ZkVerifyOneHotClaim>>), TwistShoutError> {
     let total_comps = p_cnt * d;
     let wa_port = p_cnt - 1;
     if proof.comp_evals.len() != total_comps {
         return Err(TwistShoutError::Verify("mpv comp_evals len mismatch"));
     }
     let n = r_j.len();
+    if let Some(z) = zk.as_deref_mut() {
+        let (r_out, final_lin) = z
+            .verify_sumcheck(&proof.sumcheck, init_lin.unwrap(), n, d + 1, transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let clins = z
+            .unblind_wires(&proof.comp_evals, b"mpv-comp-evals", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let w_rj = eq_eval(r_j, &r_out);
+        let w_wa = port_lams[wa_port] * w_rj + mu_wa * eq_eval(r_jp, &r_out);
+        let mut rhs = ZkLinear::zero();
+        for p in 0..p_cnt {
+            let w_p = if p == wa_port {
+                w_wa
+            } else {
+                port_lams[p] * w_rj
+            };
+            let prod_p = mul_chain_verifier(&clins[p * d..(p + 1) * d], z, transcript)
+                .map_err(TwistShoutError::Verify)?;
+            rhs.add_scaled_in_place(&prod_p, w_p);
+        }
+        rhs.simplify();
+        z.assert_eq(&final_lin, &rhs);
+        let zk_claims = (0..total_comps)
+            .map(|idx| {
+                let c = idx % d;
+                ZkVerifyOneHotClaim {
+                    comp_idx: idx,
+                    r_u: r_k[c * c_bits..(c + 1) * c_bits].to_vec(),
+                    r_j: r_out.clone(),
+                    value_lin: clins[idx].clone(),
+                }
+            })
+            .collect();
+        return Ok((None, Some(zk_claims)));
+    }
+
     let (r_out, final_claim) =
         verify_sumcheck(&proof.sumcheck, initial_claim, n, d + 1, transcript)
             .ok_or(TwistShoutError::Verify("mpv sumcheck failed"))?;
@@ -1151,17 +1610,22 @@ pub fn verify_multi_port_virt(
     }
     transcript.absorb_gf128_slice(b"mpv-comp-evals", &proof.comp_evals);
 
-    Ok((0..total_comps)
-        .map(|idx| {
-            let c = idx % d;
-            OneHotClaim {
-                comp_idx: idx,
-                r_u: r_k[c * c_bits..(c + 1) * c_bits].to_vec(),
-                r_j: r_out.clone(),
-                value: proof.comp_evals[idx],
-            }
-        })
-        .collect())
+    Ok((
+        Some(
+            (0..total_comps)
+                .map(|idx| {
+                    let c = idx % d;
+                    OneHotClaim {
+                        comp_idx: idx,
+                        r_u: r_k[c * c_bits..(c + 1) * c_bits].to_vec(),
+                        r_j: r_out.clone(),
+                        value: proof.comp_evals[idx],
+                    }
+                })
+                .collect(),
+        ),
+        None,
+    ))
 }
 
 /// Statement-only verifier for `AddrVirtProof`.
@@ -1175,6 +1639,34 @@ pub fn verify_addr_virtualization(
     proof: &AddrVirtProof,
     transcript: &mut Transcript,
 ) -> Result<Vec<OneHotClaim>, TwistShoutError> {
+    let (claims_opt, _) = verify_addr_virtualization_inner(
+        d,
+        c_bits,
+        r_k,
+        r_js,
+        mus,
+        initial_claim,
+        None,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok(claims_opt.unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_addr_virtualization_inner(
+    d: usize,
+    c_bits: usize,
+    r_k: &[Gf128],
+    r_js: &[&[Gf128]],
+    mus: &[Gf128],
+    initial_claim: Gf128,
+    init_lin: Option<&ZkLinear>,
+    proof: &AddrVirtProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(Option<Vec<OneHotClaim>>, Option<Vec<ZkVerifyOneHotClaim>>), TwistShoutError> {
     if d == 0 || c_bits == 0 || r_js.is_empty() || r_js.len() != mus.len() || r_k.len() != d * c_bits {
         return Err(TwistShoutError::Verify("invalid addr virt parameters"));
     }
@@ -1186,17 +1678,56 @@ pub fn verify_addr_virtualization(
         if !proof.sumcheck.rounds.is_empty() || !proof.comp_evals.is_empty() {
             return Err(TwistShoutError::Verify("unexpected rounds for d=1"));
         }
-        return Ok(vec![OneHotClaim {
-            comp_idx: 0,
-            r_u: r_k.to_vec(),
-            r_j: r_js[0].to_vec(),
-            value: initial_claim * mus[0].inv().ok_or(TwistShoutError::Verify("zero mu"))?,
-        }]);
+        let mu_inv = mus[0].inv().ok_or(TwistShoutError::Verify("zero mu"))?;
+        if let Some(lin) = init_lin {
+            return Ok((
+                None,
+                Some(vec![ZkVerifyOneHotClaim {
+                    comp_idx: 0,
+                    r_u: r_k.to_vec(),
+                    r_j: r_js[0].to_vec(),
+                    value_lin: lin.scale(mu_inv),
+                }]),
+            ));
+        }
+        return Ok((
+            Some(vec![OneHotClaim {
+                comp_idx: 0,
+                r_u: r_k.to_vec(),
+                r_j: r_js[0].to_vec(),
+                value: initial_claim * mu_inv,
+            }]),
+            None,
+        ));
     }
 
     if proof.comp_evals.len() != d {
         return Err(TwistShoutError::Verify("addr virt comp_evals len mismatch"));
     }
+    if let Some(z) = zk.as_deref_mut() {
+        let (r_jp, final_lin) = z
+            .verify_sumcheck(&proof.sumcheck, init_lin.unwrap(), n, d + 1, transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let clins = z
+            .unblind_wires(&proof.comp_evals, b"av-comp-evals", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let mut w_eval = Gf128::ZERO;
+        for (rj, &mu) in r_js.iter().zip(mus.iter()) {
+            w_eval += mu * eq_eval(rj, &r_jp);
+        }
+        let prod_lin = mul_chain_verifier(&clins, z, transcript).map_err(TwistShoutError::Verify)?;
+        z.assert_eq(&final_lin, &prod_lin.scale(w_eval));
+        let zk_claims = (0..d)
+            .map(|c| ZkVerifyOneHotClaim {
+                comp_idx: c,
+                r_u: r_k[c * c_bits..(c + 1) * c_bits].to_vec(),
+                r_j: r_jp.clone(),
+                value_lin: clins[c].clone(),
+            })
+            .collect();
+        return Ok((None, Some(zk_claims)));
+    }
+
     let (r_jp, final_claim) =
         verify_sumcheck(&proof.sumcheck, initial_claim, n, d + 1, transcript)
             .ok_or(TwistShoutError::Verify("addr virt sumcheck failed"))?;
@@ -1214,14 +1745,19 @@ pub fn verify_addr_virtualization(
     }
     transcript.absorb_gf128_slice(b"av-comp-evals", &proof.comp_evals);
 
-    Ok((0..d)
-        .map(|c| OneHotClaim {
-            comp_idx: c,
-            r_u: r_k[c * c_bits..(c + 1) * c_bits].to_vec(),
-            r_j: r_jp.clone(),
-            value: proof.comp_evals[c],
-        })
-        .collect())
+    Ok((
+        Some(
+            (0..d)
+                .map(|c| OneHotClaim {
+                    comp_idx: c,
+                    r_u: r_k[c * c_bits..(c + 1) * c_bits].to_vec(),
+                    r_j: r_jp.clone(),
+                    value: proof.comp_evals[c],
+                })
+                .collect(),
+        ),
+        None,
+    ))
 }
 
 // ============================================================================
@@ -1276,6 +1812,36 @@ pub fn prove_addr_bits_consistency(
     port_etas: &[Gf128],
     transcript: &mut Transcript,
 ) -> (AddrBitsProof, Vec<OneHotClaim>) {
+    let (proof, claims, _) = prove_addr_bits_consistency_inner(
+        comp_digits,
+        num_ports,
+        d,
+        c_bits,
+        active_addr_bits,
+        r_bit,
+        r_cyc,
+        port_etas,
+        None,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_addr_bits_consistency_inner(
+    comp_digits: &[&[u8]], // length `P * d`
+    num_ports: usize,
+    d: usize,
+    c_bits: usize,
+    active_addr_bits: usize,
+    r_bit: &[Gf128],
+    r_cyc: &[Gf128],
+    port_etas: &[Gf128],
+    init_lin: Option<&ZkLinear>,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (AddrBitsProof, Vec<OneHotClaim>, Option<Vec<ZkOneHotClaim>>) {
     assert!(
         num_ports > 0
             && d > 0
@@ -1331,9 +1897,16 @@ pub fn prove_addr_bits_consistency(
     }
 
     // `c_bits`-round degree-2 sumcheck on `sum_u sum_c w_vecs[c][u] * a_vecs[c][u]`
+    let mut masker = zk.as_deref_mut().map(|z| {
+        let mut init_val = Gf128::ZERO;
+        for c in 0..total_comps {
+            init_val += Gf128::dot(&w_vecs[c], &a_vecs[c]);
+        }
+        z.begin_sumcheck(c_bits, 2, init_val, init_lin.unwrap(), transcript)
+    });
     let mut rounds = Vec::with_capacity(c_bits);
     let mut r_u = Vec::with_capacity(c_bits);
-    for _ in 0..c_bits {
+    for round in 0..c_bits {
         let half = a_vecs[0].len() / 2;
         let mut c0 = Gf128::ZERO;
         let mut c2 = Gf128::ZERO;
@@ -1350,9 +1923,9 @@ pub fn prove_addr_bits_consistency(
         let rp = RoundPoly {
             coeffs: vec![c0, c2],
         };
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
-        rounds.push(rp);
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp, transcript);
+        rounds.push(sent_rp);
         r_u.push(rc);
         for c in 0..total_comps {
             fold_lsb_in_place(&mut w_vecs[c], rc);
@@ -1360,8 +1933,28 @@ pub fn prove_addr_bits_consistency(
         }
     }
 
+    let plain_final: Gf128 = (0..total_comps)
+        .map(|c| w_vecs[c][0] * a_vecs[c][0])
+        .fold(Gf128::ZERO, |a, b| a + b);
+    let final_zv = masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_u, plain_final)
+    });
     let comp_evals: Vec<Gf128> = a_vecs.iter().map(|a| a[0]).collect();
-    transcript.absorb_gf128_slice(b"ab-comp-evals", &comp_evals);
+    let (comp_sent, comp_zvs) = if let Some(z) = zk {
+        let (sent, zvs) = z.blind_wires(&comp_evals, b"ab-comp-evals", transcript);
+        let mut rhs = ZkLinear::zero();
+        for c in 0..total_comps {
+            rhs.add_scaled_in_place(&zvs[c].lin, w_vecs[c][0]);
+        }
+        rhs.simplify();
+        z.assert_eq(&final_zv.unwrap().lin, &rhs);
+        (sent, Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"ab-comp-evals", &comp_evals);
+        (comp_evals.clone(), None)
+    };
 
     let claims = (0..total_comps)
         .map(|c| OneHotClaim {
@@ -1371,13 +1964,24 @@ pub fn prove_addr_bits_consistency(
             value: comp_evals[c],
         })
         .collect();
+    let zk_claims = comp_zvs.map(|zvs| {
+        (0..total_comps)
+            .map(|c| ZkOneHotClaim {
+                comp_idx: c,
+                r_u: r_u.clone(),
+                r_j: r_cyc.to_vec(),
+                value: zvs[c].clone(),
+            })
+            .collect()
+    });
 
     (
         AddrBitsProof {
             sumcheck: SumcheckProof { rounds },
-            comp_evals,
+            comp_evals: comp_sent,
         },
         claims,
+        zk_claims,
     )
 }
 
@@ -1394,6 +1998,38 @@ pub fn verify_addr_bits_consistency(
     proof: &AddrBitsProof,
     transcript: &mut Transcript,
 ) -> Result<Vec<OneHotClaim>, TwistShoutError> {
+    let (claims_opt, _) = verify_addr_bits_consistency_inner(
+        num_ports,
+        d,
+        c_bits,
+        active_addr_bits,
+        r_bit,
+        r_cyc,
+        port_etas,
+        initial_claim,
+        None,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok(claims_opt.unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_addr_bits_consistency_inner(
+    num_ports: usize,
+    d: usize,
+    c_bits: usize,
+    active_addr_bits: usize,
+    r_bit: &[Gf128],
+    r_cyc: &[Gf128],
+    port_etas: &[Gf128],
+    initial_claim: Gf128,
+    init_lin: Option<&ZkLinear>,
+    proof: &AddrBitsProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(Option<Vec<OneHotClaim>>, Option<Vec<ZkVerifyOneHotClaim>>), TwistShoutError> {
     if num_ports == 0
         || d == 0
         || c_bits == 0
@@ -1408,6 +2044,35 @@ pub fn verify_addr_bits_consistency(
     if proof.comp_evals.len() != total_comps {
         return Err(TwistShoutError::Verify("addr bits comp_evals len mismatch"));
     }
+    if let Some(z) = zk.as_deref_mut() {
+        let (r_u, final_lin) = z
+            .verify_sumcheck(&proof.sumcheck, init_lin.unwrap(), c_bits, 2, transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let clins = z
+            .unblind_wires(&proof.comp_evals, b"ab-comp-evals", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let weights = build_addr_bit_weights(r_bit, d, c_bits, active_addr_bits);
+        let mut rhs = ZkLinear::zero();
+        for p in 0..num_ports {
+            let eta = port_etas[p];
+            for m in 0..d {
+                let wm_ru = mle_eval(&weights[m], &r_u);
+                rhs.add_scaled_in_place(&clins[p * d + m], eta * wm_ru);
+            }
+        }
+        rhs.simplify();
+        z.assert_eq(&final_lin, &rhs);
+        let zk_claims = (0..total_comps)
+            .map(|c| ZkVerifyOneHotClaim {
+                comp_idx: c,
+                r_u: r_u.clone(),
+                r_j: r_cyc.to_vec(),
+                value_lin: clins[c].clone(),
+            })
+            .collect();
+        return Ok((None, Some(zk_claims)));
+    }
+
     let (r_u, final_claim) =
         verify_sumcheck(&proof.sumcheck, initial_claim, c_bits, 2, transcript)
             .ok_or(TwistShoutError::Verify("addr bits sumcheck failed"))?;
@@ -1425,14 +2090,19 @@ pub fn verify_addr_bits_consistency(
     }
     transcript.absorb_gf128_slice(b"ab-comp-evals", &proof.comp_evals);
 
-    Ok((0..total_comps)
-        .map(|c| OneHotClaim {
-            comp_idx: c,
-            r_u: r_u.clone(),
-            r_j: r_cyc.to_vec(),
-            value: proof.comp_evals[c],
-        })
-        .collect())
+    Ok((
+        Some(
+            (0..total_comps)
+                .map(|c| OneHotClaim {
+                    comp_idx: c,
+                    r_u: r_u.clone(),
+                    r_j: r_cyc.to_vec(),
+                    value: proof.comp_evals[c],
+                })
+                .collect(),
+        ),
+        None,
+    ))
 }
 
 // ============================================================================
@@ -1482,6 +2152,22 @@ pub struct BinaryTwistClaims {
     /// Committed 64-bit `Inc` word claims (1 for RAM, 2 for Reg).
     pub inc_claims: Vec<WordClaim>,
     /// Random address-evaluation point `r_k` (`addr_bits` elements) from Step 2.
+    pub r_k: Vec<Gf128>,
+}
+
+/// Prover-side ZK claims emitted by BinaryTwist.
+#[derive(Clone, Debug)]
+pub struct BinaryTwistZkClaims {
+    pub onehot_claims: Vec<ZkOneHotClaim>,
+    pub inc_claims: Vec<ZkWordClaim>,
+    pub r_k: Vec<Gf128>,
+}
+
+/// Verifier-side ZK claims emitted by BinaryTwist.
+#[derive(Clone, Debug)]
+pub struct BinaryTwistVerifyZkClaims {
+    pub onehot_claims: Vec<ZkVerifyOneHotClaim>,
+    pub inc_claims: Vec<ZkVerifyWordClaim>,
     pub r_k: Vec<Gf128>,
 }
 
@@ -1537,6 +2223,7 @@ type SparseChunk = (Vec<SparseCellEntry>, Vec<u32>);
 /// while computing Round 0 of the RW sumcheck on the fly!
 ///
 /// Works uniformly for BOTH RAM (`num_addr_ports = 1`) and Registers (`num_addr_ports = 3`)!
+#[allow(clippy::too_many_arguments)]
 fn rw_round0_and_build_sparse(
     cfg: TwistConfig,
     port_addrs: &[PortAddrs<'_>], // length `num_addr_ports`; last one is `wa`!
@@ -1548,6 +2235,7 @@ fn rw_round0_and_build_sparse(
     tau: &[Gf128],
     claim: &mut Gf128,
     eq_prefix: &mut Gf128,
+    masker: Option<&mut ZkRoundMasker>,
     transcript: &mut Transcript,
 ) -> (RoundPoly, Gf128, Vec<SparseChunk>) {
     let n = tau.len();
@@ -1682,8 +2370,7 @@ fn rw_round0_and_build_sparse(
         );
 
     let rp0 = crate::sumcheck::gruen_deg3_round(tau_0, *claim, *eq_prefix, q0, q2, q1);
-    transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
-    let r_ch = transcript.challenge_gf128();
+    let (sent_rp0, r_ch) = ZkRoundMasker::opt_mask_round(masker, 0, rp0.clone(), transcript);
     let r_ch_1 = Gf128::ONE + r_ch;
     *claim = rp0.eval_at(*claim, r_ch);
     *eq_prefix *= Gf128::ONE + tau_0 + r_ch;
@@ -1768,7 +2455,7 @@ fn rw_round0_and_build_sparse(
         })
         .collect();
 
-    (rp0, r_ch, chunks)
+    (sent_rp0, r_ch, chunks)
 }
 
 /// Evaluate one sparse pair `(left, right)` contributing to `(t0, t1, t2)`.
@@ -1894,13 +2581,16 @@ fn merge_sparse_pair(
 
 /// One chunked sparse cycle round: ZERO cross-chunk flattening or memcpy!
 /// Each chunk merges its own pairs in parallel and immediately drops its old buffer.
+#[allow(clippy::too_many_arguments)]
 fn rw_sparse_round_chunked(
     chunks: Vec<SparseChunk>,
     bit_lut: &ByteBitLut,
+    round_idx: usize,
     tau_i: Gf128,
     rem_tau: &[Gf128],
     claim: &mut Gf128,
     eq_prefix: &mut Gf128,
+    masker: Option<&mut ZkRoundMasker>,
     transcript: &mut Transcript,
 ) -> (RoundPoly, Gf128, Vec<SparseChunk>) {
     let bpc = chunks[0].1.len() - 1;
@@ -1952,8 +2642,8 @@ fn rw_sparse_round_chunked(
         };
 
         let rp = crate::sumcheck::gruen_deg3_round(tau_i, *claim, *eq_prefix, q0, q2, q1);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r_ch = transcript.challenge_gf128();
+        let (sent_rp, r_ch) =
+            ZkRoundMasker::opt_mask_round(masker, round_idx, rp.clone(), transcript);
         let r_ch_1 = Gf128::ONE + r_ch;
         *claim = rp.eval_at(*claim, r_ch);
         *eq_prefix *= Gf128::ONE + tau_i + r_ch;
@@ -1976,7 +2666,7 @@ fn rw_sparse_round_chunked(
         } else {
             chunks.into_iter().map(merge_one).collect()
         };
-        (rp, r_ch, next_chunks)
+        (sent_rp, r_ch, next_chunks)
     } else {
         // `bpc == 1`: pair adjacent single-block chunks (`chunks.len() <= 64`).
         let half = chunks.len() / 2;
@@ -1993,8 +2683,8 @@ fn rw_sparse_round_chunked(
             }
         }
         let rp = crate::sumcheck::gruen_deg3_round(tau_i, *claim, *eq_prefix, q0, q2, q1);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r_ch = transcript.challenge_gf128();
+        let (sent_rp, r_ch) =
+            ZkRoundMasker::opt_mask_round(masker, round_idx, rp.clone(), transcript);
         let r_ch_1 = Gf128::ONE + r_ch;
         *claim = rp.eval_at(*claim, r_ch);
         *eq_prefix *= Gf128::ONE + tau_i + r_ch;
@@ -2009,7 +2699,7 @@ fn rw_sparse_round_chunked(
             let len = out_e.len() as u32;
             next_chunks.push((out_e, vec![0u32, len]));
         }
-        (rp, r_ch, next_chunks)
+        (sent_rp, r_ch, next_chunks)
     }
 }
 
@@ -2050,19 +2740,17 @@ fn sparse_to_dense_chunked(
     (r_dense, v_dense)
 }
 
-/// Merge the final single-block touched cells `touched` with `initial_mem` and run
-/// `addr_bits` rounds of LSB-first degree-2 product sum-check in `O(|S_touch U S_init|)` memory!
-///
-/// Any cell absent from both `touched` and `initial_mem` has `(R, V) = (0, 0)`, which stays
-/// `(0, 0)` across all LSB folding rounds. Once remaining dimension `<= 2^15` and density is
-/// high, switches seamlessly to `prove_product2_rounds`.
+#[allow(clippy::too_many_arguments)]
 fn prove_sparse_addr_sumcheck(
     chunks: Vec<SparseChunk>,
     initial_mem: &SparseInitialRam,
     bit_lut: &ByteBitLut,
     addr_bits: usize,
+    plain_init: Option<Gf128>,
+    init_lin: Option<&ZkLinear>,
+    mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
-) -> (SumcheckProof, Vec<Gf128>, Gf128) {
+) -> (SumcheckProof, Vec<Gf128>, Gf128, Option<ZkVal>) {
     // Flatten single-block sparse entries (1 block remains after all `n` cycle rounds).
     let touched = if chunks.len() == 1 {
         chunks.into_iter().next().unwrap().0
@@ -2092,6 +2780,9 @@ fn prove_sparse_addr_sumcheck(
     }
     drop(touched);
 
+    let mut masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(addr_bits, 2, plain_init.unwrap(), init_lin.unwrap(), transcript));
     let mut rounds = Vec::with_capacity(addr_bits);
     let mut r_k = Vec::with_capacity(addr_bits);
 
@@ -2105,11 +2796,22 @@ fn prove_sparse_addr_sumcheck(
                 r_dense[idx as usize] = rv;
                 v_dense[idx as usize] = vv;
             }
-            let (d_rounds, d_ch) =
-                prove_product2_rounds(&mut r_dense, &mut v_dense, rem_bits, transcript);
-            rounds.extend(d_rounds);
-            r_k.extend(d_ch);
-            return (SumcheckProof { rounds }, r_k, v_dense[0]);
+            prove_product2_with_opt_masker(
+                &mut r_dense,
+                &mut v_dense,
+                round_idx,
+                addr_bits,
+                masker.as_mut(),
+                &mut rounds,
+                &mut r_k,
+                transcript,
+            );
+            let final_zv = masker.map(|m_sk| {
+                zk.as_deref_mut()
+                    .unwrap()
+                    .finish_sumcheck(m_sk, &r_k, r_dense[0] * v_dense[0])
+            });
+            return (SumcheckProof { rounds }, r_k, v_dense[0], final_zv);
         }
 
         let mut c0 = Gf128::ZERO;
@@ -2141,10 +2843,10 @@ fn prove_sparse_addr_sumcheck(
         let rp = RoundPoly {
             coeffs: vec![c0, c2],
         };
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), round_idx, rp, transcript);
         let rc1 = Gf128::ONE + rc;
-        rounds.push(rp);
+        rounds.push(sent_rp);
         r_k.push(rc);
 
         let mut write = 0usize;
@@ -2174,8 +2876,15 @@ fn prove_sparse_addr_sumcheck(
         items.truncate(write);
     }
 
-    let rw_val_eval = items.first().map(|x| x.2).unwrap_or(Gf128::ZERO);
-    (SumcheckProof { rounds }, r_k, rw_val_eval)
+    let (rw_r_eval, rw_val_eval) = items
+        .first()
+        .map(|x| (x.1, x.2))
+        .unwrap_or((Gf128::ZERO, Gf128::ZERO));
+    let final_zv = masker.map(|m_sk| {
+        zk.unwrap()
+            .finish_sumcheck(m_sk, &r_k, rw_r_eval * rw_val_eval)
+    });
+    (SumcheckProof { rounds }, r_k, rw_val_eval, final_zv)
 }
 
 /// Prove one complete BinaryTwist instance (Registers OR RAM)!
@@ -2190,6 +2899,7 @@ fn prove_sparse_addr_sumcheck(
 /// - `r_bit`: 6-var bit point from Virtual Spartan.
 /// - `r_cyc`: `n`-var cycle point from Virtual Spartan.
 /// - `port_claims`: claimed MLE values at `(r_bit, r_cyc)` for each port (for Reg: `[reg_rs1, reg_rs2, reg_rd]`; for RAM: `[ram_old]`).
+#[allow(clippy::too_many_arguments)]
 pub fn prove_binary_twist(
     cfg: TwistConfig,
     port_addrs: &[PortAddrs<'_>],
@@ -2203,6 +2913,41 @@ pub fn prove_binary_twist(
     port_claims: &[Gf128],
     transcript: &mut Transcript,
 ) -> (BinaryTwistProof, BinaryTwistClaims) {
+    let (proof, claims, _) = prove_binary_twist_inner(
+        cfg,
+        port_addrs,
+        comp_digits,
+        port_read_words,
+        wa_old_words,
+        wa_inc_words,
+        initial_mem,
+        r_bit,
+        r_cyc,
+        port_claims,
+        None,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+/// Prove one complete BinaryTwist instance with optional shared ZK prover context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_binary_twist_inner(
+    cfg: TwistConfig,
+    port_addrs: &[PortAddrs<'_>],
+    comp_digits: &[&[u8]],
+    port_read_words: &[&[u64]],
+    wa_old_words: &[u64],
+    wa_inc_words: &[u64],
+    initial_mem: &SparseInitialRam,
+    r_bit: &[Gf128],
+    r_cyc: &[Gf128],
+    port_claims: &[Gf128],
+    port_lins: Option<&[ZkLinear]>,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (BinaryTwistProof, BinaryTwistClaims, Option<BinaryTwistZkClaims>) {
     let n = r_cyc.len();
     let t = 1usize << n;
     let k_size = 1usize << cfg.addr_bits;
@@ -2212,12 +2957,17 @@ pub fn prove_binary_twist(
     debug_assert_eq!(comp_digits.len(), p_cnt * cfg.d);
     debug_assert_eq!(port_read_words.len(), p_cnt - 1);
     debug_assert_eq!(port_claims.len(), p_cnt);
+    debug_assert_eq!(zk.is_some(), port_lins.is_some());
 
     let eq_bit = eq_table(r_bit);
     let bit_lut = ByteBitLut::from_weights(&eq_bit);
 
     let mut inc_claims = Vec::with_capacity(2);
+    let mut zk_inc_claims = Vec::with_capacity(2);
     let mut adj_port_claims = port_claims.to_vec();
+    let mut adj_port_lins: Vec<ZkLinear> = port_lins
+        .map(|l| l.to_vec())
+        .unwrap_or_default();
 
     // For Registers (`has_write_val_claim`), subtract `Inc(r_bit, r_cyc)` from `reg_rd` claim!
     let inc_at_rcyc = if cfg.has_write_val_claim {
@@ -2237,14 +2987,26 @@ pub fn prove_binary_twist(
             })
             .reduce(|| Gf128::ZERO, |a, b| a + b);
         drop(eq_c);
-        transcript.absorb_gf128(b"twist-inc-rcyc", v_inc);
         adj_port_claims[wa_port] += v_inc;
-        inc_claims.push(WordClaim {
-            r_bit: r_bit.to_vec(),
-            r_j: r_cyc.to_vec(),
-            value: v_inc,
-        });
-        Some(v_inc)
+        let sent_v_inc = if let Some(z) = zk.as_deref_mut() {
+            let (vb, zv) = z.blind_wire(v_inc, b"twist-inc-rcyc", transcript);
+            adj_port_lins[wa_port].add_scaled_in_place(&zv.lin, Gf128::ONE);
+            zk_inc_claims.push(ZkWordClaim {
+                r_bit: r_bit.to_vec(),
+                r_j: r_cyc.to_vec(),
+                value: zv,
+            });
+            vb
+        } else {
+            transcript.absorb_gf128(b"twist-inc-rcyc", v_inc);
+            inc_claims.push(WordClaim {
+                r_bit: r_bit.to_vec(),
+                r_j: r_cyc.to_vec(),
+                value: v_inc,
+            });
+            v_inc
+        };
+        Some(sent_v_inc)
     } else {
         None
     };
@@ -2267,6 +3029,14 @@ pub fn prove_binary_twist(
         rw_claim += port_betas[m] * adj_port_claims[m];
     }
 
+    let mut rw_masker = zk.as_deref_mut().map(|z| {
+        let mut rw_init_lin = ZkLinear::zero();
+        for m in 0..p_cnt {
+            rw_init_lin.add_scaled_in_place(&adj_port_lins[m], port_betas[m]);
+        }
+        z.begin_sumcheck(n, 3, rw_claim, &rw_init_lin, transcript)
+    });
+
     let prof = std::env::var_os("MAGNETAR_PROFILE_ALL").is_some();
     let t_p0 = std::time::Instant::now();
     // --- Step 1: Linear-Time Sparse-to-Dense RW Cycle Sumcheck (`n` rounds, Gruen deg-3) ---
@@ -2285,6 +3055,7 @@ pub fn prove_binary_twist(
         r_cyc,
         &mut rw_claim,
         &mut eq_prefix,
+        rw_masker.as_mut(),
         transcript,
     );
     rw_cyc_rounds.push(rp0);
@@ -2368,11 +3139,11 @@ pub fn prove_binary_twist(
             };
 
             let rp = crate::sumcheck::gruen_deg3_round(tau_i, rw_claim, eq_prefix, q0, q2, q1);
-            transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-            let rc = transcript.challenge_gf128();
+            let (sent_rp, rc) =
+                ZkRoundMasker::opt_mask_round(rw_masker.as_mut(), round, rp.clone(), transcript);
             rw_claim = rp.eval_at(rw_claim, rc);
             eq_prefix *= Gf128::ONE + tau_i + rc;
-            rw_cyc_rounds.push(rp);
+            rw_cyc_rounds.push(sent_rp);
             r_j.push(rc);
 
             // Fold dense blocks `(2*p, 2*p+1)` in parallel with coarse Rayon chunks and zero/equal skips!
@@ -2432,10 +3203,12 @@ pub fn prove_binary_twist(
             let (rp, rc, next_chunks) = rw_sparse_round_chunked(
                 std::mem::take(&mut sp_chunks),
                 &bit_lut,
+                round,
                 tau_i,
                 rem,
                 &mut rw_claim,
                 &mut eq_prefix,
+                rw_masker.as_mut(),
                 transcript,
             );
             rw_cyc_rounds.push(rp);
@@ -2444,25 +3217,54 @@ pub fn prove_binary_twist(
         }
     }
 
+    let rw_cyc_final_zv = rw_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_j, rw_claim)
+    });
+
+    let eq_inv = eq_eval(r_cyc, &r_j).inv().unwrap();
+    let addr_claim_plain = rw_claim * eq_inv;
+    let addr_claim_lin = rw_cyc_final_zv.as_ref().map(|z| z.lin.scale(eq_inv));
+
     // --- Step 2: `a`-round Address Sumcheck (dense when compact, sparse when K > 2^18) ---
-    let (rw_addr_proof, r_k, rw_val_eval) = match dense_state {
-        Some((r_final, v_final)) => {
+    let (rw_addr_proof, r_k, rw_val_eval, addr_final_zv) = match dense_state {
+        Some((mut r_final, mut v_final)) => {
             drop(sp_chunks);
-            let (p, rk, _re, ve) = prove_product2(r_final, v_final, cfg.addr_bits, transcript);
-            (p, rk, ve)
+            let (rounds, rk, final_zv) = prove_product2_rounds_opt(
+                &mut r_final,
+                &mut v_final,
+                cfg.addr_bits,
+                Some(addr_claim_plain),
+                addr_claim_lin.as_ref(),
+                zk.as_deref_mut(),
+                transcript,
+            );
+            (SumcheckProof { rounds }, rk, v_final[0], final_zv)
         }
         None if k_size <= (1usize << 18) && cfg.addr_bits <= 18 => {
-            let (r_final, v_final) =
+            let (mut r_final, mut v_final) =
                 sparse_to_dense_chunked(&sp_chunks, k_size, initial_mem, &bit_lut);
             drop(sp_chunks);
-            let (p, rk, _re, ve) = prove_product2(r_final, v_final, cfg.addr_bits, transcript);
-            (p, rk, ve)
+            let (rounds, rk, final_zv) = prove_product2_rounds_opt(
+                &mut r_final,
+                &mut v_final,
+                cfg.addr_bits,
+                Some(addr_claim_plain),
+                addr_claim_lin.as_ref(),
+                zk.as_deref_mut(),
+                transcript,
+            );
+            (SumcheckProof { rounds }, rk, v_final[0], final_zv)
         }
         None => prove_sparse_addr_sumcheck(
             sp_chunks,
             initial_mem,
             &bit_lut,
             cfg.addr_bits,
+            Some(addr_claim_plain),
+            addr_claim_lin.as_ref(),
+            zk.as_deref_mut(),
             transcript,
         ),
     };
@@ -2522,8 +3324,24 @@ pub fn prove_binary_twist(
     };
     drop(eq_rj);
 
-    transcript.absorb_gf128_slice(b"twist-rw-ports", &rw_port_evals);
-    transcript.absorb_gf128(b"twist-rw-val", rw_val_eval);
+    let (sent_rw_port_evals, rw_port_zvs, sent_rw_val_eval, rw_val_zv) =
+        if let Some(z) = zk.as_deref_mut() {
+            let (sent_ports, port_zvs) =
+                z.blind_wires(&rw_port_evals, b"twist-rw-ports", transcript);
+            let (sent_val, val_zv) = z.blind_wire(rw_val_eval, b"twist-rw-val", transcript);
+            let mut r_comb_zv = ZkVal::zero();
+            for m in 0..p_cnt {
+                r_comb_zv.val += port_zvs[m].val * port_betas[m];
+                r_comb_zv.lin.add_scaled_in_place(&port_zvs[m].lin, port_betas[m]);
+            }
+            let rw_prod = z.prove_product(&r_comb_zv, &val_zv, transcript);
+            z.assert_eq(&addr_final_zv.unwrap().lin, &rw_prod.lin);
+            (sent_ports, port_zvs, sent_val, Some(val_zv))
+        } else {
+            transcript.absorb_gf128_slice(b"twist-rw-ports", &rw_port_evals);
+            transcript.absorb_gf128(b"twist-rw-val", rw_val_eval);
+            (rw_port_evals.clone(), Vec::new(), rw_val_eval, None)
+        };
 
     let t_p1 = std::time::Instant::now();
     // --- Step 3: Linear-Time Val-Evaluation Sumcheck (`n` rounds, deg-3 via `{0, inf, X}`!) ---
@@ -2538,6 +3356,13 @@ pub fn prove_binary_twist(
         acc
     };
     let mut val_claim = rw_val_eval + m0_eval;
+
+    let mut val_masker = if let Some(z) = zk.as_deref_mut() {
+        let val_init_lin = rw_val_zv.unwrap().lin.add(&ZkLinear::public(m0_eval));
+        Some(z.begin_sumcheck(n, 3, val_claim, &val_init_lin, transcript))
+    } else {
+        None
+    };
 
     let mut lt_arr = lt_table(&r_j);
     let wa_addrs = port_addrs[wa_port];
@@ -2577,10 +3402,10 @@ pub fn prove_binary_twist(
             |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
         );
     let vrp0 = RoundPoly::from_claim_evals_and_inf(val_claim, p0_0, &[Gf128(2)], &[px_0], pinf_0);
-    transcript.absorb_gf128_slice(b"sc-round", &vrp0.coeffs);
-    let vr0 = transcript.challenge_gf128();
+    let (sent_vrp0, vr0) =
+        ZkRoundMasker::opt_mask_round(val_masker.as_mut(), 0, vrp0.clone(), transcript);
     val_claim = vrp0.eval_at(val_claim, vr0);
-    val_rounds.push(vrp0);
+    val_rounds.push(sent_vrp0);
     r_jp.push(vr0);
 
     fold_lsb_in_place(&mut lt_arr, vr0);
@@ -2607,7 +3432,7 @@ pub fn prove_binary_twist(
         });
     drop(eq_rk);
 
-    for _ in 1..n {
+    for r_idx in 1..n {
         let half = lt_arr.len() / 2;
         let eval_c = |range: std::ops::Range<usize>| {
             let mut s0 = Gf128::ZERO;
@@ -2643,10 +3468,10 @@ pub fn prove_binary_twist(
             eval_c(0..half)
         };
         let rp = RoundPoly::from_claim_evals_and_inf(val_claim, p0, &[Gf128(2)], &[px], pinf);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(val_masker.as_mut(), r_idx, rp.clone(), transcript);
         val_claim = rp.eval_at(val_claim, rc);
-        val_rounds.push(rp);
+        val_rounds.push(sent_rp);
         r_jp.push(rc);
         fold_lsb_in_place(&mut lt_arr, rc);
         fold_lsb_in_place(&mut wa_arr, rc);
@@ -2655,31 +3480,60 @@ pub fn prove_binary_twist(
 
     let val_wa_eval = wa_arr[0];
     let val_inc_eval = inc_arr[0];
+    let val_plain_final = lt_arr[0] * val_wa_eval * val_inc_eval;
     drop(lt_arr);
     drop(wa_arr);
     drop(inc_arr);
 
-    transcript.absorb_gf128(b"twist-val-wa", val_wa_eval);
-    transcript.absorb_gf128(b"twist-val-inc", val_inc_eval);
-
-    inc_claims.push(WordClaim {
-        r_bit: r_bit.to_vec(),
-        r_j: r_jp.clone(),
-        value: val_inc_eval,
+    let val_final_zv = val_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_jp, val_plain_final)
     });
+
+    let (sent_val_wa_eval, val_wa_zv, sent_val_inc_eval) =
+        if let Some(z) = zk.as_deref_mut() {
+            let (sent_wa, wa_zv) = z.blind_wire(val_wa_eval, b"twist-val-wa", transcript);
+            let (sent_inc, inc_zv) = z.blind_wire(val_inc_eval, b"twist-val-inc", transcript);
+            let wa_inc_prod = z.prove_product(&wa_zv, &inc_zv, transcript);
+            let lt_val = lt_eval(&r_jp, &r_j);
+            z.assert_eq(&val_final_zv.unwrap().lin, &wa_inc_prod.lin.scale(lt_val));
+            zk_inc_claims.push(ZkWordClaim {
+                r_bit: r_bit.to_vec(),
+                r_j: r_jp.clone(),
+                value: inc_zv,
+            });
+            (sent_wa, Some(wa_zv), sent_inc)
+        } else {
+            transcript.absorb_gf128(b"twist-val-wa", val_wa_eval);
+            transcript.absorb_gf128(b"twist-val-inc", val_inc_eval);
+            inc_claims.push(WordClaim {
+                r_bit: r_bit.to_vec(),
+                r_j: r_jp.clone(),
+                value: val_inc_eval,
+            });
+            (val_wa_eval, None, val_inc_eval)
+        };
 
     let t_p2 = std::time::Instant::now();
     // --- Step 4: Single Batched Address Virtualization covering ALL ports! ---
-    let (port_virt_proof, mut onehot_claims) = if p_cnt == 1 {
+    let (port_virt_proof, mut onehot_claims, zk_virt_oh) = if p_cnt == 1 {
         let mu_wa = transcript.challenge_gf128();
         let wa_comb = rw_port_evals[0] + mu_wa * val_wa_eval;
-        prove_addr_virtualization(
+        let wa_comb_lin = val_wa_zv.as_ref().map(|wz| {
+            let mut l = rw_port_zvs[0].lin.clone();
+            l.add_scaled_in_place(&wz.lin, mu_wa);
+            l
+        });
+        prove_addr_virtualization_inner(
             comp_digits,
             cfg.c_bits,
             &r_k,
             &[&r_j, &r_jp],
             &[Gf128::ONE, mu_wa],
             wa_comb,
+            wa_comb_lin.as_ref(),
+            zk.as_deref_mut(),
             transcript,
         )
     } else {
@@ -2689,7 +3543,14 @@ pub fn prove_binary_twist(
         for p in 0..p_cnt {
             mpv_claim += port_lams[p] * rw_port_evals[p];
         }
-        prove_multi_port_virt(
+        let mpv_lin = val_wa_zv.as_ref().map(|wz| {
+            let mut l = wz.lin.scale(mu_wa);
+            for p in 0..p_cnt {
+                l.add_scaled_in_place(&rw_port_zvs[p].lin, port_lams[p]);
+            }
+            l
+        });
+        prove_multi_port_virt_inner(
             comp_digits,
             p_cnt,
             cfg.d,
@@ -2700,14 +3561,16 @@ pub fn prove_binary_twist(
             &port_lams,
             mu_wa,
             mpv_claim,
+            mpv_lin.as_ref(),
+            zk.as_deref_mut(),
             transcript,
         )
     };
 
     let t_p3 = std::time::Instant::now();
     // --- Step 5: Frobenius One-Hot Collision + Row-Sum-1 on ALL `P * d` components ---
-    let (onehot_proof, oh_claims) =
-        prove_onehot_batch(comp_digits, cfg.c_bits, n, transcript);
+    let (onehot_proof, oh_claims, zk_batch_oh) =
+        prove_onehot_batch_inner(comp_digits, cfg.c_bits, n, zk.as_deref_mut(), transcript);
     onehot_claims.extend(oh_claims);
     let t_p4 = std::time::Instant::now();
     if prof {
@@ -2722,17 +3585,28 @@ pub fn prove_binary_twist(
         );
     }
 
+    let zk_claims = if let (Some(mut v_oh), Some(b_oh)) = (zk_virt_oh, zk_batch_oh) {
+        v_oh.extend(b_oh);
+        Some(BinaryTwistZkClaims {
+            onehot_claims: v_oh,
+            inc_claims: zk_inc_claims,
+            r_k: r_k.clone(),
+        })
+    } else {
+        None
+    };
+
     let proof = BinaryTwistProof {
         inc_at_rcyc,
         rw_cyc_proof: SumcheckProof {
             rounds: rw_cyc_rounds,
         },
         rw_addr_proof,
-        rw_port_evals,
-        rw_val_eval,
+        rw_port_evals: sent_rw_port_evals,
+        rw_val_eval: sent_rw_val_eval,
         val_eval_proof: SumcheckProof { rounds: val_rounds },
-        val_wa_eval,
-        val_inc_eval,
+        val_wa_eval: sent_val_wa_eval,
+        val_inc_eval: sent_val_inc_eval,
         port_virt_proof,
         onehot_proof,
     };
@@ -2744,6 +3618,7 @@ pub fn prove_binary_twist(
             inc_claims,
             r_k,
         },
+        zk_claims,
     )
 }
 
@@ -2771,16 +3646,45 @@ pub fn verify_binary_twist(
 
 /// Statement-only verifier for `BinaryTwistProof` supporting a dynamic `m0_resolver`
 /// `(r_bit, r_k) -> M_0(r_bit, r_k)` (used by chained multi-segment continuations).
+#[allow(clippy::too_many_arguments)]
 pub fn verify_binary_twist_with_m0_eval(
     cfg: TwistConfig,
     initial_mem: Option<&SparseInitialRam>,
-    mut m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
+    m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
     r_bit: &[Gf128],
     r_cyc: &[Gf128],
     port_claims: &[Gf128],
     proof: &BinaryTwistProof,
     transcript: &mut Transcript,
 ) -> Result<BinaryTwistClaims, TwistShoutError> {
+    let (claims, _) = verify_binary_twist_with_m0_eval_inner(
+        cfg,
+        initial_mem,
+        m0_resolver,
+        r_bit,
+        r_cyc,
+        port_claims,
+        None,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok(claims)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_binary_twist_with_m0_eval_inner(
+    cfg: TwistConfig,
+    initial_mem: Option<&SparseInitialRam>,
+    mut m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
+    r_bit: &[Gf128],
+    r_cyc: &[Gf128],
+    port_claims: &[Gf128],
+    port_lins: Option<&[ZkLinear]>,
+    proof: &BinaryTwistProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(BinaryTwistClaims, Option<BinaryTwistVerifyZkClaims>), TwistShoutError> {
     if cfg.num_addr_ports == 0
         || cfg.d == 0
         || cfg.c_bits == 0
@@ -2803,21 +3707,43 @@ pub fn verify_binary_twist_with_m0_eval(
     if port_claims.len() != p_cnt || proof.rw_port_evals.len() != p_cnt {
         return Err(TwistShoutError::Verify("twist port count mismatch"));
     }
+    if zk.is_some() != port_lins.is_some() {
+        return Err(TwistShoutError::Verify("twist zk context/lins mismatch"));
+    }
+    if let Some(pl) = port_lins {
+        if pl.len() != p_cnt {
+            return Err(TwistShoutError::Verify("twist zk port_lins length mismatch"));
+        }
+    }
 
     let mut inc_claims = Vec::with_capacity(2);
+    let mut zk_inc_claims = Vec::with_capacity(2);
     let mut adj_port_claims = port_claims.to_vec();
+    let mut adj_port_lins: Vec<ZkLinear> = port_lins.map(|l| l.to_vec()).unwrap_or_default();
 
     if cfg.has_write_val_claim {
         let v_inc = proof
             .inc_at_rcyc
             .ok_or(TwistShoutError::Verify("missing inc_at_rcyc"))?;
-        transcript.absorb_gf128(b"twist-inc-rcyc", v_inc);
-        adj_port_claims[wa_port] += v_inc;
-        inc_claims.push(WordClaim {
-            r_bit: r_bit.to_vec(),
-            r_j: r_cyc.to_vec(),
-            value: v_inc,
-        });
+        if let Some(z) = zk.as_deref_mut() {
+            let inc_lin = z
+                .unblind_wire(v_inc, b"twist-inc-rcyc", transcript)
+                .map_err(TwistShoutError::Verify)?;
+            adj_port_lins[wa_port].add_scaled_in_place(&inc_lin, Gf128::ONE);
+            zk_inc_claims.push(ZkVerifyWordClaim {
+                r_bit: r_bit.to_vec(),
+                r_j: r_cyc.to_vec(),
+                value_lin: inc_lin,
+            });
+        } else {
+            transcript.absorb_gf128(b"twist-inc-rcyc", v_inc);
+            adj_port_claims[wa_port] += v_inc;
+            inc_claims.push(WordClaim {
+                r_bit: r_bit.to_vec(),
+                r_j: r_cyc.to_vec(),
+                value: v_inc,
+            });
+        }
     } else if proof.inc_at_rcyc.is_some() {
         return Err(TwistShoutError::Verify("unexpected inc_at_rcyc"));
     }
@@ -2839,34 +3765,79 @@ pub fn verify_binary_twist_with_m0_eval(
         rw_claim += port_betas[m] * adj_port_claims[m];
     }
 
-    // Step 1: RW cycle sumcheck
-    let (r_j, cyc_final) =
-        verify_sumcheck(&proof.rw_cyc_proof, rw_claim, n, 3, transcript)
+    // Step 1 & Step 2: RW cycle sumcheck + RW address sumcheck
+    let (r_j, cyc_final_plain, cyc_final_lin) = if let Some(z) = zk.as_deref_mut() {
+        let mut rw_init_lin = ZkLinear::zero();
+        for m in 0..p_cnt {
+            rw_init_lin.add_scaled_in_place(&adj_port_lins[m], port_betas[m]);
+        }
+        let (rj, f_lin) = z
+            .verify_sumcheck(&proof.rw_cyc_proof, &rw_init_lin, n, 3, transcript)
+            .map_err(TwistShoutError::Verify)?;
+        (rj, Gf128::ZERO, Some(f_lin))
+    } else {
+        let (rj, f_plain) = verify_sumcheck(&proof.rw_cyc_proof, rw_claim, n, 3, transcript)
             .ok_or(TwistShoutError::Verify("twist rw cycle sumcheck failed"))?;
+        (rj, f_plain, None)
+    };
+
     let eq_inv = eq_eval(r_cyc, &r_j)
         .inv()
         .ok_or(TwistShoutError::Verify("zero eq(r_cyc, r_j)"))?;
-    let addr_claim = cyc_final * eq_inv;
+    let addr_claim = cyc_final_plain * eq_inv;
+    let addr_claim_lin = cyc_final_lin.map(|l| l.scale(eq_inv));
 
-    // Step 2: RW address sumcheck
-    let (r_k, addr_final) = verify_sumcheck(
-        &proof.rw_addr_proof,
-        addr_claim,
-        cfg.addr_bits,
-        2,
-        transcript,
-    )
-    .ok_or(TwistShoutError::Verify("twist rw addr sumcheck failed"))?;
+    let (r_k, addr_final_plain, addr_final_lin) = if let Some(z) = zk.as_deref_mut() {
+        let (rk, f_lin) = z
+            .verify_sumcheck(
+                &proof.rw_addr_proof,
+                addr_claim_lin.as_ref().unwrap(),
+                cfg.addr_bits,
+                2,
+                transcript,
+            )
+            .map_err(TwistShoutError::Verify)?;
+        (rk, Gf128::ZERO, Some(f_lin))
+    } else {
+        let (rk, f_plain) = verify_sumcheck(
+            &proof.rw_addr_proof,
+            addr_claim,
+            cfg.addr_bits,
+            2,
+            transcript,
+        )
+        .ok_or(TwistShoutError::Verify("twist rw addr sumcheck failed"))?;
+        (rk, f_plain, None)
+    };
 
-    let mut r_comb = Gf128::ZERO;
-    for m in 0..p_cnt {
-        r_comb += port_betas[m] * proof.rw_port_evals[m];
-    }
-    if addr_final != r_comb * proof.rw_val_eval {
-        return Err(TwistShoutError::Verify("twist rw final check failed"));
-    }
-    transcript.absorb_gf128_slice(b"twist-rw-ports", &proof.rw_port_evals);
-    transcript.absorb_gf128(b"twist-rw-val", proof.rw_val_eval);
+    let (rw_port_lins, rw_val_lin) = if let Some(z) = zk.as_deref_mut() {
+        let port_lins = z
+            .unblind_wires(&proof.rw_port_evals, b"twist-rw-ports", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let val_lin = z
+            .unblind_wire(proof.rw_val_eval, b"twist-rw-val", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let mut r_comb_lin = ZkLinear::zero();
+        for m in 0..p_cnt {
+            r_comb_lin.add_scaled_in_place(&port_lins[m], port_betas[m]);
+        }
+        let prod_lin = z
+            .verify_product(&r_comb_lin, &val_lin, transcript)
+            .map_err(TwistShoutError::Verify)?;
+        z.assert_eq(addr_final_lin.as_ref().unwrap(), &prod_lin);
+        (port_lins, Some(val_lin))
+    } else {
+        let mut r_comb = Gf128::ZERO;
+        for m in 0..p_cnt {
+            r_comb += port_betas[m] * proof.rw_port_evals[m];
+        }
+        if addr_final_plain != r_comb * proof.rw_val_eval {
+            return Err(TwistShoutError::Verify("twist rw final check failed"));
+        }
+        transcript.absorb_gf128_slice(b"twist-rw-ports", &proof.rw_port_evals);
+        transcript.absorb_gf128(b"twist-rw-val", proof.rw_val_eval);
+        (Vec::new(), None)
+    };
 
     // Step 3: Val-evaluation sumcheck (`O(|initial_mem.entries|)` sparse evaluation or resolver!)
     let m0_eval = if let Some(resolver) = m0_resolver.as_deref_mut() {
@@ -2881,35 +3852,66 @@ pub fn verify_binary_twist_with_m0_eval(
             mem.eval_mle(&bit_lut, &r_k)
         }
     };
-    let val_sc_claim = proof.rw_val_eval + m0_eval;
-    let (r_jp, val_final) =
-        verify_sumcheck(&proof.val_eval_proof, val_sc_claim, n, 3, transcript)
-            .ok_or(TwistShoutError::Verify("twist val-eval sumcheck failed"))?;
-    let expected_val = lt_eval(&r_jp, &r_j) * proof.val_wa_eval * proof.val_inc_eval;
-    if val_final != expected_val {
-        return Err(TwistShoutError::Verify("twist val-eval final check failed"));
-    }
-    transcript.absorb_gf128(b"twist-val-wa", proof.val_wa_eval);
-    transcript.absorb_gf128(b"twist-val-inc", proof.val_inc_eval);
 
-    inc_claims.push(WordClaim {
-        r_bit: r_bit.to_vec(),
-        r_j: r_jp.clone(),
-        value: proof.val_inc_eval,
-    });
+    let (r_jp, val_wa_lin) = if let Some(z) = zk.as_deref_mut() {
+        let val_init_lin = rw_val_lin.unwrap().add(&ZkLinear::public(m0_eval));
+        let (rjp, val_final_lin) = z
+            .verify_sumcheck(&proof.val_eval_proof, &val_init_lin, n, 3, transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let wa_lin = z
+            .unblind_wire(proof.val_wa_eval, b"twist-val-wa", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let inc_lin = z
+            .unblind_wire(proof.val_inc_eval, b"twist-val-inc", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let wa_inc_prod = z
+            .verify_product(&wa_lin, &inc_lin, transcript)
+            .map_err(TwistShoutError::Verify)?;
+        z.assert_eq(&val_final_lin, &wa_inc_prod.scale(lt_eval(&rjp, &r_j)));
+        zk_inc_claims.push(ZkVerifyWordClaim {
+            r_bit: r_bit.to_vec(),
+            r_j: rjp.clone(),
+            value_lin: inc_lin,
+        });
+        (rjp, Some(wa_lin))
+    } else {
+        let val_sc_claim = proof.rw_val_eval + m0_eval;
+        let (rjp, val_final) =
+            verify_sumcheck(&proof.val_eval_proof, val_sc_claim, n, 3, transcript)
+                .ok_or(TwistShoutError::Verify("twist val-eval sumcheck failed"))?;
+        let expected_val = lt_eval(&rjp, &r_j) * proof.val_wa_eval * proof.val_inc_eval;
+        if val_final != expected_val {
+            return Err(TwistShoutError::Verify("twist val-eval final check failed"));
+        }
+        transcript.absorb_gf128(b"twist-val-wa", proof.val_wa_eval);
+        transcript.absorb_gf128(b"twist-val-inc", proof.val_inc_eval);
+        inc_claims.push(WordClaim {
+            r_bit: r_bit.to_vec(),
+            r_j: rjp.clone(),
+            value: proof.val_inc_eval,
+        });
+        (rjp, None)
+    };
 
     // Step 4: Single batched address virtualization covering ALL ports
-    let mut onehot_claims = if p_cnt == 1 {
+    let (virt_plain, virt_zk) = if p_cnt == 1 {
         let mu_wa = transcript.challenge_gf128();
         let wa_comb = proof.rw_port_evals[0] + mu_wa * proof.val_wa_eval;
-        verify_addr_virtualization(
+        let wa_comb_lin = val_wa_lin.as_ref().map(|wl| {
+            let mut l = rw_port_lins[0].clone();
+            l.add_scaled_in_place(wl, mu_wa);
+            l
+        });
+        verify_addr_virtualization_inner(
             cfg.d,
             cfg.c_bits,
             &r_k,
             &[&r_j, &r_jp],
             &[Gf128::ONE, mu_wa],
             wa_comb,
+            wa_comb_lin.as_ref(),
             &proof.port_virt_proof,
+            zk.as_deref_mut(),
             transcript,
         )?
     } else {
@@ -2919,7 +3921,14 @@ pub fn verify_binary_twist_with_m0_eval(
         for p in 0..p_cnt {
             mpv_claim += port_lams[p] * proof.rw_port_evals[p];
         }
-        verify_multi_port_virt(
+        let mpv_lin = val_wa_lin.as_ref().map(|wl| {
+            let mut l = wl.scale(mu_wa);
+            for p in 0..p_cnt {
+                l.add_scaled_in_place(&rw_port_lins[p], port_lams[p]);
+            }
+            l
+        });
+        verify_multi_port_virt_inner(
             p_cnt,
             cfg.d,
             cfg.c_bits,
@@ -2929,26 +3938,47 @@ pub fn verify_binary_twist_with_m0_eval(
             &port_lams,
             mu_wa,
             mpv_claim,
+            mpv_lin.as_ref(),
             &proof.port_virt_proof,
+            zk.as_deref_mut(),
             transcript,
         )?
     };
 
     // Step 5: Frobenius One-Hot + Row-Sum-1
-    let oh_claims = verify_onehot_batch(
+    let (batch_plain, batch_zk) = verify_onehot_batch_inner(
         p_cnt * cfg.d,
         cfg.c_bits,
         n,
         &proof.onehot_proof,
+        zk.as_deref_mut(),
         transcript,
     )?;
-    onehot_claims.extend(oh_claims);
 
-    Ok(BinaryTwistClaims {
-        onehot_claims,
-        inc_claims,
-        r_k,
-    })
+    let mut onehot_claims = virt_plain.unwrap_or_default();
+    if let Some(b) = batch_plain {
+        onehot_claims.extend(b);
+    }
+
+    let zk_claims = if let (Some(mut v_oh), Some(b_oh)) = (virt_zk, batch_zk) {
+        v_oh.extend(b_oh);
+        Some(BinaryTwistVerifyZkClaims {
+            onehot_claims: v_oh,
+            inc_claims: zk_inc_claims,
+            r_k: r_k.clone(),
+        })
+    } else {
+        None
+    };
+
+    Ok((
+        BinaryTwistClaims {
+            onehot_claims,
+            inc_claims,
+            r_k,
+        },
+        zk_claims,
+    ))
 }
 
 // ============================================================================
@@ -2988,12 +4018,50 @@ pub fn prove_binary_shout_ext(
     groups: &[ShoutGroup],
     transcript: &mut Transcript,
 ) -> (BinaryShoutProof, Vec<OneHotClaim>, Vec<Gf128>, Vec<Gf128>) {
+    let (proof, claims, lams, r_k, _) = prove_binary_shout_ext_inner(
+        mpc,
+        comp_digits,
+        rom_addr_bits,
+        c_bits,
+        groups,
+        None,
+        true,
+        None,
+        transcript,
+    );
+    (proof, claims, lams, r_k)
+}
+
+/// Prove batched BinaryShout across `groups`, with optional shared ZK prover context.
+///
+/// When `assert_inline_terminal == true`, binds `read_final == sum_g lams[g] * val_table[g](r_k) * fetch[g]`.
+/// When `false` (`CommittedRom`), returns `(read_final_zv, fetch_zvs)` in the ZK tuple so the caller
+/// binds `read_final` via `RomOpening` instead.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn prove_binary_shout_ext_inner(
+    mpc: &[u16],
+    comp_digits: &[&[u8]],
+    rom_addr_bits: usize,
+    c_bits: usize,
+    groups: &[ShoutGroup],
+    group_lins: Option<&[ZkLinear]>,
+    assert_inline_terminal: bool,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (
+    BinaryShoutProof,
+    Vec<OneHotClaim>,
+    Vec<Gf128>,
+    Vec<Gf128>,
+    Option<(Vec<ZkOneHotClaim>, ZkVal, Vec<ZkVal>)>,
+) {
     let d = comp_digits.len();
     let k_size = 1usize << rom_addr_bits;
     let t = mpc.len();
     let n = t.trailing_zeros() as usize;
     let g_cnt = groups.len();
     debug_assert!(g_cnt >= 1 && d * c_bits == rom_addr_bits);
+    debug_assert_eq!(zk.is_some(), group_lins.is_some());
 
     let lams = transcript.challenge_vec(g_cnt);
 
@@ -3043,10 +4111,21 @@ pub fn prove_binary_shout_ext(
         })
         .collect();
 
+    let mut read_masker = zk.as_deref_mut().map(|z| {
+        let mut init_claim = Gf128::ZERO;
+        let mut init_lin = ZkLinear::zero();
+        let glins = group_lins.unwrap();
+        for g in 0..g_cnt {
+            init_claim += lams[g] * groups[g].claim;
+            init_lin.add_scaled_in_place(&glins[g], lams[g]);
+        }
+        z.begin_sumcheck(rom_addr_bits, 2, init_claim, &init_lin, transcript)
+    });
+
     // `a_rom`-round degree-2 sumcheck on `sum_k sum_g lam_g * val_g[k] * H_g[k]`
     let mut read_rounds = Vec::with_capacity(rom_addr_bits);
     let mut r_k = Vec::with_capacity(rom_addr_bits);
-    for _ in 0..rom_addr_bits {
+    for round_idx in 0..rom_addr_bits {
         let half = h_tables[0].len() / 2;
         let mut c0 = Gf128::ZERO;
         let mut c2 = Gf128::ZERO;
@@ -3063,9 +4142,9 @@ pub fn prove_binary_shout_ext(
         let rp = RoundPoly {
             coeffs: vec![c0, c2],
         };
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
-        read_rounds.push(rp);
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(read_masker.as_mut(), round_idx, rp, transcript);
+        read_rounds.push(sent_rp);
         r_k.push(rc);
         for g in 0..g_cnt {
             fold_lsb_in_place(&mut v_tables[g], rc);
@@ -3074,7 +4153,30 @@ pub fn prove_binary_shout_ext(
     }
 
     let group_fetch_evals: Vec<Gf128> = h_tables.iter().map(|h| h[0]).collect();
-    transcript.absorb_gf128_slice(b"shout-fetch-evals", &group_fetch_evals);
+    let read_final_zv = read_masker.map(|m_sk| {
+        let mut plain_final = Gf128::ZERO;
+        for g in 0..g_cnt {
+            plain_final += v_tables[g][0] * group_fetch_evals[g];
+        }
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_k, plain_final)
+    });
+
+    let (sent_fetch_evals, fetch_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_f, f_zvs) = z.blind_wires(&group_fetch_evals, b"shout-fetch-evals", transcript);
+        if assert_inline_terminal {
+            let mut rhs_lin = ZkLinear::zero();
+            for g in 0..g_cnt {
+                rhs_lin.add_scaled_in_place(&f_zvs[g].lin, v_tables[g][0]);
+            }
+            z.assert_eq(&read_final_zv.as_ref().unwrap().lin, &rhs_lin);
+        }
+        (sent_f, f_zvs)
+    } else {
+        transcript.absorb_gf128_slice(b"shout-fetch-evals", &group_fetch_evals);
+        (group_fetch_evals.clone(), Vec::new())
+    };
 
     // Single batched address virtualization across ALL `G` cycle points!
     let mus = transcript.challenge_vec(g_cnt);
@@ -3082,33 +4184,56 @@ pub fn prove_binary_shout_ext(
     for g in 0..g_cnt {
         virt_claim += mus[g] * group_fetch_evals[g];
     }
+    let virt_lin = if zk.is_some() {
+        let mut l = ZkLinear::zero();
+        for g in 0..g_cnt {
+            l.add_scaled_in_place(&fetch_zvs[g].lin, mus[g]);
+        }
+        Some(l)
+    } else {
+        None
+    };
+
     let r_js: Vec<&[Gf128]> = groups.iter().map(|g| g.r_j.as_slice()).collect();
-    let (addr_virt_proof, mut claims) = prove_addr_virtualization(
+    let (addr_virt_proof, mut claims, zk_virt_oh) = prove_addr_virtualization_inner(
         comp_digits,
         c_bits,
         &r_k,
         &r_js,
         &mus,
         virt_claim,
+        virt_lin.as_ref(),
+        zk.as_deref_mut(),
         transcript,
     );
 
     // Frobenius one-hot + Row-Sum-1 on `fetch_0..fetch_{d-1}`
-    let (onehot_proof, oh_claims) = prove_onehot_batch(comp_digits, c_bits, n, transcript);
+    let (onehot_proof, oh_claims, zk_batch_oh) =
+        prove_onehot_batch_inner(comp_digits, c_bits, n, zk.as_deref_mut(), transcript);
     claims.extend(oh_claims);
+
+    let zk_out = if let (Some(mut v_oh), Some(b_oh), Some(rf)) =
+        (zk_virt_oh, zk_batch_oh, read_final_zv)
+    {
+        v_oh.extend(b_oh);
+        Some((v_oh, rf, fetch_zvs))
+    } else {
+        None
+    };
 
     (
         BinaryShoutProof {
             read_proof: SumcheckProof {
                 rounds: read_rounds,
             },
-            group_fetch_evals,
+            group_fetch_evals: sent_fetch_evals,
             addr_virt_proof,
             onehot_proof,
         },
         claims,
         lams,
         r_k,
+        zk_out,
     )
 }
 
@@ -3142,6 +4267,33 @@ pub fn verify_binary_shout(
     proof: &BinaryShoutProof,
     transcript: &mut Transcript,
 ) -> Result<Vec<OneHotClaim>, TwistShoutError> {
+    let (plain, _) = verify_binary_shout_inner(
+        rom_addr_bits,
+        d,
+        c_bits,
+        log_cycles,
+        groups,
+        None,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok(plain.unwrap_or_default())
+}
+
+/// Inner inline-ROM verifier for `BinaryShoutProof` with optional shared ZK context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_binary_shout_inner(
+    rom_addr_bits: usize,
+    d: usize,
+    c_bits: usize,
+    log_cycles: usize,
+    groups: &[ShoutGroup],
+    group_lins: Option<&[ZkLinear]>,
+    proof: &BinaryShoutProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(Option<Vec<OneHotClaim>>, Option<Vec<ZkVerifyOneHotClaim>>), TwistShoutError> {
     let g_cnt = groups.len();
     if g_cnt == 0
         || d == 0
@@ -3151,6 +4303,14 @@ pub fn verify_binary_shout(
         || proof.group_fetch_evals.len() != g_cnt
     {
         return Err(TwistShoutError::Verify("shout group or dimension mismatch"));
+    }
+    if zk.is_some() != group_lins.is_some() {
+        return Err(TwistShoutError::Verify("shout zk context/lins mismatch"));
+    }
+    if let Some(gl) = group_lins {
+        if gl.len() != g_cnt {
+            return Err(TwistShoutError::Verify("shout zk group_lins mismatch"));
+        }
     }
     let rom_len = 1usize << rom_addr_bits;
     for g in groups {
@@ -3165,41 +4325,97 @@ pub fn verify_binary_shout(
         init_claim += lams[g] * groups[g].claim;
     }
 
-    let (r_k, read_final) =
-        verify_sumcheck(&proof.read_proof, init_claim, rom_addr_bits, 2, transcript)
-            .ok_or(TwistShoutError::Verify("shout read sumcheck failed"))?;
-
-    let mut rhs = Gf128::ZERO;
-    for g in 0..g_cnt {
-        let val_rk = mle_eval(&groups[g].val_table, &r_k);
-        rhs += lams[g] * val_rk * proof.group_fetch_evals[g];
+    if let Some(z) = zk.as_deref_mut() {
+        let glins = group_lins.unwrap();
+        let mut init_lin = ZkLinear::zero();
+        for g in 0..g_cnt {
+            init_lin.add_scaled_in_place(&glins[g], lams[g]);
+        }
+        let (rk, read_final_lin) = z
+            .verify_sumcheck(&proof.read_proof, &init_lin, rom_addr_bits, 2, transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let flins = z
+            .unblind_wires(&proof.group_fetch_evals, b"shout-fetch-evals", transcript)
+            .map_err(TwistShoutError::Verify)?;
+        let mut rhs_lin = ZkLinear::zero();
+        for g in 0..g_cnt {
+            let val_rk = mle_eval(&groups[g].val_table, &rk);
+            rhs_lin.add_scaled_in_place(&flins[g], lams[g] * val_rk);
+        }
+        z.assert_eq(&read_final_lin, &rhs_lin);
+        let mus = transcript.challenge_vec(g_cnt);
+        let mut v_lin = ZkLinear::zero();
+        for g in 0..g_cnt {
+            v_lin.add_scaled_in_place(&flins[g], mus[g]);
+        }
+        let r_js: Vec<&[Gf128]> = groups.iter().map(|g| g.r_j.as_slice()).collect();
+        let (v_plain, v_zk) = verify_addr_virtualization_inner(
+            d,
+            c_bits,
+            &rk,
+            &r_js,
+            &mus,
+            Gf128::ZERO,
+            Some(&v_lin),
+            &proof.addr_virt_proof,
+            Some(z),
+            transcript,
+        )?;
+        let (b_plain, b_zk) = verify_onehot_batch_inner(
+            d,
+            c_bits,
+            log_cycles,
+            &proof.onehot_proof,
+            Some(z),
+            transcript,
+        )?;
+        let mut plain_all = v_plain.unwrap_or_default();
+        if let Some(b) = b_plain {
+            plain_all.extend(b);
+        }
+        let mut zk_all = v_zk.unwrap_or_default();
+        if let Some(b) = b_zk {
+            zk_all.extend(b);
+        }
+        let _ = flins;
+        return Ok((
+            if plain_all.is_empty() { None } else { Some(plain_all) },
+            Some(zk_all),
+        ));
+    } else {
+        let (rk, read_final) =
+            verify_sumcheck(&proof.read_proof, init_claim, rom_addr_bits, 2, transcript)
+                .ok_or(TwistShoutError::Verify("shout read sumcheck failed"))?;
+        let mut rhs = Gf128::ZERO;
+        for g in 0..g_cnt {
+            let val_rk = mle_eval(&groups[g].val_table, &rk);
+            rhs += lams[g] * val_rk * proof.group_fetch_evals[g];
+        }
+        if read_final != rhs {
+            return Err(TwistShoutError::Verify("shout read final check failed"));
+        }
+        transcript.absorb_gf128_slice(b"shout-fetch-evals", &proof.group_fetch_evals);
+        let mus = transcript.challenge_vec(g_cnt);
+        let mut vc = Gf128::ZERO;
+        for g in 0..g_cnt {
+            vc += mus[g] * proof.group_fetch_evals[g];
+        }
+        let r_js: Vec<&[Gf128]> = groups.iter().map(|g| g.r_j.as_slice()).collect();
+        let mut claims = verify_addr_virtualization(
+            d,
+            c_bits,
+            &rk,
+            &r_js,
+            &mus,
+            vc,
+            &proof.addr_virt_proof,
+            transcript,
+        )?;
+        let oh_claims =
+            verify_onehot_batch(d, c_bits, log_cycles, &proof.onehot_proof, transcript)?;
+        claims.extend(oh_claims);
+        return Ok((Some(claims), None));
     }
-    if read_final != rhs {
-        return Err(TwistShoutError::Verify("shout read final check failed"));
-    }
-    transcript.absorb_gf128_slice(b"shout-fetch-evals", &proof.group_fetch_evals);
-
-    let mus = transcript.challenge_vec(g_cnt);
-    let mut virt_claim = Gf128::ZERO;
-    for g in 0..g_cnt {
-        virt_claim += mus[g] * proof.group_fetch_evals[g];
-    }
-    let r_js: Vec<&[Gf128]> = groups.iter().map(|g| g.r_j.as_slice()).collect();
-    let mut claims = verify_addr_virtualization(
-        d,
-        c_bits,
-        &r_k,
-        &r_js,
-        &mus,
-        virt_claim,
-        &proof.addr_virt_proof,
-        transcript,
-    )?;
-
-    let oh_claims =
-        verify_onehot_batch(d, c_bits, log_cycles, &proof.onehot_proof, transcript)?;
-    claims.extend(oh_claims);
-    Ok(claims)
 }
 
 /// Deferred-ROM-evaluation verifier for `BinaryShoutProof` when the ROM table
@@ -3259,6 +4475,91 @@ pub fn verify_binary_shout_deferred(
         verify_onehot_batch(d, c_bits, log_cycles, &proof.onehot_proof, transcript)?;
     claims.extend(oh_claims);
     Ok((claims, lams, r_k, read_final))
+}
+
+/// ZK deferred-ROM-evaluation verifier for `BinaryShoutProof` when the ROM table
+/// is committed via `CommittedRom`.
+/// Returns `(zk_oh_claims, lams, r_k, read_final_lin, fetch_lins)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn verify_binary_shout_deferred_zk(
+    rom_addr_bits: usize,
+    d: usize,
+    c_bits: usize,
+    log_cycles: usize,
+    group_lins: &[ZkLinear],
+    r_js: &[&[Gf128]],
+    proof: &BinaryShoutProof,
+    zk: &mut ZkVerifierCtx<'_>,
+    transcript: &mut Transcript,
+) -> Result<(Vec<ZkVerifyOneHotClaim>, Vec<Gf128>, Vec<Gf128>, ZkLinear, Vec<ZkLinear>), TwistShoutError>
+{
+    let g_cnt = group_lins.len();
+    if g_cnt == 0
+        || d == 0
+        || c_bits == 0
+        || d * c_bits != rom_addr_bits
+        || rom_addr_bits >= usize::BITS as usize
+        || r_js.len() != g_cnt
+        || proof.group_fetch_evals.len() != g_cnt
+        || r_js.iter().any(|rj| rj.len() != log_cycles)
+    {
+        return Err(TwistShoutError::Verify("shout group or dimension mismatch"));
+    }
+
+    let lams = transcript.challenge_vec(g_cnt);
+    let mut init_lin = ZkLinear::zero();
+    for g in 0..g_cnt {
+        init_lin.add_scaled_in_place(&group_lins[g], lams[g]);
+    }
+
+    let (r_k, read_final_lin) = z_verify_shout_sumcheck(zk, &proof.read_proof, &init_lin, rom_addr_bits, transcript)?;
+
+    let fetch_lins = zk
+        .unblind_wires(&proof.group_fetch_evals, b"shout-fetch-evals", transcript)
+        .map_err(TwistShoutError::Verify)?;
+
+    let mus = transcript.challenge_vec(g_cnt);
+    let mut virt_lin = ZkLinear::zero();
+    for g in 0..g_cnt {
+        virt_lin.add_scaled_in_place(&fetch_lins[g], mus[g]);
+    }
+    let (_, v_zk) = verify_addr_virtualization_inner(
+        d,
+        c_bits,
+        &r_k,
+        r_js,
+        &mus,
+        Gf128::ZERO,
+        Some(&virt_lin),
+        &proof.addr_virt_proof,
+        Some(zk),
+        transcript,
+    )?;
+    let (_, b_zk) = verify_onehot_batch_inner(
+        d,
+        c_bits,
+        log_cycles,
+        &proof.onehot_proof,
+        Some(zk),
+        transcript,
+    )?;
+    let mut claims = v_zk.unwrap_or_default();
+    if let Some(b) = b_zk {
+        claims.extend(b);
+    }
+    Ok((claims, lams, r_k, read_final_lin, fetch_lins))
+}
+
+#[inline]
+fn z_verify_shout_sumcheck(
+    zk: &mut ZkVerifierCtx<'_>,
+    proof: &SumcheckProof,
+    init_lin: &ZkLinear,
+    rom_addr_bits: usize,
+    transcript: &mut Transcript,
+) -> Result<(Vec<Gf128>, ZkLinear), TwistShoutError> {
+    zk.verify_sumcheck(proof, init_lin, rom_addr_bits, 2, transcript)
+        .map_err(TwistShoutError::Verify)
 }
 
 /// Helper: evaluate a one-hot digit slice `digits[0..T]` at `(r_u, r_j)` (for tests).
@@ -3738,5 +5039,193 @@ mod tests {
             &mut vt_bad,
         )
         .is_err());
+    }
+
+    #[test]
+    fn twist_shout_zk_roundtrip_and_tamper() {
+        use crate::rng::ZkRng;
+        use crate::zk_sumcheck::ZkProverCtx;
+
+        let mut rng = ZkRng::from_seed([0x42u8; 32]);
+        let n = 4usize;
+        let t = 1usize << n;
+        let addr_bits = 6usize;
+        let cfg = TwistConfig {
+            addr_bits,
+            d: 2,
+            c_bits: 3,
+            num_addr_ports: 1,
+            has_write_val_claim: false,
+        };
+
+        // Tiny RAM trace
+        let mut mem = vec![0u64; 1 << addr_bits];
+        let mut wa = vec![0u32; t];
+        let mut old_w = vec![0u64; t];
+        let mut inc_w = vec![0u64; t];
+        for j in 0..t {
+            let a = ((j * 7 + 3) & ((1 << addr_bits) - 1)) as u32;
+            wa[j] = a;
+            old_w[j] = mem[a as usize];
+            let new_v = (j as u64 + 1) * 0x10101;
+            inc_w[j] = old_w[j] ^ new_v;
+            mem[a as usize] = new_v;
+        }
+        let digits = split_addr_digits_u32(&wa, cfg.d, cfg.c_bits);
+        let digit_refs: Vec<&[u8]> = digits.iter().map(|v| v.as_slice()).collect();
+        let sp_init = SparseInitialRam::default();
+
+        // Shout trace (1 group)
+        let mpc: Vec<u16> = (0..t).map(|j| ((j * 3 + 1) & 0x3f) as u16).collect();
+        let rom_digits = split_addr_digits(&mpc, 2, 3);
+        let rom_digit_refs: Vec<&[u8]> = rom_digits.iter().map(|v| v.as_slice()).collect();
+        let val_table: Vec<Gf128> = (0..64).map(|k| Gf128(k as u128 * 17 + 5)).collect();
+
+        let mut ctx = ZkProverCtx::new(2048, 32, &mut rng);
+        let cm_zk = ctx.commitment();
+        let log_m = ctx.log_m();
+        let num_rand = ctx.num_rand_slots;
+        let num_prod = ctx.num_prods;
+
+        let mut pt = Transcript::new(b"twist-shout-zk-test");
+        pt.absorb_hash(b"zk-aux-cm", &cm_zk);
+        let r_bit = pt.challenge_vec(6);
+        let r_cyc = pt.challenge_vec(n);
+        let ram_old_claim = eval_words(&old_w, &r_bit, &r_cyc);
+        let (sent_ram_claim, ram_claim_zv) = ctx.blind_wire(ram_old_claim, b"ram-old", &mut pt);
+
+        let (twist_proof, _, twist_zk) = prove_binary_twist_inner(
+            cfg,
+            &[PortAddrs::U32(&wa)],
+            &digit_refs,
+            &[],
+            &old_w,
+            &inc_w,
+            &sp_init,
+            &r_bit,
+            &r_cyc,
+            &[ram_old_claim],
+            Some(&[ram_claim_zv.lin]),
+            Some(&mut ctx),
+            &mut pt,
+        );
+        let twist_zk = twist_zk.unwrap();
+
+        let eq_rj = eq_table(&r_cyc);
+        let mut shout_claim = Gf128::ZERO;
+        for j in 0..t {
+            shout_claim += eq_rj[j] * val_table[mpc[j] as usize];
+        }
+        let (sent_shout_claim, shout_claim_zv) =
+            ctx.blind_wire(shout_claim, b"shout-claim", &mut pt);
+        let grp = ShoutGroup {
+            r_j: r_cyc.clone(),
+            val_table: val_table.clone(),
+            claim: shout_claim,
+        };
+        let (shout_proof, _, _, _, shout_zk) = prove_binary_shout_ext_inner(
+            &mpc,
+            &rom_digit_refs,
+            addr_bits,
+            cfg.c_bits,
+            &[grp],
+            Some(&[shout_claim_zv.lin]),
+            true,
+            Some(&mut ctx),
+            &mut pt,
+        );
+        let (shout_oh_zk, _, _) = shout_zk.unwrap();
+
+        for cl in &twist_zk.onehot_claims {
+            let expected = eval_onehot_digits(&digits[cl.comp_idx], &cl.r_u, &cl.r_j);
+            assert_eq!(cl.value.val, expected);
+            ctx.assert_eq(&cl.value.lin, &ZkLinear::public(expected));
+        }
+        for cl in &twist_zk.inc_claims {
+            let expected = eval_words(&inc_w, &cl.r_bit, &cl.r_j);
+            assert_eq!(cl.value.val, expected);
+            ctx.assert_eq(&cl.value.lin, &ZkLinear::public(expected));
+        }
+        for cl in &shout_oh_zk {
+            let expected = eval_onehot_digits(&rom_digits[cl.comp_idx], &cl.r_u, &cl.r_j);
+            assert_eq!(cl.value.val, expected);
+            ctx.assert_eq(&cl.value.lin, &ZkLinear::public(expected));
+        }
+
+        let (sc_masked_inits, zk_products, aux_proof) = ctx.finish(&mut rng, &mut pt);
+
+        // Verify
+        let run_verify = |bad_claim_shift: Gf128| -> Result<(), String> {
+            let mut vt = Transcript::new(b"twist-shout-zk-test");
+            vt.absorb_hash(b"zk-aux-cm", &cm_zk);
+            let vr_bit = vt.challenge_vec(6);
+            let vr_cyc = vt.challenge_vec(n);
+            let mut vctx = ZkVerifierCtx::new(
+                cm_zk,
+                log_m,
+                num_rand,
+                num_prod,
+                &sc_masked_inits,
+                &zk_products,
+            )
+            .map_err(|e| e.to_string())?;
+            let ram_lin = vctx
+                .unblind_wire(sent_ram_claim + bad_claim_shift, b"ram-old", &mut vt)
+                .map_err(|e| e.to_string())?;
+            let (_, v_twist) = verify_binary_twist_with_m0_eval_inner(
+                cfg,
+                Some(&sp_init),
+                None,
+                &vr_bit,
+                &vr_cyc,
+                &[Gf128::ZERO],
+                Some(&[ram_lin]),
+                &twist_proof,
+                Some(&mut vctx),
+                &mut vt,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let v_twist = v_twist.unwrap();
+
+            let shout_lin = vctx
+                .unblind_wire(sent_shout_claim, b"shout-claim", &mut vt)
+                .map_err(|e| e.to_string())?;
+            let vgrp = ShoutGroup {
+                r_j: vr_cyc.clone(),
+                val_table: val_table.clone(),
+                claim: Gf128::ZERO,
+            };
+            let (_, v_shout) = verify_binary_shout_inner(
+                addr_bits,
+                cfg.d,
+                cfg.c_bits,
+                n,
+                &[vgrp],
+                Some(&[shout_lin]),
+                &shout_proof,
+                Some(&mut vctx),
+                &mut vt,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let v_shout = v_shout.unwrap();
+
+            for cl in &v_twist.onehot_claims {
+                let expected = eval_onehot_digits(&digits[cl.comp_idx], &cl.r_u, &cl.r_j);
+                vctx.assert_eq(&cl.value_lin, &ZkLinear::public(expected));
+            }
+            for cl in &v_twist.inc_claims {
+                let expected = eval_words(&inc_w, &cl.r_bit, &cl.r_j);
+                vctx.assert_eq(&cl.value_lin, &ZkLinear::public(expected));
+            }
+            for cl in &v_shout {
+                let expected = eval_onehot_digits(&rom_digits[cl.comp_idx], &cl.r_u, &cl.r_j);
+                vctx.assert_eq(&cl.value_lin, &ZkLinear::public(expected));
+            }
+
+            vctx.finish(&aux_proof, &mut vt).map_err(|e| e.to_string())
+        };
+
+        run_verify(Gf128::ZERO).expect("ZK BinaryTwist + BinaryShout must verify");
+        assert!(run_verify(Gf128::ONE).is_err(), "tampered claim must fail");
     }
 }

@@ -24,11 +24,20 @@ use crate::field::{
     ByteBitLut, Gf128,
 };
 use crate::ligerito::{
-    commit, open_multilinear, verify_multilinear, LigeritoCommitment, LigeritoError, LigeritoProof,
-    LigeritoProverState,
+    commit, commit_zk, open_multilinear, open_multilinear_zk, verify_multilinear,
+    verify_multilinear_zk, LigeritoCommitment, LigeritoConfig, LigeritoError, LigeritoProof,
+    LigeritoProverState, LigeritoZkProof, LIGERITO_ZK_BLIND_ROWS, LIGERITO_ZK_MIN_LOG_SIZE,
 };
+use crate::merkle::Hash;
+use crate::rng::ZkRng;
 use crate::sumcheck::{prove_product2_rounds, verify_sumcheck, RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
+use crate::zk_sumcheck::{
+    prove_masked_product2_with_state, push_masked_product2_round, verify_masked_sumcheck,
+    verify_small_linear_claims, Char2MaskPoly, ZkLinear, ZkProverCtx, ZkRoundMasker,
+    ZkSmallLinearClaim, ZkSmallVectorPcs, ZkSmallVectorProof, ZkSumcheckProof, ZkVal,
+    ZkVerifierCtx,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -135,6 +144,32 @@ impl MosaicLayout {
             total_log_bits,
             packed_log_len,
         })
+    }
+
+    /// Zero-knowledge layout reserving `LIGERITO_ZK_BLIND_ROWS * 2^initial_k` unused tail words
+    /// for 120-bit ZK query blinding (`packed_log_len >= 10`).
+    pub fn from_log_bits_zk(log_bits_list: &[usize]) -> Result<Self, MosaicError> {
+        let base = Self::from_log_bits(log_bits_list)?;
+        let cursor_words: usize = base
+            .components
+            .iter()
+            .map(|c| c.word_offset + c.word_len())
+            .max()
+            .unwrap_or(0);
+        let mut packed_words = (1usize << base.packed_log_len).max(1usize << LIGERITO_ZK_MIN_LOG_SIZE);
+        loop {
+            let packed_log = packed_words.trailing_zeros() as usize;
+            let cfg = LigeritoConfig::for_log_size_zk(packed_log);
+            let blind_words = LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);
+            if cursor_words + blind_words <= packed_words {
+                return Ok(Self {
+                    components: base.components,
+                    total_log_bits: packed_log + 7,
+                    packed_log_len: packed_log,
+                });
+            }
+            packed_words <<= 1;
+        }
     }
 
     #[inline]
@@ -927,6 +962,1281 @@ pub fn verify_mosaic(
     Ok(())
 }
 
+// ============================================================================
+// Zero-Knowledge MosaicPCS (Phase 8A.4)
+// ============================================================================
+
+/// Complete Zero-Knowledge MosaicPCS proof (batching masked sumcheck, blinded Ring Switching,
+/// ZK-Ligerito opening, and batched small-mask PCS opening).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MosaicZkProof {
+    pub cm_sc_mask: Hash,
+    pub sc_mask_log_m: usize,
+    pub batch_sumcheck: ZkSumcheckProof,
+    pub v_g: Gf128,
+    pub rs_partials: Vec<Gf128>,
+    pub rs_sumcheck: ZkSumcheckProof,
+    pub v_star: Gf128,
+    pub ligerito_proof: LigeritoZkProof,
+    pub sc_mask_proof: ZkSmallVectorProof,
+}
+
+/// Commit a packed bit-vector `packed` in Zero-Knowledge mode, filling its reserved
+/// `LIGERITO_ZK_BLIND_ROWS * n_0` tail words with uniform random blinding elements from `rng`.
+pub fn commit_mosaic_zk(
+    layout: MosaicLayout,
+    mut packed: Vec<Gf128>,
+    rng: &mut ZkRng,
+) -> Result<MosaicCommitted, MosaicError> {
+    assert_eq!(packed.len(), layout.packed_len());
+    if layout.packed_log_len < LIGERITO_ZK_MIN_LOG_SIZE {
+        return Err(MosaicError::Verify("ZK-Mosaic packed_log_len < 10"));
+    }
+    let cfg = LigeritoConfig::for_log_size_zk(layout.packed_log_len);
+    let blind_words = LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);
+    let cursor_words = layout
+        .components
+        .iter()
+        .map(|c| c.word_offset + c.word_len())
+        .max()
+        .unwrap_or(0);
+    if cursor_words + blind_words > packed.len() {
+        return Err(MosaicError::Verify(
+            "ZK-Mosaic layout overlaps blinding tail words",
+        ));
+    }
+    let tail = rng.next_gf128_vec(blind_words);
+    let tail_start = packed.len() - blind_words;
+    packed[tail_start..].copy_from_slice(&tail);
+
+    let ligerito = commit_zk(&packed)?;
+    Ok(MosaicCommitted {
+        layout,
+        packed,
+        ligerito,
+    })
+}
+
+/// Open all component claims simultaneously in strict Zero-Knowledge.
+pub fn open_mosaic_zk(
+    committed: MosaicCommitted,
+    claims: &[BitClaim],
+    rng: &mut ZkRng,
+    transcript: &mut Transcript,
+) -> Result<MosaicZkProof, MosaicError> {
+    assert!(!claims.is_empty(), "MosaicPCS requires at least one claim");
+    let layout = &committed.layout;
+    let total_log_bits = layout.total_log_bits;
+    let packed_log_len = layout.packed_log_len;
+    let packed_len = layout.packed_len();
+
+    for claim in claims {
+        let spec = layout
+            .components
+            .get(claim.comp_id)
+            .ok_or(MosaicError::InvalidComponent(claim.comp_id))?;
+        if claim.point.len() != spec.log_bits {
+            return Err(MosaicError::ClaimPointMismatch {
+                actual: claim.point.len(),
+                expected: spec.log_bits,
+            });
+        }
+    }
+
+    transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
+    for claim in claims {
+        transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);
+        transcript.absorb_gf128_slice(b"mosaic-pt", &claim.point);
+        transcript.absorb_gf128(b"mosaic-val", claim.value);
+    }
+    let alphas = transcript.challenge_vec(claims.len());
+
+    // Sample & commit masks for `batch_sumcheck` (`total_log_bits`) and `rs_sumcheck` (`packed_log_len`).
+    let batch_mask = Char2MaskPoly::random(total_log_bits, 2, rng);
+    let rs_mask = Char2MaskPoly::random(packed_log_len, 2, rng);
+    let rs_mask_off = batch_mask.coeffs.len();
+    let mut sc_mask_vals = batch_mask.coeffs.clone();
+    sc_mask_vals.extend_from_slice(&rs_mask.coeffs);
+    let sc_mask_pcs = ZkSmallVectorPcs::commit(&sc_mask_vals, rng);
+    let cm_sc_mask = sc_mask_pcs.commitment();
+    let sc_mask_log_m = sc_mask_pcs.log_m;
+    transcript.absorb_hash(b"mosaic-zk-sc-cm", &cm_sc_mask);
+    transcript.absorb_u64(b"mosaic-zk-sc-logm", sc_mask_log_m as u64);
+
+    // Phase 1a: Byte-bucketed 7 low bit rounds (masked!).
+    let mut unique_hi_pts: Vec<&[Gf128]> = Vec::new();
+    let mut hi_groups: Vec<Vec<usize>> = Vec::new();
+    for (ci, c) in claims.iter().enumerate() {
+        let hi_pt = &c.point[7..];
+        if let Some(pos) = unique_hi_pts.iter().position(|&p| p == hi_pt) {
+            hi_groups[pos].push(ci);
+        } else {
+            unique_hi_pts.push(hi_pt);
+            hi_groups.push(vec![ci]);
+        }
+    }
+
+    let mut cached_eq_hi: Vec<Option<Vec<Gf128>>> = vec![None; unique_hi_pts.len()];
+    {
+        let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
+        order.sort_by_key(|&idx| unique_hi_pts[idx].len());
+        let mut budget_elems: usize = 1usize << 24;
+        let mut to_cache: Vec<usize> = Vec::new();
+        for idx in order {
+            let sz = 1usize << unique_hi_pts[idx].len();
+            if sz <= budget_elems {
+                budget_elems -= sz;
+                to_cache.push(idx);
+            }
+        }
+        let built: Vec<(usize, Vec<Gf128>)> = to_cache
+            .into_par_iter()
+            .map(|idx| (idx, eq_table(unique_hi_pts[idx])))
+            .collect();
+        for (idx, tbl) in built {
+            cached_eq_hi[idx] = Some(tbl);
+        }
+    }
+
+    let mut s_vecs: Vec<Vec<Gf128>> = vec![Vec::new(); claims.len()];
+    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
+        let owned_eq;
+        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+            Some(tbl) => tbl.as_slice(),
+            None => {
+                owned_eq = eq_table(hi_pt);
+                &owned_eq
+            }
+        };
+        let mut unique_comps: Vec<usize> = Vec::new();
+        for &ci in group_claims {
+            let cid = claims[ci].comp_id;
+            if !unique_comps.contains(&cid) {
+                unique_comps.push(cid);
+            }
+        }
+        let use_inner_par = unique_comps.len() <= 2
+            || unique_comps
+                .iter()
+                .any(|&cid| layout.components[cid].word_len() >= 131_072);
+        let comp_sums: Vec<(usize, [Gf128; 128])> = if use_inner_par {
+            unique_comps
+                .iter()
+                .map(|&cid| {
+                    let spec = &layout.components[cid];
+                    let slice =
+                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                    (cid, accumulate_128_bit_sums(slice, eq_hi, true))
+                })
+                .collect()
+        } else {
+            unique_comps
+                .par_iter()
+                .map(|&cid| {
+                    let spec = &layout.components[cid];
+                    let slice =
+                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                    (cid, accumulate_128_bit_sums(slice, eq_hi, false))
+                })
+                .collect()
+        };
+        for &ci in group_claims {
+            let cid = claims[ci].comp_id;
+            let (_, sums) = comp_sums.iter().find(|&&(c, _)| c == cid).unwrap();
+            s_vecs[ci] = sums.to_vec();
+        }
+    }
+
+    let mut e_vecs: Vec<Vec<Gf128>> = claims
+        .iter()
+        .zip(&alphas)
+        .map(|(claim, &alpha)| {
+            let mut eq_lo = eq_table(&claim.point[..7]);
+            Gf128::mul_slice_assign(&mut eq_lo, alpha);
+            eq_lo
+        })
+        .collect();
+
+    let batch_mask_sum = batch_mask.total_sum();
+    transcript.absorb_gf128(b"zk-sc-mask-sum", batch_mask_sum);
+    let rho_batch = transcript.challenge_nonzero();
+
+    let mut batch_rounds = Vec::with_capacity(total_log_bits);
+    let mut r_g = Vec::with_capacity(total_log_bits);
+    let mut acc_batch_mask = Gf128::ZERO;
+
+    for round in 0..7 {
+        let half = s_vecs[0].len() / 2;
+        let mut c0 = Gf128::ZERO;
+        let mut c2 = Gf128::ZERO;
+        for (e, s) in e_vecs.iter().zip(s_vecs.iter()) {
+            for i in 0..half {
+                let e0 = e[2 * i];
+                let e1 = e[2 * i + 1];
+                let s0 = s[2 * i];
+                let s1 = s[2 * i + 1];
+                c0 += e0 * s0;
+                c2 += (e0 + e1) * (s0 + s1);
+            }
+        }
+        let r = push_masked_product2_round(
+            c0,
+            c2,
+            round,
+            &batch_mask,
+            rho_batch,
+            &mut acc_batch_mask,
+            &mut batch_rounds,
+            &mut r_g,
+            transcript,
+        );
+        for (e, s) in e_vecs.iter_mut().zip(s_vecs.iter_mut()) {
+            fold_lsb_in_place(e, r);
+            fold_lsb_in_place(s, r);
+        }
+    }
+
+    let claim_lo_scales: Vec<Gf128> = e_vecs.into_iter().map(|v| v[0]).collect();
+    drop(s_vecs);
+
+    // Phase 1b: Word-level rounds 7..ell
+    let mut w_full = vec![Gf128::ZERO; packed_len];
+    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
+        let owned_eq;
+        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+            Some(tbl) => tbl.as_slice(),
+            None => {
+                owned_eq = eq_table(hi_pt);
+                &owned_eq
+            }
+        };
+        let mut comp_scales: Vec<(usize, Gf128)> = Vec::new();
+        for &ci in group_claims {
+            let cid = claims[ci].comp_id;
+            let sc = claim_lo_scales[ci];
+            if let Some(entry) = comp_scales.iter_mut().find(|(c, _)| *c == cid) {
+                entry.1 += sc;
+            } else {
+                comp_scales.push((cid, sc));
+            }
+        }
+        for (cid, scale) in comp_scales {
+            if scale.is_zero() {
+                continue;
+            }
+            let spec = &layout.components[cid];
+            let dst = &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()];
+            if dst.len() >= 8192 {
+                dst.par_chunks_mut(4096)
+                    .zip(eq_hi.par_chunks(4096))
+                    .for_each(|(d, e)| Gf128::axpy_slice(d, e, scale));
+            } else {
+                Gf128::axpy_slice(dst, eq_hi, scale);
+            }
+        }
+    }
+    cached_eq_hi.clear();
+    drop(cached_eq_hi);
+
+    let eq_r_g_lo = eq_table(&r_g[..7]);
+    let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
+    let half_words = packed_len / 2;
+
+    let (v_g, mut p_half_buf) = if packed_len <= (1usize << 25) {
+        let mut g_full: Vec<Gf128> = Vec::with_capacity(packed_len);
+        unsafe {
+            g_full.set_len(packed_len);
+        }
+        g_full
+            .par_chunks_mut(8192)
+            .zip(committed.packed.par_chunks(8192))
+            .for_each(|(gc, pc)| {
+                for (dst, &src) in gc.iter_mut().zip(pc.iter()) {
+                    *dst = lut_g_lo.eval_u128(src.0);
+                }
+            });
+        prove_masked_product2_with_state(
+            &mut g_full,
+            &mut w_full,
+            7,
+            total_log_bits,
+            &batch_mask,
+            rho_batch,
+            &mut acc_batch_mask,
+            &mut batch_rounds,
+            &mut r_g,
+            transcript,
+        );
+        (g_full[0], g_full)
+    } else {
+        let (c0, c2) = (0..half_words)
+            .into_par_iter()
+            .chunks(2048)
+            .map(|chunk| {
+                let mut s0 = Gf128::ZERO;
+                let mut s2 = Gf128::ZERO;
+                for i in chunk {
+                    let g0 = lut_g_lo.eval_u128(committed.packed[2 * i].0);
+                    let g1 = lut_g_lo.eval_u128(committed.packed[2 * i + 1].0);
+                    let w0 = w_full[2 * i];
+                    let w1 = w_full[2 * i + 1];
+                    s0 += g0 * w0;
+                    s2 += (g0 + g1) * (w0 + w1);
+                }
+                (s0, s2)
+            })
+            .reduce(
+                || (Gf128::ZERO, Gf128::ZERO),
+                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+            );
+        let r7 = push_masked_product2_round(
+            c0,
+            c2,
+            7,
+            &batch_mask,
+            rho_batch,
+            &mut acc_batch_mask,
+            &mut batch_rounds,
+            &mut r_g,
+            transcript,
+        );
+        fold_lsb_in_place(&mut w_full, r7);
+        let mut g_half: Vec<Gf128> = Vec::with_capacity(half_words);
+        unsafe {
+            g_half.set_len(half_words);
+        }
+        g_half
+            .par_chunks_mut(4096)
+            .enumerate()
+            .for_each(|(ci, gc)| {
+                let base = ci * 4096;
+                for j in 0..gc.len() {
+                    let idx = (base + j) * 2;
+                    let g0 = lut_g_lo.eval_u128(committed.packed[idx].0);
+                    let g1 = lut_g_lo.eval_u128(committed.packed[idx + 1].0);
+                    gc[j] = g0 + r7 * (g1 + g0);
+                }
+            });
+        prove_masked_product2_with_state(
+            &mut g_half,
+            &mut w_full,
+            8,
+            total_log_bits,
+            &batch_mask,
+            rho_batch,
+            &mut acc_batch_mask,
+            &mut batch_rounds,
+            &mut r_g,
+            transcript,
+        );
+        (g_half[0], g_half)
+    };
+
+    let batch_mask_eval = acc_batch_mask;
+    transcript.absorb_gf128(b"zk-sc-mask-eval", batch_mask_eval);
+    let batch_sumcheck = ZkSumcheckProof {
+        mask_sum: batch_mask_sum,
+        masked_rounds: SumcheckProof {
+            rounds: batch_rounds,
+        },
+        mask_eval: batch_mask_eval,
+    };
+    transcript.absorb_gf128(b"mosaic-vg", v_g);
+
+    // Phase 2: Ring Switching (blinded `rs_partials` + masked `rs_sumcheck`).
+    let r_g_hi = &r_g[7..];
+    let mut a_full = w_full;
+    eq_table_into(&mut a_full, r_g_hi);
+
+    let rs_partials = accumulate_128_bit_sums(&committed.packed, &a_full, true).to_vec();
+    transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
+    let r_pp = transcript.challenge_vec(7);
+
+    let eq_r_pp = eq_table(&r_pp);
+    let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+    a_full.par_chunks_mut(8192).for_each(|chunk| {
+        for v in chunk.iter_mut() {
+            *v = lut_l.eval_u128(v.0);
+        }
+    });
+
+    let rs_mask_sum = rs_mask.total_sum();
+    transcript.absorb_gf128(b"zk-sc-mask-sum", rs_mask_sum);
+    let rho_rs = transcript.challenge_nonzero();
+
+    let (rs_c0, rs_c2) = if half_words >= 8192 {
+        committed
+            .packed
+            .par_chunks(8192)
+            .zip(a_full.par_chunks(8192))
+            .map(|(pc, ac)| Gf128::product2_sum(pc, ac))
+            .reduce(
+                || (Gf128::ZERO, Gf128::ZERO),
+                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+            )
+    } else {
+        Gf128::product2_sum(&committed.packed, &a_full)
+    };
+
+    let mut rs_rounds = Vec::with_capacity(packed_log_len);
+    let mut r_star = Vec::with_capacity(packed_log_len);
+    let mut acc_rs_mask = Gf128::ZERO;
+    let rs_r0 = push_masked_product2_round(
+        rs_c0,
+        rs_c2,
+        0,
+        &rs_mask,
+        rho_rs,
+        &mut acc_rs_mask,
+        &mut rs_rounds,
+        &mut r_star,
+        transcript,
+    );
+
+    fold_lsb_in_place(&mut a_full, rs_r0);
+    p_half_buf.clear();
+    if p_half_buf.capacity() < half_words {
+        p_half_buf.reserve_exact(half_words);
+    }
+    unsafe {
+        p_half_buf.set_len(half_words);
+    }
+    fold_lsb_from_slice(&committed.packed, &mut p_half_buf, rs_r0);
+
+    prove_masked_product2_with_state(
+        &mut p_half_buf,
+        &mut a_full,
+        1,
+        packed_log_len,
+        &rs_mask,
+        rho_rs,
+        &mut acc_rs_mask,
+        &mut rs_rounds,
+        &mut r_star,
+        transcript,
+    );
+    let v_star = p_half_buf[0];
+    drop(p_half_buf);
+    drop(a_full);
+
+    let rs_mask_eval = acc_rs_mask;
+    transcript.absorb_gf128(b"zk-sc-mask-eval", rs_mask_eval);
+    let rs_sumcheck = ZkSumcheckProof {
+        mask_sum: rs_mask_sum,
+        masked_rounds: SumcheckProof { rounds: rs_rounds },
+        mask_eval: rs_mask_eval,
+    };
+    transcript.absorb_gf128(b"rs-vstar", v_star);
+
+    // Phase 3: ZK-Ligerito opening for `P_G(r*) = v*`.
+    let ligerito_proof = open_multilinear_zk(
+        committed.ligerito,
+        &committed.packed,
+        &r_star,
+        v_star,
+        rng,
+        transcript,
+    )?;
+
+    // Open both sumcheck masks cleanly in one `ZkSmallVectorPcs` proof.
+    let sc_claims = vec![
+        ZkSmallLinearClaim {
+            offset: 0,
+            weights: Char2MaskPoly::linear_weights_for_sum(total_log_bits, 2),
+            value: batch_sumcheck.mask_sum,
+        },
+        ZkSmallLinearClaim {
+            offset: 0,
+            weights: Char2MaskPoly::linear_weights_for_eval(&r_g, 2),
+            value: batch_sumcheck.mask_eval,
+        },
+        ZkSmallLinearClaim {
+            offset: rs_mask_off,
+            weights: Char2MaskPoly::linear_weights_for_sum(packed_log_len, 2),
+            value: rs_sumcheck.mask_sum,
+        },
+        ZkSmallLinearClaim {
+            offset: rs_mask_off,
+            weights: Char2MaskPoly::linear_weights_for_eval(&r_star, 2),
+            value: rs_sumcheck.mask_eval,
+        },
+    ];
+    let sc_mask_proof = sc_mask_pcs.open_linear_claims(&sc_claims, rng, transcript);
+
+    Ok(MosaicZkProof {
+        cm_sc_mask,
+        sc_mask_log_m,
+        batch_sumcheck,
+        v_g,
+        rs_partials,
+        rs_sumcheck,
+        v_star,
+        ligerito_proof,
+        sc_mask_proof,
+    })
+}
+
+/// Verify a Zero-Knowledge MosaicPCS opening against commitment `cm_G`.
+pub fn verify_mosaic_zk(
+    layout: &MosaicLayout,
+    commitment: &LigeritoCommitment,
+    claims: &[BitClaim],
+    proof: &MosaicZkProof,
+    transcript: &mut Transcript,
+) -> Result<(), MosaicError> {
+    if claims.is_empty() {
+        return Err(MosaicError::Verify("empty claim list"));
+    }
+    if layout.total_log_bits != layout.packed_log_len + 7
+        || layout.packed_log_len < LIGERITO_ZK_MIN_LOG_SIZE
+    {
+        return Err(MosaicError::Verify("invalid ZK-Mosaic layout dimensions"));
+    }
+    if commitment.log_size != layout.packed_log_len {
+        return Err(MosaicError::Verify("commitment log_size mismatch"));
+    }
+    let cfg = LigeritoConfig::for_log_size_zk(layout.packed_log_len);
+    let blind_words = LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);
+    for spec in &layout.components {
+        if spec.word_offset + spec.word_len() > (1usize << layout.packed_log_len) - blind_words {
+            return Err(MosaicError::Verify(
+                "ZK-Mosaic component overlaps blinding region",
+            ));
+        }
+    }
+    for claim in claims {
+        let spec = layout
+            .components
+            .get(claim.comp_id)
+            .ok_or(MosaicError::InvalidComponent(claim.comp_id))?;
+        if claim.point.len() != spec.log_bits {
+            return Err(MosaicError::ClaimPointMismatch {
+                actual: claim.point.len(),
+                expected: spec.log_bits,
+            });
+        }
+    }
+
+    transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
+    for claim in claims {
+        transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);
+        transcript.absorb_gf128_slice(b"mosaic-pt", &claim.point);
+        transcript.absorb_gf128(b"mosaic-val", claim.value);
+    }
+    let alphas = transcript.challenge_vec(claims.len());
+    let batch_target = claims
+        .iter()
+        .zip(&alphas)
+        .fold(Gf128::ZERO, |acc, (c, &a)| acc + a * c.value);
+
+    transcript.absorb_hash(b"mosaic-zk-sc-cm", &proof.cm_sc_mask);
+    transcript.absorb_u64(b"mosaic-zk-sc-logm", proof.sc_mask_log_m as u64);
+
+    let (r_g, batch_final, _) = verify_masked_sumcheck(
+        &proof.batch_sumcheck,
+        batch_target,
+        layout.total_log_bits,
+        2,
+        transcript,
+    )
+    .ok_or(MosaicError::Verify("ZK batch sumcheck failed"))?;
+
+    let mut w_at_rg = Gf128::ZERO;
+    for (claim, &alpha) in claims.iter().zip(&alphas) {
+        let spec = &layout.components[claim.comp_id];
+        let local_eq = eq_eval(&claim.point, &r_g[..spec.log_bits]);
+        let suffix_eq = eq_eval_bool(&r_g[spec.log_bits..], spec.suffix);
+        w_at_rg += alpha * local_eq * suffix_eq;
+    }
+    if batch_final != proof.v_g * w_at_rg {
+        return Err(MosaicError::Verify("ZK batch sumcheck terminal mismatch"));
+    }
+    transcript.absorb_gf128(b"mosaic-vg", proof.v_g);
+
+    if proof.rs_partials.len() != 128 {
+        return Err(MosaicError::Verify("rs_partials length != 128"));
+    }
+    let eq_r_g_lo = eq_table(&r_g[..7]);
+    let recomposed_vg = Gf128::dot(&proof.rs_partials, &eq_r_g_lo);
+    if recomposed_vg != proof.v_g {
+        return Err(MosaicError::Verify("ZK ring switch partial sum != v_g"));
+    }
+    transcript.absorb_gf128_slice(b"rs-partials", &proof.rs_partials);
+    let r_pp = transcript.challenge_vec(7);
+
+    let mut t_vec = [Gf128::ZERO; 128];
+    for (u, &su) in proof.rs_partials.iter().enumerate() {
+        let bit_u = 1u128 << u;
+        let mut raw = su.0;
+        while raw != 0 {
+            let j = raw.trailing_zeros() as usize;
+            t_vec[j].0 |= bit_u;
+            raw &= raw - 1;
+        }
+    }
+    let eq_r_pp = eq_table(&r_pp);
+    let rs_target = Gf128::dot(&t_vec, &eq_r_pp);
+
+    let (r_star, rs_final, _) = verify_masked_sumcheck(
+        &proof.rs_sumcheck,
+        rs_target,
+        layout.packed_log_len,
+        2,
+        transcript,
+    )
+    .ok_or(MosaicError::Verify("ZK ring switch sumcheck failed"))?;
+
+    let a_at_rstar = eval_ring_switch_eq_indicator(&r_pp, &r_g[7..], &r_star);
+    if rs_final != proof.v_star * a_at_rstar {
+        return Err(MosaicError::Verify("ZK ring switch terminal mismatch"));
+    }
+    transcript.absorb_gf128(b"rs-vstar", proof.v_star);
+
+    verify_multilinear_zk(
+        commitment,
+        &r_star,
+        proof.v_star,
+        &proof.ligerito_proof,
+        transcript,
+    )?;
+
+    let rs_mask_off = layout.total_log_bits * 3;
+    let sc_claims = vec![
+        ZkSmallLinearClaim {
+            offset: 0,
+            weights: Char2MaskPoly::linear_weights_for_sum(layout.total_log_bits, 2),
+            value: proof.batch_sumcheck.mask_sum,
+        },
+        ZkSmallLinearClaim {
+            offset: 0,
+            weights: Char2MaskPoly::linear_weights_for_eval(&r_g, 2),
+            value: proof.batch_sumcheck.mask_eval,
+        },
+        ZkSmallLinearClaim {
+            offset: rs_mask_off,
+            weights: Char2MaskPoly::linear_weights_for_sum(layout.packed_log_len, 2),
+            value: proof.rs_sumcheck.mask_sum,
+        },
+        ZkSmallLinearClaim {
+            offset: rs_mask_off,
+            weights: Char2MaskPoly::linear_weights_for_eval(&r_star, 2),
+            value: proof.rs_sumcheck.mask_eval,
+        },
+    ];
+    verify_small_linear_claims(
+        &proof.cm_sc_mask,
+        proof.sc_mask_log_m,
+        &sc_claims,
+        &proof.sc_mask_proof,
+        transcript,
+    )
+    .map_err(MosaicError::Verify)?;
+
+    Ok(())
+}
+
+// ============================================================================
+// Shared-Context Zero-Knowledge MosaicPCS (`ZkProverCtx` / `ZkVerifierCtx`)
+// ============================================================================
+
+/// Prover-side MosaicPCS bit claim whose unblinded value is bound to `ZkProverCtx`.
+#[derive(Clone, Debug)]
+pub struct ZkBitClaim {
+    pub comp_id: usize,
+    pub point: Vec<Gf128>,
+    pub value: ZkVal,
+}
+
+/// Verifier-side MosaicPCS bit claim whose symbolic value is bound to `ZkVerifierCtx`.
+#[derive(Clone, Debug)]
+pub struct ZkVerifyBitClaim {
+    pub comp_id: usize,
+    pub point: Vec<Gf128>,
+    pub value_lin: ZkLinear,
+}
+
+/// Zero-Knowledge MosaicPCS proof sharing the caller's `ZkProverCtx` (`cm_zk_aux`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MosaicZkSharedProof {
+    pub batch_sumcheck: SumcheckProof,
+    pub v_g: Gf128,
+    pub rs_partials: Vec<Gf128>,
+    pub rs_sumcheck: SumcheckProof,
+    pub v_star: Gf128,
+    pub ligerito_proof: LigeritoZkProof,
+}
+
+fn prove_product2_with_masker(
+    f: &mut Vec<Gf128>,
+    g: &mut Vec<Gf128>,
+    start_round: usize,
+    end_round: usize,
+    masker: &mut ZkRoundMasker,
+    rounds_out: &mut Vec<RoundPoly>,
+    challenges_out: &mut Vec<Gf128>,
+    transcript: &mut Transcript,
+) {
+    debug_assert_eq!(f.len(), g.len());
+    for k in start_round..end_round {
+        let half = f.len() / 2;
+        let (c0, c2) = if half >= 8192 {
+            f.par_chunks(8192)
+                .zip(g.par_chunks(8192))
+                .map(|(fc, gc)| Gf128::product2_sum(fc, gc))
+                .reduce(
+                    || (Gf128::ZERO, Gf128::ZERO),
+                    |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+                )
+        } else {
+            Gf128::product2_sum(f, g)
+        };
+        let plain_rp = RoundPoly {
+            coeffs: vec![c0, c2],
+        };
+        let (sent_rp, r) = masker.mask_and_absorb_round(k, &plain_rp, transcript);
+        rounds_out.push(sent_rp);
+        challenges_out.push(r);
+        fold_lsb_in_place(f, r);
+        fold_lsb_in_place(g, r);
+    }
+}
+
+/// Open all `ZkBitClaim`s simultaneously without absorbing secret claim values into the transcript,
+/// masking both batching and ring-switching sumchecks inside `zk`.
+pub fn open_mosaic_zk_with_ctx(
+    committed: MosaicCommitted,
+    claims: &[ZkBitClaim],
+    zk: &mut ZkProverCtx,
+    rng: &mut ZkRng,
+    transcript: &mut Transcript,
+) -> Result<MosaicZkSharedProof, MosaicError> {
+    assert!(!claims.is_empty(), "MosaicPCS requires at least one claim");
+    let layout = &committed.layout;
+    let total_log_bits = layout.total_log_bits;
+    let packed_log_len = layout.packed_log_len;
+    let packed_len = layout.packed_len();
+
+    for claim in claims {
+        let spec = layout
+            .components
+            .get(claim.comp_id)
+            .ok_or(MosaicError::InvalidComponent(claim.comp_id))?;
+        if claim.point.len() != spec.log_bits {
+            return Err(MosaicError::ClaimPointMismatch {
+                actual: claim.point.len(),
+                expected: spec.log_bits,
+            });
+        }
+    }
+
+    // Secret `claim.value` is bound via `ZkProverCtx` (`cm_zk_aux`), NEVER absorbed plaintext!
+    transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
+    for claim in claims {
+        transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);
+        transcript.absorb_gf128_slice(b"mosaic-pt", &claim.point);
+    }
+    let alphas = transcript.challenge_vec(claims.len());
+
+    let mut batch_target_val = Gf128::ZERO;
+    let mut batch_target_lin = ZkLinear::zero();
+    for (claim, &alpha) in claims.iter().zip(&alphas) {
+        batch_target_val += alpha * claim.value.val;
+        batch_target_lin.add_scaled_in_place(&claim.value.lin, alpha);
+    }
+    batch_target_lin.simplify();
+
+    let mut unique_hi_pts: Vec<&[Gf128]> = Vec::new();
+    let mut hi_groups: Vec<Vec<usize>> = Vec::new();
+    for (ci, c) in claims.iter().enumerate() {
+        let hi_pt = &c.point[7..];
+        if let Some(pos) = unique_hi_pts.iter().position(|&p| p == hi_pt) {
+            hi_groups[pos].push(ci);
+        } else {
+            unique_hi_pts.push(hi_pt);
+            hi_groups.push(vec![ci]);
+        }
+    }
+
+    let mut cached_eq_hi: Vec<Option<Vec<Gf128>>> = vec![None; unique_hi_pts.len()];
+    {
+        let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
+        order.sort_by_key(|&idx| unique_hi_pts[idx].len());
+        let mut budget_elems: usize = 1usize << 24;
+        let mut to_cache: Vec<usize> = Vec::new();
+        for idx in order {
+            let sz = 1usize << unique_hi_pts[idx].len();
+            if sz <= budget_elems {
+                budget_elems -= sz;
+                to_cache.push(idx);
+            }
+        }
+        let built: Vec<(usize, Vec<Gf128>)> = to_cache
+            .into_par_iter()
+            .map(|idx| (idx, eq_table(unique_hi_pts[idx])))
+            .collect();
+        for (idx, tbl) in built {
+            cached_eq_hi[idx] = Some(tbl);
+        }
+    }
+
+    let mut s_vecs: Vec<Vec<Gf128>> = vec![Vec::new(); claims.len()];
+    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
+        let owned_eq;
+        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+            Some(tbl) => tbl.as_slice(),
+            None => {
+                owned_eq = eq_table(hi_pt);
+                &owned_eq
+            }
+        };
+        let mut unique_comps: Vec<usize> = Vec::new();
+        for &ci in group_claims {
+            let cid = claims[ci].comp_id;
+            if !unique_comps.contains(&cid) {
+                unique_comps.push(cid);
+            }
+        }
+        let use_inner_par = unique_comps.len() <= 2
+            || unique_comps
+                .iter()
+                .any(|&cid| layout.components[cid].word_len() >= 131_072);
+        let comp_sums: Vec<(usize, [Gf128; 128])> = if use_inner_par {
+            unique_comps
+                .iter()
+                .map(|&cid| {
+                    let spec = &layout.components[cid];
+                    let slice =
+                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                    (cid, accumulate_128_bit_sums(slice, eq_hi, true))
+                })
+                .collect()
+        } else {
+            unique_comps
+                .par_iter()
+                .map(|&cid| {
+                    let spec = &layout.components[cid];
+                    let slice =
+                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                    (cid, accumulate_128_bit_sums(slice, eq_hi, false))
+                })
+                .collect()
+        };
+        for &ci in group_claims {
+            let cid = claims[ci].comp_id;
+            let (_, sums) = comp_sums.iter().find(|&&(c, _)| c == cid).unwrap();
+            s_vecs[ci] = sums.to_vec();
+        }
+    }
+
+    let mut e_vecs: Vec<Vec<Gf128>> = claims
+        .iter()
+        .zip(&alphas)
+        .map(|(claim, &alpha)| {
+            let mut eq_lo = eq_table(&claim.point[..7]);
+            Gf128::mul_slice_assign(&mut eq_lo, alpha);
+            eq_lo
+        })
+        .collect();
+
+    let mut batch_masker = zk.begin_sumcheck(
+        total_log_bits,
+        2,
+        batch_target_val,
+        &batch_target_lin,
+        transcript,
+    );
+    let mut batch_rounds = Vec::with_capacity(total_log_bits);
+    let mut r_g = Vec::with_capacity(total_log_bits);
+
+    for round in 0..7 {
+        let half = s_vecs[0].len() / 2;
+        let mut c0 = Gf128::ZERO;
+        let mut c2 = Gf128::ZERO;
+        for (e, s) in e_vecs.iter().zip(s_vecs.iter()) {
+            for i in 0..half {
+                let e0 = e[2 * i];
+                let e1 = e[2 * i + 1];
+                let s0 = s[2 * i];
+                let s1 = s[2 * i + 1];
+                c0 += e0 * s0;
+                c2 += (e0 + e1) * (s0 + s1);
+            }
+        }
+        let plain_rp = RoundPoly {
+            coeffs: vec![c0, c2],
+        };
+        let (sent_rp, r) = batch_masker.mask_and_absorb_round(round, &plain_rp, transcript);
+        batch_rounds.push(sent_rp);
+        r_g.push(r);
+        for (e, s) in e_vecs.iter_mut().zip(s_vecs.iter_mut()) {
+            fold_lsb_in_place(e, r);
+            fold_lsb_in_place(s, r);
+        }
+    }
+
+    let claim_lo_scales: Vec<Gf128> = e_vecs.into_iter().map(|v| v[0]).collect();
+    drop(s_vecs);
+
+    let mut w_full = vec![Gf128::ZERO; packed_len];
+    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
+        let owned_eq;
+        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+            Some(tbl) => tbl.as_slice(),
+            None => {
+                owned_eq = eq_table(hi_pt);
+                &owned_eq
+            }
+        };
+        let mut comp_scales: Vec<(usize, Gf128)> = Vec::new();
+        for &ci in group_claims {
+            let cid = claims[ci].comp_id;
+            let sc = claim_lo_scales[ci];
+            if let Some(entry) = comp_scales.iter_mut().find(|(c, _)| *c == cid) {
+                entry.1 += sc;
+            } else {
+                comp_scales.push((cid, sc));
+            }
+        }
+        for (cid, scale) in comp_scales {
+            if scale.is_zero() {
+                continue;
+            }
+            let spec = &layout.components[cid];
+            let dst = &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()];
+            if dst.len() >= 8192 {
+                dst.par_chunks_mut(4096)
+                    .zip(eq_hi.par_chunks(4096))
+                    .for_each(|(d, e)| Gf128::axpy_slice(d, e, scale));
+            } else {
+                Gf128::axpy_slice(dst, eq_hi, scale);
+            }
+        }
+    }
+    cached_eq_hi.clear();
+    drop(cached_eq_hi);
+
+    let eq_r_g_lo = eq_table(&r_g[..7]);
+    let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
+    let half_words = packed_len / 2;
+
+    let (v_g, mut p_half_buf) = if packed_len <= (1usize << 25) {
+        let mut g_full: Vec<Gf128> = Vec::with_capacity(packed_len);
+        unsafe {
+            g_full.set_len(packed_len);
+        }
+        g_full
+            .par_chunks_mut(8192)
+            .zip(committed.packed.par_chunks(8192))
+            .for_each(|(gc, pc)| {
+                for (dst, &src) in gc.iter_mut().zip(pc.iter()) {
+                    *dst = lut_g_lo.eval_u128(src.0);
+                }
+            });
+        prove_product2_with_masker(
+            &mut g_full,
+            &mut w_full,
+            7,
+            total_log_bits,
+            &mut batch_masker,
+            &mut batch_rounds,
+            &mut r_g,
+            transcript,
+        );
+        (g_full[0], g_full)
+    } else {
+        let (c0, c2) = (0..half_words)
+            .into_par_iter()
+            .chunks(2048)
+            .map(|chunk| {
+                let mut s0 = Gf128::ZERO;
+                let mut s2 = Gf128::ZERO;
+                for i in chunk {
+                    let g0 = lut_g_lo.eval_u128(committed.packed[2 * i].0);
+                    let g1 = lut_g_lo.eval_u128(committed.packed[2 * i + 1].0);
+                    let w0 = w_full[2 * i];
+                    let w1 = w_full[2 * i + 1];
+                    s0 += g0 * w0;
+                    s2 += (g0 + g1) * (w0 + w1);
+                }
+                (s0, s2)
+            })
+            .reduce(
+                || (Gf128::ZERO, Gf128::ZERO),
+                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+            );
+        let plain_rp7 = RoundPoly {
+            coeffs: vec![c0, c2],
+        };
+        let (sent_rp7, r7) = batch_masker.mask_and_absorb_round(7, &plain_rp7, transcript);
+        batch_rounds.push(sent_rp7);
+        r_g.push(r7);
+        fold_lsb_in_place(&mut w_full, r7);
+        let mut g_half: Vec<Gf128> = Vec::with_capacity(half_words);
+        unsafe {
+            g_half.set_len(half_words);
+        }
+        g_half
+            .par_chunks_mut(4096)
+            .enumerate()
+            .for_each(|(ci, gc)| {
+                let base = ci * 4096;
+                for j in 0..gc.len() {
+                    let idx = (base + j) * 2;
+                    let g0 = lut_g_lo.eval_u128(committed.packed[idx].0);
+                    let g1 = lut_g_lo.eval_u128(committed.packed[idx + 1].0);
+                    gc[j] = g0 + r7 * (g1 + g0);
+                }
+            });
+        prove_product2_with_masker(
+            &mut g_half,
+            &mut w_full,
+            8,
+            total_log_bits,
+            &mut batch_masker,
+            &mut batch_rounds,
+            &mut r_g,
+            transcript,
+        );
+        (g_half[0], g_half)
+    };
+
+    let w_at_rg = w_full[0];
+    let batch_final_zv = zk.finish_sumcheck(batch_masker, &r_g, v_g * w_at_rg);
+    zk.assert_eq(&batch_final_zv.lin, &ZkLinear::public(v_g * w_at_rg));
+    transcript.absorb_gf128(b"mosaic-vg", v_g);
+
+    // Phase 2: Ring Switching
+    let mut a_full = w_full;
+    eq_table_into(&mut a_full, &r_g[7..]);
+
+    let rs_partials = accumulate_128_bit_sums(&committed.packed, &a_full, true).to_vec();
+    transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
+    let r_pp = transcript.challenge_vec(7);
+
+    let eq_r_pp = eq_table(&r_pp);
+    let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+    a_full.par_chunks_mut(8192).for_each(|chunk| {
+        for v in chunk.iter_mut() {
+            *v = lut_l.eval_u128(v.0);
+        }
+    });
+
+    let mut t_vec = [Gf128::ZERO; 128];
+    for (u, &su) in rs_partials.iter().enumerate() {
+        let bit_u = 1u128 << u;
+        let mut raw = su.0;
+        while raw != 0 {
+            let j = raw.trailing_zeros() as usize;
+            t_vec[j].0 |= bit_u;
+            raw &= raw - 1;
+        }
+    }
+    let rs_target = Gf128::dot(&t_vec, &eq_r_pp);
+
+    let mut rs_masker = zk.begin_sumcheck(
+        packed_log_len,
+        2,
+        rs_target,
+        &ZkLinear::public(rs_target),
+        transcript,
+    );
+    let (rs_c0, rs_c2) = if half_words >= 8192 {
+        committed
+            .packed
+            .par_chunks(8192)
+            .zip(a_full.par_chunks(8192))
+            .map(|(pc, ac)| Gf128::product2_sum(pc, ac))
+            .reduce(
+                || (Gf128::ZERO, Gf128::ZERO),
+                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+            )
+    } else {
+        Gf128::product2_sum(&committed.packed, &a_full)
+    };
+
+    let mut rs_rounds = Vec::with_capacity(packed_log_len);
+    let mut r_star = Vec::with_capacity(packed_log_len);
+    let plain_rs0 = RoundPoly {
+        coeffs: vec![rs_c0, rs_c2],
+    };
+    let (sent_rs0, rs_r0) = rs_masker.mask_and_absorb_round(0, &plain_rs0, transcript);
+    rs_rounds.push(sent_rs0);
+    r_star.push(rs_r0);
+
+    fold_lsb_in_place(&mut a_full, rs_r0);
+    p_half_buf.clear();
+    if p_half_buf.capacity() < half_words {
+        p_half_buf.reserve_exact(half_words);
+    }
+    unsafe {
+        p_half_buf.set_len(half_words);
+    }
+    fold_lsb_from_slice(&committed.packed, &mut p_half_buf, rs_r0);
+
+    prove_product2_with_masker(
+        &mut p_half_buf,
+        &mut a_full,
+        1,
+        packed_log_len,
+        &mut rs_masker,
+        &mut rs_rounds,
+        &mut r_star,
+        transcript,
+    );
+    let v_star = p_half_buf[0];
+    let a_star = a_full[0];
+    drop(p_half_buf);
+    drop(a_full);
+
+    let rs_final_zv = zk.finish_sumcheck(rs_masker, &r_star, v_star * a_star);
+    zk.assert_eq(&rs_final_zv.lin, &ZkLinear::public(v_star * a_star));
+    transcript.absorb_gf128(b"rs-vstar", v_star);
+
+    let ligerito_proof = open_multilinear_zk(
+        committed.ligerito,
+        &committed.packed,
+        &r_star,
+        v_star,
+        rng,
+        transcript,
+    )?;
+
+    Ok(MosaicZkSharedProof {
+        batch_sumcheck: SumcheckProof {
+            rounds: batch_rounds,
+        },
+        v_g,
+        rs_partials,
+        rs_sumcheck: SumcheckProof { rounds: rs_rounds },
+        v_star,
+        ligerito_proof,
+    })
+}
+
+/// Verify a Zero-Knowledge MosaicPCS opening against `cm_G`, binding all linear
+/// sumcheck mask equations into the caller's `ZkVerifierCtx`.
+pub fn verify_mosaic_zk_with_ctx(
+    layout: &MosaicLayout,
+    commitment: &LigeritoCommitment,
+    claims: &[ZkVerifyBitClaim],
+    proof: &MosaicZkSharedProof,
+    zk: &mut ZkVerifierCtx<'_>,
+    transcript: &mut Transcript,
+) -> Result<(), MosaicError> {
+    if claims.is_empty() {
+        return Err(MosaicError::Verify("empty claim list"));
+    }
+    if layout.total_log_bits != layout.packed_log_len + 7
+        || layout.packed_log_len < LIGERITO_ZK_MIN_LOG_SIZE
+    {
+        return Err(MosaicError::Verify("invalid ZK-Mosaic layout dimensions"));
+    }
+    if commitment.log_size != layout.packed_log_len {
+        return Err(MosaicError::Verify("commitment log_size mismatch"));
+    }
+    let cfg = LigeritoConfig::for_log_size_zk(layout.packed_log_len);
+    let blind_words = LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);
+    for spec in &layout.components {
+        if spec.word_offset + spec.word_len() > (1usize << layout.packed_log_len) - blind_words {
+            return Err(MosaicError::Verify(
+                "ZK-Mosaic component overlaps blinding region",
+            ));
+        }
+    }
+    for claim in claims {
+        let spec = layout
+            .components
+            .get(claim.comp_id)
+            .ok_or(MosaicError::InvalidComponent(claim.comp_id))?;
+        if claim.point.len() != spec.log_bits {
+            return Err(MosaicError::ClaimPointMismatch {
+                actual: claim.point.len(),
+                expected: spec.log_bits,
+            });
+        }
+    }
+
+    transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
+    for claim in claims {
+        transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);
+        transcript.absorb_gf128_slice(b"mosaic-pt", &claim.point);
+    }
+    let alphas = transcript.challenge_vec(claims.len());
+    let mut batch_target_lin = ZkLinear::zero();
+    for (c, &alpha) in claims.iter().zip(&alphas) {
+        batch_target_lin.add_scaled_in_place(&c.value_lin, alpha);
+    }
+    batch_target_lin.simplify();
+
+    let (r_g, batch_final_lin) = zk
+        .verify_sumcheck(
+            &proof.batch_sumcheck,
+            &batch_target_lin,
+            layout.total_log_bits,
+            2,
+            transcript,
+        )
+        .map_err(MosaicError::Verify)?;
+
+    let mut w_at_rg = Gf128::ZERO;
+    for (claim, &alpha) in claims.iter().zip(&alphas) {
+        let spec = &layout.components[claim.comp_id];
+        let local_eq = eq_eval(&claim.point, &r_g[..spec.log_bits]);
+        let suffix_eq = eq_eval_bool(&r_g[spec.log_bits..], spec.suffix);
+        w_at_rg += alpha * local_eq * suffix_eq;
+    }
+    zk.assert_eq(&batch_final_lin, &ZkLinear::public(proof.v_g * w_at_rg));
+    transcript.absorb_gf128(b"mosaic-vg", proof.v_g);
+
+    if proof.rs_partials.len() != 128 {
+        return Err(MosaicError::Verify("rs_partials length != 128"));
+    }
+    let eq_r_g_lo = eq_table(&r_g[..7]);
+    let recomposed_vg = Gf128::dot(&proof.rs_partials, &eq_r_g_lo);
+    if recomposed_vg != proof.v_g {
+        return Err(MosaicError::Verify("ZK ring switch partial sum != v_g"));
+    }
+    transcript.absorb_gf128_slice(b"rs-partials", &proof.rs_partials);
+    let r_pp = transcript.challenge_vec(7);
+
+    let mut t_vec = [Gf128::ZERO; 128];
+    for (u, &su) in proof.rs_partials.iter().enumerate() {
+        let bit_u = 1u128 << u;
+        let mut raw = su.0;
+        while raw != 0 {
+            let j = raw.trailing_zeros() as usize;
+            t_vec[j].0 |= bit_u;
+            raw &= raw - 1;
+        }
+    }
+    let eq_r_pp = eq_table(&r_pp);
+    let rs_target = Gf128::dot(&t_vec, &eq_r_pp);
+
+    let (r_star, rs_final_lin) = zk
+        .verify_sumcheck(
+            &proof.rs_sumcheck,
+            &ZkLinear::public(rs_target),
+            layout.packed_log_len,
+            2,
+            transcript,
+        )
+        .map_err(MosaicError::Verify)?;
+
+    let a_at_rstar = eval_ring_switch_eq_indicator(&r_pp, &r_g[7..], &r_star);
+    zk.assert_eq(&rs_final_lin, &ZkLinear::public(proof.v_star * a_at_rstar));
+    transcript.absorb_gf128(b"rs-vstar", proof.v_star);
+
+    verify_multilinear_zk(
+        commitment,
+        &r_star,
+        proof.v_star,
+        &proof.ligerito_proof,
+        transcript,
+    )?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +2302,173 @@ mod tests {
         bad_proof3.v_star += Gf128::ONE;
         let mut vt_bad3 = Transcript::new(b"test-mosaic");
         assert!(verify_mosaic(&layout, &cm, &claims, &bad_proof3, &mut vt_bad3).is_err());
+    }
+
+    #[test]
+    fn zk_mosaic_pcs_heterogeneous_tamper_and_blinding() {
+        let log_bits = [14usize, 11, 10, 8];
+        let layout = MosaicLayout::from_log_bits_zk(&log_bits).unwrap();
+
+        let make_instance = |seed: u8, wit_salt: u128| {
+            let mut rng = ZkRng::from_seed([seed; 32]);
+            let mut packed = vec![Gf128::ZERO; layout.packed_len()];
+            for (cid, spec) in layout.components.iter().enumerate() {
+                for w in 0..spec.word_len() {
+                    let v = wit_salt
+                        ^ ((cid as u128 + 1) << 100)
+                        ^ ((w as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                        ^ ((w as u128).wrapping_mul(0xbf58_476d_1ce4_e5b9) << 64);
+                    packed[spec.word_offset + w] = Gf128(v);
+                }
+            }
+            let committed = commit_mosaic_zk(layout.clone(), packed.clone(), &mut rng).unwrap();
+            let cm = committed.commitment();
+
+            let mut claims = Vec::new();
+            for (cid, &lb) in log_bits.iter().enumerate() {
+                let spec = &layout.components[cid];
+                let words = &packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                for rep in 0..2 {
+                    let pt: Vec<Gf128> = (0..lb)
+                        .map(|i| {
+                            Gf128(
+                                ((cid as u128 + 1) << 40)
+                                    ^ ((rep as u128 + 1) << 20)
+                                    ^ (i as u128 * 0x10101 + 7),
+                            )
+                        })
+                        .collect();
+                    let val = eval_bit_component(words, &pt);
+                    claims.push(BitClaim {
+                        comp_id: cid,
+                        point: pt,
+                        value: val,
+                    });
+                }
+            }
+            let mut pt = Transcript::new(b"test-zk-mosaic");
+            let proof = open_mosaic_zk(committed, &claims, &mut rng, &mut pt).unwrap();
+            (cm, claims, proof)
+        };
+
+        let (cm, claims, proof) = make_instance(0x77, 0);
+        let mut vt = Transcript::new(b"test-zk-mosaic");
+        verify_mosaic_zk(&layout, &cm, &claims, &proof, &mut vt).unwrap();
+
+        // Tamper claim value -> reject
+        let mut bad_claims = claims.clone();
+        bad_claims[2].value += Gf128::ONE;
+        let mut vt_b1 = Transcript::new(b"test-zk-mosaic");
+        assert!(verify_mosaic_zk(&layout, &cm, &bad_claims, &proof, &mut vt_b1).is_err());
+
+        // Tamper rs_partials -> reject
+        let mut bad_p = proof.clone();
+        bad_p.rs_partials[3] += Gf128::ONE;
+        let mut vt_b2 = Transcript::new(b"test-zk-mosaic");
+        assert!(verify_mosaic_zk(&layout, &cm, &claims, &bad_p, &mut vt_b2).is_err());
+
+        // Tamper batch_sumcheck.mask_sum -> reject
+        let mut bad_p3 = proof.clone();
+        bad_p3.batch_sumcheck.mask_sum += Gf128::ONE;
+        let mut vt_b3 = Transcript::new(b"test-zk-mosaic");
+        assert!(verify_mosaic_zk(&layout, &cm, &claims, &bad_p3, &mut vt_b3).is_err());
+
+        // Fresh randomness / distinct witness yields completely independent blinded proof elements
+        let (_cm2, _claims2, proof2) = make_instance(0x88, 0);
+        assert_ne!(proof.v_g, proof2.v_g);
+        assert_ne!(proof.v_star, proof2.v_star);
+        assert_ne!(proof.rs_partials, proof2.rs_partials);
+        assert_ne!(
+            proof.batch_sumcheck.masked_rounds,
+            proof2.batch_sumcheck.masked_rounds
+        );
+    }
+
+    #[test]
+    fn zk_mosaic_shared_ctx_secret_claims_and_tamper() {
+        let log_bits = [14usize, 11, 10, 8];
+        let layout = MosaicLayout::from_log_bits_zk(&log_bits).unwrap();
+        let mut rng = ZkRng::from_seed([0x99u8; 32]);
+
+        let mut packed = vec![Gf128::ZERO; layout.packed_len()];
+        for (cid, spec) in layout.components.iter().enumerate() {
+            for w in 0..spec.word_len() {
+                let v = ((cid as u128 + 1) << 96)
+                    ^ ((w as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                packed[spec.word_offset + w] = Gf128(v);
+            }
+        }
+        let committed = commit_mosaic_zk(layout.clone(), packed.clone(), &mut rng).unwrap();
+        let cm = committed.commitment();
+
+        let num_rand_slots = 512usize;
+        let num_prods = 2usize;
+        let mut zk_p = ZkProverCtx::new(num_rand_slots, num_prods, &mut rng);
+        let cm_aux = zk_p.commitment();
+        let aux_log_m = zk_p.log_m();
+
+        let mut pt = Transcript::new(b"test-mosaic-shared-ctx");
+        let mut p_claims = Vec::new();
+        let mut meta = Vec::new();
+        for (cid, &lb) in log_bits.iter().enumerate() {
+            let spec = &layout.components[cid];
+            let words = &packed[spec.word_offset..spec.word_offset + spec.word_len()];
+            let point: Vec<Gf128> = (0..lb)
+                .map(|i| Gf128(((cid as u128 + 1) << 30) ^ (i as u128 * 0x101 + 3)))
+                .collect();
+            let raw_val = eval_bit_component(words, &point);
+            let (blind_val, zv) = zk_p.blind_wire(raw_val, b"secret-claim", &mut pt);
+            meta.push((cid, point.clone(), blind_val));
+            p_claims.push(ZkBitClaim {
+                comp_id: cid,
+                point,
+                value: zv,
+            });
+        }
+        let mosaic_proof =
+            open_mosaic_zk_with_ctx(committed, &p_claims, &mut zk_p, &mut rng, &mut pt).unwrap();
+        let (sc_inits, prods, aux_proof) = zk_p.finish(&mut rng, &mut pt);
+
+        let verify_once = |flip_claim: bool, flip_vg: bool, flip_init: bool| {
+            let mut vt = Transcript::new(b"test-mosaic-shared-ctx");
+            let mut inits = sc_inits.clone();
+            if flip_init {
+                inits[0] += Gf128::ONE;
+            }
+            let mut zk_v = ZkVerifierCtx::new(
+                cm_aux,
+                aux_log_m,
+                num_rand_slots,
+                num_prods,
+                &inits,
+                &prods,
+            )
+            .unwrap();
+            let mut v_claims = Vec::new();
+            for (i, (cid, pt_v, bv)) in meta.iter().enumerate() {
+                let b_use = if flip_claim && i == 1 {
+                    *bv + Gf128::ONE
+                } else {
+                    *bv
+                };
+                let lin = zk_v.unblind_wire(b_use, b"secret-claim", &mut vt).unwrap();
+                v_claims.push(ZkVerifyBitClaim {
+                    comp_id: *cid,
+                    point: pt_v.clone(),
+                    value_lin: lin,
+                });
+            }
+            let mut mp = mosaic_proof.clone();
+            if flip_vg {
+                mp.v_g += Gf128::ONE;
+            }
+            verify_mosaic_zk_with_ctx(&layout, &cm, &v_claims, &mp, &mut zk_v, &mut vt)?;
+            zk_v.finish(&aux_proof, &mut vt).map_err(MosaicError::Verify)
+        };
+
+        verify_once(false, false, false).unwrap();
+        assert!(verify_once(true, false, false).is_err());
+        assert!(verify_once(false, true, false).is_err());
+        assert!(verify_once(false, false, true).is_err());
     }
 }

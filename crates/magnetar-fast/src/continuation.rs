@@ -12,26 +12,32 @@
 use crate::field::{eq_table, ByteBitLut, Gf128};
 use crate::magnetar::{
     commit_magnetar_segment, finish_magnetar_open, prove_magnetar_committed, push_onehot_claims,
-    push_word_claim, rom_digest, verify_magnetar_before_open, MagnetarError, MagnetarProof,
-    MagnetarTimings,
+    push_word_claim, push_zk_onehot_claims, push_zk_verify_onehot_claims,
+    push_zk_verify_word_claim, push_zk_word_claim, rom_digest, verify_magnetar_before_open,
+    MagnetarError, MagnetarProof, MagnetarTimings,
 };
 use crate::mem_cont::{
     commit_mem_scrub, prove_mem_cont_segment, prove_mem_scrub, verify_mem_cont_segment,
     verify_mem_scrub, MemContChallenges, MemContError, MemContSegmentProof, MemScrubProof,
     MemTableWitness,
 };
-use crate::mosaic::{verify_mosaic, BitClaim, MosaicError};
+use crate::mosaic::{verify_mosaic, BitClaim, MosaicError, ZkBitClaim, ZkVerifyBitClaim};
+use crate::rng::ZkRng;
 use crate::rv64i::{
     execute_segment_in_place_with_hints, HintTape, PreprocessedRom, Rv64Error, NUM_VIRTUAL_REGS,
     REG_ADDR_BITS, REG_PUB_IO_0,
 };
 use crate::sparse_ram::{PagedRam, SparseInitialRam, SplitEqLookup};
-use crate::sumcheck::{prove_product2, verify_sumcheck, SumcheckProof};
+use crate::sumcheck::{verify_sumcheck, SumcheckProof};
 use crate::transcript::Transcript;
 use crate::twist_shout::{
-    prove_addr_virtualization, verify_addr_virtualization, AddrVirtProof, TwistShoutError,
+    prove_addr_virtualization_inner, verify_addr_virtualization_inner, AddrVirtProof,
+    TwistShoutError,
 };
 use crate::virtual_spartan::VirtualSpartanBoundaries;
+use crate::zk_sumcheck::{
+    prove_product2_rounds_opt, ZkLinear, ZkProverCtx, ZkVal, ZkVerifierCtx,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -125,6 +131,44 @@ impl SegmentBoundary {
         }
         h.finalize().into()
     }
+
+    /// Salted hiding commitment digest `H("magnetar-salted-seg-boundary-v1" || salt || self.digest())`.
+    pub fn salted_digest(&self, salt: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"magnetar-salted-seg-boundary-v1");
+        h.update(salt);
+        h.update(self.digest());
+        h.finalize().into()
+    }
+}
+
+/// Cryptographically hiding commitment to a [`SegmentBoundary`] with a 256-bit salt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaltedBoundaryCommitment {
+    pub digest: [u8; 32],
+}
+
+/// Commit a [`SegmentBoundary`] with fresh 256-bit randomness from `rng`, returning
+/// `(commitment, salt_opening)`.
+pub fn commit_salted_boundary(
+    boundary: &SegmentBoundary,
+    rng: &mut ZkRng,
+) -> (SaltedBoundaryCommitment, [u8; 32]) {
+    let mut salt = [0u8; 32];
+    rng.fill_bytes(&mut salt);
+    let cm = SaltedBoundaryCommitment {
+        digest: boundary.salted_digest(&salt),
+    };
+    (cm, salt)
+}
+
+/// Verify that `(boundary, salt)` opens `cm`.
+pub fn verify_salted_boundary(
+    boundary: &SegmentBoundary,
+    salt: &[u8; 32],
+    cm: &SaltedBoundaryCommitment,
+) -> bool {
+    boundary.salted_digest(salt) == cm.digest
 }
 
 /// Sum-check proof linking `Delta(r_bit, r_k) = sum_j wa(r_k, j) * inc(r_bit, j)`
@@ -202,7 +246,7 @@ fn vs_boundaries_for(rom: &PreprocessedRom, b: &SegmentBoundary) -> VirtualSpart
     }
 }
 
-pub(crate) fn prove_delta_link(
+pub(crate) fn prove_delta_link_inner(
     digits: &[&[u8]],
     c_bits: usize,
     base_comp: usize,
@@ -210,9 +254,12 @@ pub(crate) fn prove_delta_link(
     inc_comp_id: usize,
     r_bit: &[Gf128],
     r_k: &[Gf128],
-    mosaic_claims: &mut Vec<BitClaim>,
+    init_lin: Option<&ZkLinear>,
+    mut zk: Option<&mut ZkProverCtx>,
+    plain_claims: &mut Vec<BitClaim>,
+    mut zk_claims: Option<&mut Vec<ZkBitClaim>>,
     transcript: &mut Transcript,
-) -> DeltaLinkProof {
+) -> (DeltaLinkProof, Option<ZkVal>) {
     let t = inc.len();
     let n = t.trailing_zeros() as usize;
     let d = digits.len();
@@ -250,32 +297,196 @@ pub(crate) fn prove_delta_link(
         })
         .reduce(|| Gf128::ZERO, |a, b| a + b);
 
-    transcript.absorb_gf128(b"cont-delta", delta_eval);
-    let (sumcheck, r_j, wa_eval, inc_eval) = prove_product2(wa_arr, inc_arr, n, transcript);
-    transcript.absorb_gf128(b"cont-delta-wa", wa_eval);
-    transcript.absorb_gf128(b"cont-delta-inc", inc_eval);
+    let (sent_delta, delta_zv_opt) = if let Some(zctx) = zk.as_deref_mut() {
+        if let Some(lin) = init_lin {
+            transcript.absorb_gf128(b"cont-delta", delta_eval);
+            (
+                delta_eval,
+                Some(ZkVal {
+                    val: delta_eval,
+                    lin: lin.clone(),
+                }),
+            )
+        } else {
+            let (d_blind, d_zv) = zctx.blind_wire(delta_eval, b"cont-delta", transcript);
+            (d_blind, Some(d_zv))
+        }
+    } else {
+        transcript.absorb_gf128(b"cont-delta", delta_eval);
+        (delta_eval, None)
+    };
 
-    let (addr_virt_proof, oh_claims) = prove_addr_virtualization(
+    let (rounds, r_j, sc_final_zv) = prove_product2_rounds_opt(
+        &mut wa_arr,
+        &mut inc_arr,
+        n,
+        delta_zv_opt.as_ref().map(|z| z.val),
+        delta_zv_opt.as_ref().map(|z| &z.lin),
+        zk.as_deref_mut(),
+        transcript,
+    );
+    let sumcheck = SumcheckProof { rounds };
+    let wa_plain = wa_arr[0];
+    let inc_plain = inc_arr[0];
+
+    let (sent_wa, sent_inc, wa_lin_opt, inc_zv_opt) = if let Some(zctx) = zk.as_deref_mut() {
+        let (wa_b, wa_zv) = zctx.blind_wire(wa_plain, b"cont-delta-wa", transcript);
+        let (inc_b, inc_zv) = zctx.blind_wire(inc_plain, b"cont-delta-inc", transcript);
+        let prod_zv = zctx.prove_product(&wa_zv, &inc_zv, transcript);
+        zctx.assert_eq(&sc_final_zv.unwrap().lin, &prod_zv.lin);
+        (wa_b, inc_b, Some(wa_zv.lin), Some(inc_zv))
+    } else {
+        transcript.absorb_gf128(b"cont-delta-wa", wa_plain);
+        transcript.absorb_gf128(b"cont-delta-inc", inc_plain);
+        (wa_plain, inc_plain, None, None)
+    };
+
+    let (addr_virt_proof, oh_claims, oh_zk) = prove_addr_virtualization_inner(
         digits,
         c_bits,
         r_k,
         &[&r_j],
         &[Gf128::ONE],
-        wa_eval,
+        wa_plain,
+        wa_lin_opt.as_ref(),
+        zk.as_deref_mut(),
         transcript,
     );
-    push_onehot_claims(mosaic_claims, base_comp, &oh_claims);
-    push_word_claim(mosaic_claims, inc_comp_id, r_bit, &r_j, inc_eval);
 
-    DeltaLinkProof {
-        delta_eval,
-        sumcheck,
-        wa_eval,
-        inc_eval,
-        addr_virt_proof,
+    if let (Some(zk_cls), Some(ohz), Some(inc_zv)) = (zk_claims.as_deref_mut(), oh_zk, inc_zv_opt) {
+        push_zk_onehot_claims(zk_cls, base_comp, &ohz);
+        push_zk_word_claim(zk_cls, inc_comp_id, r_bit, &r_j, inc_zv);
+    } else {
+        push_onehot_claims(plain_claims, base_comp, &oh_claims);
+        push_word_claim(plain_claims, inc_comp_id, r_bit, &r_j, sent_inc);
     }
+
+    (
+        DeltaLinkProof {
+            delta_eval: sent_delta,
+            sumcheck,
+            wa_eval: sent_wa,
+            inc_eval: sent_inc,
+            addr_virt_proof,
+        },
+        delta_zv_opt,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_delta_link(
+    digits: &[&[u8]],
+    c_bits: usize,
+    base_comp: usize,
+    inc: &[u64],
+    inc_comp_id: usize,
+    r_bit: &[Gf128],
+    r_k: &[Gf128],
+    mosaic_claims: &mut Vec<BitClaim>,
+    transcript: &mut Transcript,
+) -> DeltaLinkProof {
+    prove_delta_link_inner(
+        digits,
+        c_bits,
+        base_comp,
+        inc,
+        inc_comp_id,
+        r_bit,
+        r_k,
+        None,
+        None,
+        mosaic_claims,
+        None,
+        transcript,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_delta_link_inner(
+    d: usize,
+    c_bits: usize,
+    base_comp: usize,
+    inc_comp_id: usize,
+    log_cycles: usize,
+    r_bit: &[Gf128],
+    r_k: &[Gf128],
+    init_lin: Option<&ZkLinear>,
+    proof: &DeltaLinkProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    plain_claims: &mut Vec<BitClaim>,
+    zk_claims: Option<&mut Vec<ZkVerifyBitClaim>>,
+    transcript: &mut Transcript,
+) -> Result<(Gf128, Option<ZkLinear>), ContinuationError> {
+    if let Some(zctx) = zk.as_deref_mut() {
+        let delta_lin = if let Some(lin) = init_lin {
+            transcript.absorb_gf128(b"cont-delta", proof.delta_eval);
+            lin.clone()
+        } else {
+            zctx.unblind_wire(proof.delta_eval, b"cont-delta", transcript)
+                .map_err(ContinuationError::Verify)?
+        };
+        let (r_j, sc_final_lin) = zctx
+            .verify_sumcheck(&proof.sumcheck, &delta_lin, log_cycles, 2, transcript)
+            .map_err(ContinuationError::Verify)?;
+        let wa_lin = zctx
+            .unblind_wire(proof.wa_eval, b"cont-delta-wa", transcript)
+            .map_err(ContinuationError::Verify)?;
+        let inc_lin = zctx
+            .unblind_wire(proof.inc_eval, b"cont-delta-inc", transcript)
+            .map_err(ContinuationError::Verify)?;
+        let prod_lin = zctx
+            .verify_product(&wa_lin, &inc_lin, transcript)
+            .map_err(ContinuationError::Verify)?;
+        zctx.assert_eq(&sc_final_lin, &prod_lin);
+
+        let (_, oh_zk) = verify_addr_virtualization_inner(
+            d,
+            c_bits,
+            r_k,
+            &[&r_j],
+            &[Gf128::ONE],
+            proof.wa_eval,
+            Some(&wa_lin),
+            &proof.addr_virt_proof,
+            Some(zctx),
+            transcript,
+        )?;
+        let zk_cls = zk_claims.ok_or(ContinuationError::Verify("missing zk_claims target"))?;
+        push_zk_verify_onehot_claims(zk_cls, base_comp, &oh_zk.unwrap());
+        push_zk_verify_word_claim(zk_cls, inc_comp_id, r_bit, &r_j, inc_lin);
+        return Ok((proof.delta_eval, Some(delta_lin)));
+    }
+
+    transcript.absorb_gf128(b"cont-delta", proof.delta_eval);
+    let (r_j, final_eval) =
+        verify_sumcheck(&proof.sumcheck, proof.delta_eval, log_cycles, 2, transcript)
+            .ok_or(ContinuationError::Verify("delta link sumcheck failed"))?;
+    if final_eval != proof.wa_eval * proof.inc_eval {
+        return Err(ContinuationError::Verify("delta link product check failed"));
+    }
+    transcript.absorb_gf128(b"cont-delta-wa", proof.wa_eval);
+    transcript.absorb_gf128(b"cont-delta-inc", proof.inc_eval);
+
+    let (oh_claims, _) = verify_addr_virtualization_inner(
+        d,
+        c_bits,
+        r_k,
+        &[&r_j],
+        &[Gf128::ONE],
+        proof.wa_eval,
+        None,
+        &proof.addr_virt_proof,
+        None,
+        transcript,
+    )?;
+    push_onehot_claims(plain_claims, base_comp, &oh_claims.unwrap());
+    push_word_claim(plain_claims, inc_comp_id, r_bit, &r_j, proof.inc_eval);
+
+    Ok((proof.delta_eval, None))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_delta_link(
     d: usize,
     c_bits: usize,
@@ -288,29 +499,22 @@ pub(crate) fn verify_delta_link(
     mosaic_claims: &mut Vec<BitClaim>,
     transcript: &mut Transcript,
 ) -> Result<Gf128, ContinuationError> {
-    transcript.absorb_gf128(b"cont-delta", proof.delta_eval);
-    let (r_j, final_eval) = verify_sumcheck(&proof.sumcheck, proof.delta_eval, log_cycles, 2, transcript)
-        .ok_or(ContinuationError::Verify("delta link sumcheck failed"))?;
-    if final_eval != proof.wa_eval * proof.inc_eval {
-        return Err(ContinuationError::Verify("delta link product check failed"));
-    }
-    transcript.absorb_gf128(b"cont-delta-wa", proof.wa_eval);
-    transcript.absorb_gf128(b"cont-delta-inc", proof.inc_eval);
-
-    let oh_claims = verify_addr_virtualization(
+    verify_delta_link_inner(
         d,
         c_bits,
+        base_comp,
+        inc_comp_id,
+        log_cycles,
+        r_bit,
         r_k,
-        &[&r_j],
-        &[Gf128::ONE],
-        proof.wa_eval,
-        &proof.addr_virt_proof,
+        None,
+        proof,
+        None,
+        mosaic_claims,
+        None,
         transcript,
-    )?;
-    push_onehot_claims(mosaic_claims, base_comp, &oh_claims);
-    push_word_claim(mosaic_claims, inc_comp_id, r_bit, &r_j, proof.inc_eval);
-
-    Ok(proof.delta_eval)
+    )
+    .map(|(v, _)| v)
 }
 
 fn derive_mem_cont_challenges(
@@ -1158,5 +1362,140 @@ mod tests {
         let mut bad_pub = seg_proof;
         bad_pub.public_io_digest[0] ^= 1;
         assert!(verify_segmented(&rom, &init_ram, &bad_pub).is_err());
+    }
+
+    #[test]
+    fn salted_boundary_commitment_and_zk_delta_link_roundtrip_and_tamper() {
+        let b = SegmentBoundary {
+            seg_idx: 1,
+            log_cycles: 4,
+            start_mpc: 2,
+            final_mpc: 9,
+            next_mpc: 10,
+            start_regs: [0x1234u64; NUM_VIRTUAL_REGS],
+            end_regs: [0x5678u64; NUM_VIRTUAL_REGS],
+        };
+        let mut rng1 = ZkRng::from_seed([0x11u8; 32]);
+        let mut rng2 = ZkRng::from_seed([0x22u8; 32]);
+        let (cm1, salt1) = commit_salted_boundary(&b, &mut rng1);
+        let (cm2, salt2) = commit_salted_boundary(&b, &mut rng2);
+        assert_ne!(cm1, cm2, "salted boundary commitments must hide identical boundaries");
+        assert!(verify_salted_boundary(&b, &salt1, &cm1));
+        assert!(verify_salted_boundary(&b, &salt2, &cm2));
+        assert!(!verify_salted_boundary(&b, &salt2, &cm1));
+        let mut b_bad = b.clone();
+        b_bad.end_regs[5] ^= 1;
+        assert!(!verify_salted_boundary(&b_bad, &salt1, &cm1));
+
+        // ZK delta link test (d = 2, c_bits = 3, log_cycles = 4)
+        let n = 4usize;
+        let t = 1usize << n;
+        let d0: Vec<u8> = (0..t).map(|j| (j & 7) as u8).collect();
+        let d1: Vec<u8> = (0..t).map(|j| ((j >> 3) & 7) as u8).collect();
+        let inc: Vec<u64> = (0..t).map(|j| (j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+
+        let mut zk_rng = ZkRng::from_seed([0x44u8; 32]);
+        let num_rand = 256;
+        let num_prods = 8;
+        let mut p_ctx = ZkProverCtx::new(num_rand, num_prods, &mut zk_rng);
+        let cm_zk = p_ctx.commitment();
+        let zk_log_m = p_ctx.log_m();
+        let mut p_tr = Transcript::new(b"zk-delta-test");
+        let r_bit = p_tr.challenge_vec(6);
+        let r_k = p_tr.challenge_vec(6);
+
+        let mut p_plain = Vec::new();
+        let mut p_zk_claims = Vec::new();
+        let (dl_proof, _) = prove_delta_link_inner(
+            &[&d0, &d1],
+            3,
+            14,
+            &inc,
+            8,
+            &r_bit,
+            &r_k,
+            None,
+            Some(&mut p_ctx),
+            &mut p_plain,
+            Some(&mut p_zk_claims),
+            &mut p_tr,
+        );
+        assert!(p_plain.is_empty());
+        let (sc_masked_inits, zk_products, zk_aux_proof) = p_ctx.finish(&mut zk_rng, &mut p_tr);
+
+        let mut v_tr = Transcript::new(b"zk-delta-test");
+        let vr_bit = v_tr.challenge_vec(6);
+        let vr_k = v_tr.challenge_vec(6);
+        let mut v_ctx = ZkVerifierCtx::new(
+            cm_zk,
+            zk_log_m,
+            num_rand,
+            num_prods,
+            &sc_masked_inits,
+            &zk_products,
+        )
+        .unwrap();
+        let mut v_plain = Vec::new();
+        let mut v_zk_claims = Vec::new();
+        verify_delta_link_inner(
+            2,
+            3,
+            14,
+            8,
+            n,
+            &vr_bit,
+            &vr_k,
+            None,
+            &dl_proof,
+            Some(&mut v_ctx),
+            &mut v_plain,
+            Some(&mut v_zk_claims),
+            &mut v_tr,
+        )
+        .expect("ZK delta link verify failed");
+        assert_eq!(p_zk_claims.len(), v_zk_claims.len());
+        for (pc, vc) in p_zk_claims.iter().zip(v_zk_claims.iter()) {
+            assert_eq!(vc.comp_id, pc.comp_id);
+            assert_eq!(vc.point, pc.point);
+            assert_eq!(vc.value_lin.pub_offset, pc.value.lin.pub_offset);
+            assert_eq!(vc.value_lin.terms, pc.value.lin.terms);
+        }
+        v_ctx
+            .finish(&zk_aux_proof, &mut v_tr)
+            .expect("ZK delta link aux verify failed");
+
+        // Tamper test
+        let mut bad_dl = dl_proof.clone();
+        bad_dl.wa_eval += Gf128::ONE;
+        let mut v_tr2 = Transcript::new(b"zk-delta-test");
+        let vr_bit2 = v_tr2.challenge_vec(6);
+        let vr_k2 = v_tr2.challenge_vec(6);
+        let mut v_ctx2 = ZkVerifierCtx::new(
+            cm_zk,
+            zk_log_m,
+            num_rand,
+            num_prods,
+            &sc_masked_inits,
+            &zk_products,
+        )
+        .unwrap();
+        let mut v_zk_claims2 = Vec::new();
+        verify_delta_link_inner(
+            2,
+            3,
+            14,
+            8,
+            n,
+            &vr_bit2,
+            &vr_k2,
+            None,
+            &bad_dl,
+            Some(&mut v_ctx2),
+            &mut Vec::new(),
+            Some(&mut v_zk_claims2),
+            &mut v_tr2,
+        )
+        .unwrap();
+        assert!(v_ctx2.finish(&zk_aux_proof, &mut v_tr2).is_err());
     }
 }

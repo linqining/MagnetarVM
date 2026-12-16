@@ -17,6 +17,9 @@ use crate::field::{eq_eval, eq_table, fold_lsb_in_place, ByteBitLut, Gf128};
 use crate::rv64i::{PreprocessedRom, ShiftOp, StoreKind};
 use crate::sumcheck::{prove_product2, verify_sumcheck, RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
+use crate::zk_sumcheck::{
+    prove_product2_rounds_opt, ZkLinear, ZkProverCtx, ZkRoundMasker, ZkVal, ZkVerifierCtx,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -77,6 +80,30 @@ pub struct ShiftRouterClaims {
     pub q_hi_claim: Gf128,
 }
 
+/// Prover-side ZK claims emitted by Shift BinaryRouter.
+#[derive(Clone, Debug)]
+pub struct ShiftRouterZkClaims {
+    pub r_u: Vec<Gf128>,
+    pub r_hlo: Vec<Gf128>,
+    pub r_hhi: Vec<Gf128>,
+    pub r_shift_cyc: Vec<Gf128>,
+    pub alu_a_zv: ZkVal,
+    pub q_lo_zv: ZkVal,
+    pub q_hi_zv: ZkVal,
+}
+
+/// Verifier-side ZK claims emitted by Shift BinaryRouter.
+#[derive(Clone, Debug)]
+pub struct ShiftRouterVerifyZkClaims {
+    pub r_u: Vec<Gf128>,
+    pub r_hlo: Vec<Gf128>,
+    pub r_hhi: Vec<Gf128>,
+    pub r_shift_cyc: Vec<Gf128>,
+    pub alu_a_lin: ZkLinear,
+    pub q_lo_lin: ZkLinear,
+    pub q_hi_lin: ZkLinear,
+}
+
 /// Build the public 32,768-entry routing table `M_rb[u | (h_lo << 6) | (h_hi << 10)]`
 /// for fixed `r_bit` (length 6) in ~0.1 ms.
 fn build_shift_table(r_bit: &[Gf128]) -> Vec<Gf128> {
@@ -135,10 +162,38 @@ pub fn prove_shift_router(
     r_cyc: &[Gf128],
     transcript: &mut Transcript,
 ) -> (ShiftRouterProof, ShiftRouterClaims) {
+    let (proof, claims, _) = prove_shift_router_inner(
+        rom,
+        mpc,
+        alu_a,
+        r_bit,
+        r_cyc,
+        Gf128::ZERO,
+        None,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+/// Inner Shift BinaryRouter prover with optional shared ZK prover context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_shift_router_inner(
+    rom: &PreprocessedRom,
+    mpc: &[u16],
+    alu_a: &[u64],
+    r_bit: &[Gf128],
+    r_cyc: &[Gf128],
+    shift_out_claim: Gf128,
+    shift_out_lin: Option<&ZkLinear>,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (ShiftRouterProof, ShiftRouterClaims, Option<ShiftRouterZkClaims>) {
     let t = mpc.len();
     let n = r_cyc.len();
     debug_assert_eq!(alu_a.len(), t);
     debug_assert_eq!(r_bit.len(), 6);
+    debug_assert_eq!(zk.is_some(), shift_out_lin.is_some());
 
     // Precompute per-ROM-entry routing pair `Option<(h_lo, h_hi)>` (`None` => `Q_lo = Q_hi = 0`!).
     let rom_modes: Vec<Option<(u8, u8)>> = rom
@@ -222,10 +277,28 @@ pub fn prove_shift_router(
     }
 
     // --- Stage 1: 15-round degree-2 sumcheck on `(M_rb, A_fold)` ---
-    let m_tbl = build_shift_table(r_bit);
-    let (stage1_proof, stage1_r, _m_eval, stage1_a_eval) =
-        prove_product2(m_tbl, a_fold, 15, transcript);
-    transcript.absorb_gf128(b"shift-s1-a", stage1_a_eval);
+    let mut m_tbl = build_shift_table(r_bit);
+    let (stage1_proof, stage1_r, stage1_a_eval, sent_s1_a, s1_a_zv) = if let Some(z) =
+        zk.as_deref_mut()
+    {
+        let (s1_rounds, s1_r, s1_final_zv) = prove_product2_rounds_opt(
+            &mut m_tbl,
+            &mut a_fold,
+            15,
+            Some(shift_out_claim),
+            shift_out_lin,
+            Some(z),
+            transcript,
+        );
+        let a_eval = a_fold[0];
+        let (sent_a, a_zv) = z.blind_wire(a_eval, b"shift-s1-a", transcript);
+        z.assert_eq(&s1_final_zv.unwrap().lin, &a_zv.lin.scale(m_tbl[0]));
+        (SumcheckProof { rounds: s1_rounds }, s1_r, a_eval, sent_a, Some(a_zv))
+    } else {
+        let (p, s1_r, _m_eval, a_eval) = prove_product2(m_tbl, a_fold, 15, transcript);
+        transcript.absorb_gf128(b"shift-s1-a", a_eval);
+        (p, s1_r, a_eval, a_eval, None)
+    };
 
     let r_u = stage1_r[0..6].to_vec();
     let r_hlo = stage1_r[6..10].to_vec();
@@ -253,6 +326,10 @@ pub fn prove_shift_router(
     let mut s2_rounds = Vec::with_capacity(n);
     let mut r_shift_cyc = Vec::with_capacity(n);
     let mut s2_claim = stage1_a_eval;
+
+    let mut s2_masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(n, 4, s2_claim, &s1_a_zv.as_ref().unwrap().lin, transcript)
+    });
 
     // Round 0 fused on the fly (with zero-skip on non-shift pairs + mul_x evaluation!)
     let (p0_0, px_0, px1_0, pinf_0) = (0..half0)
@@ -296,10 +373,10 @@ pub fn prove_shift_router(
             |(a0, a1, a2, a3), (b0, b1, b2, b3)| (a0 + b0, a1 + b1, a2 + b2, a3 + b3),
         );
     let rp0 = RoundPoly::from_claim_evals_and_inf(s2_claim, p0_0, &extra_pts4, &[px_0, px1_0], pinf_0);
-    transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
-    let r0 = transcript.challenge_gf128();
+    let (sent_rp0, r0) =
+        ZkRoundMasker::opt_mask_round(s2_masker.as_mut(), 0, rp0.clone(), transcript);
     s2_claim = rp0.eval_at(s2_claim, r0);
-    s2_rounds.push(rp0);
+    s2_rounds.push(sent_rp0);
     r_shift_cyc.push(r0);
 
     fold_lsb_in_place(&mut eq_cyc, r0);
@@ -335,7 +412,7 @@ pub fn prove_shift_router(
             }
         });
 
-    for _ in 1..n {
+    for round_idx in 1..n {
         let half = eq_cyc.len() / 2;
         let eval_c = |range: std::ops::Range<usize>| {
             let mut s0 = Gf128::ZERO;
@@ -380,10 +457,10 @@ pub fn prove_shift_router(
             eval_c(0..half)
         };
         let rp = RoundPoly::from_claim_evals_and_inf(s2_claim, p0, &extra_pts4, &[px, px1], pinf);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(s2_masker.as_mut(), round_idx, rp.clone(), transcript);
         s2_claim = rp.eval_at(s2_claim, rc);
-        s2_rounds.push(rp);
+        s2_rounds.push(sent_rp);
         r_shift_cyc.push(rc);
         fold_lsb_in_place(&mut eq_cyc, rc);
         fold_lsb_in_place(&mut a_arr, rc);
@@ -392,7 +469,34 @@ pub fn prove_shift_router(
     }
 
     let stage2_evals = [a_arr[0], l_arr[0], h_arr[0]];
-    transcript.absorb_gf128_slice(b"shift-s2-evals", &stage2_evals);
+    let eq_c = eq_cyc[0];
+    let s2_final_zv = s2_masker.map(|m_sk| {
+        zk.as_deref_mut().unwrap().finish_sumcheck(
+            m_sk,
+            &r_shift_cyc,
+            eq_c * stage2_evals[0] * stage2_evals[1] * stage2_evals[2],
+        )
+    });
+
+    let (sent_stage2_evals, zk_claims) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_evals, eval_zvs) = z.blind_wires(&stage2_evals, b"shift-s2-evals", transcript);
+        let prod_lohi = z.prove_product(&eval_zvs[1], &eval_zvs[2], transcript);
+        let prod_all = z.prove_product(&eval_zvs[0], &prod_lohi, transcript);
+        z.assert_eq(&s2_final_zv.unwrap().lin, &prod_all.lin.scale(eq_c));
+        let zc = ShiftRouterZkClaims {
+            r_u: r_u.clone(),
+            r_hlo: r_hlo.clone(),
+            r_hhi: r_hhi.clone(),
+            r_shift_cyc: r_shift_cyc.clone(),
+            alu_a_zv: eval_zvs[0].clone(),
+            q_lo_zv: eval_zvs[1].clone(),
+            q_hi_zv: eval_zvs[2].clone(),
+        };
+        ([sent_evals[0], sent_evals[1], sent_evals[2]], Some(zc))
+    } else {
+        transcript.absorb_gf128_slice(b"shift-s2-evals", &stage2_evals);
+        (stage2_evals, None)
+    };
 
     let claims = ShiftRouterClaims {
         r_u,
@@ -405,11 +509,11 @@ pub fn prove_shift_router(
     };
     let proof = ShiftRouterProof {
         stage1_proof,
-        stage1_a_eval,
+        stage1_a_eval: sent_s1_a,
         stage2_proof: SumcheckProof { rounds: s2_rounds },
-        stage2_evals,
+        stage2_evals: sent_stage2_evals,
     };
-    (proof, claims)
+    (proof, claims, zk_claims)
 }
 
 /// Statement-only verifier for `ShiftRouterProof`.
@@ -420,10 +524,85 @@ pub fn verify_shift_router(
     proof: &ShiftRouterProof,
     transcript: &mut Transcript,
 ) -> Result<ShiftRouterClaims, RouterError> {
+    let (claims, _) = verify_shift_router_inner(
+        r_bit,
+        r_cyc,
+        shift_out_claim,
+        None,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok(claims)
+}
+
+/// Inner Shift BinaryRouter verifier with optional shared ZK verifier context.
+pub(crate) fn verify_shift_router_inner(
+    r_bit: &[Gf128],
+    r_cyc: &[Gf128],
+    shift_out_claim: Gf128,
+    shift_out_lin: Option<&ZkLinear>,
+    proof: &ShiftRouterProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(ShiftRouterClaims, Option<ShiftRouterVerifyZkClaims>), RouterError> {
     if r_bit.len() != 6 {
         return Err(RouterError::Verify("shift r_bit length must be 6"));
     }
+    if zk.is_some() != shift_out_lin.is_some() {
+        return Err(RouterError::Verify("shift zk context/lin mismatch"));
+    }
     let n = r_cyc.len();
+
+    if let Some(z) = zk.as_deref_mut() {
+        let (stage1_r, s1_final_lin) = z
+            .verify_sumcheck(&proof.stage1_proof, shift_out_lin.unwrap(), 15, 2, transcript)
+            .map_err(RouterError::Verify)?;
+        let r_u = stage1_r[0..6].to_vec();
+        let r_hlo = stage1_r[6..10].to_vec();
+        let r_hhi = stage1_r[10..15].to_vec();
+
+        let s1_a_lin = z
+            .unblind_wire(proof.stage1_a_eval, b"shift-s1-a", transcript)
+            .map_err(RouterError::Verify)?;
+        let m_eval = eval_shift_table_at(r_bit, &r_u, &r_hlo, &r_hhi);
+        z.assert_eq(&s1_final_lin, &s1_a_lin.scale(m_eval));
+
+        let (r_shift_cyc, s2_final_lin) = z
+            .verify_sumcheck(&proof.stage2_proof, &s1_a_lin, n, 4, transcript)
+            .map_err(RouterError::Verify)?;
+        let eval_lins = z
+            .unblind_wires(&proof.stage2_evals, b"shift-s2-evals", transcript)
+            .map_err(RouterError::Verify)?;
+        let prod_lohi = z
+            .verify_product(&eval_lins[1], &eval_lins[2], transcript)
+            .map_err(RouterError::Verify)?;
+        let prod_all = z
+            .verify_product(&eval_lins[0], &prod_lohi, transcript)
+            .map_err(RouterError::Verify)?;
+        z.assert_eq(&s2_final_lin, &prod_all.scale(eq_eval(r_cyc, &r_shift_cyc)));
+
+        let zc = ShiftRouterVerifyZkClaims {
+            r_u: r_u.clone(),
+            r_hlo: r_hlo.clone(),
+            r_hhi: r_hhi.clone(),
+            r_shift_cyc: r_shift_cyc.clone(),
+            alu_a_lin: eval_lins[0].clone(),
+            q_lo_lin: eval_lins[1].clone(),
+            q_hi_lin: eval_lins[2].clone(),
+        };
+        let dummy = ShiftRouterClaims {
+            r_u,
+            r_hlo,
+            r_hhi,
+            r_shift_cyc,
+            alu_a_claim: Gf128::ZERO,
+            q_lo_claim: Gf128::ZERO,
+            q_hi_claim: Gf128::ZERO,
+        };
+        return Ok((dummy, Some(zc)));
+    }
+
     let (stage1_r, s1_final) =
         verify_sumcheck(&proof.stage1_proof, shift_out_claim, 15, 2, transcript)
             .ok_or(RouterError::Verify("shift stage1 sumcheck failed"))?;
@@ -446,15 +625,18 @@ pub fn verify_shift_router(
     }
     transcript.absorb_gf128_slice(b"shift-s2-evals", &proof.stage2_evals);
 
-    Ok(ShiftRouterClaims {
-        r_u,
-        r_hlo,
-        r_hhi,
-        r_shift_cyc,
-        alu_a_claim: v_a,
-        q_lo_claim: v_lo,
-        q_hi_claim: v_hi,
-    })
+    Ok((
+        ShiftRouterClaims {
+            r_u,
+            r_hlo,
+            r_hhi,
+            r_shift_cyc,
+            alu_a_claim: v_a,
+            q_lo_claim: v_lo,
+            q_hi_claim: v_hi,
+        },
+        None,
+    ))
 }
 
 // ============================================================================
@@ -611,6 +793,36 @@ pub struct StoreRouterClaims {
     pub q_st_claim: Gf128,
 }
 
+/// Prover-side ZK claims emitted by Store BinaryRouter.
+#[derive(Clone, Debug)]
+pub struct StoreRouterZkClaims {
+    pub r_st_bit: Vec<Gf128>,
+    pub r_st_cyc: Vec<Gf128>,
+    pub inc_ram_zv: ZkVal,
+    pub r_u: Vec<Gf128>,
+    pub r_h: Vec<Gf128>,
+    pub r_st_cyc_out: Vec<Gf128>,
+    pub mem_old_zv: ZkVal,
+    pub rs2_zv: ZkVal,
+    pub low_addr_bit_zvs: [ZkVal; 3],
+    pub q_st_zv: ZkVal,
+}
+
+/// Verifier-side ZK claims emitted by Store BinaryRouter.
+#[derive(Clone, Debug)]
+pub struct StoreRouterVerifyZkClaims {
+    pub r_st_bit: Vec<Gf128>,
+    pub r_st_cyc: Vec<Gf128>,
+    pub inc_ram_lin: ZkLinear,
+    pub r_u: Vec<Gf128>,
+    pub r_h: Vec<Gf128>,
+    pub r_st_cyc_out: Vec<Gf128>,
+    pub mem_old_lin: ZkLinear,
+    pub rs2_lin: ZkLinear,
+    pub low_addr_bit_lins: [ZkLinear; 3],
+    pub q_st_lin: ZkLinear,
+}
+
 /// Prove Sub-Word Store BinaryRouter binding `Inc_ram` to `(mem_old_copy, rs2_copy, low_addr, Q_st)`!
 pub fn prove_store_router(
     rom: &PreprocessedRom,
@@ -621,6 +833,31 @@ pub fn prove_store_router(
     load_lanes_flags: &[u64], // Seg 6 (`low_addr` is bits `56..59`)
     transcript: &mut Transcript,
 ) -> (StoreRouterProof, StoreRouterClaims) {
+    let (proof, claims, _) = prove_store_router_inner(
+        rom,
+        mpc,
+        ram_inc,
+        mem_old_copy,
+        rs2_copy,
+        load_lanes_flags,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+/// Inner Store BinaryRouter prover with optional shared ZK prover context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_store_router_inner(
+    rom: &PreprocessedRom,
+    mpc: &[u16],
+    ram_inc: &[u64],
+    mem_old_copy: &[u64],
+    rs2_copy: &[u64],
+    load_lanes_flags: &[u64], // Seg 6 (`low_addr` is bits `56..59`)
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (StoreRouterProof, StoreRouterClaims, Option<StoreRouterZkClaims>) {
     let t = mpc.len();
     let n = t.trailing_zeros() as usize;
     let r_st_bit = transcript.challenge_vec(6);
@@ -645,7 +882,14 @@ pub fn prove_store_router(
             acc
         })
         .reduce(|| Gf128::ZERO, |a, b| a + b);
-    transcript.absorb_gf128(b"store-inc-eval", inc_ram_eval);
+
+    let (sent_inc_ram_eval, inc_ram_zv) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_i, i_zv) = z.blind_wire(inc_ram_eval, b"store-inc-eval", transcript);
+        (sent_i, Some(i_zv))
+    } else {
+        transcript.absorb_gf128(b"store-inc-eval", inc_ram_eval);
+        (inc_ram_eval, None)
+    };
 
     let rom_sk: Vec<Option<u8>> = rom
         .entries
@@ -654,7 +898,7 @@ pub fn prove_store_router(
         .collect();
 
     // Accumulate `A_st[u | (sel << 6) | (h << 7) | (off << 9)]` ONLY for active store cycles (`h in 0..4`)!
-    let a_st = (0..t)
+    let mut a_st = (0..t)
         .into_par_iter()
         .fold(
             || vec![Gf128::ZERO; 64 * 2 * 4 * 8],
@@ -690,10 +934,28 @@ pub fn prove_store_router(
         );
 
     // --- Stage 1: 12-round degree-2 sumcheck on `(T_rb, A_st)` ---
-    let t_tbl = build_store_table(&r_st_bit);
-    let (stage1_proof, stage1_r, _t_eval, stage1_a_eval) =
-        prove_product2(t_tbl, a_st, 12, transcript);
-    transcript.absorb_gf128(b"store-s1-a", stage1_a_eval);
+    let mut t_tbl = build_store_table(&r_st_bit);
+    let (stage1_proof, stage1_r, stage1_a_eval, sent_s1_a, s1_a_zv) = if let Some(z) =
+        zk.as_deref_mut()
+    {
+        let (s1_rounds, s1_r, s1_final_zv) = prove_product2_rounds_opt(
+            &mut t_tbl,
+            &mut a_st,
+            12,
+            Some(inc_ram_eval),
+            inc_ram_zv.as_ref().map(|v| &v.lin),
+            Some(z),
+            transcript,
+        );
+        let a_eval = a_st[0];
+        let (sent_a, a_zv) = z.blind_wire(a_eval, b"store-s1-a", transcript);
+        z.assert_eq(&s1_final_zv.unwrap().lin, &a_zv.lin.scale(t_tbl[0]));
+        (SumcheckProof { rounds: s1_rounds }, s1_r, a_eval, sent_a, Some(a_zv))
+    } else {
+        let (p, s1_r, _t_eval, a_eval) = prove_product2(t_tbl, a_st, 12, transcript);
+        transcript.absorb_gf128(b"store-s1-a", a_eval);
+        (p, s1_r, a_eval, a_eval, None)
+    };
 
     let r_u = stage1_r[0..6].to_vec();
     let r_sel = stage1_r[6];
@@ -730,6 +992,10 @@ pub fn prove_store_router(
     let mut s2_rounds = Vec::with_capacity(n);
     let mut r_st_cyc_out = Vec::with_capacity(n);
     let mut s2_claim = stage1_a_eval;
+
+    let mut s2_masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(n, 6, s2_claim, &s1_a_zv.as_ref().unwrap().lin, transcript)
+    });
 
     #[inline(always)]
     fn accum_deg6(
@@ -819,10 +1085,10 @@ pub fn prove_store_router(
             },
         );
     let rp0 = RoundPoly::from_claim_evals_and_inf(s2_claim, acc0[0], &extra_pts6, &acc0[1..5], acc0[5]);
-    transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
-    let r0 = transcript.challenge_gf128();
+    let (sent_rp0, r0) =
+        ZkRoundMasker::opt_mask_round(s2_masker.as_mut(), 0, rp0.clone(), transcript);
     s2_claim = rp0.eval_at(s2_claim, r0);
-    s2_rounds.push(rp0);
+    s2_rounds.push(sent_rp0);
     r_st_cyc_out.push(r0);
 
     fold_lsb_in_place(&mut eq_cyc, r0);
@@ -865,7 +1131,7 @@ pub fn prove_store_router(
             }
         });
 
-    for _ in 1..n {
+    for round_idx in 1..n {
         let half = eq_cyc.len() / 2;
         let eval_c = |range: std::ops::Range<usize>| {
             let mut acc = [Gf128::ZERO; 6];
@@ -908,10 +1174,10 @@ pub fn prove_store_router(
             eval_c(0..half)
         };
         let rp = RoundPoly::from_claim_evals_and_inf(s2_claim, acc[0], &extra_pts6, &acc[1..5], acc[5]);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let rc = transcript.challenge_gf128();
+        let (sent_rp, rc) =
+            ZkRoundMasker::opt_mask_round(s2_masker.as_mut(), round_idx, rp.clone(), transcript);
         s2_claim = rp.eval_at(s2_claim, rc);
-        s2_rounds.push(rp);
+        s2_rounds.push(sent_rp);
         r_st_cyc_out.push(rc);
         fold_lsb_in_place(&mut eq_cyc, rc);
         fold_lsb_in_place(&mut s_arr, rc);
@@ -926,6 +1192,7 @@ pub fn prove_store_router(
     let v_b0 = f0_arr[0] + Gf128::ONE + r_off[0];
     let v_b1 = f1_arr[0] + Gf128::ONE + r_off[1];
     let v_b2 = f2_arr[0] + Gf128::ONE + r_off[2];
+    let eq_c = eq_cyc[0];
     drop(eq_cyc);
     drop(s_arr);
     drop(q_arr);
@@ -951,7 +1218,72 @@ pub fn prove_store_router(
         .reduce(|| (Gf128::ZERO, Gf128::ZERO), |(a0, a1), (b0, b1)| (a0 + b0, a1 + b1));
 
     let stage2_evals = [v_mem_old, v_rs2, v_q_st, v_b0, v_b1, v_b2];
-    transcript.absorb_gf128_slice(b"store-s2-evals", &stage2_evals);
+    let v_s = (Gf128::ONE + r_sel) * v_mem_old + r_sel * v_rs2;
+    let v_off = (Gf128::ONE + r_off[0] + v_b0)
+        * (Gf128::ONE + r_off[1] + v_b1)
+        * (Gf128::ONE + r_off[2] + v_b2);
+    let s2_final_zv = s2_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_st_cyc_out, eq_c * v_s * v_q_st * v_off)
+    });
+
+    let (sent_stage2_evals, zk_claims) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_evals, eval_zvs) = z.blind_wires(&stage2_evals, b"store-s2-evals", transcript);
+        let mut v_s_lin = eval_zvs[0].lin.scale(Gf128::ONE + r_sel);
+        v_s_lin.add_scaled_in_place(&eval_zvs[1].lin, r_sel);
+        let v_s_zv = ZkVal {
+            val: v_s,
+            lin: v_s_lin,
+        };
+        let f0_zv = ZkVal {
+            val: Gf128::ONE + r_off[0] + v_b0,
+            lin: eval_zvs[3].lin.add(&ZkLinear::public(Gf128::ONE + r_off[0])),
+        };
+        let f1_zv = ZkVal {
+            val: Gf128::ONE + r_off[1] + v_b1,
+            lin: eval_zvs[4].lin.add(&ZkLinear::public(Gf128::ONE + r_off[1])),
+        };
+        let f2_zv = ZkVal {
+            val: Gf128::ONE + r_off[2] + v_b2,
+            lin: eval_zvs[5].lin.add(&ZkLinear::public(Gf128::ONE + r_off[2])),
+        };
+        let p1 = z.prove_product(&v_s_zv, &eval_zvs[2], transcript);
+        let p2 = z.prove_product(&f0_zv, &f1_zv, transcript);
+        let p3 = z.prove_product(&p2, &f2_zv, transcript);
+        let p4 = z.prove_product(&p1, &p3, transcript);
+        z.assert_eq(&s2_final_zv.unwrap().lin, &p4.lin.scale(eq_c));
+        let zc = StoreRouterZkClaims {
+            r_st_bit: r_st_bit.clone(),
+            r_st_cyc: r_st_cyc.clone(),
+            inc_ram_zv: inc_ram_zv.unwrap(),
+            r_u: r_u.clone(),
+            r_h: r_h.clone(),
+            r_st_cyc_out: r_st_cyc_out.clone(),
+            mem_old_zv: eval_zvs[0].clone(),
+            rs2_zv: eval_zvs[1].clone(),
+            low_addr_bit_zvs: [
+                eval_zvs[3].clone(),
+                eval_zvs[4].clone(),
+                eval_zvs[5].clone(),
+            ],
+            q_st_zv: eval_zvs[2].clone(),
+        };
+        (
+            [
+                sent_evals[0],
+                sent_evals[1],
+                sent_evals[2],
+                sent_evals[3],
+                sent_evals[4],
+                sent_evals[5],
+            ],
+            Some(zc),
+        )
+    } else {
+        transcript.absorb_gf128_slice(b"store-s2-evals", &stage2_evals);
+        (stage2_evals, None)
+    };
 
     let claims = StoreRouterClaims {
         r_st_bit,
@@ -966,13 +1298,13 @@ pub fn prove_store_router(
         q_st_claim: v_q_st,
     };
     let proof = StoreRouterProof {
-        inc_ram_eval,
+        inc_ram_eval: sent_inc_ram_eval,
         stage1_proof,
-        stage1_a_eval,
+        stage1_a_eval: sent_s1_a,
         stage2_proof: SumcheckProof { rounds: s2_rounds },
-        stage2_evals,
+        stage2_evals: sent_stage2_evals,
     };
-    (proof, claims)
+    (proof, claims, zk_claims)
 }
 
 /// Statement-only verifier for `StoreRouterProof`.
@@ -981,8 +1313,94 @@ pub fn verify_store_router(
     proof: &StoreRouterProof,
     transcript: &mut Transcript,
 ) -> Result<StoreRouterClaims, RouterError> {
+    let (claims, _) = verify_store_router_inner(log_cycles, proof, None, transcript)?;
+    Ok(claims)
+}
+
+/// Inner Store BinaryRouter verifier with optional shared ZK verifier context.
+pub(crate) fn verify_store_router_inner(
+    log_cycles: usize,
+    proof: &StoreRouterProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(StoreRouterClaims, Option<StoreRouterVerifyZkClaims>), RouterError> {
     let r_st_bit = transcript.challenge_vec(6);
     let r_st_cyc = transcript.challenge_vec(log_cycles);
+
+    if let Some(z) = zk.as_deref_mut() {
+        let inc_lin = z
+            .unblind_wire(proof.inc_ram_eval, b"store-inc-eval", transcript)
+            .map_err(RouterError::Verify)?;
+        let (stage1_r, s1_final_lin) = z
+            .verify_sumcheck(&proof.stage1_proof, &inc_lin, 12, 2, transcript)
+            .map_err(RouterError::Verify)?;
+        let r_u = stage1_r[0..6].to_vec();
+        let r_sel = stage1_r[6];
+        let r_h = stage1_r[7..9].to_vec();
+        let r_off = stage1_r[9..12].to_vec();
+
+        let s1_a_lin = z
+            .unblind_wire(proof.stage1_a_eval, b"store-s1-a", transcript)
+            .map_err(RouterError::Verify)?;
+        let t_eval = eval_store_table_at(&r_st_bit, &r_u, r_sel, &r_h, &r_off);
+        z.assert_eq(&s1_final_lin, &s1_a_lin.scale(t_eval));
+
+        let (r_st_cyc_out, s2_final_lin) = z
+            .verify_sumcheck(&proof.stage2_proof, &s1_a_lin, log_cycles, 6, transcript)
+            .map_err(RouterError::Verify)?;
+        let eval_lins = z
+            .unblind_wires(&proof.stage2_evals, b"store-s2-evals", transcript)
+            .map_err(RouterError::Verify)?;
+        let mut v_s_lin = eval_lins[0].scale(Gf128::ONE + r_sel);
+        v_s_lin.add_scaled_in_place(&eval_lins[1], r_sel);
+        let f0_lin = eval_lins[3].add(&ZkLinear::public(Gf128::ONE + r_off[0]));
+        let f1_lin = eval_lins[4].add(&ZkLinear::public(Gf128::ONE + r_off[1]));
+        let f2_lin = eval_lins[5].add(&ZkLinear::public(Gf128::ONE + r_off[2]));
+        let p1 = z
+            .verify_product(&v_s_lin, &eval_lins[2], transcript)
+            .map_err(RouterError::Verify)?;
+        let p2 = z
+            .verify_product(&f0_lin, &f1_lin, transcript)
+            .map_err(RouterError::Verify)?;
+        let p3 = z
+            .verify_product(&p2, &f2_lin, transcript)
+            .map_err(RouterError::Verify)?;
+        let p4 = z
+            .verify_product(&p1, &p3, transcript)
+            .map_err(RouterError::Verify)?;
+        z.assert_eq(&s2_final_lin, &p4.scale(eq_eval(&r_st_cyc, &r_st_cyc_out)));
+
+        let zc = StoreRouterVerifyZkClaims {
+            r_st_bit: r_st_bit.clone(),
+            r_st_cyc: r_st_cyc.clone(),
+            inc_ram_lin: inc_lin,
+            r_u: r_u.clone(),
+            r_h: r_h.clone(),
+            r_st_cyc_out: r_st_cyc_out.clone(),
+            mem_old_lin: eval_lins[0].clone(),
+            rs2_lin: eval_lins[1].clone(),
+            low_addr_bit_lins: [
+                eval_lins[3].clone(),
+                eval_lins[4].clone(),
+                eval_lins[5].clone(),
+            ],
+            q_st_lin: eval_lins[2].clone(),
+        };
+        let dummy = StoreRouterClaims {
+            r_st_bit,
+            r_st_cyc,
+            inc_ram_claim: Gf128::ZERO,
+            r_u,
+            r_h,
+            r_st_cyc_out,
+            mem_old_claim: Gf128::ZERO,
+            rs2_claim: Gf128::ZERO,
+            low_addr_bit_claims: [Gf128::ZERO; 3],
+            q_st_claim: Gf128::ZERO,
+        };
+        return Ok((dummy, Some(zc)));
+    }
+
     transcript.absorb_gf128(b"store-inc-eval", proof.inc_ram_eval);
 
     let (stage1_r, s1_final) =
@@ -1018,18 +1436,21 @@ pub fn verify_store_router(
     }
     transcript.absorb_gf128_slice(b"store-s2-evals", &proof.stage2_evals);
 
-    Ok(StoreRouterClaims {
-        r_st_bit,
-        r_st_cyc,
-        inc_ram_claim: proof.inc_ram_eval,
-        r_u,
-        r_h,
-        r_st_cyc_out,
-        mem_old_claim: v_mem_old,
-        rs2_claim: v_rs2,
-        low_addr_bit_claims: [v_b0, v_b1, v_b2],
-        q_st_claim: v_q_st,
-    })
+    Ok((
+        StoreRouterClaims {
+            r_st_bit,
+            r_st_cyc,
+            inc_ram_claim: proof.inc_ram_eval,
+            r_u,
+            r_h,
+            r_st_cyc_out,
+            mem_old_claim: v_mem_old,
+            rs2_claim: v_rs2,
+            low_addr_bit_claims: [v_b0, v_b1, v_b2],
+            q_st_claim: v_q_st,
+        },
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -1176,5 +1597,195 @@ mod tests {
         bad_st.inc_ram_eval += Gf128::ONE;
         let mut svt_bad = Transcript::new(b"store-router");
         assert!(verify_store_router(trace.log_cycles, &bad_st, &mut svt_bad).is_err());
+    }
+
+    #[test]
+    fn router_zk_roundtrip_and_tamper() {
+        use crate::rng::ZkRng;
+        let mut rng = ZkRng::from_seed([0x88u8; 32]);
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let prog = vec![
+            enc(Op::Lui, 10, 0, 0, 0x1000_0000, 0),
+            enc(Op::Addi, 1, 0, 0, -5, 0),
+            enc(Op::Addi, 2, 0, 0, 0x123, 0),
+            enc(Op::Slli, 3, 2, 0, 0, 7),
+            enc(Op::Sd, 0, 10, 1, 0, 0),
+            enc(Op::Sb, 0, 10, 2, 3, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let image = ProgramImage::new(rom_base, prog);
+        let config = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 256,
+        };
+        let rom = preprocess_rv64i(&image, &config, 16).unwrap();
+        let trace = execute_compact(&rom, &[], 64).unwrap();
+        let t = trace.num_cycles;
+
+        let mut alu_a = vec![0u64; t];
+        let mut shift_out = vec![0u64; t];
+        let mut mem_old_copy = vec![0u64; t];
+        let mut rs2_copy = vec![0u64; t];
+        let mut llf = vec![0u64; t];
+        for j in 0..t {
+            let w = cycle_witness_words(&rom, &trace, j);
+            alu_a[j] = w[0];
+            mem_old_copy[j] = w[4];
+            rs2_copy[j] = w[5];
+            llf[j] = w[6];
+            shift_out[j] = w[12];
+        }
+
+        let r_bit: Vec<Gf128> = (0..6).map(|i| Gf128(0x300 + i * 23)).collect();
+        let r_cyc: Vec<Gf128> = (0..trace.log_cycles)
+            .map(|i| Gf128(0x400 + i as u128 * 29))
+            .collect();
+        let shift_claim = eval_words(&shift_out, &r_bit, &r_cyc);
+
+        let mut ctx = ZkProverCtx::new(2048, 32, &mut rng);
+        let cm_zk = ctx.commitment();
+        let log_m = ctx.log_m();
+        let num_rand = ctx.num_rand_slots;
+        let num_prod = ctx.num_prods;
+
+        let mut pt = Transcript::new(b"router-zk");
+        pt.absorb_hash(b"zk-aux-cm", &cm_zk);
+        let (sent_shift_claim, shift_zv) = ctx.blind_wire(shift_claim, b"shift-in", &mut pt);
+        let (sproof, _, szc) = prove_shift_router_inner(
+            &rom,
+            &trace.mpc,
+            &alu_a,
+            &r_bit,
+            &r_cyc,
+            shift_claim,
+            Some(&shift_zv.lin),
+            Some(&mut ctx),
+            &mut pt,
+        );
+        let szc = szc.unwrap();
+
+        let (st_proof, _, stzc) = prove_store_router_inner(
+            &rom,
+            &trace.mpc,
+            &trace.ram_inc,
+            &mem_old_copy,
+            &rs2_copy,
+            &llf,
+            Some(&mut ctx),
+            &mut pt,
+        );
+        let stzc = stzc.unwrap();
+
+        let exp_alu_a = eval_words(&alu_a, &szc.r_u, &szc.r_shift_cyc);
+        let eq_sh = eq_table(&szc.r_shift_cyc);
+        let eq_lo = eq_table(&szc.r_hlo);
+        let eq_hi = eq_table(&szc.r_hhi);
+        let exp_qlo: Gf128 = (0..t)
+            .map(|j| {
+                let e = &rom.entries[trace.mpc[j] as usize];
+                eq_sh[j] * rom_q_lo_val(e.shift_op, e.shift_amt, &eq_lo)
+            })
+            .fold(Gf128::ZERO, |a, b| a + b);
+        let exp_qhi: Gf128 = (0..t)
+            .map(|j| {
+                let e = &rom.entries[trace.mpc[j] as usize];
+                eq_sh[j] * rom_q_hi_val(e.shift_op, e.shift_amt, &eq_hi)
+            })
+            .fold(Gf128::ZERO, |a, b| a + b);
+        ctx.assert_eq(&szc.alu_a_zv.lin, &ZkLinear::public(exp_alu_a));
+        ctx.assert_eq(&szc.q_lo_zv.lin, &ZkLinear::public(exp_qlo));
+        ctx.assert_eq(&szc.q_hi_zv.lin, &ZkLinear::public(exp_qhi));
+
+        let exp_inc = eval_words(&trace.ram_inc, &stzc.r_st_bit, &stzc.r_st_cyc);
+        let exp_mem = eval_words(&mem_old_copy, &stzc.r_u, &stzc.r_st_cyc_out);
+        let exp_rs2 = eval_words(&rs2_copy, &stzc.r_u, &stzc.r_st_cyc_out);
+        ctx.assert_eq(&stzc.inc_ram_zv.lin, &ZkLinear::public(exp_inc));
+        ctx.assert_eq(&stzc.mem_old_zv.lin, &ZkLinear::public(exp_mem));
+        ctx.assert_eq(&stzc.rs2_zv.lin, &ZkLinear::public(exp_rs2));
+        for k in 0..3 {
+            let bits6: Vec<Gf128> = (0..6)
+                .map(|b| Gf128::from_bool((((56 + k) >> b) & 1) != 0))
+                .collect();
+            ctx.assert_eq(
+                &stzc.low_addr_bit_zvs[k].lin,
+                &ZkLinear::public(eval_words(&llf, &bits6, &stzc.r_st_cyc_out)),
+            );
+        }
+        let eq_st = eq_table(&stzc.r_st_cyc_out);
+        let eq_h = eq_table(&stzc.r_h);
+        let exp_qst: Gf128 = (0..t)
+            .map(|j| {
+                let e = &rom.entries[trace.mpc[j] as usize];
+                eq_st[j] * rom_q_st_val(e.store_kind, &eq_h)
+            })
+            .fold(Gf128::ZERO, |a, b| a + b);
+        ctx.assert_eq(&stzc.q_st_zv.lin, &ZkLinear::public(exp_qst));
+
+        let (sc_masked_inits, zk_products, aux_proof) = ctx.finish(&mut rng, &mut pt);
+
+        let run_verify = |bad_shift: Gf128| -> Result<(), String> {
+            let mut vt = Transcript::new(b"router-zk");
+            vt.absorb_hash(b"zk-aux-cm", &cm_zk);
+            let mut vctx = ZkVerifierCtx::new(
+                cm_zk,
+                log_m,
+                num_rand,
+                num_prod,
+                &sc_masked_inits,
+                &zk_products,
+            )
+            .map_err(|e| e.to_string())?;
+            let sh_lin = vctx
+                .unblind_wire(sent_shift_claim + bad_shift, b"shift-in", &mut vt)
+                .map_err(|e| e.to_string())?;
+            let (_, vszc) = verify_shift_router_inner(
+                &r_bit,
+                &r_cyc,
+                Gf128::ZERO,
+                Some(&sh_lin),
+                &sproof,
+                Some(&mut vctx),
+                &mut vt,
+            )
+            .map_err(|e| e.to_string())?;
+            let vszc = vszc.unwrap();
+
+            let (_, vstzc) = verify_store_router_inner(
+                trace.log_cycles,
+                &st_proof,
+                Some(&mut vctx),
+                &mut vt,
+            )
+            .map_err(|e| e.to_string())?;
+            let vstzc = vstzc.unwrap();
+
+            vctx.assert_eq(&vszc.alu_a_lin, &ZkLinear::public(exp_alu_a));
+            vctx.assert_eq(&vszc.q_lo_lin, &ZkLinear::public(exp_qlo));
+            vctx.assert_eq(&vszc.q_hi_lin, &ZkLinear::public(exp_qhi));
+
+            vctx.assert_eq(&vstzc.inc_ram_lin, &ZkLinear::public(exp_inc));
+            vctx.assert_eq(&vstzc.mem_old_lin, &ZkLinear::public(exp_mem));
+            vctx.assert_eq(&vstzc.rs2_lin, &ZkLinear::public(exp_rs2));
+            for k in 0..3 {
+                let bits6: Vec<Gf128> = (0..6)
+                    .map(|b| Gf128::from_bool((((56 + k) >> b) & 1) != 0))
+                    .collect();
+                vctx.assert_eq(
+                    &vstzc.low_addr_bit_lins[k],
+                    &ZkLinear::public(eval_words(&llf, &bits6, &vstzc.r_st_cyc_out)),
+                );
+            }
+            vctx.assert_eq(&vstzc.q_st_lin, &ZkLinear::public(exp_qst));
+
+            vctx.finish(&aux_proof, &mut vt).map_err(|e| e.to_string())
+        };
+
+        run_verify(Gf128::ZERO).expect("ZK Shift + Store routers must verify");
+        assert!(run_verify(Gf128::ONE).is_err(), "tampered claim must fail");
     }
 }

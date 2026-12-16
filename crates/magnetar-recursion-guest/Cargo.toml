@@ -5,7 +5,7 @@ edition = "2021"
 description = "Bare-metal riscv64imac-unknown-none-elf self-referential recursive verifier binary for MagnetarVM"
 
 [dependencies]
-magnetar-verifier-guest = { path = "../magnetar-verifier-guest" }
+magnetar-verifier-guest = { path = "../magnetar-verifier-guest", default-features = false }
 
 [profile.release]
 opt-level = "z"

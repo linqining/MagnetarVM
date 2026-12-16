@@ -228,7 +228,7 @@ fn square_slice_in_place(xs: &mut [GuestGf128]) {
     }
 }
 
-fn eval_ring_switch_eq_indicator(
+pub(crate) fn eval_ring_switch_eq_indicator(
     r_pp: &[GuestGf128],
     r_g_hi: &[GuestGf128],
     r_star: &[GuestGf128],

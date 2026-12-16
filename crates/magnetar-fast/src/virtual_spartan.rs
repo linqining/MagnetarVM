@@ -30,11 +30,11 @@ use crate::rv64i::{
     F_IS_JALR, S1_LOG_ROWS, S1_NUM_ROWS, S2_C_ROWS, S2_LIVE_ROWS, S2_LOG_ROWS, S2_NUM_ROWS,
     TOTAL_WITNESS_BITS,
 };
-use crate::sumcheck::{
-    gruen_deg3_round, prove_product2, prove_product2_rounds, verify_sumcheck, RoundPoly,
-    SumcheckProof,
-};
+use crate::sumcheck::{gruen_deg3_round, verify_sumcheck, RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
+use crate::zk_sumcheck::{
+    prove_product2_with_opt_masker, ZkLinear, ZkProverCtx, ZkRoundMasker, ZkVal, ZkVerifierCtx,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -113,6 +113,34 @@ pub struct VirtualSpartanClaims {
     pub r_boundary_bit: Vec<Gf128>,
     pub init_mpc_claim: Gf128,
     pub final_mpc_claim: Gf128,
+}
+
+/// Symbolic ZK-mode evaluation claims emitted by Virtual Spartan + PC Continuity.
+#[derive(Clone, Debug)]
+pub struct VirtualSpartanZkClaims {
+    pub r_bit: Vec<Gf128>,
+    pub r_cyc: Vec<Gf128>,
+    pub direct_seg_evals: [ZkLinear; 8],
+    pub reg_rs1: ZkLinear,
+    pub reg_rs2: ZkLinear,
+    pub reg_rd: ZkLinear,
+    pub ram_old: ZkLinear,
+    pub shift_out: ZkLinear,
+    pub bc_imm: ZkLinear,
+    pub bc_meta: ZkLinear,
+    pub bc_flags: ZkLinear,
+    pub ram_addr: ZkLinear,
+    pub bus_aux: Option<ZkLinear>,
+    pub r_pc: Vec<Gf128>,
+    pub ctrl_next_mpc_claim: ZkLinear,
+    pub ctrl_jalr_tgt_claim: ZkLinear,
+    pub pc_is_jalr_claim: ZkLinear,
+    pub r_sh: Vec<Gf128>,
+    pub sh_micro_pc_claim: ZkLinear,
+    pub sh_arch_first_claim: ZkLinear,
+    pub r_boundary_bit: Vec<Gf128>,
+    pub init_mpc_claim: ZkLinear,
+    pub final_mpc_claim: ZkLinear,
 }
 
 /// Reconstruct the 16 64-bit witness words for cycle `cyc` directly from the
@@ -628,9 +656,14 @@ fn prove_s1_row_rounds(
     direct_segs: &[&[u64]; 8],
     eq_cyc: &[Gf128],
     tau_row_1: &[Gf128],
+    mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
-) -> (SumcheckProof, Vec<Gf128>, Gf128) {
+) -> (SumcheckProof, Vec<Gf128>, Gf128, Option<ZkVal>) {
     let t = trace.num_cycles;
+
+    let mut masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(S1_LOG_ROWS, 3, Gf128::ZERO, &ZkLinear::zero(), transcript));
 
     let mut c1_folded = vec![Gf128::ZERO; S1_NUM_ROWS];
     let mut rounds = Vec::with_capacity(S1_LOG_ROWS);
@@ -977,17 +1010,23 @@ fn prove_s1_row_rounds(
             ab_q2,
             ab_q1 + c_q1,
         );
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
         claim = rp.eval_at(claim, r);
         eq_prefix *= Gf128::ONE + tau_i + r;
-        rounds.push(rp);
+        rounds.push(sent_rp);
         r_row.push(r);
         fold_lsb_in_place(&mut c1_folded, r);
     }
 
-    let final_s1_claim = claim * eq_prefix.inv().unwrap();
-    (SumcheckProof { rounds }, r_row, final_s1_claim)
+    let eq_inv = eq_prefix.inv().unwrap();
+    let final_s1_claim = claim * eq_inv;
+    let claim_zv = masker.map(|m| {
+        zk.unwrap()
+            .finish_sumcheck(m, &r_row, claim)
+            .scale(eq_inv)
+    });
+    (SumcheckProof { rounds }, r_row, final_s1_claim, claim_zv)
 }
 
 /// Phase 1B: 6 Gruen eq-factored row rounds on `s2` (64 packed rows), ZERO large allocations!
@@ -998,11 +1037,16 @@ fn prove_s2_row_rounds(
     bus_aux: Option<&[u64]>,
     eq_cyc: &[Gf128],
     tau_row_2: &[Gf128],
+    mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
-) -> (SumcheckProof, Vec<Gf128>, Gf128) {
+) -> (SumcheckProof, Vec<Gf128>, Gf128, Option<ZkVal>) {
     let t = trace.num_cycles;
     let rom_base = rom.rom_base;
     let ram_base = rom.ram_base;
+
+    let mut masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(S2_LOG_ROWS, 3, Gf128::ZERO, &ZkLinear::zero(), transcript));
 
     let mut c2_folded = vec![Gf128::ZERO; S2_NUM_ROWS];
     let mut rounds = Vec::with_capacity(S2_LOG_ROWS);
@@ -1254,17 +1298,23 @@ fn prove_s2_row_rounds(
             ab_q2,
             ab_q1 + c_q1,
         );
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
         claim = rp.eval_at(claim, r);
         eq_prefix *= Gf128::ONE + tau_i + r;
-        rounds.push(rp);
+        rounds.push(sent_rp);
         r_row.push(r);
         fold_lsb_in_place(&mut c2_folded, r);
     }
 
-    let final_s2_claim = claim * eq_prefix.inv().unwrap();
-    (SumcheckProof { rounds }, r_row, final_s2_claim)
+    let eq_inv = eq_prefix.inv().unwrap();
+    let final_s2_claim = claim * eq_inv;
+    let claim_zv = masker.map(|m| {
+        zk.unwrap()
+            .finish_sumcheck(m, &r_row, claim)
+            .scale(eq_inv)
+    });
+    (SumcheckProof { rounds }, r_row, final_s2_claim, claim_zv)
 }
 
 /// Evaluate `(a1, b1, a2, b2, c_comb)` at fixed `(r_row_1, r_row_2, gamma)` for ONE cycle
@@ -1320,11 +1370,17 @@ fn prove_combined_cycle_rounds(
     gamma: Gf128,
     tau_cyc: &[Gf128],
     initial_claim: Gf128,
+    comb_claim_lin: Option<&ZkLinear>,
+    mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
-) -> (SumcheckProof, Vec<Gf128>, [Gf128; 5]) {
+) -> (SumcheckProof, Vec<Gf128>, [Gf128; 5], Option<ZkVal>) {
     let n = tau_cyc.len();
     let t = 1usize << n;
     let half0 = t / 2;
+
+    let mut masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(n, 3, initial_claim, comb_claim_lin.unwrap(), transcript));
 
     let eq_r1 = eq_table(r_row_1);
     let s1_lut = ByteBitLut::from_weights(&eq_r1);
@@ -1436,11 +1492,11 @@ fn prove_combined_cycle_rounds(
             );
 
         let rp0 = gruen_deg3_round(tau_0, claim, eq_prefix, q0_0, q2_0, q1_0);
-        transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
-        let r0 = transcript.challenge_gf128();
+        let (sent_rp0, r0) =
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), 0, rp0.clone(), transcript);
         claim = rp0.eval_at(claim, r0);
         eq_prefix *= Gf128::ONE + tau_0 + r0;
-        rounds.push(rp0);
+        rounds.push(sent_rp0);
         challenges.push(r0);
 
         let mut a1 = vec![Gf128::ZERO; half0];
@@ -1574,11 +1630,11 @@ fn prove_combined_cycle_rounds(
         };
 
         let rp = gruen_deg3_round(tau_i, claim, eq_prefix, q0, q2, q1);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
         claim = rp.eval_at(claim, r);
         eq_prefix *= Gf128::ONE + tau_i + r;
-        rounds.push(rp);
+        rounds.push(sent_rp);
         challenges.push(r);
 
         fold_lsb_in_place(&mut a1, r);
@@ -1588,10 +1644,12 @@ fn prove_combined_cycle_rounds(
         fold_lsb_in_place(&mut cc, r);
     }
 
+    let final_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &challenges, claim));
     (
         SumcheckProof { rounds },
         challenges,
         [a1[0], b1[0], a2[0], b2[0], cc[0]],
+        final_zv,
     )
 }
 
@@ -1755,25 +1813,36 @@ pub struct VirtualSpartanBoundaries {
 }
 
 /// Phase 4: Cross-step PC Continuity (`n`-round deg-3 + `n`-round deg-2 shift sum-check).
+#[allow(clippy::type_complexity)]
 fn prove_pc_continuity(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
     next_after_end: Option<(u16, u16)>,
+    mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
 ) -> (
     SumcheckProof,
     Vec<Gf128>,
     [Gf128; 5],
+    [Gf128; 5],
+    Option<Vec<ZkVal>>,
     SumcheckProof,
     Vec<Gf128>,
     [Gf128; 2],
+    [Gf128; 2],
+    Option<Vec<ZkVal>>,
 ) {
     let n = trace.log_cycles;
     let t = trace.num_cycles;
     let half0 = t / 2;
 
     let tau_pc = transcript.challenge_vec(n);
+    let mut pc_masker = zk
+        .as_deref_mut()
+        .map(|z| z.begin_sumcheck(n, 3, Gf128::ZERO, &ZkLinear::zero(), transcript));
+    let mut pc_claim = Gf128::ZERO;
+
     let mut w_pc_full = eq_table(&tau_pc);
     if next_after_end.is_none() {
         w_pc_full[t - 1] = Gf128::ZERO; // zero out last cycle `j = T - 1` when unconstrained
@@ -1885,9 +1954,10 @@ fn prove_pc_continuity(
     let rp0 = RoundPoly {
         coeffs: vec![c0_0, c2_0, c3_0],
     };
-    transcript.absorb_gf128_slice(b"sc-round", &rp0.coeffs);
-    let r0 = transcript.challenge_gf128();
-    rounds.push(rp0);
+    let (sent_rp0, r0) =
+        ZkRoundMasker::opt_mask_round(pc_masker.as_mut(), 0, rp0.clone(), transcript);
+    pc_claim = rp0.eval_at(pc_claim, r0);
+    rounds.push(sent_rp0);
     r_pc.push(r0);
 
     // Fold into 4 half-size arrays (`w_arr, f_arr, d0_arr, g_arr`)
@@ -1935,7 +2005,7 @@ fn prove_pc_continuity(
     drop(w_pc_full);
 
     // Rounds 1..n (zero-skip when `f0 == f1 == d0 == d1 == 0`!)
-    for _ in 1..n {
+    for round_idx in 1..n {
         let half = w_arr.len() / 2;
         let eval_range = |start: usize, end: usize| {
             let mut s0 = Gf128::ZERO;
@@ -1985,9 +2055,10 @@ fn prove_pc_continuity(
         let rp = RoundPoly {
             coeffs: vec![c0, c2, c3],
         };
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
-        rounds.push(rp);
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(pc_masker.as_mut(), round_idx, rp.clone(), transcript);
+        pc_claim = rp.eval_at(pc_claim, r);
+        rounds.push(sent_rp);
         r_pc.push(r);
         fold_lsb_in_place(&mut w_arr, r);
         fold_lsb_in_place(&mut f_arr, r);
@@ -2045,12 +2116,46 @@ fn prove_pc_continuity(
                 a
             },
         );
-    transcript.absorb_gf128_slice(b"pc-cont-evals", &pc_cont_evals);
+    let pc_final_zv = pc_masker.map(|m| zk.as_deref_mut().unwrap().finish_sumcheck(m, &r_pc, pc_claim));
+    let (pc_cont_sent, pc_cont_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_v, zvs) = z.blind_wires(&pc_cont_evals, b"pc-cont-evals", transcript);
+        let (w_pc_eval, end_sm_term, end_sa_term) = if let Some((esm, esa)) = next_after_end {
+            let eq_last = eq_eval_bool(&r_pc, t - 1);
+            (
+                eq_eval(&tau_pc, &r_pc),
+                eq_last.mul_u64(esm as u64),
+                eq_last.mul_u64(esa as u64),
+            )
+        } else {
+            (
+                eq_eval(&tau_pc, &r_pc)
+                    + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(&r_pc, t - 1),
+                Gf128::ZERO,
+                Gf128::ZERO,
+            )
+        };
+        let d0_zv = zvs[1].add(&zvs[3]).add_public(end_sm_term);
+        let d1_zv = zvs[2].add(&zvs[4]).add_public(Gf128(1u128 << 15) + end_sa_term);
+        let d_sum_zv = d0_zv.add(&d1_zv);
+        let prod_zv = z.prove_product(&zvs[0], &d_sum_zv, transcript);
+        let pc_rhs = d0_zv.lin.add(&prod_zv.lin).scale(w_pc_eval);
+        z.assert_eq(&pc_final_zv.unwrap().lin, &pc_rhs);
+        (sent_v.try_into().unwrap(), Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"pc-cont-evals", &pc_cont_evals);
+        (pc_cont_evals, None)
+    };
 
     // --- Shift sum-check: reduce `v_sh_mpc + beta * v_sh_af` via `inc(r_pc, y)` ---
     // Precompute tiny ROM lookup table for `comb_meta` AND fuse Round 0 directly from `eq_r_pc`
     // (avoids allocating BOTH full-size `inc_tbl` and `comb_meta` arrays — saves 128 MiB at 2^22!).
     let beta_sh = transcript.challenge_gf128();
+    let mut sh_masker = zk.as_deref_mut().map(|z| {
+        let zvs = pc_cont_zvs.as_ref().unwrap();
+        let sc_val = pc_cont_evals[3] + beta_sh * pc_cont_evals[4];
+        let sc_lin = zvs[3].lin.add(&zvs[4].lin.scale(beta_sh));
+        z.begin_sumcheck(n, 2, sc_val, &sc_lin, transcript)
+    });
     let rom_comb_meta: Vec<Gf128> = rom_meta
         .iter()
         .map(|&(_, sm, sa)| Gf128(sm as u128) + beta_sh.mul_u64(sa as u64))
@@ -2083,8 +2188,8 @@ fn prove_pc_continuity(
     let sh_rp0 = RoundPoly {
         coeffs: vec![sh_c0, sh_c2],
     };
-    transcript.absorb_gf128_slice(b"sc-round", &sh_rp0.coeffs);
-    let r_sh0 = transcript.challenge_gf128();
+    let (sent_sh_rp0, r_sh0) =
+        ZkRoundMasker::opt_mask_round(sh_masker.as_mut(), 0, sh_rp0, transcript);
 
     let mut a_half = vec![Gf128::ZERO; half0];
     let mut b_half = vec![Gf128::ZERO; half0];
@@ -2114,14 +2219,29 @@ fn prove_pc_continuity(
         });
     drop(eq_r_pc);
 
-    let (sh_rest, r_sh_rest, _, _) = prove_product2(a_half, b_half, n - 1, transcript);
     let mut sh_rounds = Vec::with_capacity(n);
-    sh_rounds.push(sh_rp0);
-    sh_rounds.extend(sh_rest.rounds);
-    let pc_shift_proof = SumcheckProof { rounds: sh_rounds };
+    sh_rounds.push(sent_sh_rp0);
     let mut r_sh = Vec::with_capacity(n);
     r_sh.push(r_sh0);
-    r_sh.extend(r_sh_rest);
+    prove_product2_with_opt_masker(
+        &mut a_half,
+        &mut b_half,
+        1,
+        n,
+        sh_masker.as_mut(),
+        &mut sh_rounds,
+        &mut r_sh,
+        transcript,
+    );
+    let sh_plain_final = a_half[0] * b_half[0];
+    drop(a_half);
+    drop(b_half);
+    let sh_final_zv = sh_masker.map(|m| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m, &r_sh, sh_plain_final)
+    });
+    let pc_shift_proof = SumcheckProof { rounds: sh_rounds };
 
     // Evaluate `micro_pc_packed(r_sh)` and `arch_first_packed(r_sh)`.
     // For compact ROMs (`<= 2048` entries -> 32 KiB L1), accumulate a zero-mul histogram!
@@ -2188,15 +2308,28 @@ fn prove_pc_continuity(
             )
     };
     let pc_shift_evals = [v_micro_pc_sh, v_arch_first_sh];
-    transcript.absorb_gf128_slice(b"pc-shift-evals", &pc_shift_evals);
+    let (pc_shift_sent, pc_shift_zvs) = if let Some(z) = zk {
+        let (sent_v, zvs) = z.blind_wires(&pc_shift_evals, b"pc-shift-evals", transcript);
+        let inc_w = inc_eval(&r_pc, &r_sh);
+        let sh_rhs = zvs[0].lin.add(&zvs[1].lin.scale(beta_sh)).scale(inc_w);
+        z.assert_eq(&sh_final_zv.unwrap().lin, &sh_rhs);
+        (sent_v.try_into().unwrap(), Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"pc-shift-evals", &pc_shift_evals);
+        (pc_shift_evals, None)
+    };
 
     (
         SumcheckProof { rounds },
         r_pc,
         pc_cont_evals,
+        pc_cont_sent,
+        pc_cont_zvs,
         pc_shift_proof,
         r_sh,
         pc_shift_evals,
+        pc_shift_sent,
+        pc_shift_zvs,
     )
 }
 
@@ -2234,6 +2367,58 @@ pub fn prove_virtual_spartan_with_boundaries(
     r1cs: &DualCpuR1cs,
     transcript: &mut Transcript,
 ) -> (VirtualSpartanProof, VirtualSpartanClaims) {
+    let (proof, claims, _zk_opt) = prove_virtual_spartan_with_boundaries_inner(
+        rom,
+        trace,
+        direct_segs,
+        bus_aux,
+        boundaries,
+        r1cs,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+/// Prove Virtual Spartan in Zero-Knowledge mode, masking all sumchecks & wire openings in `zk`.
+pub(crate) fn prove_virtual_spartan_with_boundaries_zk(
+    rom: &PreprocessedRom,
+    trace: &CompactTrace,
+    direct_segs: &[&[u64]; 8],
+    bus_aux: Option<&[u64]>,
+    boundaries: VirtualSpartanBoundaries,
+    r1cs: &DualCpuR1cs,
+    zk: &mut ZkProverCtx,
+    transcript: &mut Transcript,
+) -> (VirtualSpartanProof, VirtualSpartanClaims, VirtualSpartanZkClaims) {
+    let (proof, claims, zk_opt) = prove_virtual_spartan_with_boundaries_inner(
+        rom,
+        trace,
+        direct_segs,
+        bus_aux,
+        boundaries,
+        r1cs,
+        Some(zk),
+        transcript,
+    );
+    (proof, claims, zk_opt.unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_virtual_spartan_with_boundaries_inner(
+    rom: &PreprocessedRom,
+    trace: &CompactTrace,
+    direct_segs: &[&[u64]; 8],
+    bus_aux: Option<&[u64]>,
+    boundaries: VirtualSpartanBoundaries,
+    r1cs: &DualCpuR1cs,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (
+    VirtualSpartanProof,
+    VirtualSpartanClaims,
+    Option<VirtualSpartanZkClaims>,
+) {
     if let Some(ba) = bus_aux {
         assert_eq!(ba.len(), trace.num_cycles);
     }
@@ -2248,18 +2433,44 @@ pub fn prove_virtual_spartan_with_boundaries(
     let t0 = std::time::Instant::now();
     let eq_cyc = eq_table(&tau_cyc);
     let t1 = std::time::Instant::now();
-    let (s1_row_proof, r_row_1, claim_1) =
-        prove_s1_row_rounds(rom, trace, direct_segs, &eq_cyc, &tau_row_1, transcript);
+    let (s1_row_proof, r_row_1, claim_1, claim_1_zv) = prove_s1_row_rounds(
+        rom,
+        trace,
+        direct_segs,
+        &eq_cyc,
+        &tau_row_1,
+        zk.as_deref_mut(),
+        transcript,
+    );
     let t2 = std::time::Instant::now();
-    let (s2_row_proof, r_row_2, claim_2) =
-        prove_s2_row_rounds(rom, trace, direct_segs, bus_aux, &eq_cyc, &tau_row_2, transcript);
+    let (s2_row_proof, r_row_2, claim_2, claim_2_zv) = prove_s2_row_rounds(
+        rom,
+        trace,
+        direct_segs,
+        bus_aux,
+        &eq_cyc,
+        &tau_row_2,
+        zk.as_deref_mut(),
+        transcript,
+    );
     drop(eq_cyc);
     let t3 = std::time::Instant::now();
 
     // Phase 2: Combined n-round cycle sum-check
     let gamma = transcript.challenge_gf128();
     let comb_claim = claim_1 + gamma * claim_2;
-    let (cyc_proof, r_cyc, cyc_evals) = prove_combined_cycle_rounds(
+    let comb_claim_lin = if zk.is_some() {
+        Some(
+            claim_1_zv
+                .as_ref()
+                .unwrap()
+                .lin
+                .add(&claim_2_zv.as_ref().unwrap().lin.scale(gamma)),
+        )
+    } else {
+        None
+    };
+    let (cyc_proof, r_cyc, cyc_evals, cyc_final_zv) = prove_combined_cycle_rounds(
         rom,
         trace,
         direct_segs,
@@ -2269,21 +2480,65 @@ pub fn prove_virtual_spartan_with_boundaries(
         gamma,
         &tau_cyc,
         comb_claim,
+        comb_claim_lin.as_ref(),
+        zk.as_deref_mut(),
         transcript,
     );
-    transcript.absorb_gf128_slice(b"vs-cyc-evals", &cyc_evals);
+    let (cyc_evals_sent, cyc_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_v, zvs) = z.blind_wires(&cyc_evals, b"vs-cyc-evals", transcript);
+        let p1 = z.prove_product(&zvs[0], &zvs[1], transcript);
+        let p2 = z.prove_product(&zvs[2], &zvs[3], transcript);
+        let rhs = p1
+            .lin
+            .add(&p2.lin.scale(gamma))
+            .add(&zvs[4].lin)
+            .scale(eq_eval(&tau_cyc, &r_cyc));
+        z.assert_eq(&cyc_final_zv.unwrap().lin, &rhs);
+        (sent_v.try_into().unwrap(), Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"vs-cyc-evals", &cyc_evals);
+        (cyc_evals, None)
+    };
     let t4 = std::time::Instant::now();
 
     // Phase 3: Inner witness fold + 6-round bit sum-check
     let alpha_v = transcript.challenge_vec(5);
     let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
-    let (mut m_comb, _c_const) =
+    let (mut m_comb, c_const) =
         eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma, with_bus_aux);
     let mut w_eval = fold_witness_at_r_cyc(rom, trace, direct_segs, bus_aux, &r_cyc);
     let seg15_bits = w_eval[960..1024].to_vec();
 
     // Run 6 LSB-first rounds on `(m_comb, w_eval)` (len 1024->16 or len 2048->32)
-    let (inner_rounds, r_bit) = prove_product2_rounds(&mut m_comb, &mut w_eval, 6, transcript);
+    let mut inner_masker = zk.as_deref_mut().map(|z| {
+        let zvs = cyc_zvs.as_ref().unwrap();
+        let mut inner_val = c_const;
+        let mut inner_lin = ZkLinear::public(c_const);
+        for i in 0..5 {
+            inner_val += alpha[i] * cyc_evals[i];
+            inner_lin.add_scaled_in_place(&zvs[i].lin, alpha[i]);
+        }
+        inner_lin.simplify();
+        z.begin_sumcheck(6, 2, inner_val, &inner_lin, transcript)
+    });
+    let mut inner_rounds = Vec::with_capacity(6);
+    let mut r_bit = Vec::with_capacity(6);
+    prove_product2_with_opt_masker(
+        &mut m_comb,
+        &mut w_eval,
+        0,
+        6,
+        inner_masker.as_mut(),
+        &mut inner_rounds,
+        &mut r_bit,
+        transcript,
+    );
+    let inner_plain_final = Gf128::dot(&m_comb, &w_eval);
+    let inner_final_zv = inner_masker.map(|m| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m, &r_bit, inner_plain_final)
+    });
     let inner_bit_proof = SumcheckProof {
         rounds: inner_rounds,
     };
@@ -2295,17 +2550,89 @@ pub fn prove_virtual_spartan_with_boundaries(
     let ram_addr_eval = crate::field::mle_eval(&seg15_bits[32..64], &r_bit[0..5]);
     let bus_aux_eval = if with_bus_aux { Some(w_eval[16]) } else { None };
 
-    transcript.absorb_gf128_slice(b"vs-seg-evals", &seg_evals);
-    transcript.absorb_gf128(b"vs-bc-flags", bc_flags_eval);
-    transcript.absorb_gf128(b"vs-ram-addr", ram_addr_eval);
-    if let Some(ba) = bus_aux_eval {
-        transcript.absorb_gf128(b"vs-bus-aux", ba);
-    }
+    let (
+        seg_evals_sent,
+        bc_flags_sent,
+        ram_addr_sent,
+        bus_aux_sent,
+        seg_zvs,
+        bc_flags_zv,
+        ram_addr_zv,
+        bus_aux_zv,
+    ) = if let Some(z) = zk.as_deref_mut() {
+        let (s_sent, s_zvs) = z.blind_wires(&seg_evals, b"vs-seg-evals", transcript);
+        let (bf_sent, bf_zv) = z.blind_wire(bc_flags_eval, b"vs-bc-flags", transcript);
+        let (ra_sent, ra_zv) = z.blind_wire(ram_addr_eval, b"vs-ram-addr", transcript);
+        let (ba_sent, ba_zv) = if let Some(ba) = bus_aux_eval {
+            let (s, zv) = z.blind_wire(ba, b"vs-bus-aux", transcript);
+            (Some(s), Some(zv))
+        } else {
+            (None, None)
+        };
+        let mut expected_inner = s_zvs[0].lin.scale(m_comb[0]);
+        for s in 1..15 {
+            expected_inner.add_scaled_in_place(&s_zvs[s].lin, m_comb[s]);
+        }
+        let seg15_lin = bf_zv
+            .lin
+            .scale(Gf128::ONE + r_bit[5])
+            .add(&ra_zv.lin.scale(r_bit[5]));
+        expected_inner.add_scaled_in_place(&seg15_lin, m_comb[15]);
+        if let Some(ref baz) = ba_zv {
+            expected_inner.add_scaled_in_place(&baz.lin, m_comb[16]);
+        }
+        expected_inner.simplify();
+        z.assert_eq(&inner_final_zv.unwrap().lin, &expected_inner);
+        (
+            s_sent.try_into().unwrap(),
+            bf_sent,
+            ra_sent,
+            ba_sent,
+            Some(s_zvs),
+            Some(bf_zv),
+            Some(ra_zv),
+            ba_zv,
+        )
+    } else {
+        transcript.absorb_gf128_slice(b"vs-seg-evals", &seg_evals);
+        transcript.absorb_gf128(b"vs-bc-flags", bc_flags_eval);
+        transcript.absorb_gf128(b"vs-ram-addr", ram_addr_eval);
+        if let Some(ba) = bus_aux_eval {
+            transcript.absorb_gf128(b"vs-bus-aux", ba);
+        }
+        (
+            seg_evals,
+            bc_flags_eval,
+            ram_addr_eval,
+            bus_aux_eval,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
     let t5 = std::time::Instant::now();
 
     // Phase 4: Cross-step PC continuity + boundary PC claims
-    let (pc_cont_proof, r_pc, pc_cont_evals, pc_shift_proof, r_sh, pc_shift_evals) =
-        prove_pc_continuity(rom, trace, direct_segs, boundaries.next_after_end, transcript);
+    let (
+        pc_cont_proof,
+        r_pc,
+        pc_cont_evals,
+        pc_cont_sent,
+        pc_cont_zvs,
+        pc_shift_proof,
+        r_sh,
+        pc_shift_evals,
+        pc_shift_sent,
+        pc_shift_zvs,
+    ) = prove_pc_continuity(
+        rom,
+        trace,
+        direct_segs,
+        boundaries.next_after_end,
+        zk.as_deref_mut(),
+        transcript,
+    );
     let r_boundary_bit = transcript.challenge_vec(4);
     let t6 = std::time::Instant::now();
     if prof {
@@ -2322,6 +2649,41 @@ pub fn prove_virtual_spartan_with_boundaries(
 
     let (_, c16) = pack16_point_and_scale();
     let c16_inv = c16.inv().unwrap();
+
+    let init_mpc_pub = mle_u16_bits(boundaries.init_mpc, &r_boundary_bit);
+    let final_mpc_pub = mle_u16_bits(boundaries.final_mpc, &r_boundary_bit);
+
+    let zk_claims = if let Some(s_zvs) = seg_zvs {
+        let pc_c = pc_cont_zvs.unwrap();
+        let pc_s = pc_shift_zvs.unwrap();
+        Some(VirtualSpartanZkClaims {
+            r_bit: r_bit.clone(),
+            r_cyc: r_cyc.clone(),
+            direct_seg_evals: core::array::from_fn(|s| s_zvs[s].lin.clone()),
+            reg_rs1: s_zvs[8].lin.clone(),
+            reg_rs2: s_zvs[9].lin.clone(),
+            reg_rd: s_zvs[10].lin.clone(),
+            ram_old: s_zvs[11].lin.clone(),
+            shift_out: s_zvs[12].lin.clone(),
+            bc_imm: s_zvs[13].lin.clone(),
+            bc_meta: s_zvs[14].lin.clone(),
+            bc_flags: bc_flags_zv.unwrap().lin,
+            ram_addr: ram_addr_zv.unwrap().lin,
+            bus_aux: bus_aux_zv.map(|v| v.lin),
+            r_pc: r_pc.clone(),
+            ctrl_next_mpc_claim: pc_c[1].lin.scale(c16_inv),
+            ctrl_jalr_tgt_claim: pc_c[2].lin.scale(c16_inv),
+            pc_is_jalr_claim: pc_c[0].lin.clone(),
+            r_sh: r_sh.clone(),
+            sh_micro_pc_claim: pc_s[0].lin.scale(c16_inv),
+            sh_arch_first_claim: pc_s[1].lin.scale(c16_inv),
+            r_boundary_bit: r_boundary_bit.clone(),
+            init_mpc_claim: ZkLinear::public(init_mpc_pub),
+            final_mpc_claim: ZkLinear::public(final_mpc_pub),
+        })
+    } else {
+        None
+    };
 
     let claims = VirtualSpartanClaims {
         r_bit,
@@ -2344,8 +2706,8 @@ pub fn prove_virtual_spartan_with_boundaries(
         r_sh,
         sh_micro_pc_claim: pc_shift_evals[0] * c16_inv,
         sh_arch_first_claim: pc_shift_evals[1] * c16_inv,
-        init_mpc_claim: mle_u16_bits(boundaries.init_mpc, &r_boundary_bit),
-        final_mpc_claim: mle_u16_bits(boundaries.final_mpc, &r_boundary_bit),
+        init_mpc_claim: init_mpc_pub,
+        final_mpc_claim: final_mpc_pub,
         r_boundary_bit,
     };
 
@@ -2353,19 +2715,19 @@ pub fn prove_virtual_spartan_with_boundaries(
         s1_row_proof,
         s2_row_proof,
         cyc_proof,
-        cyc_evals,
+        cyc_evals: cyc_evals_sent,
         inner_bit_proof,
-        seg_evals,
-        bc_flags_eval,
-        ram_addr_eval,
-        bus_aux_eval,
+        seg_evals: seg_evals_sent,
+        bc_flags_eval: bc_flags_sent,
+        ram_addr_eval: ram_addr_sent,
+        bus_aux_eval: bus_aux_sent,
         pc_cont_proof,
-        pc_cont_evals,
+        pc_cont_evals: pc_cont_sent,
         pc_shift_proof,
-        pc_shift_evals,
+        pc_shift_evals: pc_shift_sent,
     };
 
-    (proof, claims)
+    (proof, claims, zk_claims)
 }
 
 /// Statement-only verifier for Virtual Spartan + Cross-Step PC Continuity!
@@ -2407,6 +2769,58 @@ pub fn verify_virtual_spartan_with_boundaries(
     proof: &VirtualSpartanProof,
     transcript: &mut Transcript,
 ) -> Result<VirtualSpartanClaims, VirtualSpartanError> {
+    let (claims_opt, _zk_opt) = verify_virtual_spartan_with_boundaries_inner(
+        rom_base,
+        ram_base,
+        boundaries,
+        log_cycles,
+        expect_bus_aux,
+        r1cs,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok(claims_opt.unwrap())
+}
+
+/// Statement-only Zero-Knowledge verifier for Virtual Spartan + PC Continuity.
+pub(crate) fn verify_virtual_spartan_with_boundaries_zk(
+    rom_base: u64,
+    ram_base: u64,
+    boundaries: VirtualSpartanBoundaries,
+    log_cycles: usize,
+    expect_bus_aux: bool,
+    r1cs: Option<&DualCpuR1cs>,
+    proof: &VirtualSpartanProof,
+    zk: &mut ZkVerifierCtx<'_>,
+    transcript: &mut Transcript,
+) -> Result<VirtualSpartanZkClaims, VirtualSpartanError> {
+    let (_claims_opt, zk_opt) = verify_virtual_spartan_with_boundaries_inner(
+        rom_base,
+        ram_base,
+        boundaries,
+        log_cycles,
+        expect_bus_aux,
+        r1cs,
+        proof,
+        Some(zk),
+        transcript,
+    )?;
+    Ok(zk_opt.unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_virtual_spartan_with_boundaries_inner(
+    rom_base: u64,
+    ram_base: u64,
+    boundaries: VirtualSpartanBoundaries,
+    log_cycles: usize,
+    expect_bus_aux: bool,
+    r1cs: Option<&DualCpuR1cs>,
+    proof: &VirtualSpartanProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(Option<VirtualSpartanClaims>, Option<VirtualSpartanZkClaims>), VirtualSpartanError> {
     if log_cycles == 0 || log_cycles > 30 {
         return Err(VirtualSpartanError::Verify("log_cycles out of valid range"));
     }
@@ -2437,47 +2851,102 @@ pub fn verify_virtual_spartan_with_boundaries(
     let tau_row_1 = transcript.challenge_vec(S1_LOG_ROWS);
     let tau_row_2 = transcript.challenge_vec(S2_LOG_ROWS);
 
-    // Phase 1A: s1 7 row rounds
-    let (r_row_1, s1_final) = verify_sumcheck(
-        &proof.s1_row_proof,
-        Gf128::ZERO,
-        S1_LOG_ROWS,
-        3,
-        transcript,
-    )
-    .ok_or(VirtualSpartanError::Verify("s1 row sumcheck failed"))?;
-    let eq1_inv = eq_eval(&tau_row_1, &r_row_1)
-        .inv()
-        .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_1, r_row_1)"))?;
-    let claim_1 = s1_final * eq1_inv;
+    // Phase 1A & 1B: s1 (7) and s2 (6) row sumchecks
+    let (r_row_1, s1_final, claim_1_lin) = if let Some(z) = zk.as_deref_mut() {
+        let (r1, flin) = z
+            .verify_sumcheck(
+                &proof.s1_row_proof,
+                &ZkLinear::zero(),
+                S1_LOG_ROWS,
+                3,
+                transcript,
+            )
+            .map_err(VirtualSpartanError::Verify)?;
+        let eq1_inv = eq_eval(&tau_row_1, &r1)
+            .inv()
+            .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_1, r_row_1)"))?;
+        (r1, Gf128::ZERO, Some(flin.scale(eq1_inv)))
+    } else {
+        let (r1, s1_f) = verify_sumcheck(
+            &proof.s1_row_proof,
+            Gf128::ZERO,
+            S1_LOG_ROWS,
+            3,
+            transcript,
+        )
+        .ok_or(VirtualSpartanError::Verify("s1 row sumcheck failed"))?;
+        let eq1_inv = eq_eval(&tau_row_1, &r1)
+            .inv()
+            .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_1, r_row_1)"))?;
+        (r1, s1_f * eq1_inv, None)
+    };
 
-    // Phase 1B: s2 6 row rounds
-    let (r_row_2, s2_final) = verify_sumcheck(
-        &proof.s2_row_proof,
-        Gf128::ZERO,
-        S2_LOG_ROWS,
-        3,
-        transcript,
-    )
-    .ok_or(VirtualSpartanError::Verify("s2 row sumcheck failed"))?;
-    let eq2_inv = eq_eval(&tau_row_2, &r_row_2)
-        .inv()
-        .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_2, r_row_2)"))?;
-    let claim_2 = s2_final * eq2_inv;
+    let (r_row_2, s2_final, claim_2_lin) = if let Some(z) = zk.as_deref_mut() {
+        let (r2, flin) = z
+            .verify_sumcheck(
+                &proof.s2_row_proof,
+                &ZkLinear::zero(),
+                S2_LOG_ROWS,
+                3,
+                transcript,
+            )
+            .map_err(VirtualSpartanError::Verify)?;
+        let eq2_inv = eq_eval(&tau_row_2, &r2)
+            .inv()
+            .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_2, r_row_2)"))?;
+        (r2, Gf128::ZERO, Some(flin.scale(eq2_inv)))
+    } else {
+        let (r2, s2_f) = verify_sumcheck(
+            &proof.s2_row_proof,
+            Gf128::ZERO,
+            S2_LOG_ROWS,
+            3,
+            transcript,
+        )
+        .ok_or(VirtualSpartanError::Verify("s2 row sumcheck failed"))?;
+        let eq2_inv = eq_eval(&tau_row_2, &r2)
+            .inv()
+            .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_2, r_row_2)"))?;
+        (r2, s2_f * eq2_inv, None)
+    };
 
     // Phase 2: Combined n-round cycle sum-check
     let gamma = transcript.challenge_gf128();
-    let comb_claim = claim_1 + gamma * claim_2;
-    let (r_cyc, cyc_final) =
-        verify_sumcheck(&proof.cyc_proof, comb_claim, n, 3, transcript)
+    let (r_cyc, cyc_lins) = if let Some(z) = zk.as_deref_mut() {
+        let comb_lin = claim_1_lin
+            .unwrap()
+            .add(&claim_2_lin.unwrap().scale(gamma));
+        let (rc, cyc_final_lin) = z
+            .verify_sumcheck(&proof.cyc_proof, &comb_lin, n, 3, transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let clins = z
+            .unblind_wires(&proof.cyc_evals, b"vs-cyc-evals", transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let p1 = z
+            .verify_product(&clins[0], &clins[1], transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let p2 = z
+            .verify_product(&clins[2], &clins[3], transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let expected_lin = p1
+            .add(&p2.scale(gamma))
+            .add(&clins[4])
+            .scale(eq_eval(&tau_cyc, &rc));
+        z.assert_eq(&cyc_final_lin, &expected_lin);
+        (rc, Some(clins))
+    } else {
+        let comb_claim = s1_final + gamma * s2_final;
+        let (rc, cyc_final) = verify_sumcheck(&proof.cyc_proof, comb_claim, n, 3, transcript)
             .ok_or(VirtualSpartanError::Verify("cycle sumcheck failed"))?;
-    let [va1, vb1, va2, vb2, vc_comb] = proof.cyc_evals;
-    let expected_cyc =
-        eq_eval(&tau_cyc, &r_cyc) * (va1 * vb1 + gamma * (va2 * vb2) + vc_comb);
-    if cyc_final != expected_cyc {
-        return Err(VirtualSpartanError::Verify("cycle sumcheck final mismatch"));
-    }
-    transcript.absorb_gf128_slice(b"vs-cyc-evals", &proof.cyc_evals);
+        let [va1, vb1, va2, vb2, vc_comb] = proof.cyc_evals;
+        let expected_cyc =
+            eq_eval(&tau_cyc, &rc) * (va1 * vb1 + gamma * (va2 * vb2) + vc_comb);
+        if cyc_final != expected_cyc {
+            return Err(VirtualSpartanError::Verify("cycle sumcheck final mismatch"));
+        }
+        transcript.absorb_gf128_slice(b"vs-cyc-evals", &proof.cyc_evals);
+        (rc, None)
+    };
 
     // Phase 3: 6-round bit inner sum-check
     let alpha_v = transcript.challenge_vec(5);
@@ -2485,114 +2954,224 @@ pub fn verify_virtual_spartan_with_boundaries(
     let (mut m_comb, c_const) =
         eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma, expect_bus_aux);
 
-    let mut inner_claim = c_const;
-    for i in 0..5 {
-        inner_claim += alpha[i] * proof.cyc_evals[i];
-    }
-    let (r_bit, inner_final) =
-        verify_sumcheck(&proof.inner_bit_proof, inner_claim, 6, 2, transcript)
-            .ok_or(VirtualSpartanError::Verify("inner bit sumcheck failed"))?;
+    let (r_bit, seg_lins, bf_lin, ra_lin, ba_lin) = if let Some(z) = zk.as_deref_mut() {
+        let clins = cyc_lins.unwrap();
+        let mut inner_lin = ZkLinear::public(c_const);
+        for i in 0..5 {
+            inner_lin.add_scaled_in_place(&clins[i], alpha[i]);
+        }
+        inner_lin.simplify();
+        let (rb, inner_final_lin) = z
+            .verify_sumcheck(&proof.inner_bit_proof, &inner_lin, 6, 2, transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        for &r in &rb {
+            fold_lsb_in_place(&mut m_comb, r);
+        }
+        let slins = z
+            .unblind_wires(&proof.seg_evals, b"vs-seg-evals", transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let bf = z
+            .unblind_wire(proof.bc_flags_eval, b"vs-bc-flags", transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let ra = z
+            .unblind_wire(proof.ram_addr_eval, b"vs-ram-addr", transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let ba = proof
+            .bus_aux_eval
+            .map(|v| z.unblind_wire(v, b"vs-bus-aux", transcript))
+            .transpose()
+            .map_err(VirtualSpartanError::Verify)?;
 
-    // Fold `m_comb` (len 1024 -> len 16, or len 2048 -> len 32) at `r_bit`
-    for &r in &r_bit {
-        fold_lsb_in_place(&mut m_comb, r);
-    }
-
-    let seg15_eval =
-        (Gf128::ONE + r_bit[5]) * proof.bc_flags_eval + r_bit[5] * proof.ram_addr_eval;
-    let mut expected_inner = m_comb[15] * seg15_eval;
-    for s in 0..15 {
-        expected_inner += m_comb[s] * proof.seg_evals[s];
-    }
-    if let Some(ba) = proof.bus_aux_eval {
-        expected_inner += m_comb[16] * ba;
-    }
-    if inner_final != expected_inner {
-        return Err(VirtualSpartanError::Verify(
-            "inner bit sumcheck final mismatch",
-        ));
-    }
-
-    transcript.absorb_gf128_slice(b"vs-seg-evals", &proof.seg_evals);
-    transcript.absorb_gf128(b"vs-bc-flags", proof.bc_flags_eval);
-    transcript.absorb_gf128(b"vs-ram-addr", proof.ram_addr_eval);
-    if let Some(ba) = proof.bus_aux_eval {
-        transcript.absorb_gf128(b"vs-bus-aux", ba);
-    }
+        let mut expected_lin = slins[0].scale(m_comb[0]);
+        for s in 1..15 {
+            expected_lin.add_scaled_in_place(&slins[s], m_comb[s]);
+        }
+        let seg15_lin = bf.scale(Gf128::ONE + rb[5]).add(&ra.scale(rb[5]));
+        expected_lin.add_scaled_in_place(&seg15_lin, m_comb[15]);
+        if let Some(ref b) = ba {
+            expected_lin.add_scaled_in_place(b, m_comb[16]);
+        }
+        expected_lin.simplify();
+        z.assert_eq(&inner_final_lin, &expected_lin);
+        (rb, Some(slins), Some(bf), Some(ra), ba)
+    } else {
+        let mut inner_claim = c_const;
+        for i in 0..5 {
+            inner_claim += alpha[i] * proof.cyc_evals[i];
+        }
+        let (rb, inner_final) =
+            verify_sumcheck(&proof.inner_bit_proof, inner_claim, 6, 2, transcript)
+                .ok_or(VirtualSpartanError::Verify("inner bit sumcheck failed"))?;
+        for &r in &rb {
+            fold_lsb_in_place(&mut m_comb, r);
+        }
+        let seg15_eval =
+            (Gf128::ONE + rb[5]) * proof.bc_flags_eval + rb[5] * proof.ram_addr_eval;
+        let mut expected_inner = m_comb[15] * seg15_eval;
+        for s in 0..15 {
+            expected_inner += m_comb[s] * proof.seg_evals[s];
+        }
+        if let Some(ba) = proof.bus_aux_eval {
+            expected_inner += m_comb[16] * ba;
+        }
+        if inner_final != expected_inner {
+            return Err(VirtualSpartanError::Verify(
+                "inner bit sumcheck final mismatch",
+            ));
+        }
+        transcript.absorb_gf128_slice(b"vs-seg-evals", &proof.seg_evals);
+        transcript.absorb_gf128(b"vs-bc-flags", proof.bc_flags_eval);
+        transcript.absorb_gf128(b"vs-ram-addr", proof.ram_addr_eval);
+        if let Some(ba) = proof.bus_aux_eval {
+            transcript.absorb_gf128(b"vs-bus-aux", ba);
+        }
+        (rb, None, None, None, None)
+    };
 
     // Phase 4: Cross-step PC continuity + shift sum-check
     let tau_pc = transcript.challenge_vec(n);
-    let (r_pc, pc_final) =
-        verify_sumcheck(&proof.pc_cont_proof, Gf128::ZERO, n, 3, transcript)
-            .ok_or(VirtualSpartanError::Verify("pc continuity sumcheck failed"))?;
-    let [v_is_jalr, v_next_mpc, v_jalr_tgt, v_sh_mpc, v_sh_af] = proof.pc_cont_evals;
-    let (w_pc_eval, end_sm_term, end_sa_term) =
+    let compute_pc_weights = |r_pc: &[Gf128]| {
         if let Some((end_sm, end_sa)) = boundaries.next_after_end {
-            let eq_last = eq_eval_bool(&r_pc, t - 1);
+            let eq_last = eq_eval_bool(r_pc, t - 1);
             (
-                eq_eval(&tau_pc, &r_pc),
+                eq_eval(&tau_pc, r_pc),
                 eq_last.mul_u64(end_sm as u64),
                 eq_last.mul_u64(end_sa as u64),
             )
         } else {
             (
-                eq_eval(&tau_pc, &r_pc)
-                    + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(&r_pc, t - 1),
+                eq_eval(&tau_pc, r_pc)
+                    + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(r_pc, t - 1),
                 Gf128::ZERO,
                 Gf128::ZERO,
             )
-        };
-    let d0_eval = v_next_mpc + v_sh_mpc + end_sm_term;
-    let d1_eval = v_jalr_tgt + Gf128(1u128 << 15) + v_sh_af + end_sa_term;
-    let expected_pc = w_pc_eval * (d0_eval + v_is_jalr * (d0_eval + d1_eval));
-    if pc_final != expected_pc {
-        return Err(VirtualSpartanError::Verify(
-            "pc continuity final check failed",
-        ));
-    }
-    transcript.absorb_gf128_slice(b"pc-cont-evals", &proof.pc_cont_evals);
+        }
+    };
 
-    let beta_sh = transcript.challenge_gf128();
-    let shift_claim = v_sh_mpc + beta_sh * v_sh_af;
-    let (r_sh, shift_final) =
-        verify_sumcheck(&proof.pc_shift_proof, shift_claim, n, 2, transcript)
-            .ok_or(VirtualSpartanError::Verify("pc shift sumcheck failed"))?;
-    let [v_micro_pc_sh, v_arch_first_sh] = proof.pc_shift_evals;
-    let expected_shift = inc_eval(&r_pc, &r_sh) * (v_micro_pc_sh + beta_sh * v_arch_first_sh);
-    if shift_final != expected_shift {
-        return Err(VirtualSpartanError::Verify("pc shift final check failed"));
-    }
-    transcript.absorb_gf128_slice(b"pc-shift-evals", &proof.pc_shift_evals);
+    let (r_pc, pc_cont_lins, r_sh, pc_shift_lins) = if let Some(z) = zk.as_deref_mut() {
+        let (rpc, pc_final_lin) = z
+            .verify_sumcheck(&proof.pc_cont_proof, &ZkLinear::zero(), n, 3, transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let pclins = z
+            .unblind_wires(&proof.pc_cont_evals, b"pc-cont-evals", transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let (w_pc_eval, end_sm_term, end_sa_term) = compute_pc_weights(&rpc);
+        let d0_lin = pclins[1].add(&pclins[3]).add_public(end_sm_term);
+        let d1_lin = pclins[2]
+            .add(&pclins[4])
+            .add_public(Gf128(1u128 << 15) + end_sa_term);
+        let d_sum_lin = d0_lin.add(&d1_lin);
+        let mul_lin = z
+            .verify_product(&pclins[0], &d_sum_lin, transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        z.assert_eq(&pc_final_lin, &d0_lin.add(&mul_lin).scale(w_pc_eval));
+
+        let beta_sh = transcript.challenge_gf128();
+        let shift_claim_lin = pclins[3].add(&pclins[4].scale(beta_sh));
+        let (rsh, shift_final_lin) = z
+            .verify_sumcheck(&proof.pc_shift_proof, &shift_claim_lin, n, 2, transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let pslins = z
+            .unblind_wires(&proof.pc_shift_evals, b"pc-shift-evals", transcript)
+            .map_err(VirtualSpartanError::Verify)?;
+        let expected_sh = pslins[0]
+            .add(&pslins[1].scale(beta_sh))
+            .scale(inc_eval(&rpc, &rsh));
+        z.assert_eq(&shift_final_lin, &expected_sh);
+        (rpc, Some(pclins), rsh, Some(pslins))
+    } else {
+        let (rpc, pc_final) =
+            verify_sumcheck(&proof.pc_cont_proof, Gf128::ZERO, n, 3, transcript)
+                .ok_or(VirtualSpartanError::Verify("pc continuity sumcheck failed"))?;
+        let [v_is_jalr, v_next_mpc, v_jalr_tgt, v_sh_mpc, v_sh_af] = proof.pc_cont_evals;
+        let (w_pc_eval, end_sm_term, end_sa_term) = compute_pc_weights(&rpc);
+        let d0_eval = v_next_mpc + v_sh_mpc + end_sm_term;
+        let d1_eval = v_jalr_tgt + Gf128(1u128 << 15) + v_sh_af + end_sa_term;
+        let expected_pc = w_pc_eval * (d0_eval + v_is_jalr * (d0_eval + d1_eval));
+        if pc_final != expected_pc {
+            return Err(VirtualSpartanError::Verify(
+                "pc continuity final check failed",
+            ));
+        }
+        transcript.absorb_gf128_slice(b"pc-cont-evals", &proof.pc_cont_evals);
+
+        let beta_sh = transcript.challenge_gf128();
+        let shift_claim = v_sh_mpc + beta_sh * v_sh_af;
+        let (rsh, shift_final) =
+            verify_sumcheck(&proof.pc_shift_proof, shift_claim, n, 2, transcript)
+                .ok_or(VirtualSpartanError::Verify("pc shift sumcheck failed"))?;
+        let [v_micro_pc_sh, v_arch_first_sh] = proof.pc_shift_evals;
+        let expected_shift = inc_eval(&rpc, &rsh) * (v_micro_pc_sh + beta_sh * v_arch_first_sh);
+        if shift_final != expected_shift {
+            return Err(VirtualSpartanError::Verify("pc shift final check failed"));
+        }
+        transcript.absorb_gf128_slice(b"pc-shift-evals", &proof.pc_shift_evals);
+        (rpc, None, rsh, None)
+    };
 
     let r_boundary_bit = transcript.challenge_vec(4);
     let (_, c16) = pack16_point_and_scale();
     let c16_inv = c16.inv().unwrap();
+    let init_mpc_pub = mle_u16_bits(boundaries.init_mpc, &r_boundary_bit);
+    let final_mpc_pub = mle_u16_bits(boundaries.final_mpc, &r_boundary_bit);
 
-    Ok(VirtualSpartanClaims {
-        r_bit,
-        r_cyc,
-        direct_seg_evals: proof.seg_evals[0..8].try_into().unwrap(),
-        reg_rs1: proof.seg_evals[8],
-        reg_rs2: proof.seg_evals[9],
-        reg_rd: proof.seg_evals[10],
-        ram_old: proof.seg_evals[11],
-        shift_out: proof.seg_evals[12],
-        bc_imm: proof.seg_evals[13],
-        bc_meta: proof.seg_evals[14],
-        bc_flags: proof.bc_flags_eval,
-        ram_addr: proof.ram_addr_eval,
-        bus_aux: proof.bus_aux_eval,
-        r_pc,
-        ctrl_next_mpc_claim: v_next_mpc * c16_inv,
-        ctrl_jalr_tgt_claim: v_jalr_tgt * c16_inv,
-        pc_is_jalr_claim: v_is_jalr,
-        r_sh,
-        sh_micro_pc_claim: v_micro_pc_sh * c16_inv,
-        sh_arch_first_claim: v_arch_first_sh * c16_inv,
-        init_mpc_claim: mle_u16_bits(boundaries.init_mpc, &r_boundary_bit),
-        final_mpc_claim: mle_u16_bits(boundaries.final_mpc, &r_boundary_bit),
-        r_boundary_bit,
-    })
+    if let Some(slins) = seg_lins {
+        let pclins = pc_cont_lins.unwrap();
+        let pslins = pc_shift_lins.unwrap();
+        let zk_claims = VirtualSpartanZkClaims {
+            r_bit,
+            r_cyc,
+            direct_seg_evals: core::array::from_fn(|s| slins[s].clone()),
+            reg_rs1: slins[8].clone(),
+            reg_rs2: slins[9].clone(),
+            reg_rd: slins[10].clone(),
+            ram_old: slins[11].clone(),
+            shift_out: slins[12].clone(),
+            bc_imm: slins[13].clone(),
+            bc_meta: slins[14].clone(),
+            bc_flags: bf_lin.unwrap(),
+            ram_addr: ra_lin.unwrap(),
+            bus_aux: ba_lin,
+            r_pc,
+            ctrl_next_mpc_claim: pclins[1].scale(c16_inv),
+            ctrl_jalr_tgt_claim: pclins[2].scale(c16_inv),
+            pc_is_jalr_claim: pclins[0].clone(),
+            r_sh,
+            sh_micro_pc_claim: pslins[0].scale(c16_inv),
+            sh_arch_first_claim: pslins[1].scale(c16_inv),
+            r_boundary_bit,
+            init_mpc_claim: ZkLinear::public(init_mpc_pub),
+            final_mpc_claim: ZkLinear::public(final_mpc_pub),
+        };
+        Ok((None, Some(zk_claims)))
+    } else {
+        let claims = VirtualSpartanClaims {
+            r_bit,
+            r_cyc,
+            direct_seg_evals: proof.seg_evals[0..8].try_into().unwrap(),
+            reg_rs1: proof.seg_evals[8],
+            reg_rs2: proof.seg_evals[9],
+            reg_rd: proof.seg_evals[10],
+            ram_old: proof.seg_evals[11],
+            shift_out: proof.seg_evals[12],
+            bc_imm: proof.seg_evals[13],
+            bc_meta: proof.seg_evals[14],
+            bc_flags: proof.bc_flags_eval,
+            ram_addr: proof.ram_addr_eval,
+            bus_aux: proof.bus_aux_eval,
+            r_pc,
+            ctrl_next_mpc_claim: proof.pc_cont_evals[1] * c16_inv,
+            ctrl_jalr_tgt_claim: proof.pc_cont_evals[2] * c16_inv,
+            pc_is_jalr_claim: proof.pc_cont_evals[0],
+            r_sh,
+            sh_micro_pc_claim: proof.pc_shift_evals[0] * c16_inv,
+            sh_arch_first_claim: proof.pc_shift_evals[1] * c16_inv,
+            init_mpc_claim: init_mpc_pub,
+            final_mpc_claim: final_mpc_pub,
+            r_boundary_bit,
+        };
+        Ok((Some(claims), None))
+    }
 }
 
 #[cfg(test)]
@@ -2920,6 +3499,121 @@ mod tests {
             &mut vt_bad,
         )
         .is_err());
+    }
+
+    #[test]
+    fn virtual_spartan_zk_roundtrip_and_tamper() {
+        use crate::rng::ZkRng;
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let prog = vec![
+            enc(Op::Lui, 10, 0, 0, 0x1000_0000, 0),
+            enc(Op::Addi, 1, 0, 0, -5, 0),
+            enc(Op::Addi, 2, 0, 0, 17, 0),
+            enc(Op::Mul, 3, 1, 2, 0, 0),
+            enc(Op::Jal, 20, 0, 0, 8, 0),
+            enc(Op::Addi, 30, 0, 0, 999, 0),
+            enc(Op::Auipc, 31, 0, 0, 0, 0),
+            enc(Op::Jalr, 31, 31, 0, 12, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 30, 0, 0, 42, 0),
+            enc(Op::Jalr, 0, 31, 0, 0, 0),
+        ];
+        let image = ProgramImage::new(rom_base, prog);
+        let config = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 128,
+        };
+        let rom = preprocess_rv64i(&image, &config, 16).unwrap();
+        let trace = execute_compact(&rom, &[], 64).unwrap();
+        let r1cs = build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
+
+        let mut direct_vecs: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; trace.num_cycles]).collect();
+        let mut bus_aux = vec![0u64; trace.num_cycles];
+        for cyc in 0..trace.num_cycles {
+            let w = cycle_witness_words(&rom, &trace, cyc);
+            for s in 0..8 {
+                direct_vecs[s][cyc] = w[s];
+            }
+            if (rom.entries[trace.mpc[cyc] as usize].flags & (1u32 << crate::rv64i::F_RD_MULDIV)) != 0 {
+                bus_aux[cyc] = trace.rd_val[cyc];
+            }
+        }
+        let direct_refs: [&[u64]; 8] = core::array::from_fn(|s| direct_vecs[s].as_slice());
+
+        let mut rng = ZkRng::from_seed([0x51u8; 32]);
+        let num_rand_slots = 512usize;
+        let num_prods = 8usize;
+        let mut zk_p = ZkProverCtx::new(num_rand_slots, num_prods, &mut rng);
+        let cm_aux = zk_p.commitment();
+        let aux_log_m = zk_p.log_m();
+
+        let bounds = VirtualSpartanBoundaries {
+            init_mpc: rom.entry_mpc,
+            final_mpc: rom.halt_mpc,
+            next_after_end: None,
+        };
+        let mut pt = Transcript::new(b"vs-zk");
+        let (proof, raw_claims, p_zk_claims) = prove_virtual_spartan_with_boundaries_zk(
+            &rom,
+            &trace,
+            &direct_refs,
+            Some(&bus_aux),
+            bounds,
+            &r1cs,
+            &mut zk_p,
+            &mut pt,
+        );
+        // Bind all output claims linearly to make sure `p_zk_claims` equals `raw_claims`
+        zk_p.assert_eq(
+            &p_zk_claims.reg_rs1,
+            &ZkLinear::public(raw_claims.reg_rs1),
+        );
+        zk_p.assert_eq(
+            &p_zk_claims.bus_aux.as_ref().unwrap(),
+            &ZkLinear::public(raw_claims.bus_aux.unwrap()),
+        );
+        let (sc_inits, prods, aux_proof) = zk_p.finish(&mut rng, &mut pt);
+
+        let verify_once = |tamper_seg0: bool| -> Result<(), &'static str> {
+            let mut vt = Transcript::new(b"vs-zk");
+            let mut zk_v = ZkVerifierCtx::new(
+                cm_aux,
+                aux_log_m,
+                num_rand_slots,
+                num_prods,
+                &sc_inits,
+                &prods,
+            )?;
+            let mut p_use = proof.clone();
+            if tamper_seg0 {
+                p_use.seg_evals[0] += Gf128::ONE;
+            }
+            let v_zk = verify_virtual_spartan_with_boundaries_zk(
+                rom.rom_base,
+                rom.ram_base,
+                bounds,
+                trace.log_cycles,
+                true,
+                Some(&r1cs),
+                &p_use,
+                &mut zk_v,
+                &mut vt,
+            )
+            .map_err(|_| "vs verify failed")?;
+            zk_v.assert_eq(&v_zk.reg_rs1, &ZkLinear::public(raw_claims.reg_rs1));
+            zk_v.assert_eq(
+                v_zk.bus_aux.as_ref().unwrap(),
+                &ZkLinear::public(raw_claims.bus_aux.unwrap()),
+            );
+            zk_v.finish(&aux_proof, &mut vt)
+        };
+        verify_once(false).unwrap();
+        assert!(verify_once(true).is_err());
     }
 }
 

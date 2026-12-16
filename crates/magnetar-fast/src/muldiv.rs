@@ -14,18 +14,20 @@
 //!   exact RV64M `b == 0` and `MIN / -1` semantics, and `*W` 32-bit sign extension.
 
 use crate::bus::{
-    prove_bus_leaf, prove_grand_product, verify_bus_leaf, verify_grand_product, BusError,
-    BusLeafProof, GrandProductProof, TAG_MULDIV,
+    prove_bus_leaf_inner, prove_grand_product_inner, verify_bus_leaf, verify_bus_leaf_inner,
+    verify_grand_product, verify_grand_product_inner, BusError, BusLeafProof, GrandProductProof,
+    TAG_MULDIV,
 };
 use crate::field::{
     eq_eval, eq_table, fold_lsb_in_place, mle_eval, ByteBitLut, Gf128,
 };
-use crate::mosaic::BitClaim;
+use crate::mosaic::{BitClaim, ZkBitClaim, ZkVerifyBitClaim};
 use crate::rv64i::{compute_adder, SparseRow};
-use crate::sumcheck::{
-    gruen_deg3_round, prove_product2_rounds, verify_sumcheck, SumcheckProof,
-};
+use crate::sumcheck::{gruen_deg3_round, verify_sumcheck, SumcheckProof};
 use crate::transcript::Transcript;
+use crate::zk_sumcheck::{
+    prove_product2_rounds_opt, ZkLinear, ZkProverCtx, ZkRoundMasker, ZkVal, ZkVerifierCtx,
+};
 use magnetar_spec::{arith, Op};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1600,6 +1602,34 @@ pub fn prove_muldiv(
     r1cs: &MulDivR1cs,
     transcript: &mut Transcript,
 ) -> (MulDivProof, Vec<BitClaim>) {
+    let (proof, claims, _) = prove_muldiv_inner(
+        comp_id,
+        rows,
+        log_rows,
+        r_bus_bit,
+        beta_bus,
+        gamma_bus,
+        r1cs,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+/// Inner `MulDiv` coprocessor prover with optional shared ZK prover context.
+/// In ZK mode returns `Some((gp_root_prod_zv, zk_bit_claims))`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_muldiv_inner(
+    comp_id: usize,
+    rows: &[[u64; MULDIV_ROW_U64_WORDS]],
+    log_rows: usize,
+    r_bus_bit: &[Gf128],
+    beta_bus: &[Gf128; 5],
+    gamma_bus: Gf128,
+    r1cs: &MulDivR1cs,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (MulDivProof, Vec<BitClaim>, Option<(ZkVal, Vec<ZkBitClaim>)>) {
     let t_m = 1usize << log_rows;
     assert_eq!(rows.len(), t_m);
     assert_eq!(r_bus_bit.len(), 6);
@@ -1656,6 +1686,9 @@ pub fn prove_muldiv(
             },
         );
 
+    let mut s1_masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(MULDIV_S1_LOG_ROWS, 3, Gf128::ZERO, &ZkLinear::zero(), transcript)
+    });
     let mut s1_rounds = Vec::with_capacity(MULDIV_S1_LOG_ROWS);
     let mut r_row_1 = Vec::with_capacity(MULDIV_S1_LOG_ROWS);
     let mut claim_1 = Gf128::ZERO;
@@ -1795,17 +1828,24 @@ pub fn prove_muldiv(
             ab_q2,
             ab_q1 + c_q1,
         );
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(s1_masker.as_mut(), round, rp.clone(), transcript);
         claim_1 = rp.eval_at(claim_1, r);
         eq_prefix_1 *= Gf128::ONE + tau_i + r;
-        s1_rounds.push(rp);
+        s1_rounds.push(sent_rp);
         r_row_1.push(r);
         fold_lsb_in_place(&mut c1_folded, r);
     }
     drop(s1_masks);
     drop(c1_folded);
-    let claim_1_cyc = claim_1 * eq_prefix_1.inv().unwrap();
+    let eq1_inv = eq_prefix_1.inv().unwrap();
+    let claim_1_cyc = claim_1 * eq1_inv;
+    let s1_final_zv = s1_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_row_1, claim_1)
+    });
+    let claim_1_lin = s1_final_zv.map(|z| z.lin.scale(eq1_inv));
 
     // 1B: Exact per-cycle S2 row rounds (`7` Gruen deg-3 rounds over `128` rows)
     let mut s2_per_cyc: Vec<(Vec<Gf128>, Vec<Gf128>)> = (0..t_m)
@@ -1848,6 +1888,9 @@ pub fn prove_muldiv(
     drop(eq_cyc);
 
     let eq_cyc_2 = eq_table(&tau_cyc);
+    let mut s2_masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(MULDIV_S2_LOG_ROWS, 3, Gf128::ZERO, &ZkLinear::zero(), transcript)
+    });
     let mut s2_rounds = Vec::with_capacity(MULDIV_S2_LOG_ROWS);
     let mut r_row_2 = Vec::with_capacity(MULDIV_S2_LOG_ROWS);
     let mut claim_2 = Gf128::ZERO;
@@ -1904,11 +1947,11 @@ pub fn prove_muldiv(
             ab_q2,
             ab_q1 + c_q1,
         );
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(s2_masker.as_mut(), round, rp.clone(), transcript);
         claim_2 = rp.eval_at(claim_2, r);
         eq_prefix_2 *= Gf128::ONE + tau_i + r;
-        s2_rounds.push(rp);
+        s2_rounds.push(sent_rp);
         r_row_2.push(r);
         s2_per_cyc.par_iter_mut().for_each(|(aa, bb)| {
             fold_lsb_in_place(aa, r);
@@ -1919,11 +1962,26 @@ pub fn prove_muldiv(
     drop(s2_per_cyc);
     drop(c2_folded);
     drop(eq_cyc_2);
-    let claim_2_cyc = claim_2 * eq_prefix_2.inv().unwrap();
+    let eq2_inv = eq_prefix_2.inv().unwrap();
+    let claim_2_cyc = claim_2 * eq2_inv;
+    let s2_final_zv = s2_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_row_2, claim_2)
+    });
+    let claim_2_lin = s2_final_zv.map(|z| z.lin.scale(eq2_inv));
 
     // 2. Combined `log_rows` cycle sumcheck
     let gamma_sc = transcript.challenge_gf128();
     let mut comb_claim = claim_1_cyc + gamma_sc * claim_2_cyc;
+    let comb_lin = if zk.is_some() {
+        let mut l = claim_1_lin.unwrap();
+        l.add_scaled_in_place(&claim_2_lin.unwrap(), gamma_sc);
+        Some(l)
+    } else {
+        None
+    };
+
     let eq_r1 = eq_table(&r_row_1);
     let eq_r2 = eq_table(&r_row_2);
 
@@ -1983,6 +2041,9 @@ pub fn prove_muldiv(
                 },
             );
 
+    let mut cyc_masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(log_rows, 3, comb_claim, comb_lin.as_ref().unwrap(), transcript)
+    });
     let mut cyc_rounds = Vec::with_capacity(log_rows);
     let mut r_cyc = Vec::with_capacity(log_rows);
     let mut eq_prefix = Gf128::ONE;
@@ -2009,11 +2070,11 @@ pub fn prove_muldiv(
             }
         }
         let rp = gruen_deg3_round(tau_i, comb_claim, eq_prefix, q0, q2, q1);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(cyc_masker.as_mut(), round, rp.clone(), transcript);
         comb_claim = rp.eval_at(comb_claim, r);
         eq_prefix *= Gf128::ONE + tau_i + r;
-        cyc_rounds.push(rp);
+        cyc_rounds.push(sent_rp);
         r_cyc.push(r);
         fold_lsb_in_place(&mut ca1, r);
         fold_lsb_in_place(&mut cb1, r);
@@ -2022,18 +2083,66 @@ pub fn prove_muldiv(
         fold_lsb_in_place(&mut cc_comb, r);
     }
     let cyc_evals = [ca1[0], cb1[0], ca2[0], cb2[0], cc_comb[0]];
-    transcript.absorb_gf128_slice(b"md-cyc-evals", &cyc_evals);
+    let cyc_final_zv = cyc_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_cyc, comb_claim)
+    });
+
+    let (sent_cyc_evals, cyc_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_ce, ce_zvs) = z.blind_wires(&cyc_evals, b"md-cyc-evals", transcript);
+        let prod1 = z.prove_product(&ce_zvs[0], &ce_zvs[1], transcript);
+        let prod2 = z.prove_product(&ce_zvs[2], &ce_zvs[3], transcript);
+        let mut rhs_lin = prod1.lin.add(&ce_zvs[4].lin);
+        rhs_lin.add_scaled_in_place(&prod2.lin, gamma_sc);
+        z.assert_eq(
+            &cyc_final_zv.unwrap().lin,
+            &rhs_lin.scale(eq_eval(&tau_cyc, &r_cyc)),
+        );
+        (
+            [sent_ce[0], sent_ce[1], sent_ce[2], sent_ce[3], sent_ce[4]],
+            Some(ce_zvs),
+        )
+    } else {
+        transcript.absorb_gf128_slice(b"md-cyc-evals", &cyc_evals);
+        (cyc_evals, None)
+    };
 
     // 3. 14-round inner col sum-check -> 1 MosaicPCS BitClaim on `comp_id`
     let alpha_v = transcript.challenge_vec(5);
     let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
-    let (mut m_comb, _c_const) =
+    let (mut m_comb, c_const) =
         eval_combined_muldiv_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma_sc);
+    let mut inner_claim = c_const;
+    for i in 0..5 {
+        inner_claim += alpha[i] * cyc_evals[i];
+    }
+    let inner_lin = cyc_zvs.as_ref().map(|zvs| {
+        let mut l = ZkLinear::public(c_const);
+        for i in 0..5 {
+            l.add_scaled_in_place(&zvs[i].lin, alpha[i]);
+        }
+        l
+    });
     let mut w_eval = fold_muldiv_row_at_r_cyc(rows, &r_cyc);
-    let (inner_rounds, r_col) =
-        prove_product2_rounds(&mut m_comb, &mut w_eval, MULDIV_ROW_LOG_BITS, transcript);
+    let (inner_rounds, r_col, inner_final_zv) = prove_product2_rounds_opt(
+        &mut m_comb,
+        &mut w_eval,
+        MULDIV_ROW_LOG_BITS,
+        Some(inner_claim),
+        inner_lin.as_ref(),
+        zk.as_deref_mut(),
+        transcript,
+    );
     let row_w_eval = w_eval[0];
-    transcript.absorb_gf128(b"md-row-w", row_w_eval);
+    let (sent_row_w_eval, row_w_zv) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_rw, rw_zv) = z.blind_wire(row_w_eval, b"md-row-w", transcript);
+        z.assert_eq(&inner_final_zv.unwrap().lin, &rw_zv.lin.scale(m_comb[0]));
+        (sent_rw, Some(rw_zv))
+    } else {
+        transcript.absorb_gf128(b"md-row-w", row_w_eval);
+        (row_w_eval, None)
+    };
 
     // 4. Grand-Product Bus on Receiver side + Leaf Opening
     let eq_bus6 = eq_table(r_bus_bit);
@@ -2054,16 +2163,52 @@ pub fn prove_muldiv(
         h_vals.push(h);
         leaves.push(if en != 0 { h } else { Gf128::ONE });
     }
-    let (gp_proof, r_gp_leaf, v_gp_leaf) = prove_grand_product(leaves, transcript);
-    let (leaf_proof, r_leaf_prime) =
-        prove_bus_leaf(&en_bits, &h_vals, &r_gp_leaf, v_gp_leaf, transcript);
+    let (gp_proof, r_gp_leaf, v_gp_leaf, gp_zk) =
+        prove_grand_product_inner(leaves, zk.as_deref_mut(), transcript);
+    let (v_gp_leaf_lin, gp_root_zv) = match gp_zk {
+        Some((vl, r)) => (Some(vl.lin), Some(r)),
+        None => (None, None),
+    };
+    let (leaf_proof, r_leaf_prime, leaf_zk) = prove_bus_leaf_inner(
+        &en_bits,
+        &h_vals,
+        &r_gp_leaf,
+        v_gp_leaf,
+        v_gp_leaf_lin.as_ref(),
+        zk.as_deref_mut(),
+        transcript,
+    );
+    let (en_zv, h_zv) = match leaf_zk {
+        Some((ez, hz)) => (Some(ez), Some(hz)),
+        None => (None, None),
+    };
 
     // Link `leaf_proof.h_eval` via 8-round inner product over low 256 cols at `r_leaf_prime`
     let mut w_col_bus = build_muldiv_bus_col_weights(r_bus_bit, beta_bus);
+    let bus_const = gamma_bus + beta_bus[0].mul_u64(TAG_MULDIV);
+    let bus_claim_plain = h_zv.as_ref().map(|hz| hz.val + bus_const);
+    let bus_claim_lin = h_zv
+        .as_ref()
+        .map(|hz| hz.lin.add(&ZkLinear::public(bus_const)));
     let mut row_lo = eval_muldiv_lo256_at_rj(rows, &r_leaf_prime);
-    let (bus_rounds, r_col_bus) = prove_product2_rounds(&mut w_col_bus, &mut row_lo, 8, transcript);
+    let (bus_rounds, r_col_bus, bus_final_zv) = prove_product2_rounds_opt(
+        &mut w_col_bus,
+        &mut row_lo,
+        8,
+        bus_claim_plain,
+        bus_claim_lin.as_ref(),
+        zk.as_deref_mut(),
+        transcript,
+    );
     let bus_col_eval = row_lo[0];
-    transcript.absorb_gf128(b"md-bus-col", bus_col_eval);
+    let (sent_bus_col_eval, bus_col_zv) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_bc, bc_zv) = z.blind_wire(bus_col_eval, b"md-bus-col", transcript);
+        z.assert_eq(&bus_final_zv.unwrap().lin, &bc_zv.lin.scale(w_col_bus[0]));
+        (sent_bc, Some(bc_zv))
+    } else {
+        transcript.absorb_gf128(b"md-bus-col", bus_col_eval);
+        (bus_col_eval, None)
+    };
 
     let mut claims = Vec::with_capacity(3);
     // Claim 1: R1CS witness eval `(r_col || r_cyc)`
@@ -2072,7 +2217,7 @@ pub fn prove_muldiv(
     pt1.extend_from_slice(&r_cyc);
     claims.push(BitClaim {
         comp_id,
-        point: pt1,
+        point: pt1.clone(),
         value: row_w_eval,
     });
     // Claim 2: Bus `en` bit `(bool_pt(M_BIT_EN) || r_leaf_prime)`
@@ -2083,7 +2228,7 @@ pub fn prove_muldiv(
     pt2.extend_from_slice(&r_leaf_prime);
     claims.push(BitClaim {
         comp_id,
-        point: pt2,
+        point: pt2.clone(),
         value: leaf_proof.en_eval,
     });
     // Claim 3: Bus `h` low-256 col eval `(r_col_bus || 0..0 || r_leaf_prime)`
@@ -2093,8 +2238,29 @@ pub fn prove_muldiv(
     pt3.extend_from_slice(&r_leaf_prime);
     claims.push(BitClaim {
         comp_id,
-        point: pt3,
+        point: pt3.clone(),
         value: bus_col_eval,
+    });
+
+    let zk_out = gp_root_zv.map(|root_zv| {
+        let zk_claims = vec![
+            ZkBitClaim {
+                comp_id,
+                point: pt1,
+                value: row_w_zv.unwrap(),
+            },
+            ZkBitClaim {
+                comp_id,
+                point: pt2,
+                value: en_zv.unwrap(),
+            },
+            ZkBitClaim {
+                comp_id,
+                point: pt3,
+                value: bus_col_zv.unwrap(),
+            },
+        ];
+        (root_zv, zk_claims)
     });
 
     (
@@ -2103,17 +2269,18 @@ pub fn prove_muldiv(
             s1_row_proof: SumcheckProof { rounds: s1_rounds },
             s2_row_proof: SumcheckProof { rounds: s2_rounds },
             cyc_proof: SumcheckProof { rounds: cyc_rounds },
-            cyc_evals,
+            cyc_evals: sent_cyc_evals,
             inner_col_proof: SumcheckProof {
                 rounds: inner_rounds,
             },
-            row_w_eval,
+            row_w_eval: sent_row_w_eval,
             gp_proof,
             leaf_proof,
             bus_col_proof: SumcheckProof { rounds: bus_rounds },
-            bus_col_eval,
+            bus_col_eval: sent_bus_col_eval,
         },
         claims,
+        zk_out,
     )
 }
 
@@ -2129,6 +2296,32 @@ pub fn verify_muldiv(
     proof: &MulDivProof,
     transcript: &mut Transcript,
 ) -> Result<(Gf128, Vec<BitClaim>), MulDivError> {
+    let (root, claims, _) = verify_muldiv_inner(
+        comp_id,
+        r_bus_bit,
+        beta_bus,
+        gamma_bus,
+        r1cs,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok((root, claims))
+}
+
+/// Inner `MulDiv` verifier with optional shared ZK verifier context.
+/// In ZK mode returns `Some((gp_root_prod_lin, zk_verify_bit_claims))`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn verify_muldiv_inner(
+    comp_id: usize,
+    r_bus_bit: &[Gf128],
+    beta_bus: &[Gf128; 5],
+    gamma_bus: Gf128,
+    r1cs: &MulDivR1cs,
+    proof: &MulDivProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(Gf128, Vec<BitClaim>, Option<(ZkLinear, Vec<ZkVerifyBitClaim>)>), MulDivError> {
     let log_rows = proof.log_rows;
     if log_rows < 4 || log_rows > 24 || r_bus_bit.len() != 6 {
         return Err(MulDivError::Verify("invalid MulDiv log_rows or r_bus_bit"));
@@ -2136,6 +2329,135 @@ pub fn verify_muldiv(
     let tau_cyc = transcript.challenge_vec(log_rows);
     let tau_row_1 = transcript.challenge_vec(MULDIV_S1_LOG_ROWS);
     let tau_row_2 = transcript.challenge_vec(MULDIV_S2_LOG_ROWS);
+
+    if let Some(z) = zk.as_deref_mut() {
+        let (r_row_1, s1_final_lin) = z
+            .verify_sumcheck(
+                &proof.s1_row_proof,
+                &ZkLinear::zero(),
+                MULDIV_S1_LOG_ROWS,
+                3,
+                transcript,
+            )
+            .map_err(MulDivError::Verify)?;
+        let eq1_inv = eq_eval(&tau_row_1, &r_row_1)
+            .inv()
+            .ok_or(MulDivError::Verify("zero eq1"))?;
+        let claim_1_lin = s1_final_lin.scale(eq1_inv);
+
+        let (r_row_2, s2_final_lin) = z
+            .verify_sumcheck(
+                &proof.s2_row_proof,
+                &ZkLinear::zero(),
+                MULDIV_S2_LOG_ROWS,
+                3,
+                transcript,
+            )
+            .map_err(MulDivError::Verify)?;
+        let eq2_inv = eq_eval(&tau_row_2, &r_row_2)
+            .inv()
+            .ok_or(MulDivError::Verify("zero eq2"))?;
+        let claim_2_lin = s2_final_lin.scale(eq2_inv);
+
+        let gamma_sc = transcript.challenge_gf128();
+        let mut comb_lin = claim_1_lin;
+        comb_lin.add_scaled_in_place(&claim_2_lin, gamma_sc);
+        let (r_cyc, cyc_final_lin) = z
+            .verify_sumcheck(&proof.cyc_proof, &comb_lin, log_rows, 3, transcript)
+            .map_err(MulDivError::Verify)?;
+        let cyc_lins = z
+            .unblind_wires(&proof.cyc_evals, b"md-cyc-evals", transcript)
+            .map_err(MulDivError::Verify)?;
+        let prod1 = z
+            .verify_product(&cyc_lins[0], &cyc_lins[1], transcript)
+            .map_err(MulDivError::Verify)?;
+        let prod2 = z
+            .verify_product(&cyc_lins[2], &cyc_lins[3], transcript)
+            .map_err(MulDivError::Verify)?;
+        let mut rhs_cyc = prod1.add(&cyc_lins[4]);
+        rhs_cyc.add_scaled_in_place(&prod2, gamma_sc);
+        z.assert_eq(&cyc_final_lin, &rhs_cyc.scale(eq_eval(&tau_cyc, &r_cyc)));
+
+        let alpha_v = transcript.challenge_vec(5);
+        let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
+        let (m_comb, c_const) =
+            eval_combined_muldiv_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma_sc);
+        let mut inner_lin = ZkLinear::public(c_const);
+        for i in 0..5 {
+            inner_lin.add_scaled_in_place(&cyc_lins[i], alpha[i]);
+        }
+        let (r_col, inner_final_lin) = z
+            .verify_sumcheck(
+                &proof.inner_col_proof,
+                &inner_lin,
+                MULDIV_ROW_LOG_BITS,
+                2,
+                transcript,
+            )
+            .map_err(MulDivError::Verify)?;
+        let row_w_lin = z
+            .unblind_wire(proof.row_w_eval, b"md-row-w", transcript)
+            .map_err(MulDivError::Verify)?;
+        z.assert_eq(&inner_final_lin, &row_w_lin.scale(mle_eval(&m_comb, &r_col)));
+
+        let (r_gp_leaf, _, gp_zk) =
+            verify_grand_product_inner(log_rows, &proof.gp_proof, Some(z), transcript)?;
+        let (v_gp_leaf_lin, gp_root_lin) = gp_zk.unwrap();
+        let (r_leaf_prime, leaf_zk) = verify_bus_leaf_inner(
+            &r_gp_leaf,
+            Gf128::ZERO,
+            Some(&v_gp_leaf_lin),
+            &proof.leaf_proof,
+            Some(z),
+            transcript,
+        )?;
+        let (en_lin, h_lin) = leaf_zk.unwrap();
+
+        let w_col_bus = build_muldiv_bus_col_weights(r_bus_bit, beta_bus);
+        let bus_lin = h_lin.add(&ZkLinear::public(gamma_bus + beta_bus[0].mul_u64(TAG_MULDIV)));
+        let (r_col_bus, bus_final_lin) = z
+            .verify_sumcheck(&proof.bus_col_proof, &bus_lin, 8, 2, transcript)
+            .map_err(MulDivError::Verify)?;
+        let bus_col_lin = z
+            .unblind_wire(proof.bus_col_eval, b"md-bus-col", transcript)
+            .map_err(MulDivError::Verify)?;
+        z.assert_eq(
+            &bus_final_lin,
+            &bus_col_lin.scale(mle_eval(&w_col_bus, &r_col_bus)),
+        );
+
+        let mut pt1 = Vec::with_capacity(MULDIV_ROW_LOG_BITS + log_rows);
+        pt1.extend_from_slice(&r_col);
+        pt1.extend_from_slice(&r_cyc);
+        let mut pt2 = Vec::with_capacity(MULDIV_ROW_LOG_BITS + log_rows);
+        for b in 0..MULDIV_ROW_LOG_BITS {
+            pt2.push(if ((M_BIT_EN >> b) & 1) != 0 { Gf128::ONE } else { Gf128::ZERO });
+        }
+        pt2.extend_from_slice(&r_leaf_prime);
+        let mut pt3 = Vec::with_capacity(MULDIV_ROW_LOG_BITS + log_rows);
+        pt3.extend_from_slice(&r_col_bus);
+        pt3.resize(MULDIV_ROW_LOG_BITS, Gf128::ZERO);
+        pt3.extend_from_slice(&r_leaf_prime);
+
+        let zk_claims = vec![
+            ZkVerifyBitClaim {
+                comp_id,
+                point: pt1,
+                value_lin: row_w_lin,
+            },
+            ZkVerifyBitClaim {
+                comp_id,
+                point: pt2,
+                value_lin: en_lin,
+            },
+            ZkVerifyBitClaim {
+                comp_id,
+                point: pt3,
+                value_lin: bus_col_lin,
+            },
+        ];
+        return Ok((Gf128::ZERO, Vec::new(), Some((gp_root_lin, zk_claims))));
+    }
 
     let (r_row_1, s1_final) = verify_sumcheck(
         &proof.s1_row_proof,
@@ -2239,7 +2561,7 @@ pub fn verify_muldiv(
         value: proof.bus_col_eval,
     });
 
-    Ok((proof.gp_proof.root_prod, claims))
+    Ok((proof.gp_proof.root_prod, claims, None))
 }
 
 #[cfg(test)]
@@ -2335,7 +2657,7 @@ mod tests {
         .collect();
 
         let log_rows = 4; // 16 rows
-        let layout = MosaicLayout::from_log_bits(&[log_rows + MULDIV_ROW_LOG_BITS]).unwrap();
+        let layout = MosaicLayout::from_log_bits_zk(&[log_rows + MULDIV_ROW_LOG_BITS]).unwrap();
         let mut packed_g = vec![Gf128::ZERO; layout.packed_len()];
         let rows = pack_muldiv_component(
             &events,
@@ -2379,5 +2701,114 @@ mod tests {
         let mut vt_bad = Transcript::new(b"md-e2e");
         let res = verify_muldiv(0, &r_bus_bit, &beta_bus, gamma_bus, &r1cs, &bad_md, &mut vt_bad);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn muldiv_zk_roundtrip_and_tamper() {
+        use crate::mosaic::{
+            commit_mosaic_zk, open_mosaic_zk_with_ctx, verify_mosaic_zk_with_ctx,
+        };
+        use crate::rng::ZkRng;
+
+        warm_up_ring_switch();
+        let mut rng = ZkRng::from_seed([0x55u8; 32]);
+        let events: Vec<MulDivEvent> = [
+            (MulDivOp::Mul, 123456789u64, 987654321u64),
+            (MulDivOp::Div, i64::MIN as u64, u64::MAX),
+            (MulDivOp::Remu, 0xdead_beef_cafe_babeu64, 97),
+            (MulDivOp::Mulhu, u64::MAX, u64::MAX),
+        ]
+        .iter()
+        .map(|&(op, a, b)| MulDivEvent {
+            op,
+            a,
+            b,
+            rd: op.eval(a, b),
+        })
+        .collect();
+
+        let log_rows = 4;
+        let layout = MosaicLayout::from_log_bits_zk(&[log_rows + MULDIV_ROW_LOG_BITS]).unwrap();
+        let mut packed_g = vec![Gf128::ZERO; layout.packed_len()];
+        let rows = pack_muldiv_component(
+            &events,
+            log_rows,
+            &mut packed_g[layout.components[0].word_offset
+                ..layout.components[0].word_len() + layout.components[0].word_offset],
+        );
+        let committed = commit_mosaic_zk(layout.clone(), packed_g, &mut rng).unwrap();
+        let commitment = committed.commitment().clone();
+
+        let r1cs = build_muldiv_r1cs();
+        let r_bus_bit: Vec<Gf128> = (0..6).map(|i| Gf128(50 + i * 9)).collect();
+        let beta_bus = [Gf128(11), Gf128(22), Gf128(33), Gf128(44), Gf128(55)];
+        let gamma_bus = Gf128(0xabc123);
+
+        let mut ctx = ZkProverCtx::new(2048, 32, &mut rng);
+        let cm_zk = ctx.commitment();
+        let log_m = ctx.log_m();
+        let num_rand = ctx.num_rand_slots;
+        let num_prod = ctx.num_prods;
+
+        let mut pt = Transcript::new(b"md-zk");
+        pt.absorb_hash(b"zk-aux-cm", &cm_zk);
+        let (md_proof, _, md_zk) = prove_muldiv_inner(
+            0,
+            &rows,
+            log_rows,
+            &r_bus_bit,
+            &beta_bus,
+            gamma_bus,
+            &r1cs,
+            Some(&mut ctx),
+            &mut pt,
+        );
+        let (_root_zv, bit_claims) = md_zk.unwrap();
+        let mosaic_proof = open_mosaic_zk_with_ctx(committed, &bit_claims, &mut ctx, &mut rng, &mut pt)
+            .expect("open_mosaic_zk_with_ctx must succeed");
+        let (sc_masked_inits, zk_products, aux_proof) = ctx.finish(&mut rng, &mut pt);
+
+        let run_verify = |flip_w: bool| -> Result<(), String> {
+            let mut vt = Transcript::new(b"md-zk");
+            vt.absorb_hash(b"zk-aux-cm", &cm_zk);
+            let mut vctx = ZkVerifierCtx::new(
+                cm_zk,
+                log_m,
+                num_rand,
+                num_prod,
+                &sc_masked_inits,
+                &zk_products,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut bad_md = md_proof.clone();
+            if flip_w {
+                bad_md.row_w_eval += Gf128::ONE;
+            }
+            let (_, _, v_zk) = verify_muldiv_inner(
+                0,
+                &r_bus_bit,
+                &beta_bus,
+                gamma_bus,
+                &r1cs,
+                &bad_md,
+                Some(&mut vctx),
+                &mut vt,
+            )
+            .map_err(|e| e.to_string())?;
+            let (_, v_claims) = v_zk.unwrap();
+            verify_mosaic_zk_with_ctx(
+                &layout,
+                &commitment,
+                &v_claims,
+                &mosaic_proof,
+                &mut vctx,
+                &mut vt,
+            )
+            .map_err(|e| e.to_string())?;
+            vctx.finish(&aux_proof, &mut vt).map_err(|e| e.to_string())
+        };
+
+        run_verify(false).expect("ZK MulDiv + Mosaic must verify");
+        assert!(run_verify(true).is_err(), "tampered row_w_eval must fail");
     }
 }

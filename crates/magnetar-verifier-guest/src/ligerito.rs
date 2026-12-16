@@ -321,7 +321,7 @@ fn hash_gf128_row_leaf_into(row: &[GuestGf128], out: &mut Hash) {
 }
 
 #[inline(never)]
-fn verify_level_openings(
+pub(crate) fn verify_level_openings(
     root: &Hash,
     log_rows: usize,
     row_len: usize,

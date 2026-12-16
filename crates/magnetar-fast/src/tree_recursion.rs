@@ -2,23 +2,29 @@
 //! bare-metal `riscv64imac-unknown-none-elf` Magnetar verifier ELF (Phase 7C).
 
 use crate::continuation::{
-    eval_reg_array_mle, prove_delta_link, verify_delta_link, ContinuationError, DeltaLinkProof,
+    eval_reg_array_mle, prove_delta_link, prove_delta_link_inner, verify_delta_link,
+    verify_delta_link_inner, ContinuationError, DeltaLinkProof,
 };
 use crate::elf::{load_elf64_riscv, ElfError};
+use crate::field::{eq_table, ByteBitLut, Gf128};
 use crate::guest_wire::{encode_merge_two_hint, encode_step_ivc_hint, encode_wrap_leaf_hint};
 use crate::magnetar::{
-    commit_magnetar_segment, committed_rom_digest, finish_magnetar_open,
-    prove_magnetar_committed_with_rom_commitment, rom_digest, verify_magnetar_before_open,
-    verify_magnetar_before_open_committed_rom, CommittedRom, CommittedRomHeader, MagnetarError,
-    MagnetarProof, MagnetarTimings,
+    commit_magnetar_segment, commit_magnetar_segment_zk, committed_rom_digest,
+    finish_magnetar_open, finish_magnetar_open_zk, prove_magnetar_committed_with_rom_commitment,
+    prove_magnetar_committed_zk_with_rom_commitment, rom_digest, verify_magnetar_before_open,
+    verify_magnetar_before_open_committed_rom, verify_magnetar_zk_before_open,
+    verify_magnetar_zk_before_open_committed_rom, CommittedRom, CommittedRomHeader, MagnetarError,
+    MagnetarProof, MagnetarTimings, MagnetarZkProof,
 };
-use crate::mosaic::verify_mosaic;
+use crate::mosaic::{verify_mosaic, verify_mosaic_zk_with_ctx};
+use crate::rng::ZkRng;
 use crate::rv64i::{
     build_dual_cpu_r1cs, execute_to_halt_auto_pad, DualCpuR1cs, PreprocessedRom, Rv64Error,
     SegmentExecution, NUM_VIRTUAL_REGS, REG_ADDR_BITS, REG_PUB_IO_0,
 };
 use crate::sparse_ram::SparseInitialRam;
 use crate::virtual_spartan::VirtualSpartanBoundaries;
+use crate::zk_sumcheck::ZkLinear;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -92,6 +98,295 @@ mod serde_regs64_rec {
         }
         deserializer.deserialize_seq(V)
     }
+}
+
+/// Deterministic SHA-256 commitment over ONLY the 4 `SYS_COMMIT` words `x36..x39`.
+pub fn hash_pub_out_words(pub_out_words: &[u64; 4]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-pub-out-v1");
+    for &r in pub_out_words {
+        h.update(r.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+/// Evaluate the MLE of the 4 `SYS_COMMIT` words `x36..x39` at `(r_bit, r_pub)`.
+#[inline]
+pub fn eval_pub_out_mle(pub_out_words: &[u64; 4], r_bit: &[Gf128], r_pub: &[Gf128]) -> Gf128 {
+    let eq_bit = eq_table(r_bit);
+    let lut = ByteBitLut::from_weights(&eq_bit);
+    let eq_pub = eq_table(r_pub);
+    let mut acc = Gf128::ZERO;
+    for (i, &w) in pub_out_words.iter().enumerate() {
+        if w != 0 {
+            acc += eq_pub[i] * lut.eval_u64(w);
+        }
+    }
+    acc
+}
+
+/// Zero-Knowledge Magnetar proof binding ONLY `pub_out_words` (`x36..x39` from `SYS_COMMIT`)
+/// via a restricted-subcube `DeltaLinkProof` while keeping all other final registers hidden.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommittedZkProof {
+    pub proof: MagnetarZkProof,
+    pub pub_out_words: [u64; 4],
+    pub reg_end_link: DeltaLinkProof,
+}
+
+impl CommittedZkProof {
+    pub fn public_io_digest(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, &w) in self.pub_out_words.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Prove a single-segment ZK execution binding ONLY `pub_out_words` (`x36..x39`).
+pub fn prove_committed_magnetar_zk(
+    rom: &PreprocessedRom,
+    seg_exec: SegmentExecution,
+    r1cs: Option<&DualCpuR1cs>,
+    rng: &mut ZkRng,
+) -> Result<(CommittedZkProof, MagnetarTimings), MagnetarError> {
+    prove_committed_magnetar_zk_with_rom_commitment(rom, None, seg_exec, r1cs, rng)
+}
+
+/// Prove a single-segment ZK execution binding ONLY `pub_out_words` (`x36..x39`),
+/// optionally using a pre-committed ROM.
+pub fn prove_committed_magnetar_zk_with_rom_commitment(
+    rom: &PreprocessedRom,
+    committed_rom: Option<&CommittedRom>,
+    seg_exec: SegmentExecution,
+    r1cs: Option<&DualCpuR1cs>,
+    rng: &mut ZkRng,
+) -> Result<(CommittedZkProof, MagnetarTimings), MagnetarError> {
+    let bounds = VirtualSpartanBoundaries {
+        init_mpc: rom.entry_mpc,
+        final_mpc: rom.halt_mpc,
+        next_after_end: None,
+    };
+    let empty_regs = SparseInitialRam::new();
+    let ram_digest = seg_exec.trace.initial_ram.digest(rom.ram_addr_bits);
+    let pub_out_words: [u64; 4] = seg_exec.end_regs
+        [REG_PUB_IO_0 as usize..REG_PUB_IO_0 as usize + 4]
+        .try_into()
+        .unwrap();
+    let pub_out_hash = hash_pub_out_words(&pub_out_words);
+
+    let committed = commit_magnetar_segment_zk(rom, seg_exec.trace, None, rng)?;
+    let mut prep = prove_magnetar_committed_zk_with_rom_commitment(
+        rom,
+        committed_rom,
+        committed,
+        bounds,
+        &empty_regs,
+        &ram_digest,
+        Some(&pub_out_hash),
+        None,
+        true,
+        r1cs,
+        rng,
+    )?;
+
+    let r_end_bit = prep.transcript.challenge_vec(6);
+    let r_pub = prep.transcript.challenge_vec(2);
+    let r_end_k = [
+        r_pub[0],
+        r_pub[1],
+        Gf128::ONE,
+        Gf128::ZERO,
+        Gf128::ZERO,
+        Gf128::ONE,
+    ];
+    let expected_pub = eval_pub_out_mle(&pub_out_words, &r_end_bit, &r_pub);
+    let expected_lin = ZkLinear::public(expected_pub);
+
+    let reg_wa_refs: Vec<&[u8]> = prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
+    let (reg_end_link, _) = prove_delta_link_inner(
+        &reg_wa_refs,
+        3,
+        14,
+        &prep.reg_inc,
+        8,
+        &r_end_bit,
+        &r_end_k,
+        Some(&expected_lin),
+        Some(&mut prep.zk),
+        &mut Vec::new(),
+        Some(&mut prep.mosaic_claims),
+        &mut prep.transcript,
+    );
+
+    let (proof, timings) = finish_magnetar_open_zk(prep)?;
+    Ok((
+        CommittedZkProof {
+            proof,
+            pub_out_words,
+            reg_end_link,
+        },
+        timings,
+    ))
+}
+
+/// Verify a [`CommittedZkProof`] including its bound `pub_out_words` (`x36..x39`).
+pub fn verify_committed_magnetar_zk(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    committed: &CommittedZkProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
+    initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
+    let init_ram_digest = initial_ram.digest(rom.ram_addr_bits);
+    let empty_regs = SparseInitialRam::new();
+    let bounds = VirtualSpartanBoundaries {
+        init_mpc: rom.entry_mpc,
+        final_mpc: rom.halt_mpc,
+        next_after_end: None,
+    };
+    let pub_out_hash = hash_pub_out_words(&committed.pub_out_words);
+    let mut prep = verify_magnetar_zk_before_open(
+        rom,
+        &init_ram_digest,
+        Some(initial_ram),
+        None,
+        &empty_regs,
+        bounds,
+        Some(&pub_out_hash),
+        None,
+        &committed.proof,
+        r1cs,
+    )?;
+
+    let r_end_bit = prep.transcript.challenge_vec(6);
+    let r_pub = prep.transcript.challenge_vec(2);
+    let r_end_k = [
+        r_pub[0],
+        r_pub[1],
+        Gf128::ONE,
+        Gf128::ZERO,
+        Gf128::ZERO,
+        Gf128::ONE,
+    ];
+    let expected = eval_pub_out_mle(&committed.pub_out_words, &r_end_bit, &r_pub);
+    let expected_lin = ZkLinear::public(expected);
+    let (got, _) = verify_delta_link_inner(
+        2,
+        3,
+        14,
+        8,
+        committed.proof.log_cycles,
+        &r_end_bit,
+        &r_end_k,
+        Some(&expected_lin),
+        &committed.reg_end_link,
+        Some(&mut prep.zk),
+        &mut Vec::new(),
+        Some(&mut prep.mosaic_claims),
+        &mut prep.transcript,
+    )?;
+    if got != expected {
+        return Err(RecursionError::Verify(
+            "committed zk reg_end_link boundary mismatch",
+        ));
+    }
+
+    verify_mosaic_zk_with_ctx(
+        &prep.layout,
+        &committed.proof.commitment,
+        &prep.mosaic_claims,
+        &committed.proof.mosaic_zk_proof,
+        &mut prep.zk,
+        &mut prep.transcript,
+    )
+    .map_err(MagnetarError::from)?;
+    prep.zk
+        .finish(&committed.proof.zk_aux_proof, &mut prep.transcript)
+        .map_err(MagnetarError::InvalidParams)?;
+    Ok(())
+}
+
+/// Verify a [`CommittedZkProof`] against a succinct [`CommittedRomHeader`].
+pub fn verify_committed_magnetar_zk_with_rom_header(
+    rom_hdr: &CommittedRomHeader,
+    initial_ram: &SparseInitialRam,
+    committed: &CommittedZkProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
+    initial_ram
+        .validate(rom_hdr.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
+    let init_ram_digest = initial_ram.digest(rom_hdr.ram_addr_bits);
+    let empty_regs = SparseInitialRam::new();
+    let bounds = VirtualSpartanBoundaries {
+        init_mpc: rom_hdr.entry_mpc,
+        final_mpc: rom_hdr.halt_mpc,
+        next_after_end: None,
+    };
+    let pub_out_hash = hash_pub_out_words(&committed.pub_out_words);
+    let mut prep = verify_magnetar_zk_before_open_committed_rom(
+        rom_hdr,
+        &init_ram_digest,
+        Some(initial_ram),
+        None,
+        &empty_regs,
+        bounds,
+        Some(&pub_out_hash),
+        None,
+        &committed.proof,
+        r1cs,
+    )?;
+
+    let r_end_bit = prep.transcript.challenge_vec(6);
+    let r_pub = prep.transcript.challenge_vec(2);
+    let r_end_k = [
+        r_pub[0],
+        r_pub[1],
+        Gf128::ONE,
+        Gf128::ZERO,
+        Gf128::ZERO,
+        Gf128::ONE,
+    ];
+    let expected = eval_pub_out_mle(&committed.pub_out_words, &r_end_bit, &r_pub);
+    let expected_lin = ZkLinear::public(expected);
+    let (got, _) = verify_delta_link_inner(
+        2,
+        3,
+        14,
+        8,
+        committed.proof.log_cycles,
+        &r_end_bit,
+        &r_end_k,
+        Some(&expected_lin),
+        &committed.reg_end_link,
+        Some(&mut prep.zk),
+        &mut Vec::new(),
+        Some(&mut prep.mosaic_claims),
+        &mut prep.transcript,
+    )?;
+    if got != expected {
+        return Err(RecursionError::Verify(
+            "committed zk reg_end_link boundary mismatch",
+        ));
+    }
+
+    verify_mosaic_zk_with_ctx(
+        &prep.layout,
+        &committed.proof.commitment,
+        &prep.mosaic_claims,
+        &committed.proof.mosaic_zk_proof,
+        &mut prep.zk,
+        &mut prep.transcript,
+    )
+    .map_err(MagnetarError::from)?;
+    prep.zk
+        .finish(&committed.proof.zk_aux_proof, &mut prep.transcript)
+        .map_err(MagnetarError::InvalidParams)?;
+    Ok(())
 }
 
 impl CommittedProof {
@@ -575,5 +870,162 @@ impl RecursiveProver {
             ));
         }
         Ok(())
+    }
+
+    /// Wrap one base-layer `CommittedProof` inside the RISC-V verifier ELF and prove
+    /// the outer step with 120-bit zero-knowledge (`CommittedZkProof`), hiding the
+    /// inner proof, execution witness, and all non-committed registers.
+    pub fn wrap_leaf_zk(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedProof,
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof, usize), RecursionError> {
+        let mut hint = encode_wrap_leaf_hint(
+            &self.verifier_rom_digest,
+            &self.verifier_init_ram_digest,
+            app_rom,
+            app_init_ram,
+            leaf_proof,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.verifier_rom,
+            &self.verifier_init_ram,
+            &mut hint,
+            self.max_cycles,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: rom_digest(app_rom),
+            app_init_ram_digest: app_init_ram.digest(app_rom.ram_addr_bits),
+            folded_io_digest: leaf_proof.public_io_digest(),
+            num_verified_proofs: 1,
+            recursion_depth: 1,
+        };
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in wrap_leaf_zk",
+            ));
+        }
+        let (proof, _) = prove_committed_magnetar_zk_with_rom_commitment(
+            &self.verifier_rom,
+            Some(&self.verifier_committed_rom),
+            seg_exec,
+            Some(&self.verifier_r1cs),
+            rng,
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Verify a root zero-knowledge recursive proof against `stmt`.
+    pub fn verify_recursive_root_zk(
+        &self,
+        stmt: &RecursionStatement,
+        root_proof: &CommittedZkProof,
+    ) -> Result<(), RecursionError> {
+        if stmt.verifier_rom_digest != self.verifier_rom_digest
+            || stmt.verifier_init_ram_digest != self.verifier_init_ram_digest
+        {
+            return Err(RecursionError::Verify(
+                "root statement verifier identity mismatch",
+            ));
+        }
+        verify_committed_magnetar_zk_with_rom_header(
+            &self.verifier_committed_rom.header,
+            &self.verifier_init_ram,
+            root_proof,
+            Some(&self.verifier_r1cs),
+        )?;
+        if root_proof.public_io_digest() != stmt.digest() {
+            return Err(RecursionError::Verify(
+                "root proof committed SYS_COMMIT digest != stmt.digest()",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rv64i::{execute_to_halt_auto_pad, preprocess_rv64i, HintTape};
+    use magnetar_spec::syscall::{SYS_COMMIT, SYS_HINT};
+    use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+
+    fn enc(op: Op, rd: u8, rs1: u8, rs2: u8, imm: i64, shamt: u8) -> u32 {
+        Instruction {
+            op,
+            rd,
+            rs1,
+            rs2,
+            imm,
+            shamt,
+        }
+        .encode()
+    }
+
+    #[test]
+    fn committed_zk_proof_hides_private_regs_and_rejects_tamper() {
+        let rom_base = 0x1000u64;
+        let ram_base = 0x8000_0000u64;
+        let prog = vec![
+            // x5 = ram_base
+            enc(Op::Lui, 5, 0, 0, -0x8000_0000i64, 0),
+            enc(Op::Slli, 5, 5, 0, 0, 32),
+            enc(Op::Srli, 5, 5, 0, 0, 32),
+            // x20 = secret hint (never committed!)
+            enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Add, 20, 10, 0, 0, 0),
+            // Write public output = 0x0234 into ram_base[0], 0 elsewhere, independent of secret
+            enc(Op::Addi, 6, 0, 0, 0x0234, 0),
+            enc(Op::Sd, 0, 5, 6, 0, 0),
+            enc(Op::Sd, 0, 5, 0, 8, 0),
+            enc(Op::Sd, 0, 5, 0, 16, 0),
+            enc(Op::Sd, 0, 5, 0, 24, 0),
+            // SYS_COMMIT(ram_base) -> writes x36..x39
+            enc(Op::Add, 10, 5, 0, 0, 0),
+            enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 17, 0, 0, 93, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let cfg = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 512,
+        };
+        let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+        let crom = CommittedRom::from_rom(&rom).unwrap();
+        let init = SparseInitialRam::new();
+
+        let mut hint = HintTape::new(vec![0xdead_beef_cafe_babe]);
+        let seg_exec = execute_to_halt_auto_pad(&rom, &init, &mut hint, 256).unwrap();
+        assert_eq!(seg_exec.end_regs[20], 0xdead_beef_cafe_babe);
+        assert_eq!(seg_exec.end_regs[REG_PUB_IO_0 as usize], 0x0234);
+
+        let mut rng = ZkRng::from_seed([0x7Au8; 32]);
+        let (czk, _) =
+            prove_committed_magnetar_zk_with_rom_commitment(&rom, Some(&crom), seg_exec, None, &mut rng)
+                .unwrap();
+        assert_eq!(czk.pub_out_words, [0x0234, 0, 0, 0]);
+        verify_committed_magnetar_zk_with_rom_header(&crom.header, &init, &czk, None)
+            .expect("CommittedZkProof MUST verify");
+
+        // Tamper pub_out_words -> rejected!
+        let mut bad_pub = czk.clone();
+        bad_pub.pub_out_words[0] ^= 1;
+        assert!(verify_committed_magnetar_zk_with_rom_header(&crom.header, &init, &bad_pub, None).is_err());
+
+        // Tamper reg_end_link -> rejected!
+        let mut bad_link = czk;
+        bad_link.reg_end_link.wa_eval += Gf128::ONE;
+        assert!(verify_committed_magnetar_zk_with_rom_header(&crom.header, &init, &bad_link, None).is_err());
     }
 }

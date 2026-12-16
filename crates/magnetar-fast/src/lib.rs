@@ -14,6 +14,7 @@ pub mod muldiv;
 pub mod ntt;
 pub mod precompile;
 pub mod profiler;
+pub mod rng;
 pub mod router;
 pub mod rv64i;
 pub mod sparse_ram;
@@ -23,6 +24,7 @@ pub mod tree_recursion;
 pub mod twist_shout;
 pub mod virtual_spartan;
 pub mod workloads;
+pub mod zk_sumcheck;
 
 /// Current peak RSS of this process in bytes (macOS `ru_maxrss` is in bytes; Linux is KiB).
 pub fn peak_rss_bytes() -> u64 {

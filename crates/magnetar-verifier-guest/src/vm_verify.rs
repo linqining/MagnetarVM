@@ -33,7 +33,7 @@ use crate::{GuestGf128, GuestSha256, GuestTranscript};
 pub const MAX_LOG_CYCLES: usize = 28;
 pub const MEM_CONT_ROW_LOG_BITS: usize = 9;
 pub const MEM_CONT_MIN_LOG_ROWS: usize = 3;
-const MAX_AV_D: usize = 8;
+pub(crate) const MAX_AV_D: usize = 8;
 
 #[inline]
 pub fn padded_bc_addr_bits(rom_addr_bits: usize) -> usize {
@@ -124,7 +124,7 @@ pub enum GuestRomOracle<'a> {
 
 impl<'a> GuestRomOracle<'a> {
     #[inline]
-    fn validate(self) -> Result<(), &'static str> {
+    pub(crate) fn validate(self) -> Result<(), &'static str> {
         match self {
             Self::Inline(rom) => rom.validate(),
             Self::Committed(hdr) => hdr.validate(),
@@ -132,7 +132,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn rom_base(self) -> u64 {
+    pub(crate) fn rom_base(self) -> u64 {
         match self {
             Self::Inline(rom) => rom.rom_base,
             Self::Committed(hdr) => hdr.rom_base,
@@ -140,7 +140,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn ram_base(self) -> u64 {
+    pub(crate) fn ram_base(self) -> u64 {
         match self {
             Self::Inline(rom) => rom.ram_base,
             Self::Committed(hdr) => hdr.ram_base,
@@ -148,7 +148,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn ram_addr_bits(self) -> usize {
+    pub(crate) fn ram_addr_bits(self) -> usize {
         match self {
             Self::Inline(rom) => rom.ram_addr_bits,
             Self::Committed(hdr) => hdr.ram_addr_bits,
@@ -156,7 +156,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn entry_mpc(self) -> u16 {
+    pub(crate) fn entry_mpc(self) -> u16 {
         match self {
             Self::Inline(rom) => rom.entry_mpc,
             Self::Committed(hdr) => hdr.entry_mpc,
@@ -164,7 +164,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn halt_mpc(self) -> u16 {
+    pub(crate) fn halt_mpc(self) -> u16 {
         match self {
             Self::Inline(rom) => rom.halt_mpc,
             Self::Committed(hdr) => hdr.halt_mpc,
@@ -172,7 +172,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn rom_addr_bits(self) -> usize {
+    pub(crate) fn rom_addr_bits(self) -> usize {
         match self {
             Self::Inline(rom) => rom.rom_addr_bits,
             Self::Committed(hdr) => hdr.rom_addr_bits,
@@ -180,7 +180,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn precompile_cfg(self) -> GuestPrecompileConfig {
+    pub(crate) fn precompile_cfg(self) -> GuestPrecompileConfig {
         match self {
             Self::Inline(rom) => rom.precompile_cfg,
             Self::Committed(hdr) => hdr.precompile_cfg,
@@ -188,7 +188,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn uses_muldiv(self) -> bool {
+    pub(crate) fn uses_muldiv(self) -> bool {
         match self {
             Self::Inline(rom) => rom.uses_muldiv(),
             Self::Committed(hdr) => hdr.uses_muldiv,
@@ -196,7 +196,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn uses_precompiles(self) -> bool {
+    pub(crate) fn uses_precompiles(self) -> bool {
         match self {
             Self::Inline(rom) => rom.uses_precompiles(),
             Self::Committed(hdr) => hdr.uses_precompiles(),
@@ -204,7 +204,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    fn uses_bus_aux(self) -> bool {
+    pub(crate) fn uses_bus_aux(self) -> bool {
         match self {
             Self::Inline(rom) => rom.uses_bus_aux(),
             Self::Committed(hdr) => hdr.uses_bus_aux(),
@@ -359,18 +359,18 @@ pub fn magnetar_mosaic_layout(
     Ok(layout)
 }
 
-struct CompIds {
-    bus_aux: usize,
-    muldiv: Option<usize>,
-    sha256: Option<usize>,
-    keccak: Option<usize>,
-    gf128: Option<usize>,
-    gf128_dot: Option<usize>,
-    mem_words: Option<usize>,
-    mem_oh_base: Option<usize>,
+pub(crate) struct CompIds {
+    pub(crate) bus_aux: usize,
+    pub(crate) muldiv: Option<usize>,
+    pub(crate) sha256: Option<usize>,
+    pub(crate) keccak: Option<usize>,
+    pub(crate) gf128: Option<usize>,
+    pub(crate) gf128_dot: Option<usize>,
+    pub(crate) mem_words: Option<usize>,
+    pub(crate) mem_oh_base: Option<usize>,
 }
 
-fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, bc_d: usize) -> CompIds {
+pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, bc_d: usize) -> CompIds {
     let mut next = 16 + ram_d + bc_d;
     let mut alloc = || {
         let id = next;
@@ -401,7 +401,7 @@ fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, bc_d: usize)
     }
 }
 
-fn init_magnetar_transcript(
+pub(crate) fn init_magnetar_transcript(
     rom_digest_bytes: &[u8; 32],
     initial_ram_digest: &[u8; 32],
     log_cycles: usize,
@@ -970,12 +970,12 @@ fn verify_addr_bits_consistency(
 }
 
 #[derive(Clone, Copy)]
-struct TwistConfig {
-    addr_bits: usize,
-    d: usize,
-    c_bits: usize,
-    num_addr_ports: usize,
-    has_write_val_claim: bool,
+pub(crate) struct TwistConfig {
+    pub(crate) addr_bits: usize,
+    pub(crate) d: usize,
+    pub(crate) c_bits: usize,
+    pub(crate) num_addr_ports: usize,
+    pub(crate) has_write_val_claim: bool,
 }
 
 struct WordClaim {
@@ -1602,7 +1602,7 @@ fn verify_coproc_bus(
 // Step 7: Bytecode BinaryShout (Inline ROM + Succinct CommittedRom)
 // ============================================================================
 
-fn pack_rom_row_bits(e: &GuestBytecodeEntry, raw_dma: u16) -> [u64; 4] {
+pub(crate) fn pack_rom_row_bits(e: &GuestBytecodeEntry, raw_dma: u16) -> [u64; 4] {
     let lo = (e.imm as u128) | ((e.meta_word() as u128) << 64);
     let mut hi = e.flags as u128;
     hi |= ((e.rs1 & 0x3f) as u128) << 32;
@@ -1631,7 +1631,7 @@ fn pack_rom_row_bits(e: &GuestBytecodeEntry, raw_dma: u16) -> [u64; 4] {
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn build_rom_col_weights(
+pub(crate) fn build_rom_col_weights(
     c: &[GuestGf128],
     g0: GuestGf128,
     g2: GuestGf128,

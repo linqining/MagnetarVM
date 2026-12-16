@@ -10,18 +10,21 @@ pub mod keccak;
 pub mod sha256;
 
 use crate::bus::{
-    prove_bus_leaf, prove_grand_product, verify_bus_leaf, verify_grand_product, BusError,
-    BusLeafProof, GrandProductProof,
+    prove_bus_leaf_inner, prove_grand_product_inner, verify_bus_leaf, verify_bus_leaf_inner,
+    verify_grand_product, verify_grand_product_inner, BusError, BusLeafProof, GrandProductProof,
 };
 use crate::field::{
-    eq_eval, eq_table, fold_lsb_in_place, ByteBitLut, Gf128,
+    eq_eval, eq_table, fold_lsb_in_place, mle_eval, ByteBitLut, Gf128,
 };
-use crate::mosaic::BitClaim;
+use crate::mosaic::{BitClaim, ZkBitClaim, ZkVerifyBitClaim};
 use crate::rv64i::SparseRow;
 use crate::sumcheck::{
-    gruen_deg3_round, prove_product2_rounds, verify_sumcheck, SumcheckProof,
+    gruen_deg3_round, verify_sumcheck, SumcheckProof,
 };
 use crate::transcript::Transcript;
+use crate::zk_sumcheck::{
+    prove_product2_rounds_opt, ZkLinear, ZkProverCtx, ZkRoundMasker, ZkVal, ZkVerifierCtx,
+};
 use magnetar_spec::ProgramImage;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -181,6 +184,20 @@ pub fn prove_coproc_r1cs(
     log_rows: usize,
     transcript: &mut Transcript,
 ) -> (CoprocR1csProof, BitClaim) {
+    let (proof, claim, _) =
+        prove_coproc_r1cs_inner(spec, comp_id, flat_rows, log_rows, None, transcript);
+    (proof, claim)
+}
+
+/// Inner coprocessor R1CS prover with optional shared ZK prover context.
+pub(crate) fn prove_coproc_r1cs_inner(
+    spec: &CoprocSpec,
+    comp_id: usize,
+    flat_rows: &[u64],
+    log_rows: usize,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (CoprocR1csProof, BitClaim, Option<ZkBitClaim>) {
     let t_m = 1usize << log_rows;
     let row_words = spec.row_u64_words();
     let c1 = spec.col_const_one();
@@ -193,7 +210,7 @@ pub fn prove_coproc_r1cs(
     let tau_cyc = transcript.challenge_vec(log_rows);
     let eq_cyc = eq_table(&tau_cyc);
 
-    let (s1_row_proof, r_row_1, claim_1_cyc) = if has_s1 {
+    let (s1_row_proof, r_row_1, claim_1_cyc, claim_1_lin) = if has_s1 {
         let tau_row_1 = transcript.challenge_vec(spec.s1_log_rows);
         let s1_rows_padded = 1usize << spec.s1_log_rows;
         let s1_bytes = s1_rows_padded / 8;
@@ -244,6 +261,9 @@ pub fn prove_coproc_r1cs(
                 },
             );
 
+        let mut s1_masker = zk.as_deref_mut().map(|z| {
+            z.begin_sumcheck(spec.s1_log_rows, 3, Gf128::ZERO, &ZkLinear::zero(), transcript)
+        });
         let mut rounds = Vec::with_capacity(spec.s1_log_rows);
         let mut r_row = Vec::with_capacity(spec.s1_log_rows);
         let mut claim = Gf128::ZERO;
@@ -383,21 +403,37 @@ pub fn prove_coproc_r1cs(
                 ab_q2,
                 ab_q1 + c_q1,
             );
-            transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-            let r = transcript.challenge_gf128();
+            let (sent_rp, r) =
+                ZkRoundMasker::opt_mask_round(s1_masker.as_mut(), round, rp.clone(), transcript);
             claim = rp.eval_at(claim, r);
             eq_prefix *= Gf128::ONE + tau_i + r;
-            rounds.push(rp);
+            rounds.push(sent_rp);
             r_row.push(r);
             fold_lsb_in_place(&mut c1_folded, r);
         }
-        let claim_cyc = claim * eq_prefix.inv().unwrap();
-        (Some(SumcheckProof { rounds }), r_row, claim_cyc)
+        let eq1_inv = eq_prefix.inv().unwrap();
+        let claim_cyc = claim * eq1_inv;
+        let final_zv = s1_masker.map(|m_sk| {
+            zk.as_deref_mut()
+                .unwrap()
+                .finish_sumcheck(m_sk, &r_row, claim)
+        });
+        (
+            Some(SumcheckProof { rounds }),
+            r_row,
+            claim_cyc,
+            final_zv.map(|z| z.lin.scale(eq1_inv)),
+        )
     } else {
-        (None, Vec::new(), Gf128::ZERO)
+        (
+            None,
+            Vec::new(),
+            Gf128::ZERO,
+            zk.is_some().then(ZkLinear::zero),
+        )
     };
 
-    let (s2_row_proof, r_row_2, claim_2_cyc) = if has_s2 {
+    let (s2_row_proof, r_row_2, claim_2_cyc, claim_2_lin) = if has_s2 {
         let tau_row_2 = transcript.challenge_vec(spec.s2_log_rows);
         let s2_rows_padded = 1usize << spec.s2_log_rows;
         let mut s2_per_cyc: Vec<(Vec<Gf128>, Vec<Gf128>)> = (0..t_m)
@@ -440,6 +476,9 @@ pub fn prove_coproc_r1cs(
                 },
             );
 
+        let mut s2_masker = zk.as_deref_mut().map(|z| {
+            z.begin_sumcheck(spec.s2_log_rows, 3, Gf128::ZERO, &ZkLinear::zero(), transcript)
+        });
         let mut rounds = Vec::with_capacity(spec.s2_log_rows);
         let mut r_row = Vec::with_capacity(spec.s2_log_rows);
         let mut claim = Gf128::ZERO;
@@ -496,11 +535,11 @@ pub fn prove_coproc_r1cs(
                 ab_q2,
                 ab_q1 + c_q1,
             );
-            transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-            let r = transcript.challenge_gf128();
+            let (sent_rp, r) =
+                ZkRoundMasker::opt_mask_round(s2_masker.as_mut(), round, rp.clone(), transcript);
             claim = rp.eval_at(claim, r);
             eq_prefix *= Gf128::ONE + tau_i + r;
-            rounds.push(rp);
+            rounds.push(sent_rp);
             r_row.push(r);
             for (aa, bb) in &mut s2_per_cyc {
                 fold_lsb_in_place(aa, r);
@@ -508,15 +547,38 @@ pub fn prove_coproc_r1cs(
             }
             fold_lsb_in_place(&mut c2_folded, r);
         }
-        let claim_cyc = claim * eq_prefix.inv().unwrap();
-        (Some(SumcheckProof { rounds }), r_row, claim_cyc)
+        let eq2_inv = eq_prefix.inv().unwrap();
+        let claim_cyc = claim * eq2_inv;
+        let final_zv = s2_masker.map(|m_sk| {
+            zk.as_deref_mut()
+                .unwrap()
+                .finish_sumcheck(m_sk, &r_row, claim)
+        });
+        (
+            Some(SumcheckProof { rounds }),
+            r_row,
+            claim_cyc,
+            final_zv.map(|z| z.lin.scale(eq2_inv)),
+        )
     } else {
-        (None, Vec::new(), Gf128::ZERO)
+        (
+            None,
+            Vec::new(),
+            Gf128::ZERO,
+            zk.is_some().then(ZkLinear::zero),
+        )
     };
     drop(eq_cyc);
 
     let gamma_sc = transcript.challenge_gf128();
     let mut comb_claim = claim_1_cyc + gamma_sc * claim_2_cyc;
+    let comb_lin = if zk.is_some() {
+        let mut l = claim_1_lin.unwrap();
+        l.add_scaled_in_place(&claim_2_lin.unwrap(), gamma_sc);
+        Some(l)
+    } else {
+        None
+    };
     let eq_r1 = if has_s1 { eq_table(&r_row_1) } else { Vec::new() };
     let eq_r2 = if has_s2 { eq_table(&r_row_2) } else { Vec::new() };
 
@@ -570,6 +632,9 @@ pub fn prove_coproc_r1cs(
         cc_comb.push(z);
     }
 
+    let mut cyc_masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(log_rows, 3, comb_claim, comb_lin.as_ref().unwrap(), transcript)
+    });
     let mut cyc_rounds = Vec::with_capacity(log_rows);
     let mut r_cyc = Vec::with_capacity(log_rows);
     let mut eq_prefix = Gf128::ONE;
@@ -596,11 +661,11 @@ pub fn prove_coproc_r1cs(
             }
         }
         let rp = gruen_deg3_round(tau_i, comb_claim, eq_prefix, q0, q2, q1);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(cyc_masker.as_mut(), round, rp.clone(), transcript);
         comb_claim = rp.eval_at(comb_claim, r);
         eq_prefix *= Gf128::ONE + tau_i + r;
-        cyc_rounds.push(rp);
+        cyc_rounds.push(sent_rp);
         r_cyc.push(r);
         fold_lsb_in_place(&mut ca1, r);
         fold_lsb_in_place(&mut cb1, r);
@@ -609,38 +674,92 @@ pub fn prove_coproc_r1cs(
         fold_lsb_in_place(&mut cc_comb, r);
     }
     let cyc_evals = [ca1[0], cb1[0], ca2[0], cb2[0], cc_comb[0]];
-    transcript.absorb_gf128_slice(b"cp-cyc-evals", &cyc_evals);
+    let cyc_final_zv = cyc_masker.map(|m_sk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m_sk, &r_cyc, comb_claim)
+    });
+
+    let (sent_cyc_evals, cyc_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_ce, ce_zvs) = z.blind_wires(&cyc_evals, b"cp-cyc-evals", transcript);
+        let prod1 = z.prove_product(&ce_zvs[0], &ce_zvs[1], transcript);
+        let prod2 = z.prove_product(&ce_zvs[2], &ce_zvs[3], transcript);
+        let mut rhs_lin = prod1.lin.add(&ce_zvs[4].lin);
+        rhs_lin.add_scaled_in_place(&prod2.lin, gamma_sc);
+        z.assert_eq(
+            &cyc_final_zv.unwrap().lin,
+            &rhs_lin.scale(eq_eval(&tau_cyc, &r_cyc)),
+        );
+        (
+            [sent_ce[0], sent_ce[1], sent_ce[2], sent_ce[3], sent_ce[4]],
+            Some(ce_zvs),
+        )
+    } else {
+        transcript.absorb_gf128_slice(b"cp-cyc-evals", &cyc_evals);
+        (cyc_evals, None)
+    };
 
     let alpha_v = transcript.challenge_vec(5);
     let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
-    let (mut m_comb, _) =
+    let (mut m_comb, c_const) =
         eval_combined_coproc_matrices(spec, &r_row_1, &r_row_2, &alpha, gamma_sc);
+    let mut inner_claim = c_const;
+    for i in 0..5 {
+        inner_claim += alpha[i] * cyc_evals[i];
+    }
+    let inner_lin = cyc_zvs.as_ref().map(|zvs| {
+        let mut l = ZkLinear::public(c_const);
+        for i in 0..5 {
+            l.add_scaled_in_place(&zvs[i].lin, alpha[i]);
+        }
+        l
+    });
     let mut w_eval = fold_coproc_row_at_r_cyc(flat_rows, row_words, &r_cyc);
-    let (inner_rounds, r_col) =
-        prove_product2_rounds(&mut m_comb, &mut w_eval, spec.row_log_bits, transcript);
+    let (inner_rounds, r_col, inner_final_zv) = prove_product2_rounds_opt(
+        &mut m_comb,
+        &mut w_eval,
+        spec.row_log_bits,
+        Some(inner_claim),
+        inner_lin.as_ref(),
+        zk.as_deref_mut(),
+        transcript,
+    );
     let row_w_eval = w_eval[0];
-    transcript.absorb_gf128(b"cp-row-w", row_w_eval);
+    let (sent_row_w_eval, row_w_zv) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_rw, rw_zv) = z.blind_wire(row_w_eval, b"cp-row-w", transcript);
+        z.assert_eq(&inner_final_zv.unwrap().lin, &rw_zv.lin.scale(m_comb[0]));
+        (sent_rw, Some(rw_zv))
+    } else {
+        transcript.absorb_gf128(b"cp-row-w", row_w_eval);
+        (row_w_eval, None)
+    };
 
     let mut pt = Vec::with_capacity(spec.row_log_bits + log_rows);
     pt.extend_from_slice(&r_col);
     pt.extend_from_slice(&r_cyc);
+    let zk_claim = row_w_zv.map(|value| ZkBitClaim {
+        comp_id,
+        point: pt.clone(),
+        value,
+    });
     (
         CoprocR1csProof {
             log_rows,
             s1_row_proof,
             s2_row_proof,
             cyc_proof: SumcheckProof { rounds: cyc_rounds },
-            cyc_evals,
+            cyc_evals: sent_cyc_evals,
             inner_col_proof: SumcheckProof {
                 rounds: inner_rounds,
             },
-            row_w_eval,
+            row_w_eval: sent_row_w_eval,
         },
         BitClaim {
             comp_id,
             point: pt,
             value: row_w_eval,
         },
+        zk_claim,
     )
 }
 
@@ -651,6 +770,18 @@ pub fn verify_coproc_r1cs(
     proof: &CoprocR1csProof,
     transcript: &mut Transcript,
 ) -> Result<BitClaim, PrecompileError> {
+    let (claim, _) = verify_coproc_r1cs_inner(spec, comp_id, proof, None, transcript)?;
+    Ok(claim)
+}
+
+/// Inner coprocessor R1CS verifier with optional shared ZK verifier context.
+pub(crate) fn verify_coproc_r1cs_inner(
+    spec: &CoprocSpec,
+    comp_id: usize,
+    proof: &CoprocR1csProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(BitClaim, Option<ZkVerifyBitClaim>), PrecompileError> {
     let n = proof.log_rows;
     if n == 0 || n > 28 {
         return Err(PrecompileError::Verify("coproc log_rows out of range"));
@@ -662,6 +793,92 @@ pub fn verify_coproc_r1cs(
     }
 
     let tau_cyc = transcript.challenge_vec(n);
+
+    if let Some(z) = zk.as_deref_mut() {
+        let (r_row_1, claim_1_lin) = if let Some(ref s1p) = proof.s1_row_proof {
+            let tau_row_1 = transcript.challenge_vec(spec.s1_log_rows);
+            let (r1, f1_lin) = z
+                .verify_sumcheck(s1p, &ZkLinear::zero(), spec.s1_log_rows, 3, transcript)
+                .map_err(PrecompileError::Verify)?;
+            let inv1 = eq_eval(&tau_row_1, &r1)
+                .inv()
+                .ok_or(PrecompileError::Verify("zero eq1"))?;
+            (r1, f1_lin.scale(inv1))
+        } else {
+            (Vec::new(), ZkLinear::zero())
+        };
+
+        let (r_row_2, claim_2_lin) = if let Some(ref s2p) = proof.s2_row_proof {
+            let tau_row_2 = transcript.challenge_vec(spec.s2_log_rows);
+            let (r2, f2_lin) = z
+                .verify_sumcheck(s2p, &ZkLinear::zero(), spec.s2_log_rows, 3, transcript)
+                .map_err(PrecompileError::Verify)?;
+            let inv2 = eq_eval(&tau_row_2, &r2)
+                .inv()
+                .ok_or(PrecompileError::Verify("zero eq2"))?;
+            (r2, f2_lin.scale(inv2))
+        } else {
+            (Vec::new(), ZkLinear::zero())
+        };
+
+        let gamma_sc = transcript.challenge_gf128();
+        let mut comb_lin = claim_1_lin;
+        comb_lin.add_scaled_in_place(&claim_2_lin, gamma_sc);
+        let (r_cyc, cyc_final_lin) = z
+            .verify_sumcheck(&proof.cyc_proof, &comb_lin, n, 3, transcript)
+            .map_err(PrecompileError::Verify)?;
+        let cyc_lins = z
+            .unblind_wires(&proof.cyc_evals, b"cp-cyc-evals", transcript)
+            .map_err(PrecompileError::Verify)?;
+        let prod1 = z
+            .verify_product(&cyc_lins[0], &cyc_lins[1], transcript)
+            .map_err(PrecompileError::Verify)?;
+        let prod2 = z
+            .verify_product(&cyc_lins[2], &cyc_lins[3], transcript)
+            .map_err(PrecompileError::Verify)?;
+        let mut rhs_cyc = prod1.add(&cyc_lins[4]);
+        rhs_cyc.add_scaled_in_place(&prod2, gamma_sc);
+        z.assert_eq(&cyc_final_lin, &rhs_cyc.scale(eq_eval(&tau_cyc, &r_cyc)));
+
+        let alpha_v = transcript.challenge_vec(5);
+        let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
+        let (m_comb, c_const) =
+            eval_combined_coproc_matrices(spec, &r_row_1, &r_row_2, &alpha, gamma_sc);
+        let mut inner_lin = ZkLinear::public(c_const);
+        for i in 0..5 {
+            inner_lin.add_scaled_in_place(&cyc_lins[i], alpha[i]);
+        }
+        let (r_col, inner_final_lin) = z
+            .verify_sumcheck(
+                &proof.inner_col_proof,
+                &inner_lin,
+                spec.row_log_bits,
+                2,
+                transcript,
+            )
+            .map_err(PrecompileError::Verify)?;
+        let row_w_lin = z
+            .unblind_wire(proof.row_w_eval, b"cp-row-w", transcript)
+            .map_err(PrecompileError::Verify)?;
+        z.assert_eq(&inner_final_lin, &row_w_lin.scale(mle_eval(&m_comb, &r_col)));
+
+        let mut pt = Vec::with_capacity(spec.row_log_bits + n);
+        pt.extend_from_slice(&r_col);
+        pt.extend_from_slice(&r_cyc);
+        let dummy = BitClaim {
+            comp_id,
+            point: pt.clone(),
+            value: Gf128::ZERO,
+        };
+        return Ok((
+            dummy,
+            Some(ZkVerifyBitClaim {
+                comp_id,
+                point: pt,
+                value_lin: row_w_lin,
+            }),
+        ));
+    }
 
     let (r_row_1, claim_1_cyc) = if let Some(ref s1p) = proof.s1_row_proof {
         let tau_row_1 = transcript.challenge_vec(spec.s1_log_rows);
@@ -728,11 +945,14 @@ pub fn verify_coproc_r1cs(
     let mut pt = Vec::with_capacity(spec.row_log_bits + n);
     pt.extend_from_slice(&r_col);
     pt.extend_from_slice(&r_cyc);
-    Ok(BitClaim {
-        comp_id,
-        point: pt,
-        value: proof.row_w_eval,
-    })
+    Ok((
+        BitClaim {
+            comp_id,
+            point: pt,
+            value: proof.row_w_eval,
+        },
+        None,
+    ))
 }
 
 /// Complete Dual-R1CS + Split (IN/OUT) GKR-Bus proof for one precompile coprocessor instance.
@@ -1058,7 +1278,8 @@ fn eval_coproc_bus_cols_at_rj(
     out
 }
 
-fn prove_half_bus(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prove_half_bus_inner(
     spec: &CoprocSpec,
     comp_id: usize,
     flat_rows: &[u64],
@@ -1069,8 +1290,9 @@ fn prove_half_bus(
     r_bus_bit: &[Gf128],
     beta_bus: &[Gf128; 4],
     gamma_bus: Gf128,
+    mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
-) -> (CoprocBusHalfProof, [BitClaim; 2]) {
+) -> (CoprocBusHalfProof, [BitClaim; 2], Option<(ZkVal, [ZkBitClaim; 2])>) {
     let t_m = 1usize << log_rows;
     let row_words = spec.row_u64_words();
     let n_beats_pow2 = 1usize << log_beats;
@@ -1114,13 +1336,29 @@ fn prove_half_bus(
         leaves.extend(lv);
     }
 
-    let (gp_proof, r_gp_leaf, v_gp_leaf) = prove_grand_product(leaves, transcript);
-    let (leaf_proof, r_leaf_prime) =
-        prove_bus_leaf(&en_bits, &h_vals, &r_gp_leaf, v_gp_leaf, transcript);
+    let (gp_proof, r_gp_leaf, v_gp_leaf, gp_zk) =
+        prove_grand_product_inner(leaves, zk.as_deref_mut(), transcript);
+    let (v_gp_leaf_lin, gp_root_zv) = match gp_zk {
+        Some((vl, r)) => (Some(vl.lin), Some(r)),
+        None => (None, None),
+    };
+    let (leaf_proof, r_leaf_prime, leaf_zk) = prove_bus_leaf_inner(
+        &en_bits,
+        &h_vals,
+        &r_gp_leaf,
+        v_gp_leaf,
+        v_gp_leaf_lin.as_ref(),
+        zk.as_deref_mut(),
+        transcript,
+    );
+    let (en_zv, h_zv) = match leaf_zk {
+        Some((ez, hz)) => (Some(ez), Some(hz)),
+        None => (None, None),
+    };
     let r_beat = &r_leaf_prime[..log_beats];
     let r_row = &r_leaf_prime[log_beats..];
 
-    let (mut w_col_bus, _const_term, bv) = build_coproc_half_bus_weights(
+    let (mut w_col_bus, const_term, bv) = build_coproc_half_bus_weights(
         spec.tag,
         log_beats,
         beat_valid,
@@ -1131,13 +1369,32 @@ fn prove_half_bus(
         beta_bus,
         gamma_bus,
     );
+    let bus_claim_plain = h_zv.as_ref().map(|hz| hz.val + const_term);
+    let bus_claim_lin = h_zv
+        .as_ref()
+        .map(|hz| hz.lin.add(&ZkLinear::public(const_term)));
     let mut row_bus_eval = eval_coproc_bus_cols_at_rj(spec, flat_rows, r_row);
-    let (bus_rounds, r_col_bus) =
-        prove_product2_rounds(&mut w_col_bus, &mut row_bus_eval, spec.bus_col_log_bits, transcript);
+    let (bus_rounds, r_col_bus, bus_final_zv) = prove_product2_rounds_opt(
+        &mut w_col_bus,
+        &mut row_bus_eval,
+        spec.bus_col_log_bits,
+        bus_claim_plain,
+        bus_claim_lin.as_ref(),
+        zk.as_deref_mut(),
+        transcript,
+    );
     let bus_col_eval = row_bus_eval[0];
-    transcript.absorb_gf128(b"cp-bus-col", bus_col_eval);
+    let (sent_bus_col_eval, bus_col_zv) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_bc, bc_zv) = z.blind_wire(bus_col_eval, b"cp-bus-col", transcript);
+        z.assert_eq(&bus_final_zv.unwrap().lin, &bc_zv.lin.scale(w_col_bus[0]));
+        (sent_bc, Some(bc_zv))
+    } else {
+        transcript.absorb_gf128(b"cp-bus-col", bus_col_eval);
+        (bus_col_eval, None)
+    };
 
-    let en_row_eval = leaf_proof.en_eval * bv.inv().unwrap();
+    let bv_inv = bv.inv().unwrap();
+    let en_row_eval = leaf_proof.en_eval * bv_inv;
     let mut pt_en = vec![Gf128::ZERO; spec.row_log_bits];
     pt_en.extend_from_slice(r_row);
     let mut pt_col = Vec::with_capacity(spec.row_log_bits + log_rows);
@@ -1145,12 +1402,35 @@ fn prove_half_bus(
     pt_col.resize(spec.row_log_bits, Gf128::ZERO);
     pt_col.extend_from_slice(r_row);
 
+    let zk_out = gp_root_zv.map(|root_zv| {
+        let ez = en_zv.unwrap();
+        let en_row_zv = ZkVal {
+            val: ez.val * bv_inv,
+            lin: ez.lin.scale(bv_inv),
+        };
+        (
+            root_zv,
+            [
+                ZkBitClaim {
+                    comp_id,
+                    point: pt_en.clone(),
+                    value: en_row_zv,
+                },
+                ZkBitClaim {
+                    comp_id,
+                    point: pt_col.clone(),
+                    value: bus_col_zv.unwrap(),
+                },
+            ],
+        )
+    });
+
     (
         CoprocBusHalfProof {
             gp_proof,
             leaf_proof,
             bus_col_proof: SumcheckProof { rounds: bus_rounds },
-            bus_col_eval,
+            bus_col_eval: sent_bus_col_eval,
         },
         [
             BitClaim {
@@ -1164,10 +1444,12 @@ fn prove_half_bus(
                 value: bus_col_eval,
             },
         ],
+        zk_out,
     )
 }
 
-fn verify_half_bus(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn verify_half_bus_inner(
     spec: &CoprocSpec,
     comp_id: usize,
     log_rows: usize,
@@ -1178,8 +1460,91 @@ fn verify_half_bus(
     beta_bus: &[Gf128; 4],
     gamma_bus: Gf128,
     half: &CoprocBusHalfProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
     transcript: &mut Transcript,
-) -> Result<(Gf128, [BitClaim; 2]), PrecompileError> {
+) -> Result<(Gf128, [BitClaim; 2], Option<(ZkLinear, [ZkVerifyBitClaim; 2])>), PrecompileError> {
+    if let Some(z) = zk.as_deref_mut() {
+        let (r_gp_leaf, _, gp_zk) =
+            verify_grand_product_inner(log_beats + log_rows, &half.gp_proof, Some(z), transcript)?;
+        let (v_gp_leaf_lin, gp_root_lin) = gp_zk.unwrap();
+        let (r_leaf_prime, leaf_zk) = verify_bus_leaf_inner(
+            &r_gp_leaf,
+            Gf128::ZERO,
+            Some(&v_gp_leaf_lin),
+            &half.leaf_proof,
+            Some(z),
+            transcript,
+        )?;
+        let (en_lin, h_lin) = leaf_zk.unwrap();
+        let r_beat = &r_leaf_prime[..log_beats];
+        let r_row = &r_leaf_prime[log_beats..];
+
+        let (mut w_col_bus, const_term, bv) = build_coproc_half_bus_weights(
+            spec.tag,
+            log_beats,
+            beat_valid,
+            beat_word_cols,
+            spec.bus_col_log_bits,
+            r_bus_bit,
+            r_beat,
+            beta_bus,
+            gamma_bus,
+        );
+        let bv_inv = bv.inv().ok_or(PrecompileError::Verify("zero beat_valid_mle"))?;
+        let en_row_lin = en_lin.scale(bv_inv);
+
+        let bus_lin = h_lin.add(&ZkLinear::public(const_term));
+        let (r_col_bus, bus_final_lin) = z
+            .verify_sumcheck(
+                &half.bus_col_proof,
+                &bus_lin,
+                spec.bus_col_log_bits,
+                2,
+                transcript,
+            )
+            .map_err(PrecompileError::Verify)?;
+        for &r in &r_col_bus {
+            fold_lsb_in_place(&mut w_col_bus, r);
+        }
+        let bus_col_lin = z
+            .unblind_wire(half.bus_col_eval, b"cp-bus-col", transcript)
+            .map_err(PrecompileError::Verify)?;
+        z.assert_eq(&bus_final_lin, &bus_col_lin.scale(w_col_bus[0]));
+
+        let mut pt_en = vec![Gf128::ZERO; spec.row_log_bits];
+        pt_en.extend_from_slice(r_row);
+        let mut pt_col = Vec::with_capacity(spec.row_log_bits + log_rows);
+        pt_col.extend_from_slice(&r_col_bus);
+        pt_col.resize(spec.row_log_bits, Gf128::ZERO);
+        pt_col.extend_from_slice(r_row);
+
+        let zk_claims = [
+            ZkVerifyBitClaim {
+                comp_id,
+                point: pt_en.clone(),
+                value_lin: en_row_lin,
+            },
+            ZkVerifyBitClaim {
+                comp_id,
+                point: pt_col.clone(),
+                value_lin: bus_col_lin,
+            },
+        ];
+        let dummy = [
+            BitClaim {
+                comp_id,
+                point: pt_en,
+                value: Gf128::ZERO,
+            },
+            BitClaim {
+                comp_id,
+                point: pt_col,
+                value: Gf128::ZERO,
+            },
+        ];
+        return Ok((Gf128::ZERO, dummy, Some((gp_root_lin, zk_claims))));
+    }
+
     let (r_gp_leaf, v_gp_leaf) =
         verify_grand_product(log_beats + log_rows, &half.gp_proof, transcript)?;
     let r_leaf_prime = verify_bus_leaf(&r_gp_leaf, v_gp_leaf, &half.leaf_proof, transcript)?;
@@ -1238,6 +1603,7 @@ fn verify_half_bus(
                 value: half.bus_col_eval,
             },
         ],
+        None,
     ))
 }
 
@@ -1255,455 +1621,53 @@ pub fn prove_coproc_bus(
     gamma_out: Gf128,
     transcript: &mut Transcript,
 ) -> (CoprocProof, Vec<BitClaim>) {
-    let t_m = 1usize << log_rows;
-    let row_words = spec.row_u64_words();
-    let c1 = spec.col_const_one();
-    assert_eq!(flat_rows.len(), t_m * row_words);
+    let (proof, claims, _) = prove_coproc_bus_inner(
+        spec,
+        comp_id,
+        flat_rows,
+        log_rows,
+        r_in_bit,
+        beta_in,
+        gamma_in,
+        r_out_bit,
+        beta_out,
+        gamma_out,
+        None,
+        transcript,
+    );
+    (proof, claims)
+}
+
+/// Inner coprocessor R1CS + Split IN/OUT GKR Bus prover with optional shared ZK prover context.
+/// In ZK mode returns `Some((in_root_zv, out_root_zv, zk_bit_claims))`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn prove_coproc_bus_inner(
+    spec: &CoprocSpec,
+    comp_id: usize,
+    flat_rows: &[u64],
+    log_rows: usize,
+    r_in_bit: &[Gf128],
+    beta_in: &[Gf128; 4],
+    gamma_in: Gf128,
+    r_out_bit: &[Gf128],
+    beta_out: &[Gf128; 4],
+    gamma_out: Gf128,
+    mut zk: Option<&mut ZkProverCtx>,
+    transcript: &mut Transcript,
+) -> (CoprocProof, Vec<BitClaim>, Option<(ZkVal, ZkVal, Vec<ZkBitClaim>)>) {
     assert_eq!(r_in_bit.len(), 6);
     assert_eq!(r_out_bit.len(), 6);
 
-    let has_s1 = !spec.s1_rows.is_empty();
-    let has_s2 = !spec.s2_rows.is_empty();
-    assert!(has_s1 || has_s2);
+    let (r1cs_proof, row_claim, row_zk) = prove_coproc_r1cs_inner(
+        spec,
+        comp_id,
+        flat_rows,
+        log_rows,
+        zk.as_deref_mut(),
+        transcript,
+    );
 
-    let tau_cyc = transcript.challenge_vec(log_rows);
-    let eq_cyc = eq_table(&tau_cyc);
-
-    // 1A: Optional per-cycle S1 row rounds (`F_2` rows)
-    let (s1_row_proof, r_row_1, claim_1_cyc) = if has_s1 {
-        let tau_row_1 = transcript.challenge_vec(spec.s1_log_rows);
-        let s1_rows_padded = 1usize << spec.s1_log_rows;
-        let s1_bytes = s1_rows_padded / 8;
-        assert!(spec.s1_log_rows >= 3);
-
-        let s1_masks: Vec<(Vec<u8>, Vec<u8>)> = (0..t_m)
-            .into_par_iter()
-            .map(|j| {
-                let w = &flat_rows[j * row_words..(j + 1) * row_words];
-                let mut ab = vec![0u8; s1_bytes];
-                let mut bb = vec![0u8; s1_bytes];
-                for (r, row) in spec.s1_rows.iter().enumerate() {
-                    let (a, b, _) = eval_s1_bit_row(row, w, c1);
-                    if a != 0 {
-                        ab[r >> 3] |= 1u8 << (r & 7);
-                    }
-                    if b != 0 {
-                        bb[r >> 3] |= 1u8 << (r & 7);
-                    }
-                }
-                (ab, bb)
-            })
-            .collect();
-
-        let mut c1_folded = (0..t_m)
-            .into_par_iter()
-            .fold(
-                || vec![Gf128::ZERO; s1_rows_padded],
-                |mut cc, j| {
-                    let w_cyc = eq_cyc[j];
-                    let w = &flat_rows[j * row_words..(j + 1) * row_words];
-                    for (r, row) in spec.s1_rows.iter().enumerate() {
-                        let (_, _, cb) = eval_s1_bit_row(row, w, c1);
-                        if cb != 0 {
-                            cc[r] += w_cyc;
-                        }
-                    }
-                    cc
-                },
-            )
-            .reduce(
-                || vec![Gf128::ZERO; s1_rows_padded],
-                |mut l, r| {
-                    for i in 0..s1_rows_padded {
-                        l[i] += r[i];
-                    }
-                    l
-                },
-            );
-
-        let mut rounds = Vec::with_capacity(spec.s1_log_rows);
-        let mut r_row = Vec::with_capacity(spec.s1_log_rows);
-        let mut claim = Gf128::ZERO;
-        let mut eq_prefix = Gf128::ONE;
-        for round in 0..spec.s1_log_rows {
-            let tau_i = tau_row_1[round];
-            let need_q1 = tau_i.is_zero();
-            let eq_hi = eq_table(&tau_row_1[round + 1..]);
-            let num_pairs = eq_hi.len();
-            let eq_r = eq_table(&r_row);
-
-            let (ab_q0, ab_q1, ab_q2) = if round < 3 {
-                let grp_size = 1usize << round;
-                let pairs_per_byte = 4 >> round;
-                let mask = (1u8 << grp_size) - 1;
-                let mut val_lut = vec![Gf128::ZERO; 1 << grp_size];
-                for bits in 0..(1usize << grp_size) {
-                    let mut acc = Gf128::ZERO;
-                    for b in 0..grp_size {
-                        if ((bits >> b) & 1) != 0 {
-                            acc += eq_r[b];
-                        }
-                    }
-                    val_lut[bits] = acc;
-                }
-                (0..t_m)
-                    .into_par_iter()
-                    .map(|j| {
-                        let w_cyc = eq_cyc[j];
-                        let (ref ab, ref bb) = s1_masks[j];
-                        let mut t0 = Gf128::ZERO;
-                        let mut t1 = Gf128::ZERO;
-                        let mut t2 = Gf128::ZERO;
-                        for bi in 0..s1_bytes {
-                            let a_byte = ab[bi];
-                            let b_byte = bb[bi];
-                            if a_byte == 0 || b_byte == 0 {
-                                continue;
-                            }
-                            for lp in 0..pairs_per_byte {
-                                let p = bi * pairs_per_byte + lp;
-                                let sh0 = (lp * 2) * grp_size;
-                                let sh1 = sh0 + grp_size;
-                                let a0 = val_lut[((a_byte >> sh0) & mask) as usize];
-                                let a1 = val_lut[((a_byte >> sh1) & mask) as usize];
-                                let b0 = val_lut[((b_byte >> sh0) & mask) as usize];
-                                let b1 = val_lut[((b_byte >> sh1) & mask) as usize];
-                                if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero())
-                                {
-                                    continue;
-                                }
-                                let wp = eq_hi[p];
-                                let da = a0 + a1;
-                                let db = b0 + b1;
-                                t0 += wp * (a0 * b0);
-                                t2 += wp * (da * db);
-                                if need_q1 {
-                                    t1 += wp * (a0 * db + da * b0);
-                                }
-                            }
-                        }
-                        (w_cyc * t0, w_cyc * t1, w_cyc * t2)
-                    })
-                    .reduce(
-                        || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                        |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                    )
-            } else {
-                let b_lut = ByteBitLut::from_weights(&eq_r);
-                let bytes_per_grp = 1usize << (round - 3);
-                (0..t_m)
-                    .into_par_iter()
-                    .map(|j| {
-                        let w_cyc = eq_cyc[j];
-                        let (ref ab, ref bb) = s1_masks[j];
-                        let mut t0 = Gf128::ZERO;
-                        let mut t1 = Gf128::ZERO;
-                        let mut t2 = Gf128::ZERO;
-                        for p in 0..num_pairs {
-                            let base0 = (2 * p) * bytes_per_grp;
-                            let base1 = base0 + bytes_per_grp;
-                            let mut a0 = Gf128::ZERO;
-                            let mut a1 = Gf128::ZERO;
-                            let mut b0 = Gf128::ZERO;
-                            let mut b1 = Gf128::ZERO;
-                            for bi in 0..bytes_per_grp {
-                                let bt = &b_lut.tables[bi];
-                                let x0 = ab[base0 + bi];
-                                let x1 = ab[base1 + bi];
-                                let y0 = bb[base0 + bi];
-                                let y1 = bb[base1 + bi];
-                                if x0 != 0 {
-                                    a0 += bt[x0 as usize];
-                                }
-                                if x1 != 0 {
-                                    a1 += bt[x1 as usize];
-                                }
-                                if y0 != 0 {
-                                    b0 += bt[y0 as usize];
-                                }
-                                if y1 != 0 {
-                                    b1 += bt[y1 as usize];
-                                }
-                            }
-                            if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero()) {
-                                continue;
-                            }
-                            let wp = eq_hi[p];
-                            let da = a0 + a1;
-                            let db = b0 + b1;
-                            t0 += wp * (a0 * b0);
-                            t2 += wp * (da * db);
-                            if need_q1 {
-                                t1 += wp * (a0 * db + da * b0);
-                            }
-                        }
-                        (w_cyc * t0, w_cyc * t1, w_cyc * t2)
-                    })
-                    .reduce(
-                        || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                        |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                    )
-            };
-
-            let mut c_q0 = Gf128::ZERO;
-            let mut c_q1 = Gf128::ZERO;
-            for p in 0..num_pairs {
-                c_q0 += eq_hi[p] * c1_folded[2 * p];
-                if need_q1 {
-                    c_q1 += eq_hi[p] * (c1_folded[2 * p] + c1_folded[2 * p + 1]);
-                }
-            }
-            let rp = gruen_deg3_round(
-                tau_i,
-                claim,
-                eq_prefix,
-                ab_q0 + c_q0,
-                ab_q2,
-                ab_q1 + c_q1,
-            );
-            transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-            let r = transcript.challenge_gf128();
-            claim = rp.eval_at(claim, r);
-            eq_prefix *= Gf128::ONE + tau_i + r;
-            rounds.push(rp);
-            r_row.push(r);
-            fold_lsb_in_place(&mut c1_folded, r);
-        }
-        let claim_cyc = claim * eq_prefix.inv().unwrap();
-        (Some(SumcheckProof { rounds }), r_row, claim_cyc)
-    } else {
-        (None, Vec::new(), Gf128::ZERO)
-    };
-
-    // 1B: Optional per-cycle S2 row rounds (`GF(2^128)` rows)
-    let (s2_row_proof, r_row_2, claim_2_cyc) = if has_s2 {
-        let tau_row_2 = transcript.challenge_vec(spec.s2_log_rows);
-        let s2_rows_padded = 1usize << spec.s2_log_rows;
-        let mut s2_per_cyc: Vec<(Vec<Gf128>, Vec<Gf128>)> = (0..t_m)
-            .into_par_iter()
-            .map(|j| {
-                let w = &flat_rows[j * row_words..(j + 1) * row_words];
-                let mut aa = vec![Gf128::ZERO; s2_rows_padded];
-                let mut bb = vec![Gf128::ZERO; s2_rows_padded];
-                for (r, row) in spec.s2_rows.iter().enumerate() {
-                    let (sa, sb, _) = eval_sparse_row(row, w, c1);
-                    aa[r] = sa;
-                    bb[r] = sb;
-                }
-                (aa, bb)
-            })
-            .collect();
-        let mut c2_folded = (0..t_m)
-            .into_par_iter()
-            .fold(
-                || vec![Gf128::ZERO; s2_rows_padded],
-                |mut cc, j| {
-                    let w_cyc = eq_cyc[j];
-                    let w = &flat_rows[j * row_words..(j + 1) * row_words];
-                    for (r, row) in spec.s2_rows.iter().enumerate() {
-                        let (_, _, sc) = eval_sparse_row(row, w, c1);
-                        if !sc.is_zero() {
-                            cc[r] += w_cyc * sc;
-                        }
-                    }
-                    cc
-                },
-            )
-            .reduce(
-                || vec![Gf128::ZERO; s2_rows_padded],
-                |mut l, r| {
-                    for i in 0..s2_rows_padded {
-                        l[i] += r[i];
-                    }
-                    l
-                },
-            );
-
-        let mut rounds = Vec::with_capacity(spec.s2_log_rows);
-        let mut r_row = Vec::with_capacity(spec.s2_log_rows);
-        let mut claim = Gf128::ZERO;
-        let mut eq_prefix = Gf128::ONE;
-        for round in 0..spec.s2_log_rows {
-            let tau_i = tau_row_2[round];
-            let need_q1 = tau_i.is_zero();
-            let eq_hi = eq_table(&tau_row_2[round + 1..]);
-            let num_pairs = eq_hi.len();
-            let (ab_q0, ab_q1, ab_q2) = (0..t_m)
-                .into_par_iter()
-                .map(|j| {
-                    let w_cyc = eq_cyc[j];
-                    let (ref aa, ref bb) = s2_per_cyc[j];
-                    let mut t0 = Gf128::ZERO;
-                    let mut t1 = Gf128::ZERO;
-                    let mut t2 = Gf128::ZERO;
-                    for p in 0..num_pairs {
-                        let a0 = aa[2 * p];
-                        let a1 = aa[2 * p + 1];
-                        let b0 = bb[2 * p];
-                        let b1 = bb[2 * p + 1];
-                        if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero()) {
-                            continue;
-                        }
-                        let wp = eq_hi[p];
-                        let da = a0 + a1;
-                        let db = b0 + b1;
-                        t0 += wp * (a0 * b0);
-                        t2 += wp * (da * db);
-                        if need_q1 {
-                            t1 += wp * (a0 * db + da * b0);
-                        }
-                    }
-                    (w_cyc * t0, w_cyc * t1, w_cyc * t2)
-                })
-                .reduce(
-                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                    |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                );
-            let mut c_q0 = Gf128::ZERO;
-            let mut c_q1 = Gf128::ZERO;
-            for p in 0..num_pairs {
-                c_q0 += eq_hi[p] * c2_folded[2 * p];
-                if need_q1 {
-                    c_q1 += eq_hi[p] * (c2_folded[2 * p] + c2_folded[2 * p + 1]);
-                }
-            }
-            let rp = gruen_deg3_round(
-                tau_i,
-                claim,
-                eq_prefix,
-                ab_q0 + c_q0,
-                ab_q2,
-                ab_q1 + c_q1,
-            );
-            transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-            let r = transcript.challenge_gf128();
-            claim = rp.eval_at(claim, r);
-            eq_prefix *= Gf128::ONE + tau_i + r;
-            rounds.push(rp);
-            r_row.push(r);
-            for (aa, bb) in &mut s2_per_cyc {
-                fold_lsb_in_place(aa, r);
-                fold_lsb_in_place(bb, r);
-            }
-            fold_lsb_in_place(&mut c2_folded, r);
-        }
-        let claim_cyc = claim * eq_prefix.inv().unwrap();
-        (Some(SumcheckProof { rounds }), r_row, claim_cyc)
-    } else {
-        (None, Vec::new(), Gf128::ZERO)
-    };
-    drop(eq_cyc);
-
-    // 2. Combined `log_rows` cycle sumcheck
-    let gamma_sc = transcript.challenge_gf128();
-    let mut comb_claim = claim_1_cyc + gamma_sc * claim_2_cyc;
-    let eq_r1 = if has_s1 { eq_table(&r_row_1) } else { Vec::new() };
-    let eq_r2 = if has_s2 { eq_table(&r_row_2) } else { Vec::new() };
-
-    let per_cyc: Vec<(Gf128, Gf128, Gf128, Gf128, Gf128)> = (0..t_m)
-        .into_par_iter()
-        .map(|j| {
-            let w = &flat_rows[j * row_words..(j + 1) * row_words];
-            let mut va1 = Gf128::ZERO;
-            let mut vb1 = Gf128::ZERO;
-            let mut vc1 = Gf128::ZERO;
-            if has_s1 {
-                for (r, row) in spec.s1_rows.iter().enumerate() {
-                    let er = eq_r1[r];
-                    let (ab, bb, cb) = eval_s1_bit_row(row, w, c1);
-                    if ab != 0 {
-                        va1 += er;
-                    }
-                    if bb != 0 {
-                        vb1 += er;
-                    }
-                    if cb != 0 {
-                        vc1 += er;
-                    }
-                }
-            }
-            let mut va2 = Gf128::ZERO;
-            let mut vb2 = Gf128::ZERO;
-            let mut vc2 = Gf128::ZERO;
-            if has_s2 {
-                for (r, row) in spec.s2_rows.iter().enumerate() {
-                    let er = eq_r2[r];
-                    let (sa, sb, sc) = eval_sparse_row(row, w, c1);
-                    va2 += er * sa;
-                    vb2 += er * sb;
-                    vc2 += er * sc;
-                }
-            }
-            (va1, vb1, va2, vb2, vc1 + gamma_sc * vc2)
-        })
-        .collect();
-    let mut ca1 = Vec::with_capacity(t_m);
-    let mut cb1 = Vec::with_capacity(t_m);
-    let mut ca2 = Vec::with_capacity(t_m);
-    let mut cb2 = Vec::with_capacity(t_m);
-    let mut cc_comb = Vec::with_capacity(t_m);
-    for (u1, v1, u2, v2, z) in per_cyc {
-        ca1.push(u1);
-        cb1.push(v1);
-        ca2.push(u2);
-        cb2.push(v2);
-        cc_comb.push(z);
-    }
-
-    let mut cyc_rounds = Vec::with_capacity(log_rows);
-    let mut r_cyc = Vec::with_capacity(log_rows);
-    let mut eq_prefix = Gf128::ONE;
-    for round in 0..log_rows {
-        let tau_i = tau_cyc[round];
-        let rem = &tau_cyc[round + 1..];
-        let eq_rem = eq_table(rem);
-        let half = ca1.len() / 2;
-        let need_q1 = tau_i.is_zero();
-        let mut q0 = Gf128::ZERO;
-        let mut q1 = Gf128::ZERO;
-        let mut q2 = Gf128::ZERO;
-        for i in 0..half {
-            let w = eq_rem[i];
-            let (x0, dx) = (ca1[2 * i], ca1[2 * i] + ca1[2 * i + 1]);
-            let (y0, dy) = (cb1[2 * i], cb1[2 * i] + cb1[2 * i + 1]);
-            let (u0, du) = (ca2[2 * i], ca2[2 * i] + ca2[2 * i + 1]);
-            let (v0, dv) = (cb2[2 * i], cb2[2 * i] + cb2[2 * i + 1]);
-            let (z0, dz) = (cc_comb[2 * i], cc_comb[2 * i] + cc_comb[2 * i + 1]);
-            q0 += w * (x0 * y0 + gamma_sc * (u0 * v0) + z0);
-            q2 += w * (dx * dy + gamma_sc * (du * dv));
-            if need_q1 {
-                q1 += w * (x0 * dy + dx * y0 + gamma_sc * (u0 * dv + du * v0) + dz);
-            }
-        }
-        let rp = gruen_deg3_round(tau_i, comb_claim, eq_prefix, q0, q2, q1);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
-        comb_claim = rp.eval_at(comb_claim, r);
-        eq_prefix *= Gf128::ONE + tau_i + r;
-        cyc_rounds.push(rp);
-        r_cyc.push(r);
-        fold_lsb_in_place(&mut ca1, r);
-        fold_lsb_in_place(&mut cb1, r);
-        fold_lsb_in_place(&mut ca2, r);
-        fold_lsb_in_place(&mut cb2, r);
-        fold_lsb_in_place(&mut cc_comb, r);
-    }
-    let cyc_evals = [ca1[0], cb1[0], ca2[0], cb2[0], cc_comb[0]];
-    transcript.absorb_gf128_slice(b"cp-cyc-evals", &cyc_evals);
-
-    // 3. `row_log_bits`-round inner col sum-check -> 1 MosaicPCS BitClaim
-    let alpha_v = transcript.challenge_vec(5);
-    let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
-    let (mut m_comb, _) =
-        eval_combined_coproc_matrices(spec, &r_row_1, &r_row_2, &alpha, gamma_sc);
-    let mut w_eval = fold_coproc_row_at_r_cyc(flat_rows, row_words, &r_cyc);
-    let (inner_rounds, r_col) =
-        prove_product2_rounds(&mut m_comb, &mut w_eval, spec.row_log_bits, transcript);
-    let row_w_eval = w_eval[0];
-    transcript.absorb_gf128(b"cp-row-w", row_w_eval);
-
-    // 4. Split IN / OUT GKR Grand-Product Buses + Leaf Bindings
-    let (in_bus, in_claims) = prove_half_bus(
+    let (in_bus, in_claims, in_zk) = prove_half_bus_inner(
         spec,
         comp_id,
         flat_rows,
@@ -1714,9 +1678,10 @@ pub fn prove_coproc_bus(
         r_in_bit,
         beta_in,
         gamma_in,
+        zk.as_deref_mut(),
         transcript,
     );
-    let (out_bus, out_claims) = prove_half_bus(
+    let (out_bus, out_claims, out_zk) = prove_half_bus_inner(
         spec,
         comp_id,
         flat_rows,
@@ -1727,36 +1692,41 @@ pub fn prove_coproc_bus(
         r_out_bit,
         beta_out,
         gamma_out,
+        zk.as_deref_mut(),
         transcript,
     );
 
     let mut claims = Vec::with_capacity(5);
-    let mut pt1 = Vec::with_capacity(spec.row_log_bits + log_rows);
-    pt1.extend_from_slice(&r_col);
-    pt1.extend_from_slice(&r_cyc);
-    claims.push(BitClaim {
-        comp_id,
-        point: pt1,
-        value: row_w_eval,
-    });
+    claims.push(row_claim);
     claims.extend(in_claims);
     claims.extend(out_claims);
 
+    let zk_out = if let (Some(r_z), Some((in_root, in_zc)), Some((out_root, out_zc))) =
+        (row_zk, in_zk, out_zk)
+    {
+        let mut zcs = Vec::with_capacity(5);
+        zcs.push(r_z);
+        zcs.extend(in_zc);
+        zcs.extend(out_zc);
+        Some((in_root, out_root, zcs))
+    } else {
+        None
+    };
+
     (
         CoprocProof {
-            log_rows,
-            s1_row_proof,
-            s2_row_proof,
-            cyc_proof: SumcheckProof { rounds: cyc_rounds },
-            cyc_evals,
-            inner_col_proof: SumcheckProof {
-                rounds: inner_rounds,
-            },
-            row_w_eval,
+            log_rows: r1cs_proof.log_rows,
+            s1_row_proof: r1cs_proof.s1_row_proof,
+            s2_row_proof: r1cs_proof.s2_row_proof,
+            cyc_proof: r1cs_proof.cyc_proof,
+            cyc_evals: r1cs_proof.cyc_evals,
+            inner_col_proof: r1cs_proof.inner_col_proof,
+            row_w_eval: r1cs_proof.row_w_eval,
             in_bus,
             out_bus,
         },
         claims,
+        zk_out,
     )
 }
 
@@ -1773,6 +1743,46 @@ pub fn verify_coproc_bus(
     proof: &CoprocProof,
     transcript: &mut Transcript,
 ) -> Result<(Gf128, Gf128, Vec<BitClaim>), PrecompileError> {
+    let (in_root, out_root, claims, _) = verify_coproc_bus_inner(
+        spec,
+        comp_id,
+        r_in_bit,
+        beta_in,
+        gamma_in,
+        r_out_bit,
+        beta_out,
+        gamma_out,
+        proof,
+        None,
+        transcript,
+    )?;
+    Ok((in_root, out_root, claims))
+}
+
+/// Inner verifier for `CoprocProof` with optional shared ZK verifier context.
+/// In ZK mode returns `Some((in_root_lin, out_root_lin, zk_verify_bit_claims))`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn verify_coproc_bus_inner(
+    spec: &CoprocSpec,
+    comp_id: usize,
+    r_in_bit: &[Gf128],
+    beta_in: &[Gf128; 4],
+    gamma_in: Gf128,
+    r_out_bit: &[Gf128],
+    beta_out: &[Gf128; 4],
+    gamma_out: Gf128,
+    proof: &CoprocProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<
+    (
+        Gf128,
+        Gf128,
+        Vec<BitClaim>,
+        Option<(ZkLinear, ZkLinear, Vec<ZkVerifyBitClaim>)>,
+    ),
+    PrecompileError,
+> {
     if r_in_bit.len() != 6 || r_out_bit.len() != 6 {
         return Err(PrecompileError::Verify("r_bus_bit len != 6"));
     }
@@ -1786,9 +1796,10 @@ pub fn verify_coproc_bus(
         inner_col_proof: proof.inner_col_proof.clone(),
         row_w_eval: proof.row_w_eval,
     };
-    let row_claim = verify_coproc_r1cs(spec, comp_id, &r1cs, transcript)?;
+    let (row_claim, row_zk) =
+        verify_coproc_r1cs_inner(spec, comp_id, &r1cs, zk.as_deref_mut(), transcript)?;
 
-    let (in_root, in_claims) = verify_half_bus(
+    let (in_root, in_claims, in_zk) = verify_half_bus_inner(
         spec,
         comp_id,
         n,
@@ -1799,9 +1810,10 @@ pub fn verify_coproc_bus(
         beta_in,
         gamma_in,
         &proof.in_bus,
+        zk.as_deref_mut(),
         transcript,
     )?;
-    let (out_root, out_claims) = verify_half_bus(
+    let (out_root, out_claims, out_zk) = verify_half_bus_inner(
         spec,
         comp_id,
         n,
@@ -1812,6 +1824,7 @@ pub fn verify_coproc_bus(
         beta_out,
         gamma_out,
         &proof.out_bus,
+        zk,
         transcript,
     )?;
 
@@ -1820,5 +1833,143 @@ pub fn verify_coproc_bus(
     claims.extend(in_claims);
     claims.extend(out_claims);
 
-    Ok((in_root, out_root, claims))
+    let zk_out = if let (Some(rz), Some((in_lin, in_zc)), Some((out_lin, out_zc))) =
+        (row_zk, in_zk, out_zk)
+    {
+        let mut zcs = Vec::with_capacity(5);
+        zcs.push(rz);
+        zcs.extend(in_zc);
+        zcs.extend(out_zc);
+        Some((in_lin, out_lin, zcs))
+    } else {
+        None
+    };
+
+    Ok((in_root, out_root, claims, zk_out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mosaic::{
+        commit_mosaic_zk, open_mosaic_zk_with_ctx, verify_mosaic_zk_with_ctx, warm_up_ring_switch,
+        MosaicLayout,
+    };
+    use crate::precompile::gf128::{
+        gf128_coproc_spec, pack_gf128_rows, Gf128Event, GF128_ROW_LOG_BITS,
+    };
+    use crate::rng::ZkRng;
+
+    #[test]
+    fn coproc_zk_roundtrip_and_tamper() {
+        warm_up_ring_switch();
+        let mut rng = ZkRng::from_seed([0x66u8; 32]);
+        let events: Vec<Gf128Event> = (0..4)
+            .map(|i| {
+                Gf128Event::eval(
+                    (i + 1) as u64,
+                    0x1111_0001 + i as u64,
+                    0x2222_0002 + i as u64,
+                    0x3333_0003 + i as u64,
+                    0x4444_0004 + i as u64,
+                )
+            })
+            .collect();
+        let log_rows = 2;
+        let flat_rows = pack_gf128_rows(&events, log_rows);
+        let spec = gf128_coproc_spec();
+
+        let layout = MosaicLayout::from_log_bits_zk(&[log_rows + GF128_ROW_LOG_BITS]).unwrap();
+        let mut packed_g = vec![Gf128::ZERO; layout.packed_len()];
+        pack_coproc_component(
+            &spec,
+            &flat_rows,
+            log_rows,
+            &mut packed_g[layout.components[0].word_offset
+                ..layout.components[0].word_offset + layout.components[0].word_len()],
+        );
+        let committed = commit_mosaic_zk(layout.clone(), packed_g, &mut rng).unwrap();
+        let commitment = committed.commitment().clone();
+
+        let r_in_bit: Vec<Gf128> = (0..6).map(|i| Gf128(10 + i * 3)).collect();
+        let beta_in = [Gf128(11), Gf128(22), Gf128(33), Gf128(44)];
+        let gamma_in = Gf128(0xabc1);
+        let r_out_bit: Vec<Gf128> = (0..6).map(|i| Gf128(70 + i * 5)).collect();
+        let beta_out = [Gf128(55), Gf128(66), Gf128(77), Gf128(88)];
+        let gamma_out = Gf128(0xdef2);
+
+        let mut ctx = ZkProverCtx::new(2048, 32, &mut rng);
+        let cm_zk = ctx.commitment();
+        let log_m = ctx.log_m();
+        let num_rand = ctx.num_rand_slots;
+        let num_prod = ctx.num_prods;
+
+        let mut pt = Transcript::new(b"cp-zk");
+        pt.absorb_hash(b"zk-aux-cm", &cm_zk);
+        let (cp_proof, _, cp_zk) = prove_coproc_bus_inner(
+            &spec,
+            0,
+            &flat_rows,
+            log_rows,
+            &r_in_bit,
+            &beta_in,
+            gamma_in,
+            &r_out_bit,
+            &beta_out,
+            gamma_out,
+            Some(&mut ctx),
+            &mut pt,
+        );
+        let (_in_zv, _out_zv, bit_claims) = cp_zk.unwrap();
+        let mosaic_proof =
+            open_mosaic_zk_with_ctx(committed, &bit_claims, &mut ctx, &mut rng, &mut pt)
+                .expect("open_mosaic_zk_with_ctx must succeed");
+        let (sc_masked_inits, zk_products, aux_proof) = ctx.finish(&mut rng, &mut pt);
+
+        let run_verify = |flip_w: bool| -> Result<(), String> {
+            let mut vt = Transcript::new(b"cp-zk");
+            vt.absorb_hash(b"zk-aux-cm", &cm_zk);
+            let mut vctx = ZkVerifierCtx::new(
+                cm_zk,
+                log_m,
+                num_rand,
+                num_prod,
+                &sc_masked_inits,
+                &zk_products,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut bad_cp = cp_proof.clone();
+            if flip_w {
+                bad_cp.row_w_eval += Gf128::ONE;
+            }
+            let (_, _, _, v_zk) = verify_coproc_bus_inner(
+                &spec,
+                0,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                &bad_cp,
+                Some(&mut vctx),
+                &mut vt,
+            )
+            .map_err(|e| e.to_string())?;
+            let (_, _, v_claims) = v_zk.unwrap();
+            verify_mosaic_zk_with_ctx(
+                &layout,
+                &commitment,
+                &v_claims,
+                &mosaic_proof,
+                &mut vctx,
+                &mut vt,
+            )
+            .map_err(|e| e.to_string())?;
+            vctx.finish(&aux_proof, &mut vt).map_err(|e| e.to_string())
+        };
+
+        run_verify(false).expect("ZK CoprocBus + Mosaic must verify");
+        assert!(run_verify(true).is_err(), "tampered row_w_eval must fail");
+    }
 }

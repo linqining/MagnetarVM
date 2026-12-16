@@ -23,6 +23,8 @@ pub mod proof_types;
 pub mod r1cs;
 pub mod transcript;
 pub mod vm_verify;
+#[cfg(feature = "zk")]
+pub mod zk;
 
 pub const SYS_EXIT: usize = 93;
 pub const SYS_SHA256_COMPRESS: usize = 0x0101;
