@@ -1,0 +1,1422 @@
+//! `#![no_std]` proof/ROM/initial-RAM data structures and canonical little-endian binary decoder.
+
+use alloc::vec::Vec;
+
+use crate::bus::{GuestBusLeafProof, GuestGkrLayerProof, GuestGrandProductProof};
+use crate::ligerito::{GuestLevelProof, GuestLigeritoCommitment, GuestLigeritoProof};
+use crate::merkle::{GuestPrunedMerkleProof, Hash};
+use crate::mosaic::GuestMosaicProof;
+use crate::r1cs::{decode_dma_op, F_RD_MULDIV};
+pub use crate::r1cs::{GuestShiftOp, GuestStoreKind};
+use crate::transcript::{GuestSumcheckProof, GuestSumcheckRound};
+use crate::{GuestGf128, GuestSha256};
+
+// ============================================================================
+// Public Program & Initial State Inputs
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestPrecompileConfig {
+    pub sha256: bool,
+    pub keccak: bool,
+    pub gf128: bool,
+    pub gf128_dot: bool,
+    pub hint: bool,
+}
+
+impl GuestPrecompileConfig {
+    #[inline]
+    pub const fn any(self) -> bool {
+        self.sha256 || self.keccak || self.gf128 || self.gf128_dot || self.hint
+    }
+
+    #[inline]
+    pub const fn any_crypto(self) -> bool {
+        self.sha256 || self.keccak || self.gf128 || self.gf128_dot
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestBytecodeEntry {
+    pub micro_pc: u16,
+    pub fallthrough_mpc: u16,
+    pub branch_mpc: u16,
+    pub arch_pc_word: u16,
+    pub is_first_uop: bool,
+    pub rs1: u8,
+    pub rs2: u8,
+    pub rd: u8,
+    pub imm: u64,
+    pub flags: u32,
+    pub shift_op: GuestShiftOp,
+    pub shift_amt: u8,
+    pub store_kind: GuestStoreKind,
+}
+
+impl GuestBytecodeEntry {
+    #[inline]
+    pub fn meta_word(&self) -> u64 {
+        (self.micro_pc as u64)
+            | ((self.fallthrough_mpc as u64) << 16)
+            | ((self.branch_mpc as u64) << 32)
+            | (((self.arch_pc_word & 0x7fff) as u64) << 48)
+            | ((self.is_first_uop as u64) << 63)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestPreprocessedRom {
+    pub rom_base: u64,
+    pub ram_base: u64,
+    pub ram_addr_bits: usize,
+    pub entry_mpc: u16,
+    pub halt_mpc: u16,
+    pub trap_mpc: u16,
+    pub entries: Vec<GuestBytecodeEntry>,
+    pub rom_addr_bits: usize,
+    pub precompile_cfg: GuestPrecompileConfig,
+    pub has_dma_ops: bool,
+    pub dma_ops: Vec<(u16, u16)>,
+}
+
+impl GuestPreprocessedRom {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.ram_addr_bits == 0 || self.ram_addr_bits > 28 || self.ram_addr_bits % 4 != 0 {
+            return Err("ram_addr_bits must be a multiple of 4 in 4..=28");
+        }
+        if self.rom_addr_bits < 4 || self.rom_addr_bits > 16 {
+            return Err("rom_addr_bits must be in 4..=16");
+        }
+        let full_len = 1usize << self.rom_addr_bits;
+        if self.entries.len() > full_len {
+            return Err("rom entries length exceeds 2^rom_addr_bits");
+        }
+        if !self.has_dma_ops && !self.dma_ops.is_empty() {
+            return Err("unexpected dma_ops when has_dma_ops is false");
+        }
+        let mut prev_idx: Option<u16> = None;
+        for &(idx, op) in &self.dma_ops {
+            if (idx as usize) >= full_len || op == 0 {
+                return Err("invalid sparse dma_ops entry");
+            }
+            if let Some(p) = prev_idx {
+                if idx <= p {
+                    return Err("dma_ops indices not strictly increasing");
+                }
+            }
+            prev_idx = Some(idx);
+        }
+        if self.rom_base % 4 != 0 {
+            return Err("rom_base must be 4-byte aligned");
+        }
+        let ram_bytes = 1u64 << (self.ram_addr_bits + 3);
+        if self.ram_base & (ram_bytes - 1) != 0 {
+            return Err("ram_base must be aligned to RAM byte size");
+        }
+        if (self.entry_mpc as usize) >= full_len
+            || (self.halt_mpc as usize) >= full_len
+            || (self.trap_mpc as usize) >= full_len
+        {
+            return Err("entry/halt/trap mpc out of ROM bounds");
+        }
+        if self.halt_mpc == self.trap_mpc {
+            return Err("halt_mpc must differ from trap_mpc");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn dma_op(&self, mpc: u16) -> u16 {
+        self.dma_ops
+            .binary_search_by_key(&mpc, |&(k, _)| k)
+            .map_or(0, |i| self.dma_ops[i].1)
+    }
+
+    #[inline]
+    pub fn uses_muldiv(&self) -> bool {
+        let mask = 1u32 << F_RD_MULDIV;
+        self.entries
+            .iter()
+            .enumerate()
+            .any(|(i, e)| (e.flags & mask) != 0 && self.dma_op(i as u16) == 0)
+    }
+
+    #[inline]
+    pub fn uses_precompiles(&self) -> bool {
+        self.precompile_cfg.any_crypto()
+    }
+
+    #[inline]
+    pub fn uses_bus_aux(&self) -> bool {
+        self.uses_muldiv() || self.precompile_cfg.any()
+    }
+
+    #[inline]
+    pub fn rom_entry_padded(&self, k: usize) -> GuestBytecodeEntry {
+        if k < self.entries.len() {
+            self.entries[k]
+        } else {
+            GuestBytecodeEntry {
+                micro_pc: k as u16,
+                fallthrough_mpc: self.trap_mpc,
+                branch_mpc: 0,
+                arch_pc_word: 0,
+                is_first_uop: false,
+                rs1: 0,
+                rs2: 0,
+                rd: 0,
+                imm: 0,
+                flags: 0,
+                shift_op: GuestShiftOp::None,
+                shift_amt: 0,
+                store_kind: GuestStoreKind::None,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestSparseInitialRam {
+    pub entries: Vec<(u32, u64)>,
+}
+
+impl GuestSparseInitialRam {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self, ram_addr_bits: usize) -> Result<(), &'static str> {
+        let limit = 1u64 << ram_addr_bits;
+        let mut prev: Option<u32> = None;
+        for &(idx, w) in &self.entries {
+            if w == 0 {
+                return Err("SparseInitialRam must not contain zero words");
+            }
+            if (idx as u64) >= limit {
+                return Err("SparseInitialRam index exceeds 2^ram_addr_bits");
+            }
+            if let Some(p) = prev {
+                if idx <= p {
+                    return Err("SparseInitialRam entries must be strictly ascending");
+                }
+            }
+            prev = Some(idx);
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Magnetar Proof Component Types
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct GuestVirtualSpartanProof {
+    pub s1_row_proof: GuestSumcheckProof,
+    pub s2_row_proof: GuestSumcheckProof,
+    pub cyc_proof: GuestSumcheckProof,
+    pub cyc_evals: [GuestGf128; 5],
+    pub inner_bit_proof: GuestSumcheckProof,
+    pub seg_evals: [GuestGf128; 15],
+    pub bc_flags_eval: GuestGf128,
+    pub ram_addr_eval: GuestGf128,
+    pub bus_aux_eval: Option<GuestGf128>,
+    pub pc_cont_proof: GuestSumcheckProof,
+    pub pc_cont_evals: [GuestGf128; 5],
+    pub pc_shift_proof: GuestSumcheckProof,
+    pub pc_shift_evals: [GuestGf128; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestOneHotProof {
+    pub collision_proof: GuestSumcheckProof,
+    pub evals_at_r: Vec<GuestGf128>,
+    pub evals_at_r_prime: Vec<GuestGf128>,
+    pub row_sum_proof: GuestSumcheckProof,
+    pub evals_at_rho: Vec<GuestGf128>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestAddrVirtProof {
+    pub sumcheck: GuestSumcheckProof,
+    pub comp_evals: Vec<GuestGf128>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestAddrBitsProof {
+    pub sumcheck: GuestSumcheckProof,
+    pub comp_evals: Vec<GuestGf128>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestBinaryTwistProof {
+    pub inc_at_rcyc: Option<GuestGf128>,
+    pub rw_cyc_proof: GuestSumcheckProof,
+    pub rw_addr_proof: GuestSumcheckProof,
+    pub rw_port_evals: Vec<GuestGf128>,
+    pub rw_val_eval: GuestGf128,
+    pub val_eval_proof: GuestSumcheckProof,
+    pub val_wa_eval: GuestGf128,
+    pub val_inc_eval: GuestGf128,
+    pub port_virt_proof: GuestAddrVirtProof,
+    pub onehot_proof: GuestOneHotProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestBinaryShoutProof {
+    pub read_proof: GuestSumcheckProof,
+    pub group_fetch_evals: Vec<GuestGf128>,
+    pub addr_virt_proof: GuestAddrVirtProof,
+    pub onehot_proof: GuestOneHotProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestShiftRouterProof {
+    pub stage1_proof: GuestSumcheckProof,
+    pub stage1_a_eval: GuestGf128,
+    pub stage2_proof: GuestSumcheckProof,
+    pub stage2_evals: [GuestGf128; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestStoreRouterProof {
+    pub inc_ram_eval: GuestGf128,
+    pub stage1_proof: GuestSumcheckProof,
+    pub stage1_a_eval: GuestGf128,
+    pub stage2_proof: GuestSumcheckProof,
+    pub stage2_evals: [GuestGf128; 6],
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestMulDivProof {
+    pub log_rows: usize,
+    pub s1_row_proof: GuestSumcheckProof,
+    pub s2_row_proof: GuestSumcheckProof,
+    pub cyc_proof: GuestSumcheckProof,
+    pub cyc_evals: [GuestGf128; 5],
+    pub inner_col_proof: GuestSumcheckProof,
+    pub row_w_eval: GuestGf128,
+    pub gp_proof: GuestGrandProductProof,
+    pub leaf_proof: GuestBusLeafProof,
+    pub bus_col_proof: GuestSumcheckProof,
+    pub bus_col_eval: GuestGf128,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestMagnetarMulDivProof {
+    pub cpu_gp_proof: GuestGrandProductProof,
+    pub cpu_leaf_proof: GuestBusLeafProof,
+    pub cpu_words: [GuestGf128; 3],
+    pub cpu_op_eval: GuestGf128,
+    pub muldiv_proof: GuestMulDivProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestCoprocBusHalfProof {
+    pub gp_proof: GuestGrandProductProof,
+    pub leaf_proof: GuestBusLeafProof,
+    pub bus_col_proof: GuestSumcheckProof,
+    pub bus_col_eval: GuestGf128,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestCoprocProof {
+    pub log_rows: usize,
+    pub s1_row_proof: Option<GuestSumcheckProof>,
+    pub s2_row_proof: Option<GuestSumcheckProof>,
+    pub cyc_proof: GuestSumcheckProof,
+    pub cyc_evals: [GuestGf128; 5],
+    pub inner_col_proof: GuestSumcheckProof,
+    pub row_w_eval: GuestGf128,
+    pub in_bus: GuestCoprocBusHalfProof,
+    pub out_bus: GuestCoprocBusHalfProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestMagnetarPrecompilesProof {
+    pub cpu_in_gp: GuestGrandProductProof,
+    pub cpu_in_leaf: GuestBusLeafProof,
+    pub cpu_in_words: [GuestGf128; 2],
+    pub cpu_in_tag_eval: GuestGf128,
+    pub cpu_in_beat_eval: GuestGf128,
+
+    pub cpu_out_gp: GuestGrandProductProof,
+    pub cpu_out_leaf: GuestBusLeafProof,
+    pub cpu_out_words: [GuestGf128; 2],
+    pub cpu_out_tag_eval: GuestGf128,
+    pub cpu_out_beat_eval: GuestGf128,
+
+    pub sha256_proof: Option<GuestCoprocProof>,
+    pub keccak_proof: Option<GuestCoprocProof>,
+    pub gf128_proof: Option<GuestCoprocProof>,
+    pub gf128_dot_proof: Option<GuestCoprocProof>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestCommittedRomHeader {
+    pub rom_base: u64,
+    pub ram_base: u64,
+    pub ram_addr_bits: usize,
+    pub entry_mpc: u16,
+    pub halt_mpc: u16,
+    pub trap_mpc: u16,
+    pub rom_addr_bits: usize,
+    pub precompile_cfg: GuestPrecompileConfig,
+    pub uses_muldiv: bool,
+    pub rom_commitment: GuestLigeritoCommitment,
+}
+
+impl GuestCommittedRomHeader {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.ram_addr_bits == 0 || self.ram_addr_bits > 28 || self.ram_addr_bits % 4 != 0 {
+            return Err("ram_addr_bits must be a multiple of 4 in 4..=28");
+        }
+        if self.rom_addr_bits == 0 || self.rom_addr_bits > 16 {
+            return Err("rom_addr_bits must be in 1..=16");
+        }
+        if self.rom_base % 4 != 0 {
+            return Err("rom_base must be 4-byte aligned");
+        }
+        let ram_bytes = 1u64 << (self.ram_addr_bits + 3);
+        if self.ram_base & (ram_bytes - 1) != 0 {
+            return Err("ram_base must be aligned to RAM byte size");
+        }
+        let full_len = 1usize << self.rom_addr_bits;
+        if (self.entry_mpc as usize) >= full_len
+            || (self.halt_mpc as usize) >= full_len
+            || (self.trap_mpc as usize) >= full_len
+        {
+            return Err("entry/halt/trap mpc out of ROM bounds");
+        }
+        if self.halt_mpc == self.trap_mpc {
+            return Err("halt_mpc must differ from trap_mpc");
+        }
+        let bc_addr_bits = ((self.rom_addr_bits.max(4) + 3) / 4) * 4;
+        let expected_packed_log_len = (bc_addr_bits + 8) - 7;
+        if self.rom_commitment.log_size != expected_packed_log_len {
+            return Err("rom_commitment log_size mismatch");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn uses_precompiles(&self) -> bool {
+        self.precompile_cfg.any_crypto()
+    }
+
+    #[inline]
+    pub fn uses_bus_aux(&self) -> bool {
+        self.uses_muldiv || self.precompile_cfg.any()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestRomOpeningProof {
+    pub col_sumcheck: GuestSumcheckProof,
+    pub rom_point_eval: GuestGf128,
+    pub mosaic_proof: GuestMosaicProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestMagnetarProof {
+    pub log_cycles: usize,
+    pub commitment: GuestLigeritoCommitment,
+    pub virtual_spartan: GuestVirtualSpartanProof,
+    pub reg_twist: GuestBinaryTwistProof,
+    pub reg_idx_evals: [GuestGf128; 3],
+    pub reg_idx_bits_proof: GuestAddrBitsProof,
+    pub ram_twist: GuestBinaryTwistProof,
+    pub ram_addr_bits_proof: GuestAddrBitsProof,
+    pub shift_router: GuestShiftRouterProof,
+    pub store_router: GuestStoreRouterProof,
+    pub muldiv: Option<GuestMagnetarMulDivProof>,
+    pub precompiles: Option<GuestMagnetarPrecompilesProof>,
+    pub bytecode_shout: GuestBinaryShoutProof,
+    pub rom_opening: Option<GuestRomOpeningProof>,
+    pub mosaic_proof: GuestMosaicProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestDeltaLinkProof {
+    pub delta_eval: GuestGf128,
+    pub sumcheck: GuestSumcheckProof,
+    pub wa_eval: GuestGf128,
+    pub inc_eval: GuestGf128,
+    pub addr_virt_proof: GuestAddrVirtProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestCommittedProof {
+    pub proof: GuestMagnetarProof,
+    pub end_regs: [u64; 64],
+    pub reg_end_link: GuestDeltaLinkProof,
+}
+
+impl GuestCommittedProof {
+    pub fn public_io_digest(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&self.end_regs[36 + i].to_le_bytes());
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecursionStatement {
+    pub verifier_rom_digest: [u8; 32],
+    pub verifier_init_ram_digest: [u8; 32],
+    pub app_rom_digest: [u8; 32],
+    pub app_init_ram_digest: [u8; 32],
+    pub folded_io_digest: [u8; 32],
+    pub num_verified_proofs: u64,
+    pub recursion_depth: u64,
+}
+
+impl RecursionStatement {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = GuestSha256::new();
+        h.update(b"magnetar-rec-stmt-v1");
+        h.update(&self.verifier_rom_digest);
+        h.update(&self.verifier_init_ram_digest);
+        h.update(&self.app_rom_digest);
+        h.update(&self.app_init_ram_digest);
+        h.update(&self.folded_io_digest);
+        h.update(&self.num_verified_proofs.to_le_bytes());
+        h.update(&self.recursion_depth.to_le_bytes());
+        h.finalize()
+    }
+
+    pub fn fold_io_digests(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+        let mut h = GuestSha256::new();
+        h.update(b"magnetar-rec-fold-v1");
+        h.update(left);
+        h.update(right);
+        h.finalize()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum RecursionInput {
+    WrapLeaf {
+        verifier_rom_digest: [u8; 32],
+        verifier_init_ram_digest: [u8; 32],
+        app_rom: GuestPreprocessedRom,
+        app_init_ram: GuestSparseInitialRam,
+        leaf_proof: GuestCommittedProof,
+    },
+    MergeTwo {
+        verifier_rom_hdr: GuestCommittedRomHeader,
+        verifier_init_ram: GuestSparseInitialRam,
+        left_stmt: RecursionStatement,
+        left_proof: GuestCommittedProof,
+        right_stmt: RecursionStatement,
+        right_proof: GuestCommittedProof,
+    },
+    StepIvc {
+        verifier_rom_hdr: GuestCommittedRomHeader,
+        verifier_init_ram: GuestSparseInitialRam,
+        prev_stmt: RecursionStatement,
+        prev_proof: GuestCommittedProof,
+        app_rom: GuestPreprocessedRom,
+        app_init_ram: GuestSparseInitialRam,
+        leaf_proof: GuestCommittedProof,
+    },
+}
+
+// Re-export helper from r1cs for convenience
+#[inline]
+pub fn entry_dma_is_non_hint(rom: &GuestPreprocessedRom, mpc: u16) -> Option<(u64, bool, u8)> {
+    decode_dma_op(rom.dma_op(mpc))
+}
+
+// ============================================================================
+// Bounds-Checked Canonical LE Binary Wire Decoder
+// ============================================================================
+
+const MAX_VEC_ELEMS: usize = 1 << 20;
+
+pub struct WireReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    err: Option<&'static str>,
+}
+
+impl<'a> WireReader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            err: None,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    #[inline(never)]
+    fn set_err(&mut self, msg: &'static str) {
+        if self.err.is_none() {
+            self.err = Some(msg);
+        }
+    }
+
+    #[inline(never)]
+    pub fn finish(&self) -> Result<(), &'static str> {
+        if let Some(e) = self.err {
+            return Err(e);
+        }
+        if self.pos != self.data.len() {
+            return Err("trailing bytes in wire stream");
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn read_span(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.err.is_some() {
+            return None;
+        }
+        let end = match self.pos.checked_add(n) {
+            Some(e) if e <= self.data.len() => e,
+            _ => {
+                self.set_err("unexpected EOF in wire stream");
+                return None;
+            }
+        };
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    #[inline(never)]
+    pub fn read_u8(&mut self) -> u8 {
+        match self.read_span(1) {
+            Some(s) => s[0],
+            None => 0,
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_bool(&mut self) -> bool {
+        match self.read_u8() {
+            0 => false,
+            1 => true,
+            _ => {
+                self.set_err("invalid bool byte");
+                false
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_u16(&mut self) -> u16 {
+        match self.read_span(2) {
+            Some(s) => unsafe { core::ptr::read_unaligned(s.as_ptr() as *const u16) }.to_le(),
+            None => 0,
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_u32(&mut self) -> u32 {
+        match self.read_span(4) {
+            Some(s) => unsafe { core::ptr::read_unaligned(s.as_ptr() as *const u32) }.to_le(),
+            None => 0,
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_u64(&mut self) -> u64 {
+        match self.read_span(8) {
+            Some(s) => unsafe { core::ptr::read_unaligned(s.as_ptr() as *const u64) }.to_le(),
+            None => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn read_usize(&mut self) -> usize {
+        self.read_u32() as usize
+    }
+
+    #[inline(never)]
+    pub fn read_count(&mut self, max: usize) -> usize {
+        let c = self.read_usize();
+        if c > max {
+            self.set_err("wire vector length exceeds bound");
+            return 0;
+        }
+        c
+    }
+
+    #[inline(never)]
+    pub fn read_hash(&mut self) -> Hash {
+        match self.read_span(32) {
+            Some(s) => unsafe { core::ptr::read_unaligned(s.as_ptr() as *const [u8; 32]) },
+            None => [0u8; 32],
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_gf128(&mut self) -> GuestGf128 {
+        match self.read_span(16) {
+            Some(s) => unsafe {
+                let lo = core::ptr::read_unaligned(s.as_ptr() as *const u64).to_le();
+                let hi = core::ptr::read_unaligned(s.as_ptr().add(8) as *const u64).to_le();
+                GuestGf128([lo, hi])
+            },
+            None => GuestGf128::ZERO,
+        }
+    }
+
+    #[inline(never)]
+    pub fn align_to_8(&mut self) {
+        let rem = (8 - (self.pos & 7)) & 7;
+        if rem > 0 {
+            if let Some(pad) = self.read_span(rem) {
+                for &b in pad {
+                    if b != 0 {
+                        self.set_err("non-zero alignment padding in wire stream");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_gf128_vec(&mut self) -> Vec<GuestGf128> {
+        let n = self.read_count(MAX_VEC_ELEMS);
+        self.align_to_8();
+        let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
+        if let Some(s) = self.read_span(n * 16) {
+            #[cfg(target_endian = "little")]
+            if ((s.as_ptr() as usize) & 7) == 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        s.as_ptr(),
+                        out.as_mut_ptr() as *mut u8,
+                        n * 16,
+                    );
+                    out.set_len(n);
+                }
+                return out;
+            }
+            let mut ptr = s.as_ptr();
+            for _ in 0..n {
+                unsafe {
+                    let lo = core::ptr::read_unaligned(ptr as *const u64).to_le();
+                    let hi = core::ptr::read_unaligned(ptr.add(8) as *const u64).to_le();
+                    out.push(GuestGf128([lo, hi]));
+                    ptr = ptr.add(16);
+                }
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    pub fn read_gf128_into(&mut self, dst: &mut [GuestGf128]) {
+        let n = dst.len();
+        if let Some(s) = self.read_span(n * 16) {
+            let mut ptr = s.as_ptr();
+            for slot in dst {
+                unsafe {
+                    let lo = core::ptr::read_unaligned(ptr as *const u64).to_le();
+                    let hi = core::ptr::read_unaligned(ptr.add(8) as *const u64).to_le();
+                    *slot = GuestGf128([lo, hi]);
+                    ptr = ptr.add(16);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_gf128_array<const N: usize>(&mut self) -> [GuestGf128; N] {
+        let mut out = [GuestGf128::ZERO; N];
+        self.read_gf128_into(&mut out);
+        out
+    }
+
+    #[inline(never)]
+    pub fn read_opt_sumcheck(&mut self) -> Option<GuestSumcheckProof> {
+        if self.read_bool() {
+            Some(read_sumcheck(self))
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    fn read_opt_coproc(&mut self) -> Option<GuestCoprocProof> {
+        if self.read_bool() {
+            Some(read_coproc(self))
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_opt_gf128(&mut self) -> Option<GuestGf128> {
+        if self.read_bool() {
+            Some(self.read_gf128())
+        } else {
+            None
+        }
+    }
+}
+
+#[inline(never)]
+fn read_sumcheck(r: &mut WireReader<'_>) -> GuestSumcheckProof {
+    let n = r.read_count(64);
+    let mut rounds = Vec::with_capacity(n);
+    for _ in 0..n {
+        let m = r.read_count(16);
+        r.align_to_8();
+        let mut coeffs = Vec::with_capacity(m);
+        if m > 0 {
+            if let Some(s) = r.read_span(m * 16) {
+                #[cfg(target_endian = "little")]
+                if ((s.as_ptr() as usize) & 7) == 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            s.as_ptr(),
+                            coeffs.as_mut_ptr() as *mut u8,
+                            m * 16,
+                        );
+                        coeffs.set_len(m);
+                    }
+                    rounds.push(GuestSumcheckRound { coeffs });
+                    continue;
+                }
+                let mut ptr = s.as_ptr();
+                for _ in 0..m {
+                    unsafe {
+                        let lo = core::ptr::read_unaligned(ptr as *const u64).to_le();
+                        let hi = core::ptr::read_unaligned(ptr.add(8) as *const u64).to_le();
+                        coeffs.push(GuestGf128([lo, hi]));
+                        ptr = ptr.add(16);
+                    }
+                }
+            }
+        }
+        rounds.push(GuestSumcheckRound { coeffs });
+    }
+    GuestSumcheckProof { rounds }
+}
+
+#[inline(never)]
+fn read_merkle_proof(r: &mut WireReader<'_>) -> GuestPrunedMerkleProof {
+    let n = r.read_count(1 << 16);
+    r.align_to_8();
+    let mut siblings = Vec::with_capacity(n);
+    if n > 0 {
+        if let Some(s) = r.read_span(n * 32) {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    s.as_ptr(),
+                    siblings.as_mut_ptr() as *mut u8,
+                    n * 32,
+                );
+                siblings.set_len(n);
+            }
+        }
+    }
+    GuestPrunedMerkleProof { siblings }
+}
+
+#[inline(never)]
+fn read_level_proof(r: &mut WireReader<'_>) -> GuestLevelProof {
+    let num_rows = r.read_count(4096);
+    let mut opened_rows = Vec::with_capacity(num_rows);
+    for _ in 0..num_rows {
+        opened_rows.push(r.read_gf128_vec());
+    }
+    let merkle_proof = read_merkle_proof(r);
+    GuestLevelProof {
+        opened_rows,
+        merkle_proof,
+    }
+}
+
+#[inline(never)]
+fn read_ligerito_proof(r: &mut WireReader<'_>) -> GuestLigeritoProof {
+    let col_rounds = r.read_count(64);
+    let mut col_eval_rounds = Vec::with_capacity(col_rounds);
+    for _ in 0..col_rounds {
+        col_eval_rounds.push(GuestSumcheckRound {
+            coeffs: r.read_gf128_vec(),
+        });
+    }
+    let initial_proof = read_level_proof(r);
+    let initial_s = r.read_gf128();
+    let n_cm = r.read_count(32);
+    let mut recursive_commitments = Vec::with_capacity(n_cm);
+    for _ in 0..n_cm {
+        recursive_commitments.push(r.read_hash());
+    }
+    let n_sc = r.read_count(64);
+    let mut sumcheck_rounds = Vec::with_capacity(n_sc);
+    for _ in 0..n_sc {
+        sumcheck_rounds.push(GuestSumcheckRound {
+            coeffs: r.read_gf128_vec(),
+        });
+    }
+    let n_rp = r.read_count(32);
+    let mut recursive_proofs = Vec::with_capacity(n_rp);
+    for _ in 0..n_rp {
+        recursive_proofs.push(read_level_proof(r));
+    }
+    let recursive_s = r.read_gf128_vec();
+    let yr = r.read_gf128_vec();
+    let final_proof = read_level_proof(r);
+    GuestLigeritoProof {
+        col_eval_rounds,
+        initial_proof,
+        initial_s,
+        recursive_commitments,
+        sumcheck_rounds,
+        recursive_proofs,
+        recursive_s,
+        yr,
+        final_proof,
+    }
+}
+
+#[inline(never)]
+fn read_grand_product(r: &mut WireReader<'_>) -> GuestGrandProductProof {
+    let log_len = r.read_usize();
+    let root_prod = r.read_gf128();
+    let l1_0 = r.read_gf128();
+    let l1_1 = r.read_gf128();
+    let n = r.read_count(32);
+    let mut layers = Vec::with_capacity(n);
+    for _ in 0..n {
+        let sumcheck = read_sumcheck(r);
+        let u0 = r.read_gf128();
+        let u1 = r.read_gf128();
+        layers.push(GuestGkrLayerProof { sumcheck, u0, u1 });
+    }
+    GuestGrandProductProof {
+        log_len,
+        root_prod,
+        l1_0,
+        l1_1,
+        layers,
+    }
+}
+
+#[inline(never)]
+fn read_bus_leaf(r: &mut WireReader<'_>) -> GuestBusLeafProof {
+    GuestBusLeafProof {
+        sumcheck: read_sumcheck(r),
+        en_eval: r.read_gf128(),
+        h_eval: r.read_gf128(),
+    }
+}
+
+#[inline(never)]
+fn read_onehot(r: &mut WireReader<'_>) -> GuestOneHotProof {
+    GuestOneHotProof {
+        collision_proof: read_sumcheck(r),
+        evals_at_r: r.read_gf128_vec(),
+        evals_at_r_prime: r.read_gf128_vec(),
+        row_sum_proof: read_sumcheck(r),
+        evals_at_rho: r.read_gf128_vec(),
+    }
+}
+
+#[inline(never)]
+fn read_addr_virt(r: &mut WireReader<'_>) -> GuestAddrVirtProof {
+    GuestAddrVirtProof {
+        sumcheck: read_sumcheck(r),
+        comp_evals: r.read_gf128_vec(),
+    }
+}
+
+#[inline(never)]
+fn read_binary_twist(r: &mut WireReader<'_>) -> GuestBinaryTwistProof {
+    GuestBinaryTwistProof {
+        inc_at_rcyc: r.read_opt_gf128(),
+        rw_cyc_proof: read_sumcheck(r),
+        rw_addr_proof: read_sumcheck(r),
+        rw_port_evals: r.read_gf128_vec(),
+        rw_val_eval: r.read_gf128(),
+        val_eval_proof: read_sumcheck(r),
+        val_wa_eval: r.read_gf128(),
+        val_inc_eval: r.read_gf128(),
+        port_virt_proof: read_addr_virt(r),
+        onehot_proof: read_onehot(r),
+    }
+}
+
+#[inline(never)]
+fn read_coproc_half(r: &mut WireReader<'_>) -> GuestCoprocBusHalfProof {
+    GuestCoprocBusHalfProof {
+        gp_proof: read_grand_product(r),
+        leaf_proof: read_bus_leaf(r),
+        bus_col_proof: read_sumcheck(r),
+        bus_col_eval: r.read_gf128(),
+    }
+}
+
+#[inline(never)]
+fn read_coproc(r: &mut WireReader<'_>) -> GuestCoprocProof {
+    GuestCoprocProof {
+        log_rows: r.read_usize(),
+        s1_row_proof: r.read_opt_sumcheck(),
+        s2_row_proof: r.read_opt_sumcheck(),
+        cyc_proof: read_sumcheck(r),
+        cyc_evals: r.read_gf128_array::<5>(),
+        inner_col_proof: read_sumcheck(r),
+        row_w_eval: r.read_gf128(),
+        in_bus: read_coproc_half(r),
+        out_bus: read_coproc_half(r),
+    }
+}
+
+#[inline(never)]
+fn unpack_rom_entry(
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    err: &mut Option<&'static str>,
+) -> GuestBytecodeEntry {
+    let shift_op = match ((w2 >> 50) & 7) as u8 {
+        0 => GuestShiftOp::None,
+        1 => GuestShiftOp::Sll64,
+        2 => GuestShiftOp::Srl64,
+        3 => GuestShiftOp::Sra64,
+        4 => GuestShiftOp::Sll32,
+        5 => GuestShiftOp::Srl32,
+        6 => GuestShiftOp::Sra32,
+        _ => {
+            if err.is_none() {
+                *err = Some("invalid ShiftOp");
+            }
+            GuestShiftOp::None
+        }
+    };
+    let store_kind = match ((w2 >> 59) & 7) as u8 {
+        0 => GuestStoreKind::None,
+        1 => GuestStoreKind::Sb,
+        2 => GuestStoreKind::Sh,
+        3 => GuestStoreKind::Sw,
+        4 => GuestStoreKind::Sd,
+        _ => {
+            if err.is_none() {
+                *err = Some("invalid StoreKind");
+            }
+            GuestStoreKind::None
+        }
+    };
+    GuestBytecodeEntry {
+        micro_pc: w0 as u16,
+        fallthrough_mpc: (w0 >> 16) as u16,
+        branch_mpc: (w0 >> 32) as u16,
+        arch_pc_word: ((w0 >> 48) & 0x7fff) as u16,
+        is_first_uop: (w0 >> 63) != 0,
+        rs1: ((w2 >> 32) & 0x3f) as u8,
+        rs2: ((w2 >> 38) & 0x3f) as u8,
+        rd: ((w2 >> 44) & 0x3f) as u8,
+        imm: w1,
+        flags: w2 as u32,
+        shift_op,
+        shift_amt: ((w2 >> 53) & 0x3f) as u8,
+        store_kind,
+    }
+}
+
+#[inline(never)]
+fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
+    let rom_base = r.read_u64();
+    let ram_base = r.read_u64();
+    let ram_addr_bits = r.read_usize();
+    let entry_mpc = r.read_u16();
+    let halt_mpc = r.read_u16();
+    let trap_mpc = r.read_u16();
+    let rom_addr_bits = r.read_usize();
+    let n_entries = r.read_count(1 << 16);
+    r.align_to_8();
+    let mut entries: Vec<GuestBytecodeEntry> = Vec::with_capacity(n_entries);
+    if n_entries > 0 {
+        if let Some(span) = r.read_span(n_entries * 24) {
+            let mut local_err = None;
+            if cfg!(target_endian = "little") && ((span.as_ptr() as usize) & 7) == 0 {
+                let words = unsafe {
+                    core::slice::from_raw_parts(span.as_ptr() as *const [u64; 3], n_entries)
+                };
+                unsafe {
+                    let mut dst = entries.as_mut_ptr();
+                    for &[w0, w1, w2] in words {
+                        dst.write(unpack_rom_entry(w0, w1, w2, &mut local_err));
+                        dst = dst.add(1);
+                    }
+                    entries.set_len(n_entries);
+                }
+            } else {
+                let mut p = span.as_ptr();
+                unsafe {
+                    let mut dst = entries.as_mut_ptr();
+                    for _ in 0..n_entries {
+                        let w0 = core::ptr::read_unaligned(p as *const u64).to_le();
+                        let w1 = core::ptr::read_unaligned(p.add(8) as *const u64).to_le();
+                        let w2 = core::ptr::read_unaligned(p.add(16) as *const u64).to_le();
+                        dst.write(unpack_rom_entry(w0, w1, w2, &mut local_err));
+                        dst = dst.add(1);
+                        p = p.add(24);
+                    }
+                    entries.set_len(n_entries);
+                }
+            }
+            if let Some(msg) = local_err {
+                r.set_err(msg);
+            }
+        }
+    }
+    let precompile_cfg = GuestPrecompileConfig {
+        sha256: r.read_bool(),
+        keccak: r.read_bool(),
+        gf128: r.read_bool(),
+        gf128_dot: r.read_bool(),
+        hint: r.read_bool(),
+    };
+    let has_dma_ops = r.read_bool();
+    let dma_ops = if has_dma_ops {
+        let n_dma = r.read_count(1 << 16);
+        let mut ops = Vec::with_capacity(n_dma);
+        for _ in 0..n_dma {
+            let idx = r.read_u16();
+            let op = r.read_u16();
+            ops.push((idx, op));
+        }
+        ops
+    } else {
+        Vec::new()
+    };
+    GuestPreprocessedRom {
+        rom_base,
+        ram_base,
+        ram_addr_bits,
+        entry_mpc,
+        halt_mpc,
+        trap_mpc,
+        entries,
+        rom_addr_bits,
+        precompile_cfg,
+        has_dma_ops,
+        dma_ops,
+    }
+}
+
+pub fn decode_preprocessed_rom(bytes: &[u8]) -> Result<GuestPreprocessedRom, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let rom = read_rom_from(&mut r);
+    r.finish()?;
+    Ok(rom)
+}
+
+#[inline(never)]
+fn read_sparse_ram_from(r: &mut WireReader<'_>) -> GuestSparseInitialRam {
+    let n = r.read_count(MAX_VEC_ELEMS);
+    let mut entries = Vec::with_capacity(n);
+    for _ in 0..n {
+        let idx = r.read_u32();
+        let word = r.read_u64();
+        entries.push((idx, word));
+    }
+    GuestSparseInitialRam { entries }
+}
+
+pub fn decode_sparse_initial_ram(bytes: &[u8]) -> Result<GuestSparseInitialRam, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let ram = read_sparse_ram_from(&mut r);
+    r.finish()?;
+    Ok(ram)
+}
+
+#[inline(never)]
+fn read_magnetar_muldiv(r: &mut WireReader<'_>) -> GuestMagnetarMulDivProof {
+    GuestMagnetarMulDivProof {
+        cpu_gp_proof: read_grand_product(r),
+        cpu_leaf_proof: read_bus_leaf(r),
+        cpu_words: r.read_gf128_array::<3>(),
+        cpu_op_eval: r.read_gf128(),
+        muldiv_proof: GuestMulDivProof {
+            log_rows: r.read_usize(),
+            s1_row_proof: read_sumcheck(r),
+            s2_row_proof: read_sumcheck(r),
+            cyc_proof: read_sumcheck(r),
+            cyc_evals: r.read_gf128_array::<5>(),
+            inner_col_proof: read_sumcheck(r),
+            row_w_eval: r.read_gf128(),
+            gp_proof: read_grand_product(r),
+            leaf_proof: read_bus_leaf(r),
+            bus_col_proof: read_sumcheck(r),
+            bus_col_eval: r.read_gf128(),
+        },
+    }
+}
+
+#[inline(never)]
+fn read_magnetar_precompiles(r: &mut WireReader<'_>) -> GuestMagnetarPrecompilesProof {
+    GuestMagnetarPrecompilesProof {
+        cpu_in_gp: read_grand_product(r),
+        cpu_in_leaf: read_bus_leaf(r),
+        cpu_in_words: r.read_gf128_array::<2>(),
+        cpu_in_tag_eval: r.read_gf128(),
+        cpu_in_beat_eval: r.read_gf128(),
+        cpu_out_gp: read_grand_product(r),
+        cpu_out_leaf: read_bus_leaf(r),
+        cpu_out_words: r.read_gf128_array::<2>(),
+        cpu_out_tag_eval: r.read_gf128(),
+        cpu_out_beat_eval: r.read_gf128(),
+        sha256_proof: r.read_opt_coproc(),
+        keccak_proof: r.read_opt_coproc(),
+        gf128_proof: r.read_opt_coproc(),
+        gf128_dot_proof: r.read_opt_coproc(),
+    }
+}
+
+#[inline(never)]
+fn read_mosaic_proof(r: &mut WireReader<'_>) -> GuestMosaicProof {
+    GuestMosaicProof {
+        batch_sumcheck: read_sumcheck(r),
+        v_g: r.read_gf128(),
+        rs_partials: r.read_gf128_vec(),
+        rs_sumcheck: read_sumcheck(r),
+        v_star: r.read_gf128(),
+        ligerito_proof: read_ligerito_proof(r),
+    }
+}
+
+#[inline(never)]
+fn read_rom_opening(r: &mut WireReader<'_>) -> GuestRomOpeningProof {
+    GuestRomOpeningProof {
+        col_sumcheck: read_sumcheck(r),
+        rom_point_eval: r.read_gf128(),
+        mosaic_proof: read_mosaic_proof(r),
+    }
+}
+
+#[inline(never)]
+fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCommittedRomHeader {
+    GuestCommittedRomHeader {
+        rom_base: r.read_u64(),
+        ram_base: r.read_u64(),
+        ram_addr_bits: r.read_usize(),
+        entry_mpc: r.read_u16(),
+        halt_mpc: r.read_u16(),
+        trap_mpc: r.read_u16(),
+        rom_addr_bits: r.read_usize(),
+        precompile_cfg: GuestPrecompileConfig {
+            sha256: r.read_bool(),
+            keccak: r.read_bool(),
+            gf128: r.read_bool(),
+            gf128_dot: r.read_bool(),
+            hint: r.read_bool(),
+        },
+        uses_muldiv: r.read_bool(),
+        rom_commitment: GuestLigeritoCommitment {
+            root: r.read_hash(),
+            log_size: r.read_usize(),
+        },
+    }
+}
+
+pub fn decode_committed_rom_header(bytes: &[u8]) -> Result<GuestCommittedRomHeader, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let hdr = read_committed_rom_header_from(&mut r);
+    r.finish()?;
+    Ok(hdr)
+}
+
+#[inline(never)]
+fn read_magnetar_proof_from(r: &mut WireReader<'_>) -> GuestMagnetarProof {
+    let log_cycles = r.read_usize();
+    let commitment = GuestLigeritoCommitment {
+        root: r.read_hash(),
+        log_size: r.read_usize(),
+    };
+    let virtual_spartan = GuestVirtualSpartanProof {
+        s1_row_proof: read_sumcheck(r),
+        s2_row_proof: read_sumcheck(r),
+        cyc_proof: read_sumcheck(r),
+        cyc_evals: r.read_gf128_array::<5>(),
+        inner_bit_proof: read_sumcheck(r),
+        seg_evals: r.read_gf128_array::<15>(),
+        bc_flags_eval: r.read_gf128(),
+        ram_addr_eval: r.read_gf128(),
+        bus_aux_eval: r.read_opt_gf128(),
+        pc_cont_proof: read_sumcheck(r),
+        pc_cont_evals: r.read_gf128_array::<5>(),
+        pc_shift_proof: read_sumcheck(r),
+        pc_shift_evals: r.read_gf128_array::<2>(),
+    };
+    let reg_twist = read_binary_twist(r);
+    let reg_idx_evals = r.read_gf128_array::<3>();
+    let reg_idx_bits_proof = GuestAddrBitsProof {
+        sumcheck: read_sumcheck(r),
+        comp_evals: r.read_gf128_vec(),
+    };
+    let ram_twist = read_binary_twist(r);
+    let ram_addr_bits_proof = GuestAddrBitsProof {
+        sumcheck: read_sumcheck(r),
+        comp_evals: r.read_gf128_vec(),
+    };
+    let shift_router = GuestShiftRouterProof {
+        stage1_proof: read_sumcheck(r),
+        stage1_a_eval: r.read_gf128(),
+        stage2_proof: read_sumcheck(r),
+        stage2_evals: r.read_gf128_array::<3>(),
+    };
+    let store_router = GuestStoreRouterProof {
+        inc_ram_eval: r.read_gf128(),
+        stage1_proof: read_sumcheck(r),
+        stage1_a_eval: r.read_gf128(),
+        stage2_proof: read_sumcheck(r),
+        stage2_evals: r.read_gf128_array::<6>(),
+    };
+    let muldiv = if r.read_bool() {
+        Some(read_magnetar_muldiv(r))
+    } else {
+        None
+    };
+    let precompiles = if r.read_bool() {
+        Some(read_magnetar_precompiles(r))
+    } else {
+        None
+    };
+    let bytecode_shout = GuestBinaryShoutProof {
+        read_proof: read_sumcheck(r),
+        group_fetch_evals: r.read_gf128_vec(),
+        addr_virt_proof: read_addr_virt(r),
+        onehot_proof: read_onehot(r),
+    };
+    let rom_opening = if r.read_bool() {
+        Some(read_rom_opening(r))
+    } else {
+        None
+    };
+    let mosaic_proof = read_mosaic_proof(r);
+    GuestMagnetarProof {
+        log_cycles,
+        commitment,
+        virtual_spartan,
+        reg_twist,
+        reg_idx_evals,
+        reg_idx_bits_proof,
+        ram_twist,
+        ram_addr_bits_proof,
+        shift_router,
+        store_router,
+        muldiv,
+        precompiles,
+        bytecode_shout,
+        rom_opening,
+        mosaic_proof,
+    }
+}
+
+pub fn decode_magnetar_proof(bytes: &[u8]) -> Result<GuestMagnetarProof, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let proof = read_magnetar_proof_from(&mut r);
+    r.finish()?;
+    Ok(proof)
+}
+
+#[inline(never)]
+fn read_delta_link_from(r: &mut WireReader<'_>) -> GuestDeltaLinkProof {
+    GuestDeltaLinkProof {
+        delta_eval: r.read_gf128(),
+        sumcheck: read_sumcheck(r),
+        wa_eval: r.read_gf128(),
+        inc_eval: r.read_gf128(),
+        addr_virt_proof: read_addr_virt(r),
+    }
+}
+
+#[inline(never)]
+fn read_committed_proof_from(r: &mut WireReader<'_>) -> GuestCommittedProof {
+    let proof = read_magnetar_proof_from(r);
+    let mut end_regs = [0u64; 64];
+    for slot in &mut end_regs {
+        *slot = r.read_u64();
+    }
+    let reg_end_link = read_delta_link_from(r);
+    GuestCommittedProof {
+        proof,
+        end_regs,
+        reg_end_link,
+    }
+}
+
+pub fn decode_committed_proof(bytes: &[u8]) -> Result<GuestCommittedProof, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let c = read_committed_proof_from(&mut r);
+    r.finish()?;
+    Ok(c)
+}
+
+#[inline(never)]
+fn read_recursion_stmt_from(r: &mut WireReader<'_>) -> RecursionStatement {
+    RecursionStatement {
+        verifier_rom_digest: r.read_hash(),
+        verifier_init_ram_digest: r.read_hash(),
+        app_rom_digest: r.read_hash(),
+        app_init_ram_digest: r.read_hash(),
+        folded_io_digest: r.read_hash(),
+        num_verified_proofs: r.read_u64(),
+        recursion_depth: r.read_u64(),
+    }
+}
+
+pub fn decode_recursion_statement(bytes: &[u8]) -> Result<RecursionStatement, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let s = read_recursion_stmt_from(&mut r);
+    r.finish()?;
+    Ok(s)
+}
+
+#[inline(never)]
+pub fn decode_recursion_input(bytes: &[u8]) -> Result<RecursionInput, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let tag = r.read_u8();
+    if let Some(e) = r.err {
+        return Err(e);
+    }
+    let inp = match tag {
+        0 => RecursionInput::WrapLeaf {
+            verifier_rom_digest: r.read_hash(),
+            verifier_init_ram_digest: r.read_hash(),
+            app_rom: read_rom_from(&mut r),
+            app_init_ram: read_sparse_ram_from(&mut r),
+            leaf_proof: read_committed_proof_from(&mut r),
+        },
+        1 => RecursionInput::MergeTwo {
+            verifier_rom_hdr: read_committed_rom_header_from(&mut r),
+            verifier_init_ram: read_sparse_ram_from(&mut r),
+            left_stmt: read_recursion_stmt_from(&mut r),
+            left_proof: read_committed_proof_from(&mut r),
+            right_stmt: read_recursion_stmt_from(&mut r),
+            right_proof: read_committed_proof_from(&mut r),
+        },
+        2 => RecursionInput::StepIvc {
+            verifier_rom_hdr: read_committed_rom_header_from(&mut r),
+            verifier_init_ram: read_sparse_ram_from(&mut r),
+            prev_stmt: read_recursion_stmt_from(&mut r),
+            prev_proof: read_committed_proof_from(&mut r),
+            app_rom: read_rom_from(&mut r),
+            app_init_ram: read_sparse_ram_from(&mut r),
+            leaf_proof: read_committed_proof_from(&mut r),
+        },
+        _ => return Err("unknown RecursionInput variant"),
+    };
+    r.finish()?;
+    Ok(inp)
+}

@@ -1,0 +1,403 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
+use core::ptr::null_mut;
+
+use magnetar_verifier_guest::proof_types::decode_recursion_input;
+use magnetar_verifier_guest::vm_verify::execute_recursion_step;
+use magnetar_verifier_guest::{sys_commit, sys_exit, sys_hint_read};
+
+// ============================================================================
+// O(1) Segregated Size-Class + Bump Allocator
+// ============================================================================
+
+#[repr(C, align(16))]
+struct AllocHeader {
+    bucket: usize, // 0..24 for size-classed reusable blocks (payload = 16 << bucket), usize::MAX for oversized unpooled
+    next: *mut AllocHeader,
+}
+
+const NUM_BUCKETS: usize = 24; // 16 B .. 128 MiB
+
+struct FastAllocator {
+    initialized: bool,
+    bump: usize,
+    end: usize,
+    bins: [*mut AllocHeader; NUM_BUCKETS],
+}
+
+struct LockedAlloc(UnsafeCell<FastAllocator>);
+
+// Single-core bare-metal RISC-V zkVM guest: no concurrent threads.
+unsafe impl Sync for LockedAlloc {}
+
+#[global_allocator]
+static ALLOCATOR: LockedAlloc = LockedAlloc(UnsafeCell::new(FastAllocator {
+    initialized: false,
+    bump: 0,
+    end: 0,
+    bins: [null_mut(); NUM_BUCKETS],
+}));
+
+extern "C" {
+    static mut _heap_start: u8;
+    static mut _heap_end: u8;
+}
+
+const HDR_SIZE: usize = core::mem::size_of::<AllocHeader>();
+
+impl FastAllocator {
+    #[inline]
+    unsafe fn init_if_needed(&mut self) {
+        if !self.initialized {
+            self.bump = (&raw mut _heap_start as usize + 15) & !15;
+            self.end = (&raw mut _heap_end as usize) & !15;
+            self.initialized = true;
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn alloc_inner(&mut self, layout: Layout) -> *mut u8 {
+        self.init_if_needed();
+        let align = layout.align().max(16);
+        let size = layout.size().max(16);
+
+        if align <= 16 {
+            let mut bucket = 0usize;
+            let mut class_bytes = 16usize;
+            while class_bytes < size && bucket < NUM_BUCKETS {
+                class_bytes <<= 1;
+                bucket += 1;
+            }
+            if bucket < NUM_BUCKETS {
+                let head = self.bins[bucket];
+                if !head.is_null() {
+                    self.bins[bucket] = (*head).next;
+                    return (head as usize + HDR_SIZE) as *mut u8;
+                }
+                let total = HDR_SIZE + class_bytes;
+                let ptr = self.bump;
+                if ptr.saturating_add(total) > self.end {
+                    return null_mut();
+                }
+                self.bump = ptr + total;
+                let hdr = ptr as *mut AllocHeader;
+                (*hdr).bucket = bucket;
+                (*hdr).next = null_mut();
+                return (ptr + HDR_SIZE) as *mut u8;
+            }
+        }
+
+        let aligned_payload = (self.bump + HDR_SIZE + align - 1) & !(align - 1);
+        let req_end = match aligned_payload.checked_add(size) {
+            Some(e) => (e + 15) & !15,
+            None => return null_mut(),
+        };
+        if req_end > self.end {
+            return null_mut();
+        }
+        self.bump = req_end;
+        let hdr = (aligned_payload - HDR_SIZE) as *mut AllocHeader;
+        (*hdr).bucket = usize::MAX;
+        (*hdr).next = null_mut();
+        aligned_payload as *mut u8
+    }
+
+    #[inline(never)]
+    unsafe fn dealloc_inner(&mut self, ptr: *mut u8) {
+        if ptr.is_null() {
+            return;
+        }
+        let hdr = (ptr as usize - HDR_SIZE) as *mut AllocHeader;
+        let bucket = (*hdr).bucket;
+        if bucket < NUM_BUCKETS {
+            (*hdr).next = self.bins[bucket];
+            self.bins[bucket] = hdr;
+        }
+    }
+}
+
+unsafe impl GlobalAlloc for LockedAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        (*self.0.get()).alloc_inner(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        (*self.0.get()).dealloc_inner(ptr);
+    }
+}
+
+// ============================================================================
+// Bare-Metal Entrypoint, Trap Panic Handler, & Main Verifier Routine
+// ============================================================================
+
+core::arch::global_asm!(
+    ".option push",
+    ".option norvc",
+    ".section .text._start",
+    ".globl _start",
+    "_start:",
+    "    la sp, _stack_top",
+    "    call rust_main",
+    "    li a7, 93",
+    "    li a0, 0",
+    "    ecall",
+    "1:  ebreak",
+    "    j 1b",
+    ".section .text.memcpy",
+    ".globl memcpy",
+    "memcpy:",
+    "    mv t2, a0",
+    "    beqz a2, 3f",
+    "    or t0, a0, a1",
+    "    andi t0, t0, 7",
+    "    bnez t0, 2f",
+    "    li t1, 32",
+    "0:",
+    "    bltu a2, t1, 5f",
+    "    ld t0, 0(a1)",
+    "    ld t3, 8(a1)",
+    "    ld t4, 16(a1)",
+    "    ld t5, 24(a1)",
+    "    sd t0, 0(a0)",
+    "    sd t3, 8(a0)",
+    "    sd t4, 16(a0)",
+    "    sd t5, 24(a0)",
+    "    addi a0, a0, 32",
+    "    addi a1, a1, 32",
+    "    addi a2, a2, -32",
+    "    j 0b",
+    "5:",
+    "    beqz a2, 3f",
+    "    li t1, 8",
+    "1:",
+    "    bltu a2, t1, 2f",
+    "    ld t0, 0(a1)",
+    "    sd t0, 0(a0)",
+    "    addi a0, a0, 8",
+    "    addi a1, a1, 8",
+    "    addi a2, a2, -8",
+    "    bnez a2, 1b",
+    "    mv a0, t2",
+    "    ret",
+    "2:",
+    "    lbu t0, 0(a1)",
+    "    sb t0, 0(a0)",
+    "    addi a0, a0, 1",
+    "    addi a1, a1, 1",
+    "    addi a2, a2, -1",
+    "    bnez a2, 2b",
+    "3:",
+    "    mv a0, t2",
+    "    ret",
+    ".section .text.memset",
+    ".globl memset",
+    "memset:",
+    "    mv t2, a0",
+    "    beqz a2, 4f",
+    "    bnez a1, 3f",
+    "    li t1, 8",
+    "    bltu a2, t1, 3f",
+    "0:",
+    "    andi t0, a0, 7",
+    "    beqz t0, 1f",
+    "    sb zero, 0(a0)",
+    "    addi a0, a0, 1",
+    "    addi a2, a2, -1",
+    "    j 0b",
+    "1:",
+    "    li t1, 32",
+    "5:",
+    "    bltu a2, t1, 6f",
+    "    sd zero, 0(a0)",
+    "    sd zero, 8(a0)",
+    "    sd zero, 16(a0)",
+    "    sd zero, 24(a0)",
+    "    addi a0, a0, 32",
+    "    addi a2, a2, -32",
+    "    j 5b",
+    "6:",
+    "    beqz a2, 4f",
+    "    li t1, 8",
+    "7:",
+    "    bltu a2, t1, 3f",
+    "    sd zero, 0(a0)",
+    "    addi a0, a0, 8",
+    "    addi a2, a2, -8",
+    "    bnez a2, 7b",
+    "    mv a0, t2",
+    "    ret",
+    "3:",
+    "    sb a1, 0(a0)",
+    "    addi a0, a0, 1",
+    "    addi a2, a2, -1",
+    "    bnez a2, 3b",
+    "4:",
+    "    mv a0, t2",
+    "    ret",
+    ".section .text.memmove",
+    ".globl memmove",
+    "memmove:",
+    "    beqz a2, 3f",
+    "    beq a0, a1, 3f",
+    "    bltu a0, a1, 2f",
+    "    add t0, a1, a2",
+    "    bgeu a0, t0, 2f",
+    "    add t1, a0, a2",
+    "    or t3, a0, a1",
+    "    or t3, t3, a2",
+    "    andi t3, t3, 7",
+    "    bnez t3, 1f",
+    "0:",
+    "    addi t0, t0, -8",
+    "    addi t1, t1, -8",
+    "    ld t3, 0(t0)",
+    "    sd t3, 0(t1)",
+    "    bne t1, a0, 0b",
+    "    ret",
+    "1:",
+    "    addi t0, t0, -1",
+    "    addi t1, t1, -1",
+    "    lbu t3, 0(t0)",
+    "    sb t3, 0(t1)",
+    "    bne t1, a0, 1b",
+    "    ret",
+    "2:",
+    "    j memcpy",
+    "3:",
+    "    ret",
+    ".section .text.__muldi3",
+    ".globl __muldi3",
+    "__muldi3:",
+    "    bgeu a0, a1, 1f",
+    "    mv t0, a0",
+    "    mv a0, a1",
+    "    mv a1, t0",
+    "1:",
+    "    mv t0, a0",
+    "    li a0, 0",
+    "    beqz a1, 3f",
+    "2:",
+    "    andi t1, a1, 1",
+    "    beqz t1, 4f",
+    "    add a0, a0, t0",
+    "4:",
+    "    slli t0, t0, 1",
+    "    srli a1, a1, 1",
+    "    bnez a1, 2b",
+    "3:",
+    "    ret",
+    ".section .text.__multi3",
+    ".globl __multi3",
+    "__multi3:",
+    "    or t0, a1, a3",
+    "    bnez t0, 5f",
+    "    or t0, a0, a2",
+    "    srli t0, t0, 32",
+    "    bnez t0, 5f",
+    "    bgeu a0, a2, 1f",
+    "    mv t0, a0",
+    "    mv a0, a2",
+    "    mv a2, t0",
+    "1:",
+    "    mv t0, a0",
+    "    li a0, 0",
+    "    li a1, 0",
+    "    beqz a2, 4f",
+    "2:",
+    "    andi t1, a2, 1",
+    "    beqz t1, 3f",
+    "    add a0, a0, t0",
+    "3:",
+    "    slli t0, t0, 1",
+    "    srli a2, a2, 1",
+    "    bnez a2, 2b",
+    "4:",
+    "    ret",
+    "5:",
+    "    mv t0, a0",
+    "    mv t1, a1",
+    "    li a0, 0",
+    "    li a1, 0",
+    "6:",
+    "    or t2, a2, a3",
+    "    beqz t2, 4b",
+    "    andi t2, a2, 1",
+    "    beqz t2, 7f",
+    "    add t3, a0, t0",
+    "    sltu t4, t3, a0",
+    "    mv a0, t3",
+    "    add a1, a1, t1",
+    "    add a1, a1, t4",
+    "7:",
+    "    srli t2, t0, 63",
+    "    slli t0, t0, 1",
+    "    slli t1, t1, 1",
+    "    or t1, t1, t2",
+    "    slli t2, a3, 63",
+    "    srli a2, a2, 1",
+    "    srli a3, a3, 1",
+    "    or a2, a2, t2",
+    "    j 6b",
+    ".option pop",
+);
+
+#[inline(never)]
+fn trap() -> ! {
+    loop {
+        unsafe {
+            core::arch::asm!("ebreak", options(nostack));
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    trap()
+}
+
+#[no_mangle]
+pub extern "C" fn rust_main() {
+    let byte_len = sys_hint_read() as usize;
+    if byte_len == 0 || byte_len > (32 << 20) {
+        trap();
+    }
+    let word_count = (byte_len + 7) / 8;
+    let mut words: Vec<u64> = Vec::with_capacity(word_count);
+    unsafe {
+        let mut ptr = words.as_mut_ptr();
+        let end = ptr.add(word_count);
+        while ptr.add(4) <= end {
+            ptr.write(sys_hint_read());
+            ptr.add(1).write(sys_hint_read());
+            ptr.add(2).write(sys_hint_read());
+            ptr.add(3).write(sys_hint_read());
+            ptr = ptr.add(4);
+        }
+        while ptr < end {
+            ptr.write(sys_hint_read());
+            ptr = ptr.add(1);
+        }
+        words.set_len(word_count);
+    }
+    let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, byte_len) };
+
+    let input = match decode_recursion_input(buf) {
+        Ok(v) => v,
+        Err(_) => trap(),
+    };
+    drop(words);
+
+    let stmt = match execute_recursion_step(&input) {
+        Ok(s) => s,
+        Err(_) => trap(),
+    };
+    let digest = stmt.digest();
+    sys_commit(&digest);
+    sys_exit(0);
+}

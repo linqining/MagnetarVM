@@ -17,6 +17,8 @@ pub const TAG_SHA256: u64 = 2;
 pub const TAG_KECCAK: u64 = 3;
 pub const TAG_GF128: u64 = 4;
 pub const TAG_MEM_CONT: u64 = 5;
+pub const TAG_HINT: u64 = 6;
+pub const TAG_GF128_DOT: u64 = 7;
 
 #[derive(Debug, Error)]
 pub enum BusError {

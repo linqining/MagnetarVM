@@ -152,6 +152,7 @@ pub struct BitClaim {
 }
 
 /// Committed MosaicPCS polynomial owned by the prover.
+#[derive(Clone)]
 pub struct MosaicCommitted {
     pub layout: MosaicLayout,
     /// Packed representation `P_G` (length `2^(ell - 7)`). Zero outside subcubes.

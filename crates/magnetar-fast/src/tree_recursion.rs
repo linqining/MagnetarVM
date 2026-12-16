@@ -1,0 +1,579 @@
+//! Full Self-Referential 2-to-1 Tree Recursion & IVC Orchestrator over the
+//! bare-metal `riscv64imac-unknown-none-elf` Magnetar verifier ELF (Phase 7C).
+
+use crate::continuation::{
+    eval_reg_array_mle, prove_delta_link, verify_delta_link, ContinuationError, DeltaLinkProof,
+};
+use crate::elf::{load_elf64_riscv, ElfError};
+use crate::guest_wire::{encode_merge_two_hint, encode_step_ivc_hint, encode_wrap_leaf_hint};
+use crate::magnetar::{
+    commit_magnetar_segment, committed_rom_digest, finish_magnetar_open,
+    prove_magnetar_committed_with_rom_commitment, rom_digest, verify_magnetar_before_open,
+    verify_magnetar_before_open_committed_rom, CommittedRom, CommittedRomHeader, MagnetarError,
+    MagnetarProof, MagnetarTimings,
+};
+use crate::mosaic::verify_mosaic;
+use crate::rv64i::{
+    build_dual_cpu_r1cs, execute_to_halt_auto_pad, DualCpuR1cs, PreprocessedRom, Rv64Error,
+    SegmentExecution, NUM_VIRTUAL_REGS, REG_ADDR_BITS, REG_PUB_IO_0,
+};
+use crate::sparse_ram::SparseInitialRam;
+use crate::virtual_spartan::VirtualSpartanBoundaries;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RecursionError {
+    #[error("ELF loading failed: {0}")]
+    Elf(#[from] ElfError),
+    #[error("guest execution failed: {0}")]
+    Exec(#[from] Rv64Error),
+    #[error("Magnetar proof/verify error: {0}")]
+    Magnetar(#[from] MagnetarError),
+    #[error("continuation boundary link error: {0}")]
+    Continuation(#[from] ContinuationError),
+    #[error("recursive verification failed: {0}")]
+    Verify(&'static str),
+}
+
+/// Deterministic SHA-256 commitment over all 64 final virtual registers `x0..x63`.
+pub fn hash_end_regs(end_regs: &[u64; NUM_VIRTUAL_REGS]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-end-regs-v1");
+    for &r in end_regs {
+        h.update(r.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+/// A Magnetar proof whose final virtual register file `x0..x63` (including
+/// `SYS_COMMIT` public output digest `x36..x39`) is cryptographically bound to
+/// `proof.commitment` via a `RegEndLink` `DeltaLinkProof` over `(comp 14, 15, 8)`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommittedProof {
+    pub proof: MagnetarProof,
+    #[serde(with = "serde_regs64_rec")]
+    pub end_regs: [u64; NUM_VIRTUAL_REGS],
+    pub reg_end_link: DeltaLinkProof,
+}
+
+mod serde_regs64_rec {
+    use super::NUM_VIRTUAL_REGS;
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(
+        regs: &[u64; NUM_VIRTUAL_REGS],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(regs.iter().copied())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u64; NUM_VIRTUAL_REGS], D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = [u64; NUM_VIRTUAL_REGS];
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "{NUM_VIRTUAL_REGS} u64 registers")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = [0u64; NUM_VIRTUAL_REGS];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| Error::invalid_length(i, &self))?;
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
+impl CommittedProof {
+    pub fn public_io_digest(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[i * 8..(i + 1) * 8]
+                .copy_from_slice(&self.end_regs[REG_PUB_IO_0 as usize + i].to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Prove a single-segment execution while cryptographically binding `end_regs[0..64]`
+/// (`SYS_COMMIT` outputs in `x36..x39`) to MosaicPCS.
+pub fn prove_committed_magnetar(
+    rom: &PreprocessedRom,
+    seg_exec: SegmentExecution,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(CommittedProof, MagnetarTimings), MagnetarError> {
+    prove_committed_magnetar_with_rom_commitment(rom, None, seg_exec, r1cs)
+}
+
+/// Prove a single-segment execution while cryptographically binding `end_regs[0..64]`
+/// (`SYS_COMMIT` outputs in `x36..x39`) to MosaicPCS, optionally using a pre-committed ROM.
+pub fn prove_committed_magnetar_with_rom_commitment(
+    rom: &PreprocessedRom,
+    committed_rom: Option<&CommittedRom>,
+    seg_exec: SegmentExecution,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(CommittedProof, MagnetarTimings), MagnetarError> {
+    let bounds = VirtualSpartanBoundaries {
+        init_mpc: rom.entry_mpc,
+        final_mpc: rom.halt_mpc,
+        next_after_end: None,
+    };
+    let empty_regs = SparseInitialRam::new();
+    let ram_digest = seg_exec.trace.initial_ram.digest(rom.ram_addr_bits);
+    let end_regs = seg_exec.end_regs;
+    let end_regs_hash = hash_end_regs(&end_regs);
+
+    let committed = commit_magnetar_segment(rom, seg_exec.trace, None)?;
+    let mut prep = prove_magnetar_committed_with_rom_commitment(
+        rom,
+        committed_rom,
+        committed,
+        bounds,
+        &empty_regs,
+        &ram_digest,
+        Some(&end_regs_hash),
+        None,
+        true,
+        r1cs,
+    )?;
+
+    let r_end_bit = prep.transcript.challenge_vec(6);
+    let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+    let reg_wa_refs: Vec<&[u8]> = prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
+    let reg_end_link = prove_delta_link(
+        &reg_wa_refs,
+        3,
+        14,
+        &prep.reg_inc,
+        8,
+        &r_end_bit,
+        &r_end_k,
+        &mut prep.mosaic_claims,
+        &mut prep.transcript,
+    );
+
+    let (proof, timings) = finish_magnetar_open(prep)?;
+    Ok((
+        CommittedProof {
+            proof,
+            end_regs,
+            reg_end_link,
+        },
+        timings,
+    ))
+}
+
+/// Verify a [`CommittedProof`] including its bound `end_regs[0..64]` / `public_io_digest`.
+pub fn verify_committed_magnetar(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    committed: &CommittedProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
+    if committed.end_regs[0] != 0 {
+        return Err(RecursionError::Verify("x0 must be zero"));
+    }
+    initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
+    let init_ram_digest = initial_ram.digest(rom.ram_addr_bits);
+    let empty_regs = SparseInitialRam::new();
+    let bounds = VirtualSpartanBoundaries {
+        init_mpc: rom.entry_mpc,
+        final_mpc: rom.halt_mpc,
+        next_after_end: None,
+    };
+    let end_regs_hash = hash_end_regs(&committed.end_regs);
+    let mut prep = verify_magnetar_before_open(
+        rom,
+        &init_ram_digest,
+        Some(initial_ram),
+        None,
+        &empty_regs,
+        bounds,
+        Some(&end_regs_hash),
+        None,
+        &committed.proof,
+        r1cs,
+    )?;
+
+    let r_end_bit = prep.transcript.challenge_vec(6);
+    let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+    let got = verify_delta_link(
+        2,
+        3,
+        14,
+        8,
+        committed.proof.log_cycles,
+        &r_end_bit,
+        &r_end_k,
+        &committed.reg_end_link,
+        &mut prep.mosaic_claims,
+        &mut prep.transcript,
+    )?;
+    let expected = eval_reg_array_mle(&committed.end_regs, &r_end_bit, &r_end_k);
+    if got != expected {
+        return Err(RecursionError::Verify(
+            "committed reg_end_link boundary mismatch",
+        ));
+    }
+
+    verify_mosaic(
+        &prep.layout,
+        &committed.proof.commitment,
+        &prep.mosaic_claims,
+        &committed.proof.mosaic_proof,
+        &mut prep.transcript,
+    )
+    .map_err(MagnetarError::from)?;
+    Ok(())
+}
+
+/// Verify a [`CommittedProof`] against a succinct [`CommittedRomHeader`].
+pub fn verify_committed_magnetar_with_rom_header(
+    rom_hdr: &CommittedRomHeader,
+    initial_ram: &SparseInitialRam,
+    committed: &CommittedProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
+    if committed.end_regs[0] != 0 {
+        return Err(RecursionError::Verify("x0 must be zero"));
+    }
+    initial_ram
+        .validate(rom_hdr.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
+    let init_ram_digest = initial_ram.digest(rom_hdr.ram_addr_bits);
+    let empty_regs = SparseInitialRam::new();
+    let bounds = VirtualSpartanBoundaries {
+        init_mpc: rom_hdr.entry_mpc,
+        final_mpc: rom_hdr.halt_mpc,
+        next_after_end: None,
+    };
+    let end_regs_hash = hash_end_regs(&committed.end_regs);
+    let mut prep = verify_magnetar_before_open_committed_rom(
+        rom_hdr,
+        &init_ram_digest,
+        Some(initial_ram),
+        None,
+        &empty_regs,
+        bounds,
+        Some(&end_regs_hash),
+        None,
+        &committed.proof,
+        r1cs,
+    )?;
+
+    let r_end_bit = prep.transcript.challenge_vec(6);
+    let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+    let got = verify_delta_link(
+        2,
+        3,
+        14,
+        8,
+        committed.proof.log_cycles,
+        &r_end_bit,
+        &r_end_k,
+        &committed.reg_end_link,
+        &mut prep.mosaic_claims,
+        &mut prep.transcript,
+    )?;
+    let expected = eval_reg_array_mle(&committed.end_regs, &r_end_bit, &r_end_k);
+    if got != expected {
+        return Err(RecursionError::Verify(
+            "committed reg_end_link boundary mismatch",
+        ));
+    }
+
+    verify_mosaic(
+        &prep.layout,
+        &committed.proof.commitment,
+        &prep.mosaic_claims,
+        &committed.proof.mosaic_proof,
+        &mut prep.transcript,
+    )
+    .map_err(MagnetarError::from)?;
+    Ok(())
+}
+
+/// Public recursive statement matching `magnetar_verifier_guest::proof_types::RecursionStatement`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecursionStatement {
+    pub verifier_rom_digest: [u8; 32],
+    pub verifier_init_ram_digest: [u8; 32],
+    pub app_rom_digest: [u8; 32],
+    pub app_init_ram_digest: [u8; 32],
+    pub folded_io_digest: [u8; 32],
+    pub num_verified_proofs: u64,
+    pub recursion_depth: u64,
+}
+
+impl RecursionStatement {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"magnetar-rec-stmt-v1");
+        h.update(self.verifier_rom_digest);
+        h.update(self.verifier_init_ram_digest);
+        h.update(self.app_rom_digest);
+        h.update(self.app_init_ram_digest);
+        h.update(self.folded_io_digest);
+        h.update(self.num_verified_proofs.to_le_bytes());
+        h.update(self.recursion_depth.to_le_bytes());
+        h.finalize().into()
+    }
+
+    pub fn fold_io_digests(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"magnetar-rec-fold-v1");
+        h.update(left);
+        h.update(right);
+        h.finalize().into()
+    }
+}
+
+/// Self-referential 2-to-1 tree recursion & IVC prover backed by a real compiled
+/// `riscv64imac-unknown-none-elf` verifier binary.
+pub struct RecursiveProver {
+    pub verifier_rom: PreprocessedRom,
+    pub verifier_committed_rom: CommittedRom,
+    pub verifier_init_ram: SparseInitialRam,
+    pub verifier_r1cs: DualCpuR1cs,
+    pub verifier_rom_digest: [u8; 32],
+    pub verifier_init_ram_digest: [u8; 32],
+    pub max_cycles: usize,
+}
+
+impl RecursiveProver {
+    /// Load and preprocess a compiled bare-metal RISC-V recursive verifier ELF
+    /// (`ram_addr_bits = 24` -> 128 MiB guest RAM).
+    pub fn from_elf_bytes(elf_bytes: &[u8], max_cycles: usize) -> Result<Self, RecursionError> {
+        let loaded = load_elf64_riscv(elf_bytes, 24)?;
+        let verifier_rom = loaded.preprocess()?;
+        let verifier_committed_rom = CommittedRom::from_rom(&verifier_rom)?;
+        let verifier_init_ram = loaded.to_sparse_initial_ram()?;
+        let verifier_r1cs =
+            build_dual_cpu_r1cs(verifier_rom.rom_base, verifier_rom.ram_base);
+        let verifier_rom_digest = committed_rom_digest(&verifier_committed_rom.header);
+        let verifier_init_ram_digest = verifier_init_ram.digest(verifier_rom.ram_addr_bits);
+        Ok(Self {
+            verifier_rom,
+            verifier_committed_rom,
+            verifier_init_ram,
+            verifier_r1cs,
+            verifier_rom_digest,
+            verifier_init_ram_digest,
+            max_cycles,
+        })
+    }
+
+    /// Wrap one base-layer `CommittedProof` inside the RISC-V verifier ELF (depth = 1).
+    pub fn wrap_leaf(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedProof,
+    ) -> Result<(RecursionStatement, CommittedProof, usize), RecursionError> {
+        let mut hint = encode_wrap_leaf_hint(
+            &self.verifier_rom_digest,
+            &self.verifier_init_ram_digest,
+            app_rom,
+            app_init_ram,
+            leaf_proof,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.verifier_rom,
+            &self.verifier_init_ram,
+            &mut hint,
+            self.max_cycles,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: rom_digest(app_rom),
+            app_init_ram_digest: app_init_ram.digest(app_rom.ram_addr_bits),
+            folded_io_digest: leaf_proof.public_io_digest(),
+            num_verified_proofs: 1,
+            recursion_depth: 1,
+        };
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in wrap_leaf",
+            ));
+        }
+        let (proof, _) = prove_committed_magnetar_with_rom_commitment(
+            &self.verifier_rom,
+            Some(&self.verifier_committed_rom),
+            seg_exec,
+            Some(&self.verifier_r1cs),
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Merge two recursive `(stmt, proof)` nodes into one via the self-referential RISC-V verifier ELF.
+    pub fn merge_two(
+        &self,
+        left_stmt: &RecursionStatement,
+        left_proof: &CommittedProof,
+        right_stmt: &RecursionStatement,
+        right_proof: &CommittedProof,
+    ) -> Result<(RecursionStatement, CommittedProof, usize), RecursionError> {
+        let mut hint = encode_merge_two_hint(
+            &self.verifier_committed_rom.header,
+            &self.verifier_init_ram,
+            left_stmt,
+            left_proof,
+            right_stmt,
+            right_proof,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.verifier_rom,
+            &self.verifier_init_ram,
+            &mut hint,
+            self.max_cycles,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: left_stmt.app_rom_digest,
+            app_init_ram_digest: left_stmt.app_init_ram_digest,
+            folded_io_digest: RecursionStatement::fold_io_digests(
+                &left_stmt.folded_io_digest,
+                &right_stmt.folded_io_digest,
+            ),
+            num_verified_proofs: left_stmt.num_verified_proofs + right_stmt.num_verified_proofs,
+            recursion_depth: left_stmt.recursion_depth.max(right_stmt.recursion_depth) + 1,
+        };
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in merge_two",
+            ));
+        }
+        let (proof, _) = prove_committed_magnetar_with_rom_commitment(
+            &self.verifier_rom,
+            Some(&self.verifier_committed_rom),
+            seg_exec,
+            Some(&self.verifier_r1cs),
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Fold one new base-layer `leaf_proof` into a running IVC `(prev_stmt, prev_proof)`.
+    pub fn step_ivc(
+        &self,
+        prev_stmt: &RecursionStatement,
+        prev_proof: &CommittedProof,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedProof,
+    ) -> Result<(RecursionStatement, CommittedProof, usize), RecursionError> {
+        let mut hint = encode_step_ivc_hint(
+            &self.verifier_committed_rom.header,
+            &self.verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            app_rom,
+            app_init_ram,
+            leaf_proof,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.verifier_rom,
+            &self.verifier_init_ram,
+            &mut hint,
+            self.max_cycles,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: rom_digest(app_rom),
+            app_init_ram_digest: app_init_ram.digest(app_rom.ram_addr_bits),
+            folded_io_digest: RecursionStatement::fold_io_digests(
+                &prev_stmt.folded_io_digest,
+                &leaf_proof.public_io_digest(),
+            ),
+            num_verified_proofs: prev_stmt.num_verified_proofs + 1,
+            recursion_depth: prev_stmt.recursion_depth + 1,
+        };
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in step_ivc",
+            ));
+        }
+        let (proof, _) = prove_committed_magnetar_with_rom_commitment(
+            &self.verifier_rom,
+            Some(&self.verifier_committed_rom),
+            seg_exec,
+            Some(&self.verifier_r1cs),
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Reduce a non-empty slice of base-layer `CommittedProof`s via a balanced binary tree.
+    pub fn prove_tree(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[CommittedProof],
+    ) -> Result<(RecursionStatement, CommittedProof), RecursionError> {
+        if leaves.is_empty() {
+            return Err(RecursionError::Verify("empty leaf list for prove_tree"));
+        }
+        let mut layer: Vec<(RecursionStatement, CommittedProof)> = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            let (st, pr, _) = self.wrap_leaf(app_rom, app_init_ram, leaf)?;
+            layer.push((st, pr));
+        }
+        while layer.len() > 1 {
+            let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+            let mut it = layer.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    let (st, pr, _) = self.merge_two(&left.0, &left.1, &right.0, &right.1)?;
+                    next.push((st, pr));
+                } else {
+                    next.push(left);
+                }
+            }
+            layer = next;
+        }
+        Ok(layer.into_iter().next().unwrap())
+    }
+
+    /// Verify a root recursive proof against `stmt` using the verifier ELF's own VK.
+    pub fn verify_recursive_root(
+        &self,
+        stmt: &RecursionStatement,
+        root_proof: &CommittedProof,
+    ) -> Result<(), RecursionError> {
+        if stmt.verifier_rom_digest != self.verifier_rom_digest
+            || stmt.verifier_init_ram_digest != self.verifier_init_ram_digest
+        {
+            return Err(RecursionError::Verify(
+                "root statement verifier identity mismatch",
+            ));
+        }
+        verify_committed_magnetar_with_rom_header(
+            &self.verifier_committed_rom.header,
+            &self.verifier_init_ram,
+            root_proof,
+            Some(&self.verifier_r1cs),
+        )?;
+        if root_proof.public_io_digest() != stmt.digest() {
+            return Err(RecursionError::Verify(
+                "root proof committed SYS_COMMIT digest != stmt.digest()",
+            ));
+        }
+        Ok(())
+    }
+}

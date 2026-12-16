@@ -5,8 +5,11 @@ pub const SYS_READ: u64 = 63;
 pub const SYS_WRITE: u64 = 64;
 pub const SYS_HINT: u64 = 1000;
 pub const SYS_CLOCK: u64 = 1001;
+pub const SYS_HINT_LEN: u64 = 1002;
+pub const SYS_COMMIT: u64 = 1003;
 
 // Magnetar hardware precompile syscalls (a7 / x17)
 pub const SYS_SHA256_COMPRESS: u64 = 0x0101;
 pub const SYS_KECCAK_PERMUTE: u64 = 0x0102;
 pub const SYS_GF128_MUL: u64 = 0x0103;
+pub const SYS_GF128_DOT16: u64 = 0x0104;

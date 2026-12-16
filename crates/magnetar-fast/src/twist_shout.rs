@@ -2979,15 +2979,15 @@ pub struct BinaryShoutProof {
     pub onehot_proof: OneHotProof,
 }
 
-/// Prove batched BinaryShout across `groups` sharing ONE committed fetch address `mpc[0..T]`.
-pub fn prove_binary_shout(
+/// Prove batched BinaryShout across `groups`, returning `(proof, claims, lams, r_k)`.
+pub fn prove_binary_shout_ext(
     mpc: &[u16],
     comp_digits: &[&[u8]],
     rom_addr_bits: usize,
     c_bits: usize,
     groups: &[ShoutGroup],
     transcript: &mut Transcript,
-) -> (BinaryShoutProof, Vec<OneHotClaim>) {
+) -> (BinaryShoutProof, Vec<OneHotClaim>, Vec<Gf128>, Vec<Gf128>) {
     let d = comp_digits.len();
     let k_size = 1usize << rom_addr_bits;
     let t = mpc.len();
@@ -3107,7 +3107,29 @@ pub fn prove_binary_shout(
             onehot_proof,
         },
         claims,
+        lams,
+        r_k,
     )
+}
+
+/// Prove batched BinaryShout across `groups` sharing ONE committed fetch address `mpc[0..T]`.
+pub fn prove_binary_shout(
+    mpc: &[u16],
+    comp_digits: &[&[u8]],
+    rom_addr_bits: usize,
+    c_bits: usize,
+    groups: &[ShoutGroup],
+    transcript: &mut Transcript,
+) -> (BinaryShoutProof, Vec<OneHotClaim>) {
+    let (proof, claims, _lams, _r_k) = prove_binary_shout_ext(
+        mpc,
+        comp_digits,
+        rom_addr_bits,
+        c_bits,
+        groups,
+        transcript,
+    );
+    (proof, claims)
 }
 
 /// Statement-only verifier for `BinaryShoutProof`.
@@ -3178,6 +3200,65 @@ pub fn verify_binary_shout(
         verify_onehot_batch(d, c_bits, log_cycles, &proof.onehot_proof, transcript)?;
     claims.extend(oh_claims);
     Ok(claims)
+}
+
+/// Deferred-ROM-evaluation verifier for `BinaryShoutProof` when the ROM table
+/// is committed via `CommittedRom` (returns `(claims, lams, r_k, read_final)`).
+pub fn verify_binary_shout_deferred(
+    rom_addr_bits: usize,
+    d: usize,
+    c_bits: usize,
+    log_cycles: usize,
+    group_claims: &[Gf128],
+    r_js: &[&[Gf128]],
+    proof: &BinaryShoutProof,
+    transcript: &mut Transcript,
+) -> Result<(Vec<OneHotClaim>, Vec<Gf128>, Vec<Gf128>, Gf128), TwistShoutError> {
+    let g_cnt = group_claims.len();
+    if g_cnt == 0
+        || d == 0
+        || c_bits == 0
+        || d * c_bits != rom_addr_bits
+        || rom_addr_bits >= usize::BITS as usize
+        || r_js.len() != g_cnt
+        || proof.group_fetch_evals.len() != g_cnt
+        || r_js.iter().any(|rj| rj.len() != log_cycles)
+    {
+        return Err(TwistShoutError::Verify("shout group or dimension mismatch"));
+    }
+
+    let lams = transcript.challenge_vec(g_cnt);
+    let mut init_claim = Gf128::ZERO;
+    for g in 0..g_cnt {
+        init_claim += lams[g] * group_claims[g];
+    }
+
+    let (r_k, read_final) =
+        verify_sumcheck(&proof.read_proof, init_claim, rom_addr_bits, 2, transcript)
+            .ok_or(TwistShoutError::Verify("shout read sumcheck failed"))?;
+
+    transcript.absorb_gf128_slice(b"shout-fetch-evals", &proof.group_fetch_evals);
+
+    let mus = transcript.challenge_vec(g_cnt);
+    let mut virt_claim = Gf128::ZERO;
+    for g in 0..g_cnt {
+        virt_claim += mus[g] * proof.group_fetch_evals[g];
+    }
+    let mut claims = verify_addr_virtualization(
+        d,
+        c_bits,
+        &r_k,
+        r_js,
+        &mus,
+        virt_claim,
+        &proof.addr_virt_proof,
+        transcript,
+    )?;
+
+    let oh_claims =
+        verify_onehot_batch(d, c_bits, log_cycles, &proof.onehot_proof, transcript)?;
+    claims.extend(oh_claims);
+    Ok((claims, lams, r_k, read_final))
 }
 
 /// Helper: evaluate a one-hot digit slice `digits[0..T]` at `(r_u, r_j)` (for tests).

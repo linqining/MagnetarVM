@@ -6,15 +6,19 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
 
-const SHA256_IV: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+pub(crate) const SHA256_LEAF_IV: [u32; 8] = [
+    0x013a2ddb, 0xe92e5782, 0xfb28bdff, 0x7dd51a4c,
+    0xf2d0ad43, 0xb55239e1, 0x769ac94b, 0xe2cb2ad2,
 ];
 
-#[cfg(target_arch = "aarch64")]
+pub(crate) const SHA256_NODE_IV: [u32; 8] = [
+    0x51dc7b2e, 0xf73ca7c8, 0x8f2dfc6b, 0x779e18a1,
+    0x2f5cc2db, 0xc23004d6, 0x5fd3e4ef, 0xcd30a411,
+];
+
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -79,50 +83,29 @@ unsafe fn sha256_compress_block_hw(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sha2,neon")]
-unsafe fn sha256_prefix_hw(prefix_byte: u8, data: &[u8]) -> Hash {
+unsafe fn sha256_with_iv_hw(iv: [u32; 8], data: &[u8]) -> Hash {
     use core::arch::aarch64::*;
-    let mut abcd = vld1q_u32(SHA256_IV.as_ptr());
-    let mut efgh = vld1q_u32(SHA256_IV.as_ptr().add(4));
+    let mut abcd = vld1q_u32(iv.as_ptr());
+    let mut efgh = vld1q_u32(iv.as_ptr().add(4));
 
-    let total_len = 1 + data.len();
-    let bit_len = (total_len as u64) * 8;
-
-    // First block starts with `prefix_byte` followed by up to 63 bytes of `data`.
-    let mut blk = [0u8; 64];
-    blk[0] = prefix_byte;
-    if data.len() < 63 {
-        blk[1..1 + data.len()].copy_from_slice(data);
-        blk[1 + data.len()] = 0x80;
-        if 1 + data.len() + 1 <= 56 {
-            blk[56..64].copy_from_slice(&bit_len.to_be_bytes());
-            (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, blk.as_ptr());
-        } else {
-            (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, blk.as_ptr());
-            let mut blk2 = [0u8; 64];
-            blk2[56..64].copy_from_slice(&bit_len.to_be_bytes());
-            (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, blk2.as_ptr());
-        }
+    let bit_len = (data.len() as u64) * 8;
+    let mut pos = 0usize;
+    while pos + 64 <= data.len() {
+        (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, data.as_ptr().add(pos));
+        pos += 64;
+    }
+    let rem = data.len() - pos;
+    let mut tail = [0u8; 64];
+    tail[..rem].copy_from_slice(&data[pos..]);
+    tail[rem] = 0x80;
+    if rem + 1 <= 56 {
+        tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, tail.as_ptr());
     } else {
-        blk[1..64].copy_from_slice(&data[..63]);
-        (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, blk.as_ptr());
-        let mut pos = 63;
-        while pos + 64 <= data.len() {
-            (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, data.as_ptr().add(pos));
-            pos += 64;
-        }
-        let rem = data.len() - pos;
-        let mut tail = [0u8; 64];
-        tail[..rem].copy_from_slice(&data[pos..]);
-        tail[rem] = 0x80;
-        if rem + 1 <= 56 {
-            tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
-            (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, tail.as_ptr());
-        } else {
-            (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, tail.as_ptr());
-            let mut tail2 = [0u8; 64];
-            tail2[56..64].copy_from_slice(&bit_len.to_be_bytes());
-            (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, tail2.as_ptr());
-        }
+        (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, tail.as_ptr());
+        let mut tail2 = [0u8; 64];
+        tail2[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, tail2.as_ptr());
     }
 
     let mut out = [0u8; 32];
@@ -134,28 +117,20 @@ unsafe fn sha256_prefix_hw(prefix_byte: u8, data: &[u8]) -> Hash {
     out
 }
 
-/// Fast ARMv8 hardware SHA-256 of 65-byte internal node `[0x01] || left[32] || right[32]`.
+/// Domain-separated single-compression Davies-Meyer internal node hash:
+/// `SHA256Compress(SHA256_NODE_IV, left || right)`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sha2,neon")]
 #[inline]
 unsafe fn hash_node_hw(left: &Hash, right: &Hash) -> Hash {
     use core::arch::aarch64::*;
-    let mut abcd = vld1q_u32(SHA256_IV.as_ptr());
-    let mut efgh = vld1q_u32(SHA256_IV.as_ptr().add(4));
+    let iv0 = vld1q_u32(SHA256_NODE_IV.as_ptr());
+    let iv1 = vld1q_u32(SHA256_NODE_IV.as_ptr().add(4));
 
-    let mut blk1 = [0u8; 64];
-    blk1[0] = 0x01;
-    blk1[1..33].copy_from_slice(left);
-    blk1[33..64].copy_from_slice(&right[..31]);
-    (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, blk1.as_ptr());
-
-    let mut blk2 = [0u8; 64];
-    blk2[0] = right[31];
-    blk2[1] = 0x80;
-    // 65 bytes = 520 bits = 0x208
-    blk2[62] = 0x02;
-    blk2[63] = 0x08;
-    (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, blk2.as_ptr());
+    let mut blk = [0u8; 64];
+    blk[0..32].copy_from_slice(left);
+    blk[32..64].copy_from_slice(right);
+    let (abcd, efgh) = sha256_compress_block_hw(iv0, iv1, blk.as_ptr());
 
     let mut out = [0u8; 32];
     vst1q_u8(out.as_mut_ptr(), vrev32q_u8(vreinterpretq_u8_u32(abcd)));
@@ -166,13 +141,108 @@ unsafe fn hash_node_hw(left: &Hash, right: &Hash) -> Hash {
     out
 }
 
-/// Hash a slice of internal node pairs using hardware SHA-256.
+/// Hash a slice of contiguous `[left, right]` internal node pairs using 1 hardware SHA-256 compression per node.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sha2,neon")]
 unsafe fn hash_nodes_slice_hw(parents: &mut [Hash], children: &[Hash]) {
+    use core::arch::aarch64::*;
+    let iv0 = vld1q_u32(SHA256_NODE_IV.as_ptr());
+    let iv1 = vld1q_u32(SHA256_NODE_IV.as_ptr().add(4));
     for (p, pair) in parents.iter_mut().zip(children.chunks_exact(2)) {
-        *p = hash_node_hw(&pair[0], &pair[1]);
+        let (abcd, efgh) = sha256_compress_block_hw(iv0, iv1, pair.as_ptr() as *const u8);
+        vst1q_u8(p.as_mut_ptr(), vrev32q_u8(vreinterpretq_u8_u32(abcd)));
+        vst1q_u8(
+            p.as_mut_ptr().add(16),
+            vrev32q_u8(vreinterpretq_u8_u32(efgh)),
+        );
     }
+}
+
+fn sha256_compress_block_sw(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, wi) in w[..16].iter_mut().enumerate() {
+        let off = i * 4;
+        *wi = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn hash_node_sw(left: &Hash, right: &Hash) -> Hash {
+    let mut state = SHA256_NODE_IV;
+    let mut blk = [0u8; 64];
+    blk[0..32].copy_from_slice(left);
+    blk[32..64].copy_from_slice(right);
+    sha256_compress_block_sw(&mut state, &blk);
+    let mut out = [0u8; 32];
+    for (i, &w) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    out
+}
+
+fn sha256_with_iv_sw(iv: [u32; 8], data: &[u8]) -> Hash {
+    let mut state = iv;
+    let bit_len = (data.len() as u64) * 8;
+    let mut pos = 0usize;
+    while pos + 64 <= data.len() {
+        let blk: &[u8; 64] = data[pos..pos + 64].try_into().unwrap();
+        sha256_compress_block_sw(&mut state, blk);
+        pos += 64;
+    }
+    let rem = data.len() - pos;
+    let mut tail = [0u8; 64];
+    tail[..rem].copy_from_slice(&data[pos..]);
+    tail[rem] = 0x80;
+    if rem + 1 <= 56 {
+        tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress_block_sw(&mut state, &tail);
+    } else {
+        sha256_compress_block_sw(&mut state, &tail);
+        let mut tail2 = [0u8; 64];
+        tail2[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress_block_sw(&mut state, &tail2);
+    }
+    let mut out = [0u8; 32];
+    for (i, &w) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    out
 }
 
 /// Hash a batch of equal-length leaf rows using hardware SHA-256.
@@ -180,7 +250,7 @@ unsafe fn hash_nodes_slice_hw(parents: &mut [Hash], children: &[Hash]) {
 #[target_feature(enable = "sha2,neon")]
 unsafe fn hash_leaves_batch_hw(rows: &[u8], row_bytes: usize, out: &mut [Hash]) {
     for (h, row) in out.iter_mut().zip(rows.chunks_exact(row_bytes)) {
-        *h = sha256_prefix_hw(0x00, row);
+        *h = sha256_with_iv_hw(SHA256_LEAF_IV, row);
     }
 }
 
@@ -189,16 +259,13 @@ pub fn hash_leaf_bytes(data: &[u8]) -> Hash {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("sha2") {
-            return unsafe { sha256_prefix_hw(0x00, data) };
+            return unsafe { sha256_with_iv_hw(SHA256_LEAF_IV, data) };
         }
     }
-    let mut h = Sha256::new();
-    h.update([0x00]);
-    h.update(data);
-    h.finalize().into()
+    sha256_with_iv_sw(SHA256_LEAF_IV, data)
 }
 
-/// Hash `out.len()` consecutive rows of `row_bytes` bytes each with `0x00` domain prefix.
+/// Hash `out.len()` consecutive rows of `row_bytes` bytes each using `SHA256_LEAF_IV`.
 #[inline]
 pub fn hash_leaf_batch(rows_bytes: &[u8], row_bytes: usize, out: &mut [Hash]) {
     debug_assert_eq!(rows_bytes.len(), row_bytes * out.len());
@@ -210,10 +277,7 @@ pub fn hash_leaf_batch(rows_bytes: &[u8], row_bytes: usize, out: &mut [Hash]) {
         }
     }
     for (h, row) in out.iter_mut().zip(rows_bytes.chunks_exact(row_bytes)) {
-        let mut hasher = Sha256::new();
-        hasher.update([0x00]);
-        hasher.update(row);
-        *h = hasher.finalize().into();
+        *h = sha256_with_iv_sw(SHA256_LEAF_IV, row);
     }
 }
 
@@ -225,11 +289,7 @@ pub fn hash_node(left: &Hash, right: &Hash) -> Hash {
             return unsafe { hash_node_hw(left, right) };
         }
     }
-    let mut h = Sha256::new();
-    h.update([0x01]);
-    h.update(left);
-    h.update(right);
-    h.finalize().into()
+    hash_node_sw(left, right)
 }
 
 fn hash_nodes_slice(parents: &mut [Hash], children: &[Hash]) {
@@ -246,6 +306,7 @@ fn hash_nodes_slice(parents: &mut [Hash], children: &[Hash]) {
 }
 
 /// Complete binary Merkle tree over `num_leaves` (power of two) digests.
+#[derive(Clone)]
 pub struct MerkleTree {
     pub num_leaves: usize,
     pub log_leaves: usize,
@@ -418,25 +479,24 @@ pub fn verify_pruned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn hw_sha256_matches_reference_sha2_for_all_lengths() {
         for len in [0usize, 1, 54, 55, 56, 62, 63, 64, 65, 118, 119, 120, 127, 128, 256, 512, 1024] {
             let data: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
-            let mut h = Sha256::new();
-            h.update([0x00]);
-            h.update(&data);
-            let expected: Hash = h.finalize().into();
-            assert_eq!(hash_leaf_bytes(&data), expected, "leaf len={len}");
+            let got = hash_leaf_bytes(&data);
+            assert_eq!(got, sha256_with_iv_sw(SHA256_LEAF_IV, &data), "leaf len={len}");
+            let std_digest: Hash = Sha256::digest(&data).into();
+            assert_ne!(got, std_digest, "leaf domain separation len={len}");
         }
         let left = hash_leaf_bytes(b"left-node");
         let right = hash_leaf_bytes(b"right-node");
-        let mut h = Sha256::new();
-        h.update([0x01]);
-        h.update(left);
-        h.update(right);
-        let expected_node: Hash = h.finalize().into();
-        assert_eq!(hash_node(&left, &right), expected_node);
+        let mut lr = Vec::with_capacity(64);
+        lr.extend_from_slice(&left);
+        lr.extend_from_slice(&right);
+        assert_eq!(hash_node(&left, &right), hash_node_sw(&left, &right));
+        assert_ne!(hash_node(&left, &right), hash_leaf_bytes(&lr));
     }
 
     #[test]

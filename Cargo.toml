@@ -5,6 +5,9 @@ members = [
     "crates/magnetar-fast",
     "crates/magnetar-verifier-guest",
 ]
+exclude = [
+    "crates/magnetar-recursion-guest",
+]
 
 [workspace.package]
 version = "0.1.0"

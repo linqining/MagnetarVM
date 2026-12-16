@@ -16,10 +16,11 @@
 
 use crate::bus::{
     prove_bus_leaf, prove_grand_product, verify_bus_leaf, verify_grand_product, BusError,
-    BusLeafProof, GrandProductProof, TAG_MULDIV,
+    BusLeafProof, GrandProductProof, TAG_HINT, TAG_MULDIV,
 };
-use crate::field::{eq_table, mle_u16_bits, pack16_point_and_scale, ByteBitLut, Gf128};
+use crate::field::{eq_table, mle_eval, mle_u16_bits, pack16_point_and_scale, ByteBitLut, Gf128};
 use crate::ligerito::LigeritoCommitment;
+use crate::mem_cont::{MemContError, MemTableWitness, MEM_CONT_MIN_LOG_ROWS, MEM_CONT_ROW_LOG_BITS};
 use crate::mosaic::{
     commit_mosaic, open_mosaic, verify_mosaic, warm_up_ring_switch, BitClaim, MosaicCommitted,
     MosaicError, MosaicLayout, MosaicProof,
@@ -28,11 +29,15 @@ use crate::muldiv::{
     build_muldiv_r1cs, pack_muldiv_component, prove_muldiv, verify_muldiv, MulDivError,
     MulDivProof, MULDIV_ROW_LOG_BITS,
 };
-use crate::precompile::gf128::{gf128_coproc_spec, pack_gf128_rows, GF128_ROW_LOG_BITS};
+use crate::precompile::gf128::{
+    gf128_coproc_spec, gf128_dot_coproc_spec, pack_gf128_dot_rows, pack_gf128_rows,
+    GF128_DOT_ROW_LOG_BITS, GF128_ROW_LOG_BITS,
+};
 use crate::precompile::keccak::{keccak_coproc_spec, pack_keccak_rows, KECCAK_ROW_LOG_BITS};
 use crate::precompile::sha256::{pack_sha256_rows, sha256_coproc_spec, SHA256_ROW_LOG_BITS};
 use crate::precompile::{
-    pack_coproc_component, prove_coproc_bus, verify_coproc_bus, CoprocProof, PrecompileError,
+    pack_coproc_component, prove_coproc_bus, verify_coproc_bus, CoprocProof, PrecompileConfig,
+    PrecompileError,
 };
 use crate::router::{
     prove_shift_router, prove_store_router, rom_q_hi_val, rom_q_lo_val, rom_q_st_val,
@@ -44,12 +49,14 @@ use crate::rv64i::{
     DualCpuR1cs, PreprocessedRom, ShiftOp, StoreKind, F_IS_JALR, F_RD_MULDIV, REG_ADDR_BITS,
 };
 use crate::sparse_ram::SparseInitialRam;
+use crate::sumcheck::{prove_product2_rounds, verify_sumcheck, SumcheckProof};
 use crate::transcript::Transcript;
 use crate::twist_shout::{
-    pack_onehot_into_bytes, prove_addr_bits_consistency, prove_binary_shout, prove_binary_twist,
-    split_addr_digits, split_addr_digits_u32, verify_addr_bits_consistency, verify_binary_shout,
-    verify_binary_twist_with_m0_eval, AddrBitsProof, BinaryShoutProof, BinaryTwistProof,
-    OneHotClaim, PortAddrs, ShoutGroup, TwistConfig, TwistShoutError,
+    pack_onehot_into_bytes, prove_addr_bits_consistency, prove_binary_shout_ext,
+    prove_binary_twist, split_addr_digits, split_addr_digits_u32, verify_addr_bits_consistency,
+    verify_binary_shout, verify_binary_shout_deferred, verify_binary_twist_with_m0_eval,
+    AddrBitsProof, BinaryShoutProof, BinaryTwistProof, OneHotClaim, PortAddrs, ShoutGroup,
+    TwistConfig, TwistShoutError,
 };
 use crate::virtual_spartan::{
     prove_virtual_spartan_with_boundaries, verify_virtual_spartan_with_boundaries,
@@ -79,6 +86,8 @@ pub enum MagnetarError {
     MulDiv(#[from] MulDivError),
     #[error(transparent)]
     Precompile(#[from] PrecompileError),
+    #[error(transparent)]
+    MemCont(#[from] MemContError),
 }
 
 /// Optional GKR Grand-Product Bus + RV64M `MulDiv` coprocessor proof bundle.
@@ -113,25 +122,40 @@ pub struct MagnetarPrecompilesProof {
     pub sha256_proof: Option<CoprocProof>,
     pub keccak_proof: Option<CoprocProof>,
     pub gf128_proof: Option<CoprocProof>,
+    pub gf128_dot_proof: Option<CoprocProof>,
 }
 
 /// Optional coprocessor log-row counts for [`magnetar_mosaic_layout`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MagnetarCoprocLayout {
+    pub has_bus_aux: bool,
     pub muldiv_log_rows: Option<usize>,
     pub sha256_log_rows: Option<usize>,
     pub keccak_log_rows: Option<usize>,
     pub gf128_log_rows: Option<usize>,
+    pub gf128_dot_log_rows: Option<usize>,
+    pub mem_cont_log_rows: Option<usize>,
 }
 
 impl MagnetarCoprocLayout {
     #[inline]
     pub const fn any(self) -> bool {
-        self.muldiv_log_rows.is_some()
+        self.has_bus_aux
+            || self.muldiv_log_rows.is_some()
             || self.sha256_log_rows.is_some()
             || self.keccak_log_rows.is_some()
             || self.gf128_log_rows.is_some()
+            || self.gf128_dot_log_rows.is_some()
+            || self.mem_cont_log_rows.is_some()
     }
+}
+
+/// Succinct opening of a [`CommittedRom`] at the BinaryShout lookup point `r_k`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RomOpeningProof {
+    pub col_sumcheck: SumcheckProof,
+    pub rom_point_eval: Gf128,
+    pub mosaic_proof: MosaicProof,
 }
 
 /// Complete Magnetar RV64IM zkVM proof (transparent, post-quantum, standard SHA-256 only).
@@ -151,6 +175,7 @@ pub struct MagnetarProof {
     pub muldiv: Option<MagnetarMulDivProof>,
     pub precompiles: Option<MagnetarPrecompilesProof>,
     pub bytecode_shout: BinaryShoutProof,
+    pub rom_opening: Option<RomOpeningProof>,
     pub mosaic_proof: MosaicProof,
 }
 
@@ -217,6 +242,7 @@ pub fn magnetar_mosaic_layout(
         coproc.sha256_log_rows,
         coproc.keccak_log_rows,
         coproc.gf128_log_rows,
+        coproc.gf128_dot_log_rows,
     ] {
         if let Some(l) = opt {
             if l < 4 || l > MAX_LOG_CYCLES {
@@ -226,10 +252,17 @@ pub fn magnetar_mosaic_layout(
             }
         }
     }
+    if let Some(l) = coproc.mem_cont_log_rows {
+        if l < MEM_CONT_MIN_LOG_ROWS || l > MAX_LOG_CYCLES {
+            return Err(MagnetarError::InvalidParams(
+                "mem_cont_log_rows must be in 3..=28",
+            ));
+        }
+    }
     let ram_d = ram_addr_bits / 4;
     let bc_d = bc_addr_bits / 4;
 
-    let mut log_bits = Vec::with_capacity(22 + ram_d + bc_d);
+    let mut log_bits = Vec::with_capacity(24 + 2 * ram_d + bc_d);
     for _ in 0..10 {
         log_bits.push(log_cycles + 6); // 8 direct segs + reg_inc + ram_inc
     }
@@ -242,26 +275,178 @@ pub fn magnetar_mosaic_layout(
     for _ in 0..bc_d {
         log_bits.push(log_cycles + 4); // Bytecode one-hot components (W = 16)
     }
-    if coproc.any() {
-        log_bits.push(log_cycles + 6); // shared bus_aux (`seg 16`)
-        if let Some(l) = coproc.muldiv_log_rows {
-            log_bits.push(l + MULDIV_ROW_LOG_BITS);
-        }
-        if let Some(l) = coproc.sha256_log_rows {
-            log_bits.push(l + SHA256_ROW_LOG_BITS);
-        }
-        if let Some(l) = coproc.keccak_log_rows {
-            log_bits.push(l + KECCAK_ROW_LOG_BITS);
-        }
-        if let Some(l) = coproc.gf128_log_rows {
-            log_bits.push(l + GF128_ROW_LOG_BITS);
+    if coproc.has_bus_aux {
+        log_bits.push(log_cycles + 6); // shared bus_aux
+    }
+    if let Some(l) = coproc.muldiv_log_rows {
+        log_bits.push(l + MULDIV_ROW_LOG_BITS);
+    }
+    if let Some(l) = coproc.sha256_log_rows {
+        log_bits.push(l + SHA256_ROW_LOG_BITS);
+    }
+    if let Some(l) = coproc.keccak_log_rows {
+        log_bits.push(l + KECCAK_ROW_LOG_BITS);
+    }
+    if let Some(l) = coproc.gf128_log_rows {
+        log_bits.push(l + GF128_ROW_LOG_BITS);
+    }
+    if let Some(l) = coproc.gf128_dot_log_rows {
+        log_bits.push(l + GF128_DOT_ROW_LOG_BITS);
+    }
+    if let Some(l) = coproc.mem_cont_log_rows {
+        log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
+        for _ in 0..ram_d {
+            log_bits.push(l + 4);
         }
     }
     Ok(MosaicLayout::from_log_bits(&log_bits)?)
 }
 
+/// Bit arity of each preprocessed ROM row (`2^8 = 256` bits = 2 `Gf128` words).
+pub const ROM_ROW_LOG_BITS: usize = 8;
+
+/// Public succinct header for a Mosaic-committed `PreprocessedRom`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedRomHeader {
+    pub rom_base: u64,
+    pub ram_base: u64,
+    pub ram_addr_bits: usize,
+    pub entry_mpc: u16,
+    pub halt_mpc: u16,
+    pub trap_mpc: u16,
+    pub rom_addr_bits: usize,
+    pub precompile_cfg: PrecompileConfig,
+    pub uses_muldiv: bool,
+    pub rom_commitment: LigeritoCommitment,
+}
+
+impl CommittedRomHeader {
+    #[inline]
+    pub fn uses_precompiles(&self) -> bool {
+        self.precompile_cfg.any_crypto()
+    }
+
+    #[inline]
+    pub fn uses_bus_aux(&self) -> bool {
+        self.uses_muldiv || self.precompile_cfg.any()
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.rom_addr_bits == 0 || self.rom_addr_bits > 16 {
+            return Err("invalid rom_addr_bits");
+        }
+        if self.ram_addr_bits == 0 || self.ram_addr_bits > 28 || self.ram_addr_bits % 4 != 0 {
+            return Err("invalid ram_addr_bits");
+        }
+        let rom_len = 1usize << self.rom_addr_bits;
+        if (self.entry_mpc as usize) >= rom_len
+            || (self.halt_mpc as usize) >= rom_len
+            || (self.trap_mpc as usize) >= rom_len
+        {
+            return Err("entry/halt/trap mpc out of range");
+        }
+        let bc_addr_bits = padded_bc_addr_bits(self.rom_addr_bits);
+        let expected_packed_log_len = (bc_addr_bits + ROM_ROW_LOG_BITS) - 7;
+        if self.rom_commitment.log_size != expected_packed_log_len {
+            return Err("rom_commitment log_size mismatch");
+        }
+        Ok(())
+    }
+}
+
+/// Prover-owned preprocessed ROM commitment + retained `MosaicCommitted` opening state.
+#[derive(Clone)]
+pub struct CommittedRom {
+    pub header: CommittedRomHeader,
+    pub committed: MosaicCommitted,
+}
+
+/// Pack one ROM row `(e, raw_dma)` into 256 bits (`[lo, hi]` `Gf128` words).
+pub fn pack_rom_row_bits(e: &BytecodeEntry, raw_dma: u16) -> [Gf128; 2] {
+    let lo = (e.imm as u128) | ((e.meta_word() as u128) << 64);
+    let mut hi = e.flags as u128;
+    hi |= ((e.rs1 & 0x3f) as u128) << 32;
+    hi |= ((e.rs2 & 0x3f) as u128) << 38;
+    hi |= ((e.rd & 0x3f) as u128) << 44;
+    if let Some((lo_s, hi_s)) = e.shift_op.to_routing_pair(e.shift_amt) {
+        hi |= 1u128 << (50 + lo_s as usize);
+        hi |= 1u128 << (66 + hi_s as usize);
+    }
+    if let Some(h) = e.store_kind.one_hot_idx() {
+        hi |= 1u128 << (98 + h as usize);
+    }
+    if (e.flags & (1u32 << F_RD_MULDIV)) != 0 && raw_dma == 0 {
+        hi |= 1u128 << 102;
+    }
+    if let Some((tag, is_out, beat)) = decode_dma_op(raw_dma) {
+        if tag != TAG_HINT {
+            assert!(tag < 8, "DMA precompile tag {} >= 8", tag);
+            let base = if !is_out { 103usize } else { 114usize };
+            hi |= 1u128 << base;
+            hi |= (tag as u128) << (base + 1);
+            hi |= ((beat & 0x7f) as u128) << (base + 4);
+        }
+    }
+    [Gf128(lo), Gf128(hi)]
+}
+
+impl CommittedRom {
+    /// Pre-commit once to `rom`'s 256-bit-per-row preprocessed lookup matrix.
+    pub fn from_rom(rom: &PreprocessedRom) -> Result<Self, MagnetarError> {
+        rom.validate().map_err(MagnetarError::InvalidParams)?;
+        let bc_addr_bits = padded_bc_addr_bits(rom.rom_addr_bits);
+        let k_rom = 1usize << bc_addr_bits;
+        let layout = MosaicLayout::from_log_bits(&[bc_addr_bits + ROM_ROW_LOG_BITS])?;
+        let mut packed = vec![Gf128::ZERO; layout.packed_len()];
+        for k in 0..k_rom {
+            let [lo, hi] = pack_rom_row_bits(&rom_entry_padded(rom, k), rom.dma_op(k as u16));
+            packed[2 * k] = lo;
+            packed[2 * k + 1] = hi;
+        }
+        let committed = commit_mosaic(layout, packed)?;
+        let rom_commitment = committed.commitment();
+        let header = CommittedRomHeader {
+            rom_base: rom.rom_base,
+            ram_base: rom.ram_base,
+            ram_addr_bits: rom.ram_addr_bits,
+            entry_mpc: rom.entry_mpc,
+            halt_mpc: rom.halt_mpc,
+            trap_mpc: rom.trap_mpc,
+            rom_addr_bits: rom.rom_addr_bits,
+            precompile_cfg: rom.precompile_cfg,
+            uses_muldiv: rom.uses_muldiv(),
+            rom_commitment,
+        };
+        Ok(Self { header, committed })
+    }
+}
+
+/// Deterministic SHA-256 digest of a [`CommittedRomHeader`].
+pub fn committed_rom_digest(hdr: &CommittedRomHeader) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-committed-rom-v1");
+    h.update(hdr.rom_base.to_le_bytes());
+    h.update(hdr.ram_base.to_le_bytes());
+    h.update((hdr.ram_addr_bits as u64).to_le_bytes());
+    h.update(hdr.entry_mpc.to_le_bytes());
+    h.update(hdr.halt_mpc.to_le_bytes());
+    h.update(hdr.trap_mpc.to_le_bytes());
+    h.update((hdr.rom_addr_bits as u64).to_le_bytes());
+    h.update([
+        hdr.precompile_cfg.sha256 as u8,
+        hdr.precompile_cfg.keccak as u8,
+        hdr.precompile_cfg.gf128 as u8,
+        hdr.precompile_cfg.gf128_dot as u8,
+        hdr.precompile_cfg.hint as u8,
+    ]);
+    h.update([hdr.uses_muldiv as u8]);
+    h.update((hdr.rom_commitment.log_size as u64).to_le_bytes());
+    h.update(hdr.rom_commitment.root);
+    h.finalize().into()
+}
+
 /// Deterministic SHA-256 digest of the public `PreprocessedRom`.
-fn rom_digest(rom: &PreprocessedRom) -> [u8; 32] {
+pub fn rom_digest(rom: &PreprocessedRom) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"magnetar-rom-v1");
     h.update(rom.rom_base.to_le_bytes());
@@ -284,13 +469,15 @@ fn rom_digest(rom: &PreprocessedRom) -> [u8; 32] {
         rom.precompile_cfg.sha256 as u8,
         rom.precompile_cfg.keccak as u8,
         rom.precompile_cfg.gf128 as u8,
+        rom.precompile_cfg.gf128_dot as u8,
+        rom.precompile_cfg.hint as u8,
     ]);
     h.finalize().into()
 }
 
 /// Initialize the Fiat–Shamir transcript with the public statement.
 fn init_magnetar_transcript(
-    rom: &PreprocessedRom,
+    rom_digest_bytes: &[u8; 32],
     initial_ram_digest: &[u8; 32],
     log_cycles: usize,
     bc_addr_bits: usize,
@@ -298,7 +485,7 @@ fn init_magnetar_transcript(
     segment_ctx_digest: Option<&[u8; 32]>,
 ) -> Transcript {
     let mut t = Transcript::new(b"magnetar-rv64i-v1");
-    t.absorb_bytes(b"rom-digest", &rom_digest(rom));
+    t.absorb_bytes(b"rom-digest", rom_digest_bytes);
     t.absorb_bytes(b"init-ram-digest", initial_ram_digest);
     t.absorb_u64(b"log-cycles", log_cycles as u64);
     t.absorb_u64(b"bc-addr-bits", bc_addr_bits as u64);
@@ -317,6 +504,14 @@ fn init_magnetar_transcript(
     t.absorb_u64(
         b"gf128-log-rows",
         coproc.gf128_log_rows.map_or(u64::MAX, |v| v as u64),
+    );
+    t.absorb_u64(
+        b"gf128-dot-log-rows",
+        coproc.gf128_dot_log_rows.map_or(u64::MAX, |v| v as u64),
+    );
+    t.absorb_u64(
+        b"mem-cont-log-rows",
+        coproc.mem_cont_log_rows.map_or(u64::MAX, |v| v as u64),
     );
     if let Some(ctx) = segment_ctx_digest {
         t.absorb_bytes(b"seg-ctx", ctx);
@@ -389,11 +584,27 @@ fn rom_entry_padded(rom: &PreprocessedRom, k: usize) -> BytecodeEntry {
     }
 }
 
-/// Build the 8 batched `ShoutGroup`s deterministically from the public `rom` and
-/// claims produced by Steps 2, 3, and 5 (identical on Prover and Verifier!).
-fn build_shout_groups(
-    rom: &PreprocessedRom,
-    bc_addr_bits: usize,
+struct ShoutChallengeSpec {
+    g0: Gf128,
+    g2: Gf128,
+    g5: Gf128,
+    g6: Gf128,
+    g8_opt: Option<Gf128>,
+    pc_g_opt: Option<(Gf128, Gf128)>,
+    eq6: Vec<Gf128>,
+    eq5: Vec<Gf128>,
+    eq3: Vec<Gf128>,
+    eq_p16: Vec<Gf128>,
+    eq_bnd: Vec<Gf128>,
+    eq_hlo: Vec<Gf128>,
+    eq_hhi: Vec<Gf128>,
+    eq_hst: Vec<Gf128>,
+    group_claims: Vec<Gf128>,
+    r_js: Vec<Vec<Gf128>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_shout_challenges(
     log_cycles: usize,
     vs: &VirtualSpartanClaims,
     r_reg_idx_bit: &[Gf128],
@@ -404,29 +615,260 @@ fn build_shout_groups(
     muldiv_shout: Option<(&[Gf128], Gf128, Gf128)>,
     precompile_shout: Option<(&[Gf128], Gf128, Gf128, Gf128, &[Gf128], Gf128, Gf128, Gf128)>,
     transcript: &mut Transcript,
-) -> Vec<ShoutGroup> {
-    let k_rom = 1usize << bc_addr_bits;
+) -> ShoutChallengeSpec {
     let g0 = transcript.challenge_gf128();
     let g2 = transcript.challenge_gf128();
     let g5 = transcript.challenge_gf128();
     let g6 = transcript.challenge_gf128();
 
     let eq6 = eq_table(&vs.r_bit);
-    let lut6 = ByteBitLut::from_weights(&eq6);
     let eq5 = eq_table(&vs.r_bit[0..5]);
     let eq3 = eq_table(r_reg_idx_bit);
     let (r_p16, _) = pack16_point_and_scale();
+    let eq_p16 = eq_table(&r_p16);
+    let eq_bnd = eq_table(&vs.r_boundary_bit);
     let eq_hlo = eq_table(&sh.r_hlo);
     let eq_hhi = eq_table(&sh.r_hhi);
     let eq_hst = eq_table(&st.r_h);
 
+    let g0_2 = g0.square();
+    let g5_2 = g5.square();
+
+    let mut group_claims = vec![
+        vs.bc_imm + g0 * vs.bc_meta + g0_2 * vs.bc_flags,
+        vs.pc_is_jalr_claim,
+        vs.sh_micro_pc_claim + g2 * vs.sh_arch_first_claim,
+        vs.init_mpc_claim,
+        vs.final_mpc_claim,
+        reg_idx_evals[0] + g5 * reg_idx_evals[1] + g5_2 * reg_idx_evals[2],
+        sh.q_lo_claim + g6 * sh.q_hi_claim,
+        st.q_st_claim,
+    ];
+    let mut r_js = vec![
+        vs.r_cyc.clone(),
+        vs.r_pc.clone(),
+        vs.r_sh.clone(),
+        vec![Gf128::ZERO; log_cycles],
+        vec![Gf128::ONE; log_cycles],
+        r_reg_idx_cyc.to_vec(),
+        sh.r_shift_cyc.clone(),
+        st.r_st_cyc_out.clone(),
+    ];
+
+    let g8_opt = muldiv_shout.map(|(r_leaf_p, en_eval, op_eval)| {
+        let g8 = transcript.challenge_gf128();
+        group_claims.push(en_eval + g8 * op_eval);
+        r_js.push(r_leaf_p.to_vec());
+        g8
+    });
+    let pc_g_opt = precompile_shout.map(
+        |(r_in_p, en_in, tag_in, beat_in, r_out_p, en_out, tag_out, beat_out)| {
+            let g_in = transcript.challenge_gf128();
+            let g_in_2 = g_in.square();
+            let g_out = transcript.challenge_gf128();
+            let g_out_2 = g_out.square();
+            group_claims.push(en_in + g_in * tag_in + g_in_2 * beat_in);
+            r_js.push(r_in_p.to_vec());
+            group_claims.push(en_out + g_out * tag_out + g_out_2 * beat_out);
+            r_js.push(r_out_p.to_vec());
+            (g_in, g_out)
+        },
+    );
+
+    ShoutChallengeSpec {
+        g0,
+        g2,
+        g5,
+        g6,
+        g8_opt,
+        pc_g_opt,
+        eq6,
+        eq5,
+        eq3,
+        eq_p16,
+        eq_bnd,
+        eq_hlo,
+        eq_hhi,
+        eq_hst,
+        group_claims,
+        r_js,
+    }
+}
+
+fn build_rom_col_weights(
+    spec: &ShoutChallengeSpec,
+    lams: &[Gf128],
+    group_fetch_evals: &[Gf128],
+) -> Vec<Gf128> {
+    let g_cnt = spec.group_claims.len();
+    debug_assert_eq!(lams.len(), g_cnt);
+    debug_assert_eq!(group_fetch_evals.len(), g_cnt);
+    let mut c = Vec::with_capacity(g_cnt);
+    for g in 0..g_cnt {
+        c.push(lams[g] * group_fetch_evals[g]);
+    }
+    let mut w = vec![Gf128::ZERO; 256];
+    let g0_2 = spec.g0.square();
+    let g5_2 = spec.g5.square();
+
+    // g = 0: imm (0..64), meta (64..128), flags (128..160)
+    let c0 = c[0];
+    let c0_g0 = c0 * spec.g0;
+    let c0_g0_2 = c0 * g0_2;
+    for b in 0..64 {
+        w[b] += c0 * spec.eq6[b];
+        w[64 + b] += c0_g0 * spec.eq6[b];
+    }
+    for b in 0..32 {
+        w[128 + b] += c0_g0_2 * spec.eq5[b];
+    }
+
+    // g = 1: is_jalr
+    w[128 + F_IS_JALR] += c[1];
+
+    // g = 2: sh_micro_pc (64..80) + g2 * arch_first (112..128)
+    let c2 = c[2];
+    let c2_g2 = c2 * spec.g2;
+    for b in 0..16 {
+        w[64 + b] += c2 * spec.eq_p16[b];
+        w[112 + b] += c2_g2 * spec.eq_p16[b];
+    }
+
+    // g = 3, 4: init/final micro_pc (64..80)
+    let c34 = c[3] + c[4];
+    for b in 0..16 {
+        w[64 + b] += c34 * spec.eq_bnd[b];
+    }
+
+    // g = 5: rs1 (160..166), rs2 (166..172), rd (172..178)
+    let c5 = c[5];
+    let c5_g5 = c5 * spec.g5;
+    let c5_g5_2 = c5 * g5_2;
+    for b in 0..6 {
+        w[160 + b] += c5 * spec.eq3[b];
+        w[166 + b] += c5_g5 * spec.eq3[b];
+        w[172 + b] += c5_g5_2 * spec.eq3[b];
+    }
+
+    // g = 6: shift lo (178..194), hi (194..226)
+    let c6 = c[6];
+    let c6_g6 = c6 * spec.g6;
+    for b in 0..16 {
+        w[178 + b] += c6 * spec.eq_hlo[b];
+    }
+    for b in 0..32 {
+        w[194 + b] += c6_g6 * spec.eq_hhi[b];
+    }
+
+    // g = 7: store kind (226..230)
+    let c7 = c[7];
+    for b in 0..4 {
+        w[226 + b] += c7 * spec.eq_hst[b];
+    }
+
+    let mut next_g = 8usize;
+    if let Some(g8) = spec.g8_opt {
+        let c8 = c[next_g];
+        next_g += 1;
+        let c8_g8 = c8 * g8;
+        w[230] += c8;
+        for j in 0..4 {
+            w[64 + 32 + j] += c8_g8.mul_u64(1u64 << j);
+        }
+    }
+    if let Some((g_in, g_out)) = spec.pc_g_opt {
+        let cin = c[next_g];
+        let cout = c[next_g + 1];
+        let cin_g1 = cin * g_in;
+        let cin_g2 = cin * g_in.square();
+        w[231] += cin;
+        for j in 0..3 {
+            w[232 + j] += cin_g1.mul_u64(1u64 << j);
+        }
+        for j in 0..7 {
+            w[235 + j] += cin_g2.mul_u64(1u64 << j);
+        }
+        let cout_g1 = cout * g_out;
+        let cout_g2 = cout * g_out.square();
+        w[242] += cout;
+        for j in 0..3 {
+            w[243 + j] += cout_g1.mul_u64(1u64 << j);
+        }
+        for j in 0..7 {
+            w[246 + j] += cout_g2.mul_u64(1u64 << j);
+        }
+    }
+    w
+}
+
+/// Evaluate `col_evals[col] = sum_k eq_k[k] * R[k][col]` for all 256 columns using
+/// L1-resident 4-bit nibble buckets (ZERO field multiplications!).
+fn compute_rom_col_evals(packed: &[Gf128], eq_k: &[Gf128]) -> Vec<Gf128> {
+    let k_rom = eq_k.len();
+    debug_assert!(packed.len() >= 2 * k_rom);
+    let mut b_lo = [[Gf128::ZERO; 16]; 32];
+    let mut b_hi = [[Gf128::ZERO; 16]; 32];
+    for (k, &ek) in eq_k.iter().enumerate() {
+        if ek.is_zero() {
+            continue;
+        }
+        let lo = packed[2 * k].0;
+        if lo != 0 {
+            for nib in 0..32 {
+                let d = ((lo >> (nib * 4)) & 0xf) as usize;
+                if d != 0 {
+                    b_lo[nib][d] += ek;
+                }
+            }
+        }
+        let hi = packed[2 * k + 1].0;
+        if hi != 0 {
+            for nib in 0..32 {
+                let d = ((hi >> (nib * 4)) & 0xf) as usize;
+                if d != 0 {
+                    b_hi[nib][d] += ek;
+                }
+            }
+        }
+    }
+    let mut out = vec![Gf128::ZERO; 256];
+    for nib in 0..32 {
+        for bit in 0..4 {
+            let mut acc_lo = Gf128::ZERO;
+            let mut acc_hi = Gf128::ZERO;
+            for d in 1..16 {
+                if ((d >> bit) & 1) != 0 {
+                    acc_lo += b_lo[nib][d];
+                    acc_hi += b_hi[nib][d];
+                }
+            }
+            out[nib * 4 + bit] = acc_lo;
+            out[128 + nib * 4 + bit] = acc_hi;
+        }
+    }
+    out
+}
+
+/// Build the batched `ShoutGroup`s deterministically from the public `rom` and
+/// claims produced by Steps 2, 3, and 5 (identical on Prover and Inline Verifier!).
+fn build_shout_groups(
+    rom: &PreprocessedRom,
+    bc_addr_bits: usize,
+    spec: &ShoutChallengeSpec,
+    has_muldiv: bool,
+    has_precompiles: bool,
+) -> Vec<ShoutGroup> {
+    let k_rom = 1usize << bc_addr_bits;
+    let lut6 = ByteBitLut::from_weights(&spec.eq6);
+    let (r_p16, _) = pack16_point_and_scale();
+    let eq_p16 = &spec.eq_p16;
     let eval_u32_eq5 = |v: u32| -> Gf128 {
         let mut acc = Gf128::ZERO;
         let mut m = v;
         while m != 0 {
             let b = m.trailing_zeros() as usize;
             m &= m - 1;
-            acc += eq5[b];
+            acc += spec.eq5[b];
         }
         acc
     };
@@ -434,7 +876,7 @@ fn build_shout_groups(
         let mut acc = Gf128::ZERO;
         for b in 0..REG_ADDR_BITS {
             if ((v >> b) & 1) != 0 {
-                acc += eq3[b];
+                acc += spec.eq3[b];
             }
         }
         acc
@@ -448,71 +890,47 @@ fn build_shout_groups(
     let mut t6 = Vec::with_capacity(k_rom);
     let mut t7 = Vec::with_capacity(k_rom);
 
-    let g0_2 = g0.square();
-    let g5_2 = g5.square();
+    let g0_2 = spec.g0.square();
+    let g5_2 = spec.g5.square();
+    let _ = eq_p16;
 
     for k in 0..k_rom {
         let e = rom_entry_padded(rom, k);
         let meta = e.meta_word();
-        t0.push(lut6.eval_u64(e.imm) + g0 * lut6.eval_u64(meta) + g0_2 * eval_u32_eq5(e.flags));
+        t0.push(lut6.eval_u64(e.imm) + spec.g0 * lut6.eval_u64(meta) + g0_2 * eval_u32_eq5(e.flags));
         t1.push(Gf128::from_bool(((e.flags >> F_IS_JALR) & 1) != 0));
         t2.push(
             mle_u16_bits(e.micro_pc, &r_p16)
-                + g2 * mle_u16_bits((meta >> 48) as u16, &r_p16),
+                + spec.g2 * mle_u16_bits((meta >> 48) as u16, &r_p16),
         );
-        t34.push(mle_u16_bits(e.micro_pc, &vs.r_boundary_bit));
-        t5.push(eval_u8_eq3(e.rs1) + g5 * eval_u8_eq3(e.rs2) + g5_2 * eval_u8_eq3(e.rd));
+        let mut t34_k = Gf128::ZERO;
+        for b in 0..16 {
+            if ((e.micro_pc >> b) & 1) != 0 {
+                t34_k += spec.eq_bnd[b];
+            }
+        }
+        t34.push(t34_k);
+        t5.push(eval_u8_eq3(e.rs1) + spec.g5 * eval_u8_eq3(e.rs2) + g5_2 * eval_u8_eq3(e.rd));
         t6.push(
-            rom_q_lo_val(e.shift_op, e.shift_amt, &eq_hlo)
-                + g6 * rom_q_hi_val(e.shift_op, e.shift_amt, &eq_hhi),
+            rom_q_lo_val(e.shift_op, e.shift_amt, &spec.eq_hlo)
+                + spec.g6 * rom_q_hi_val(e.shift_op, e.shift_amt, &spec.eq_hhi),
         );
-        t7.push(rom_q_st_val(e.store_kind, &eq_hst));
+        t7.push(rom_q_st_val(e.store_kind, &spec.eq_hst));
     }
 
     let mut groups = vec![
-        ShoutGroup {
-            r_j: vs.r_cyc.clone(),
-            val_table: t0,
-            claim: vs.bc_imm + g0 * vs.bc_meta + g0_2 * vs.bc_flags,
-        },
-        ShoutGroup {
-            r_j: vs.r_pc.clone(),
-            val_table: t1,
-            claim: vs.pc_is_jalr_claim,
-        },
-        ShoutGroup {
-            r_j: vs.r_sh.clone(),
-            val_table: t2,
-            claim: vs.sh_micro_pc_claim + g2 * vs.sh_arch_first_claim,
-        },
-        ShoutGroup {
-            r_j: vec![Gf128::ZERO; log_cycles],
-            val_table: t34.clone(),
-            claim: vs.init_mpc_claim,
-        },
-        ShoutGroup {
-            r_j: vec![Gf128::ONE; log_cycles],
-            val_table: t34,
-            claim: vs.final_mpc_claim,
-        },
-        ShoutGroup {
-            r_j: r_reg_idx_cyc.to_vec(),
-            val_table: t5,
-            claim: reg_idx_evals[0] + g5 * reg_idx_evals[1] + g5_2 * reg_idx_evals[2],
-        },
-        ShoutGroup {
-            r_j: sh.r_shift_cyc.clone(),
-            val_table: t6,
-            claim: sh.q_lo_claim + g6 * sh.q_hi_claim,
-        },
-        ShoutGroup {
-            r_j: st.r_st_cyc_out.clone(),
-            val_table: t7,
-            claim: st.q_st_claim,
-        },
+        ShoutGroup { r_j: spec.r_js[0].clone(), val_table: t0, claim: spec.group_claims[0] },
+        ShoutGroup { r_j: spec.r_js[1].clone(), val_table: t1, claim: spec.group_claims[1] },
+        ShoutGroup { r_j: spec.r_js[2].clone(), val_table: t2, claim: spec.group_claims[2] },
+        ShoutGroup { r_j: spec.r_js[3].clone(), val_table: t34.clone(), claim: spec.group_claims[3] },
+        ShoutGroup { r_j: spec.r_js[4].clone(), val_table: t34, claim: spec.group_claims[4] },
+        ShoutGroup { r_j: spec.r_js[5].clone(), val_table: t5, claim: spec.group_claims[5] },
+        ShoutGroup { r_j: spec.r_js[6].clone(), val_table: t6, claim: spec.group_claims[6] },
+        ShoutGroup { r_j: spec.r_js[7].clone(), val_table: t7, claim: spec.group_claims[7] },
     ];
-    if let Some((r_leaf_p, en_eval, op_eval)) = muldiv_shout {
-        let g8 = transcript.challenge_gf128();
+    let mut next_g = 8usize;
+    if has_muldiv {
+        let g8 = spec.g8_opt.unwrap();
         let mut t8 = Vec::with_capacity(k_rom);
         for k in 0..k_rom {
             let e = rom_entry_padded(rom, k);
@@ -521,23 +939,24 @@ fn build_shout_groups(
             t8.push(Gf128::from_bool(en_k) + g8.mul_u64(op_k));
         }
         groups.push(ShoutGroup {
-            r_j: r_leaf_p.to_vec(),
+            r_j: spec.r_js[next_g].clone(),
             val_table: t8,
-            claim: en_eval + g8 * op_eval,
+            claim: spec.group_claims[next_g],
         });
+        next_g += 1;
     }
-    if let Some((r_in_p, en_in, tag_in, beat_in, r_out_p, en_out, tag_out, beat_out)) =
-        precompile_shout
-    {
-        let g_in = transcript.challenge_gf128();
+    if has_precompiles {
+        let (g_in, g_out) = spec.pc_g_opt.unwrap();
         let g_in_2 = g_in.square();
-        let g_out = transcript.challenge_gf128();
         let g_out_2 = g_out.square();
         let mut t_in = Vec::with_capacity(k_rom);
         let mut t_out = Vec::with_capacity(k_rom);
         for k in 0..k_rom {
             if let Some((tag, is_out, beat)) = decode_dma_op(rom.dma_op(k as u16)) {
-                if !is_out {
+                if tag == TAG_HINT {
+                    t_in.push(Gf128::ZERO);
+                    t_out.push(Gf128::ZERO);
+                } else if !is_out {
                     t_in.push(Gf128::ONE + g_in.mul_u64(tag) + g_in_2.mul_u64(beat as u64));
                     t_out.push(Gf128::ZERO);
                 } else {
@@ -550,17 +969,120 @@ fn build_shout_groups(
             }
         }
         groups.push(ShoutGroup {
-            r_j: r_in_p.to_vec(),
+            r_j: spec.r_js[next_g].clone(),
             val_table: t_in,
-            claim: en_in + g_in * tag_in + g_in_2 * beat_in,
+            claim: spec.group_claims[next_g],
         });
         groups.push(ShoutGroup {
-            r_j: r_out_p.to_vec(),
+            r_j: spec.r_js[next_g + 1].clone(),
             val_table: t_out,
-            claim: en_out + g_out * tag_out + g_out_2 * beat_out,
+            claim: spec.group_claims[next_g + 1],
         });
     }
     groups
+}
+
+/// Shared deterministic component ID assignment matching `magnetar_mosaic_layout`.
+struct MagnetarCompIds {
+    bus_aux: usize,
+    muldiv: Option<usize>,
+    sha256: Option<usize>,
+    keccak: Option<usize>,
+    gf128: Option<usize>,
+    gf128_dot: Option<usize>,
+    mem_words: Option<usize>,
+    mem_oh_base: Option<usize>,
+}
+
+fn compute_coproc_comp_ids(
+    coproc: MagnetarCoprocLayout,
+    ram_d: usize,
+    bc_d: usize,
+) -> MagnetarCompIds {
+    let bus_aux = 16 + ram_d + bc_d;
+    let mut next_comp = bus_aux + usize::from(coproc.has_bus_aux);
+    let muldiv = coproc.muldiv_log_rows.map(|_| {
+        let id = next_comp;
+        next_comp += 1;
+        id
+    });
+    let sha256 = coproc.sha256_log_rows.map(|_| {
+        let id = next_comp;
+        next_comp += 1;
+        id
+    });
+    let keccak = coproc.keccak_log_rows.map(|_| {
+        let id = next_comp;
+        next_comp += 1;
+        id
+    });
+    let gf128 = coproc.gf128_log_rows.map(|_| {
+        let id = next_comp;
+        next_comp += 1;
+        id
+    });
+    let gf128_dot = coproc.gf128_dot_log_rows.map(|_| {
+        let id = next_comp;
+        next_comp += 1;
+        id
+    });
+    let mem_words = coproc.mem_cont_log_rows.map(|_| {
+        let id = next_comp;
+        next_comp += 1;
+        id
+    });
+    let mem_oh_base = coproc.mem_cont_log_rows.map(|_| {
+        let id = next_comp;
+        next_comp += ram_d;
+        id
+    });
+    MagnetarCompIds {
+        bus_aux,
+        muldiv,
+        sha256,
+        keccak,
+        gf128,
+        gf128_dot,
+        mem_words,
+        mem_oh_base,
+    }
+}
+
+pub(crate) struct MagnetarCommittedSegment {
+    pub log_cycles: usize,
+    pub ram_addr_bits: usize,
+    pub bc_addr_bits: usize,
+    pub coproc_layout: MagnetarCoprocLayout,
+    pub comp_bus_aux: usize,
+    pub comp_muldiv: Option<usize>,
+    pub comp_sha256: Option<usize>,
+    pub comp_keccak: Option<usize>,
+    pub comp_gf128: Option<usize>,
+    pub comp_gf128_dot: Option<usize>,
+    pub comp_mem_words: Option<usize>,
+    pub comp_mem_oh_base: Option<usize>,
+    pub t_start: Instant,
+    pub timings: MagnetarTimings,
+    pub trace: CompactTrace,
+    pub layout: MosaicLayout,
+    pub committed: MosaicCommitted,
+    pub commitment: LigeritoCommitment,
+    pub reg_digits: Vec<Vec<u8>>,
+    pub ra1_u16: Vec<u16>,
+    pub ra2_u16: Vec<u16>,
+    pub wa_reg_u16: Vec<u16>,
+    pub ram_digits: Vec<Vec<u8>>,
+    pub bc_digits: Vec<Vec<u8>>,
+    pub bus_aux_vec: Option<Vec<u64>>,
+    pub md_rows: Option<Vec<[u64; 256]>>,
+    pub sha_spec: Option<crate::precompile::CoprocSpec>,
+    pub sha_flat: Option<Vec<u64>>,
+    pub kec_spec: Option<crate::precompile::CoprocSpec>,
+    pub kec_flat: Option<Vec<u64>>,
+    pub gf_spec: Option<crate::precompile::CoprocSpec>,
+    pub gf_flat: Option<Vec<u64>>,
+    pub gf_dot_spec: Option<crate::precompile::CoprocSpec>,
+    pub gf_dot_flat: Option<Vec<u64>>,
 }
 
 pub(crate) struct MagnetarSegmentPrepared {
@@ -573,8 +1095,12 @@ pub(crate) struct MagnetarSegmentPrepared {
     pub transcript: Transcript,
     pub ram_r_bit: Vec<Gf128>,
     pub ram_r_k: Vec<Gf128>,
+    pub ram_m0_eval: Gf128,
+    pub comp_mem_words: Option<usize>,
+    pub comp_mem_oh_base: Option<usize>,
     pub reg_wa_digits: Vec<Vec<u8>>,
     pub ram_digits: Vec<Vec<u8>>,
+    pub ram_addr: Vec<u32>,
     pub reg_inc: Vec<u64>,
     pub ram_inc: Vec<u64>,
     pub vs_proof: VirtualSpartanProof,
@@ -588,6 +1114,7 @@ pub(crate) struct MagnetarSegmentPrepared {
     pub muldiv: Option<MagnetarMulDivProof>,
     pub precompiles: Option<MagnetarPrecompilesProof>,
     pub bytecode_shout: BinaryShoutProof,
+    pub rom_opening: Option<RomOpeningProof>,
 }
 
 pub(crate) fn finish_magnetar_open(
@@ -612,9 +1139,40 @@ pub(crate) fn finish_magnetar_open(
         muldiv: prep.muldiv,
         precompiles: prep.precompiles,
         bytecode_shout: prep.bytecode_shout,
+        rom_opening: prep.rom_opening,
         mosaic_proof,
     };
     Ok((proof, prep.timings))
+}
+
+/// End-to-end prover using a pre-committed `CommittedRom` (producing a succinct `RomOpeningProof`).
+pub fn prove_magnetar_with_rom(
+    rom: &PreprocessedRom,
+    committed_rom: &CommittedRom,
+    trace: CompactTrace,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(MagnetarProof, MagnetarTimings), MagnetarError> {
+    let bounds = VirtualSpartanBoundaries {
+        init_mpc: rom.entry_mpc,
+        final_mpc: rom.halt_mpc,
+        next_after_end: None,
+    };
+    let empty_regs = SparseInitialRam::new();
+    let ram_digest = trace.initial_ram.digest(rom.ram_addr_bits);
+    let seg = commit_magnetar_segment(rom, trace, None)?;
+    let prep = prove_magnetar_committed_with_rom_commitment(
+        rom,
+        Some(committed_rom),
+        seg,
+        bounds,
+        &empty_regs,
+        &ram_digest,
+        None,
+        None,
+        false,
+        r1cs,
+    )?;
+    finish_magnetar_open(prep)
 }
 
 /// End-to-end Magnetar RV64I Prover (Construction 3, Paper §5.5)!
@@ -633,12 +1191,14 @@ pub fn prove_magnetar(
     };
     let empty_regs = SparseInitialRam::new();
     let ram_digest = trace.initial_ram.digest(rom.ram_addr_bits);
-    let prep = prove_magnetar_before_open(
+    let seg = commit_magnetar_segment(rom, trace, None)?;
+    let prep = prove_magnetar_committed(
         rom,
-        trace,
+        seg,
         bounds,
         &empty_regs,
         &ram_digest,
+        None,
         None,
         false,
         r1cs,
@@ -646,17 +1206,24 @@ pub fn prove_magnetar(
     finish_magnetar_open(prep)
 }
 
-pub(crate) fn prove_magnetar_before_open(
+/// Pass 1 of Magnetar prover: pack all CPU/Twist/Shout/Coprocessor/MemCont bits into
+/// `P_G` and commit via Mosaic/Ligerito (touches ZERO Fiat-Shamir challenges).
+pub(crate) fn commit_magnetar_segment(
     rom: &PreprocessedRom,
-    mut trace: CompactTrace,
-    vs_boundaries: VirtualSpartanBoundaries,
-    initial_regs_sparse: &SparseInitialRam,
-    public_init_ram_digest: &[u8; 32],
-    segment_ctx_digest: Option<&[u8; 32]>,
-    keep_continuation_data: bool,
-    r1cs: Option<&DualCpuR1cs>,
-) -> Result<MagnetarSegmentPrepared, MagnetarError> {
+    trace: CompactTrace,
+    mem_cont: Option<&MemTableWitness>,
+) -> Result<MagnetarCommittedSegment, MagnetarError> {
     warm_up_ring_switch();
+    rom.validate().map_err(MagnetarError::InvalidParams)?;
+    if trace.num_cycles != 1usize << trace.log_cycles {
+        return Err(MagnetarError::InvalidParams(
+            "num_cycles != 2^log_cycles",
+        ));
+    }
+    if trace.log_cycles < 4 || trace.log_cycles > MAX_LOG_CYCLES {
+        return Err(MagnetarError::InvalidParams("log_cycles must be in 4..=28"));
+    }
+
     let t_total = Instant::now();
     let mut timings = MagnetarTimings::default();
 
@@ -667,9 +1234,9 @@ pub(crate) fn prove_magnetar_before_open(
     let ram_d = ram_addr_bits / 4;
     let bc_d = bc_addr_bits / 4;
     let has_muldiv = rom.uses_muldiv();
-    let has_precompiles = rom.uses_precompiles();
     let p_cfg = rom.precompile_cfg;
     let coproc_layout = MagnetarCoprocLayout {
+        has_bus_aux: rom.uses_bus_aux(),
         muldiv_log_rows: if has_muldiv {
             Some(
                 trace
@@ -718,48 +1285,31 @@ pub(crate) fn prove_magnetar_before_open(
         } else {
             None
         },
+        gf128_dot_log_rows: if p_cfg.gf128_dot {
+            Some(
+                trace
+                    .gf128_dot_events
+                    .len()
+                    .next_power_of_two()
+                    .max(16)
+                    .trailing_zeros() as usize,
+            )
+        } else {
+            None
+        },
+        mem_cont_log_rows: mem_cont.map(|m| m.log_rows),
     };
-    let comp_bus_aux = 16 + ram_d + bc_d;
-    let mut next_comp = comp_bus_aux + 1;
-    let comp_muldiv = coproc_layout.muldiv_log_rows.map(|_| {
-        let id = next_comp;
-        next_comp += 1;
-        id
-    });
-    let comp_sha256 = coproc_layout.sha256_log_rows.map(|_| {
-        let id = next_comp;
-        next_comp += 1;
-        id
-    });
-    let comp_keccak = coproc_layout.keccak_log_rows.map(|_| {
-        let id = next_comp;
-        next_comp += 1;
-        id
-    });
-    let comp_gf128 = coproc_layout.gf128_log_rows.map(|_| {
-        let id = next_comp;
-        next_comp += 1;
-        id
-    });
+    let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
+    let comp_bus_aux = ids.bus_aux;
+    let comp_muldiv = ids.muldiv;
+    let comp_sha256 = ids.sha256;
+    let comp_keccak = ids.keccak;
+    let comp_gf128 = ids.gf128;
+    let comp_gf128_dot = ids.gf128_dot;
+    let comp_mem_words = ids.mem_words;
+    let comp_mem_oh_base = ids.mem_oh_base;
 
     let layout = magnetar_mosaic_layout(n, ram_addr_bits, bc_addr_bits, coproc_layout)?;
-    let owned_r1cs;
-    let r1cs = match r1cs {
-        Some(r) => r,
-        None => {
-            owned_r1cs = build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
-            &owned_r1cs
-        }
-    };
-
-    let mut transcript = init_magnetar_transcript(
-        rom,
-        public_init_ram_digest,
-        n,
-        bc_addr_bits,
-        coproc_layout,
-        segment_ctx_digest,
-    );
 
     // =========================================================================
     // Step 1: Pack ALL committed bit polynomials directly into ONE `P_G` & Commit!
@@ -861,7 +1411,7 @@ pub(crate) fn prove_magnetar_before_open(
     }
 
     // Optional RV64M + Precompiles shared `bus_aux` (`comp_bus_aux`) & coprocessor components
-    let bus_aux_vec: Option<Vec<u64>> = if coproc_layout.any() {
+    let bus_aux_vec: Option<Vec<u64>> = if coproc_layout.has_bus_aux {
         let ba: Vec<u64> = (0..t)
             .into_par_iter()
             .map(|cyc| {
@@ -957,14 +1507,196 @@ pub(crate) fn prove_magnetar_before_open(
     } else {
         None
     };
+    let gf_dot_spec = if p_cfg.gf128_dot {
+        Some(gf128_dot_coproc_spec())
+    } else {
+        None
+    };
+    let gf_dot_flat: Option<Vec<u64>> = if let (Some(dl), Some(cid), Some(ref sp)) = (
+        coproc_layout.gf128_dot_log_rows,
+        comp_gf128_dot,
+        gf_dot_spec.as_ref(),
+    ) {
+        let flat = pack_gf128_dot_rows(&trace.gf128_dot_events, dl);
+        let lspec = &layout.components[cid];
+        pack_coproc_component(
+            sp,
+            &flat,
+            dl,
+            &mut packed_g[lspec.word_offset..lspec.word_offset + lspec.word_len()],
+        );
+        Some(flat)
+    } else {
+        None
+    };
+    if let (Some(mw), Some(cw), Some(coh)) = (mem_cont, comp_mem_words, comp_mem_oh_base) {
+        mw.pack_into_components(cw, coh, &layout, &mut packed_g);
+    }
     timings.pack_ms = t_pack.elapsed().as_secs_f64() * 1e3;
 
     // Single Ligerito commitment over `P_G`!
     let t_commit = Instant::now();
     let committed = commit_mosaic(layout.clone(), packed_g)?;
     let commitment = committed.commitment().clone();
-    transcript.absorb_bytes(b"mosaic-root", &commitment.root);
     timings.commit_ms = t_commit.elapsed().as_secs_f64() * 1e3;
+
+    Ok(MagnetarCommittedSegment {
+        log_cycles: n,
+        ram_addr_bits,
+        bc_addr_bits,
+        coproc_layout,
+        comp_bus_aux,
+        comp_muldiv,
+        comp_sha256,
+        comp_keccak,
+        comp_gf128,
+        comp_gf128_dot,
+        comp_mem_words,
+        comp_mem_oh_base,
+        t_start: t_total,
+        timings,
+        trace,
+        layout,
+        committed,
+        commitment,
+        reg_digits,
+        ra1_u16,
+        ra2_u16,
+        wa_reg_u16,
+        ram_digits,
+        bc_digits,
+        bus_aux_vec,
+        md_rows,
+        sha_spec,
+        sha_flat,
+        kec_spec,
+        kec_flat,
+        gf_spec,
+        gf_flat,
+        gf_dot_spec,
+        gf_dot_flat,
+    })
+}
+
+/// Pass 2 of Magnetar prover: run Steps 2..6 against already-committed `MagnetarCommittedSegment`.
+pub(crate) fn prove_magnetar_committed(
+    rom: &PreprocessedRom,
+    seg: MagnetarCommittedSegment,
+    vs_boundaries: VirtualSpartanBoundaries,
+    initial_regs_sparse: &SparseInitialRam,
+    public_init_ram_digest: &[u8; 32],
+    segment_ctx_digest: Option<&[u8; 32]>,
+    ram_init_override: Option<&SparseInitialRam>,
+    keep_continuation_data: bool,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<MagnetarSegmentPrepared, MagnetarError> {
+    prove_magnetar_committed_with_rom_commitment(
+        rom,
+        None,
+        seg,
+        vs_boundaries,
+        initial_regs_sparse,
+        public_init_ram_digest,
+        segment_ctx_digest,
+        ram_init_override,
+        keep_continuation_data,
+        r1cs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_magnetar_committed_with_rom_commitment(
+    rom: &PreprocessedRom,
+    committed_rom: Option<&CommittedRom>,
+    seg: MagnetarCommittedSegment,
+    vs_boundaries: VirtualSpartanBoundaries,
+    initial_regs_sparse: &SparseInitialRam,
+    public_init_ram_digest: &[u8; 32],
+    segment_ctx_digest: Option<&[u8; 32]>,
+    ram_init_override: Option<&SparseInitialRam>,
+    keep_continuation_data: bool,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<MagnetarSegmentPrepared, MagnetarError> {
+    let owned_r1cs;
+    let r1cs = match r1cs {
+        Some(r) => r,
+        None => {
+            owned_r1cs = build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
+            &owned_r1cs
+        }
+    };
+    let MagnetarCommittedSegment {
+        log_cycles: n,
+        ram_addr_bits,
+        bc_addr_bits,
+        coproc_layout,
+        comp_bus_aux,
+        comp_muldiv,
+        comp_sha256,
+        comp_keccak,
+        comp_gf128,
+        comp_gf128_dot,
+        comp_mem_words,
+        comp_mem_oh_base,
+        t_start: t_total,
+        mut timings,
+        mut trace,
+        layout,
+        committed,
+        commitment,
+        mut reg_digits,
+        ra1_u16,
+        ra2_u16,
+        wa_reg_u16,
+        ram_digits,
+        bc_digits,
+        bus_aux_vec,
+        md_rows,
+        sha_spec,
+        sha_flat,
+        kec_spec,
+        kec_flat,
+        gf_spec,
+        gf_flat,
+        gf_dot_spec,
+        gf_dot_flat,
+    } = seg;
+    let t = trace.num_cycles;
+    let ram_d = ram_addr_bits / 4;
+    let has_muldiv = rom.uses_muldiv();
+    let has_precompiles = rom.uses_precompiles();
+    let _p_cfg = rom.precompile_cfg;
+
+    let rom_d = match committed_rom {
+        Some(crom) => {
+            crom.header.validate().map_err(MagnetarError::InvalidParams)?;
+            if crom.header.rom_addr_bits != rom.rom_addr_bits
+                || crom.header.ram_addr_bits != rom.ram_addr_bits
+                || crom.header.rom_base != rom.rom_base
+                || crom.header.ram_base != rom.ram_base
+                || crom.header.entry_mpc != rom.entry_mpc
+                || crom.header.halt_mpc != rom.halt_mpc
+                || crom.header.trap_mpc != rom.trap_mpc
+                || crom.header.uses_muldiv != has_muldiv
+                || crom.header.precompile_cfg != _p_cfg
+            {
+                return Err(MagnetarError::InvalidParams(
+                    "CommittedRom header mismatch with PreprocessedRom",
+                ));
+            }
+            committed_rom_digest(&crom.header)
+        }
+        None => rom_digest(rom),
+    };
+    let mut transcript = init_magnetar_transcript(
+        &rom_d,
+        public_init_ram_digest,
+        n,
+        bc_addr_bits,
+        coproc_layout,
+        segment_ctx_digest,
+    );
+    transcript.absorb_bytes(b"mosaic-root", &commitment.root);
 
     // Zero-copy borrow of the 8 Direct CPU segments directly out of `committed.packed`!
     let direct_segs: [&[u64]; 8] = core::array::from_fn(|s| {
@@ -1151,6 +1883,7 @@ pub(crate) fn prove_magnetar_before_open(
         has_write_val_claim: false,
     };
     let ram_drefs: Vec<&[u8]> = ram_digits.iter().map(|v| v.as_slice()).collect();
+    let twist_init_ram = ram_init_override.unwrap_or(&trace.initial_ram);
     let (ram_twist_proof, ram_twist_claims) = prove_binary_twist(
         ram_cfg,
         &[PortAddrs::U32(&trace.ram_addr)],
@@ -1158,12 +1891,19 @@ pub(crate) fn prove_magnetar_before_open(
         &[],
         &trace.ram_old,
         &trace.ram_inc,
-        &trace.initial_ram,
+        twist_init_ram,
         &vs_claims.r_bit,
         &vs_claims.r_cyc,
         &[vs_claims.ram_old],
         &mut transcript,
     );
+    let ram_m0_eval = if ram_init_override.is_some() && !twist_init_ram.is_empty() {
+        let eq_b = eq_table(&vs_claims.r_bit);
+        let lut = ByteBitLut::from_weights(&eq_b);
+        twist_init_ram.eval_mle(&lut, &ram_twist_claims.r_k)
+    } else {
+        Gf128::ZERO
+    };
     push_onehot_claims(&mut mosaic_claims, 16, &ram_twist_claims.onehot_claims);
     for cl in &ram_twist_claims.inc_claims {
         push_word_claim(&mut mosaic_claims, 9, &cl.r_bit, &cl.r_j, cl.value);
@@ -1403,7 +2143,9 @@ pub(crate) fn prove_magnetar_before_open(
             .map(|cyc| {
                 let (en_in, tag_in, beat_in, en_out, tag_out, beat_out) =
                     if let Some((tag, is_out, beat)) = decode_dma_op(rom.dma_op(trace.mpc[cyc])) {
-                        if !is_out {
+                        if tag == crate::bus::TAG_HINT {
+                            (0u8, 0u64, 0u64, 0u8, 0u64, 0u64)
+                        } else if !is_out {
                             (1u8, tag, beat as u64, 0u8, 0u64, 0u64)
                         } else {
                             (0u8, 0u64, 0u64, 1u8, tag, beat as u64)
@@ -1589,6 +2331,32 @@ pub(crate) fn prove_magnetar_before_open(
         } else {
             None
         };
+        let gf128_dot_proof = if let (Some(ref sp), Some(ref flat), Some(dl), Some(cid)) = (
+            gf_dot_spec.as_ref(),
+            gf_dot_flat.as_ref(),
+            coproc_layout.gf128_dot_log_rows,
+            comp_gf128_dot,
+        ) {
+            let (cp, cls) = prove_coproc_bus(
+                sp,
+                cid,
+                flat,
+                dl,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                &mut transcript,
+            );
+            expected_in_root *= cp.in_bus.gp_proof.root_prod;
+            expected_out_root *= cp.out_bus.gp_proof.root_prod;
+            mosaic_claims.extend(cls);
+            Some(cp)
+        } else {
+            None
+        };
 
         assert_eq!(cpu_in_gp.root_prod, expected_in_root);
         assert_eq!(cpu_out_gp.root_prod, expected_out_root);
@@ -1617,6 +2385,7 @@ pub(crate) fn prove_magnetar_before_open(
             sha256_proof,
             keccak_proof,
             gf128_proof,
+            gf128_dot_proof,
         })
     } else {
         None
@@ -1626,14 +2395,13 @@ pub(crate) fn prove_magnetar_before_open(
     drop(sha_flat);
     drop(kec_flat);
     drop(gf_flat);
+    drop(gf_dot_flat);
 
     // =========================================================================
     // Step 6: Batched Bytecode BinaryShout (8 groups + optional bus views!)
     // =========================================================================
     let t_sh = Instant::now();
-    let shout_groups = build_shout_groups(
-        rom,
-        bc_addr_bits,
+    let shout_spec = derive_shout_challenges(
         n,
         &vs_claims,
         &r_reg_idx_bit,
@@ -1658,8 +2426,15 @@ pub(crate) fn prove_magnetar_before_open(
         }),
         &mut transcript,
     );
+    let shout_groups = build_shout_groups(
+        rom,
+        bc_addr_bits,
+        &shout_spec,
+        has_muldiv,
+        has_precompiles,
+    );
     let bc_drefs: Vec<&[u8]> = bc_digits.iter().map(|v| v.as_slice()).collect();
-    let (bytecode_shout_proof, bc_claims) = prove_binary_shout(
+    let (bytecode_shout_proof, bc_claims, shout_lams, shout_r_k) = prove_binary_shout_ext(
         &trace.mpc,
         &bc_drefs,
         bc_addr_bits,
@@ -1668,6 +2443,38 @@ pub(crate) fn prove_magnetar_before_open(
         &mut transcript,
     );
     push_onehot_claims(&mut mosaic_claims, 16 + ram_d, &bc_claims);
+    let rom_opening = if let Some(crom) = committed_rom {
+        let mut w = build_rom_col_weights(
+            &shout_spec,
+            &shout_lams,
+            &bytecode_shout_proof.group_fetch_evals,
+        );
+        let eq_k = eq_table(&shout_r_k);
+        let mut col_evals = compute_rom_col_evals(&crom.committed.packed, &eq_k);
+        let (col_rounds, r_b) =
+            prove_product2_rounds(&mut w, &mut col_evals, ROM_ROW_LOG_BITS, &mut transcript);
+        let rom_point_eval = col_evals[0];
+        transcript.absorb_gf128(b"rom-point-eval", rom_point_eval);
+        let mut point = Vec::with_capacity(ROM_ROW_LOG_BITS + bc_addr_bits);
+        point.extend_from_slice(&r_b);
+        point.extend_from_slice(&shout_r_k);
+        let mosaic_proof = open_mosaic(
+            crom.committed.clone(),
+            &[BitClaim {
+                comp_id: 0,
+                point,
+                value: rom_point_eval,
+            }],
+            &mut transcript,
+        )?;
+        Some(RomOpeningProof {
+            col_sumcheck: SumcheckProof { rounds: col_rounds },
+            rom_point_eval,
+            mosaic_proof,
+        })
+    } else {
+        None
+    };
     drop(bc_digits);
     let kept_reg_inc = if keep_continuation_data {
         std::mem::take(&mut trace.reg_inc)
@@ -1676,6 +2483,11 @@ pub(crate) fn prove_magnetar_before_open(
     };
     let kept_ram_inc = if keep_continuation_data {
         std::mem::take(&mut trace.ram_inc)
+    } else {
+        Vec::new()
+    };
+    let kept_ram_addr = if keep_continuation_data {
+        std::mem::take(&mut trace.ram_addr)
     } else {
         Vec::new()
     };
@@ -1693,8 +2505,12 @@ pub(crate) fn prove_magnetar_before_open(
         transcript,
         ram_r_bit: vs_claims.r_bit,
         ram_r_k: ram_twist_claims.r_k,
+        ram_m0_eval,
+        comp_mem_words,
+        comp_mem_oh_base,
         reg_wa_digits,
         ram_digits: ram_digits_kept,
+        ram_addr: kept_ram_addr,
         reg_inc: kept_reg_inc,
         ram_inc: kept_ram_inc,
         vs_proof,
@@ -1708,6 +2524,7 @@ pub(crate) fn prove_magnetar_before_open(
         muldiv: muldiv_proof_bundle,
         precompiles: precompiles_bundle,
         bytecode_shout: bytecode_shout_proof,
+        rom_opening,
     })
 }
 
@@ -1717,6 +2534,8 @@ pub(crate) struct MagnetarVerifyPrepared {
     pub transcript: Transcript,
     pub ram_r_bit: Vec<Gf128>,
     pub ram_r_k: Vec<Gf128>,
+    pub comp_mem_words: Option<usize>,
+    pub comp_mem_oh_base: Option<usize>,
 }
 
 /// Statement-Only Magnetar RV64I Verifier (Paper §5.5)!
@@ -1747,6 +2566,7 @@ pub fn verify_magnetar(
         &empty_regs,
         bounds,
         None,
+        None,
         proof,
         r1cs,
     )?;
@@ -1760,6 +2580,62 @@ pub fn verify_magnetar(
     Ok(())
 }
 
+/// Statement-Only Magnetar verifier against a succinct [`CommittedRomHeader`].
+pub fn verify_magnetar_committed_rom(
+    rom_hdr: &CommittedRomHeader,
+    initial_ram: &SparseInitialRam,
+    proof: &MagnetarProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), MagnetarError> {
+    initial_ram
+        .validate(rom_hdr.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
+    let init_ram_digest = initial_ram.digest(rom_hdr.ram_addr_bits);
+    let empty_regs = SparseInitialRam::new();
+    let bounds = VirtualSpartanBoundaries {
+        init_mpc: rom_hdr.entry_mpc,
+        final_mpc: rom_hdr.halt_mpc,
+        next_after_end: None,
+    };
+    let mut prep = verify_magnetar_before_open_committed_rom(
+        rom_hdr,
+        &init_ram_digest,
+        Some(initial_ram),
+        None,
+        &empty_regs,
+        bounds,
+        None,
+        None,
+        proof,
+        r1cs,
+    )?;
+    verify_mosaic(
+        &prep.layout,
+        &proof.commitment,
+        &prep.mosaic_claims,
+        &proof.mosaic_proof,
+        &mut prep.transcript,
+    )?;
+    Ok(())
+}
+
+enum RomOracle<'a> {
+    Inline(&'a PreprocessedRom),
+    Committed(&'a CommittedRomHeader),
+}
+
+struct RomMeta {
+    rom_base: u64,
+    ram_base: u64,
+    ram_addr_bits: usize,
+    rom_addr_bits: usize,
+    precompile_cfg: PrecompileConfig,
+    uses_muldiv: bool,
+    uses_precompiles: bool,
+    uses_bus_aux: bool,
+    digest: [u8; 32],
+}
+
 pub(crate) fn verify_magnetar_before_open(
     rom: &PreprocessedRom,
     initial_ram_digest: &[u8; 32],
@@ -1768,26 +2644,120 @@ pub(crate) fn verify_magnetar_before_open(
     initial_regs_sparse: &SparseInitialRam,
     vs_boundaries: VirtualSpartanBoundaries,
     segment_ctx_digest: Option<&[u8; 32]>,
+    mem_cont_log_rows: Option<usize>,
+    proof: &MagnetarProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<MagnetarVerifyPrepared, MagnetarError> {
+    verify_magnetar_before_open_inner(
+        RomOracle::Inline(rom),
+        initial_ram_digest,
+        initial_ram,
+        m0_resolver,
+        initial_regs_sparse,
+        vs_boundaries,
+        segment_ctx_digest,
+        mem_cont_log_rows,
+        proof,
+        r1cs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_magnetar_before_open_committed_rom(
+    rom_hdr: &CommittedRomHeader,
+    initial_ram_digest: &[u8; 32],
+    initial_ram: Option<&SparseInitialRam>,
+    m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
+    initial_regs_sparse: &SparseInitialRam,
+    vs_boundaries: VirtualSpartanBoundaries,
+    segment_ctx_digest: Option<&[u8; 32]>,
+    mem_cont_log_rows: Option<usize>,
+    proof: &MagnetarProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<MagnetarVerifyPrepared, MagnetarError> {
+    verify_magnetar_before_open_inner(
+        RomOracle::Committed(rom_hdr),
+        initial_ram_digest,
+        initial_ram,
+        m0_resolver,
+        initial_regs_sparse,
+        vs_boundaries,
+        segment_ctx_digest,
+        mem_cont_log_rows,
+        proof,
+        r1cs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_magnetar_before_open_inner(
+    rom_oracle: RomOracle<'_>,
+    initial_ram_digest: &[u8; 32],
+    initial_ram: Option<&SparseInitialRam>,
+    m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
+    initial_regs_sparse: &SparseInitialRam,
+    vs_boundaries: VirtualSpartanBoundaries,
+    segment_ctx_digest: Option<&[u8; 32]>,
+    mem_cont_log_rows: Option<usize>,
     proof: &MagnetarProof,
     r1cs: Option<&DualCpuR1cs>,
 ) -> Result<MagnetarVerifyPrepared, MagnetarError> {
     warm_up_ring_switch();
-    rom.validate().map_err(MagnetarError::InvalidParams)?;
+    let meta = match rom_oracle {
+        RomOracle::Inline(rom) => {
+            if proof.rom_opening.is_some() {
+                return Err(MagnetarError::InvalidParams(
+                    "unexpected rom_opening for inline ROM",
+                ));
+            }
+            rom.validate().map_err(MagnetarError::InvalidParams)?;
+            RomMeta {
+                rom_base: rom.rom_base,
+                ram_base: rom.ram_base,
+                ram_addr_bits: rom.ram_addr_bits,
+                rom_addr_bits: rom.rom_addr_bits,
+                precompile_cfg: rom.precompile_cfg,
+                uses_muldiv: rom.uses_muldiv(),
+                uses_precompiles: rom.uses_precompiles(),
+                uses_bus_aux: rom.uses_bus_aux(),
+                digest: rom_digest(rom),
+            }
+        }
+        RomOracle::Committed(hdr) => {
+            if proof.rom_opening.is_none() {
+                return Err(MagnetarError::InvalidParams(
+                    "missing rom_opening for committed ROM",
+                ));
+            }
+            hdr.validate().map_err(MagnetarError::InvalidParams)?;
+            RomMeta {
+                rom_base: hdr.rom_base,
+                ram_base: hdr.ram_base,
+                ram_addr_bits: hdr.ram_addr_bits,
+                rom_addr_bits: hdr.rom_addr_bits,
+                precompile_cfg: hdr.precompile_cfg,
+                uses_muldiv: hdr.uses_muldiv,
+                uses_precompiles: hdr.uses_precompiles(),
+                uses_bus_aux: hdr.uses_bus_aux(),
+                digest: committed_rom_digest(hdr),
+            }
+        }
+    };
     if let Some(mem) = initial_ram {
-        mem.validate(rom.ram_addr_bits)
+        mem.validate(meta.ram_addr_bits)
             .map_err(MagnetarError::InvalidParams)?;
     }
     initial_regs_sparse
         .validate(REG_ADDR_BITS)
         .map_err(MagnetarError::InvalidParams)?;
     let n = proof.log_cycles;
-    let ram_addr_bits = rom.ram_addr_bits;
-    let bc_addr_bits = padded_bc_addr_bits(rom.rom_addr_bits);
+    let ram_addr_bits = meta.ram_addr_bits;
+    let bc_addr_bits = padded_bc_addr_bits(meta.rom_addr_bits);
     let ram_d = ram_addr_bits / 4;
     let bc_d = bc_addr_bits / 4;
-    let has_muldiv = rom.uses_muldiv();
-    let has_precompiles = rom.uses_precompiles();
-    let p_cfg = rom.precompile_cfg;
+    let has_muldiv = meta.uses_muldiv;
+    let has_precompiles = meta.uses_precompiles;
+    let p_cfg = meta.precompile_cfg;
     if proof.muldiv.is_some() != has_muldiv {
         return Err(MagnetarError::InvalidParams(
             "muldiv proof presence mismatch with public ROM",
@@ -1802,6 +2772,7 @@ pub(crate) fn verify_magnetar_before_open(
         if pre.sha256_proof.is_some() != p_cfg.sha256
             || pre.keccak_proof.is_some() != p_cfg.keccak
             || pre.gf128_proof.is_some() != p_cfg.gf128
+            || pre.gf128_dot_proof.is_some() != p_cfg.gf128_dot
         {
             return Err(MagnetarError::InvalidParams(
                 "precompile subproof presence mismatch with public ROM",
@@ -1809,6 +2780,7 @@ pub(crate) fn verify_magnetar_before_open(
         }
     }
     let coproc_layout = MagnetarCoprocLayout {
+        has_bus_aux: meta.uses_bus_aux,
         muldiv_log_rows: proof.muldiv.as_ref().map(|m| m.muldiv_proof.log_rows),
         sha256_log_rows: proof
             .precompiles
@@ -1822,29 +2794,21 @@ pub(crate) fn verify_magnetar_before_open(
             .precompiles
             .as_ref()
             .and_then(|p| p.gf128_proof.as_ref().map(|c| c.log_rows)),
+        gf128_dot_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.gf128_dot_proof.as_ref().map(|c| c.log_rows)),
+        mem_cont_log_rows,
     };
-    let comp_bus_aux = 16 + ram_d + bc_d;
-    let mut next_comp = comp_bus_aux + 1;
-    let comp_muldiv = coproc_layout.muldiv_log_rows.map(|_| {
-        let id = next_comp;
-        next_comp += 1;
-        id
-    });
-    let comp_sha256 = coproc_layout.sha256_log_rows.map(|_| {
-        let id = next_comp;
-        next_comp += 1;
-        id
-    });
-    let comp_keccak = coproc_layout.keccak_log_rows.map(|_| {
-        let id = next_comp;
-        next_comp += 1;
-        id
-    });
-    let comp_gf128 = coproc_layout.gf128_log_rows.map(|_| {
-        let id = next_comp;
-        next_comp += 1;
-        id
-    });
+    let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
+    let comp_bus_aux = ids.bus_aux;
+    let comp_muldiv = ids.muldiv;
+    let comp_sha256 = ids.sha256;
+    let comp_keccak = ids.keccak;
+    let comp_gf128 = ids.gf128;
+    let comp_gf128_dot = ids.gf128_dot;
+    let comp_mem_words = ids.mem_words;
+    let comp_mem_oh_base = ids.mem_oh_base;
 
     let layout = magnetar_mosaic_layout(n, ram_addr_bits, bc_addr_bits, coproc_layout)?;
     if proof.commitment.log_size != layout.packed_log_len {
@@ -1853,7 +2817,7 @@ pub(crate) fn verify_magnetar_before_open(
         ));
     }
     let mut transcript = init_magnetar_transcript(
-        rom,
+        &meta.digest,
         initial_ram_digest,
         n,
         bc_addr_bits,
@@ -1866,11 +2830,11 @@ pub(crate) fn verify_magnetar_before_open(
 
     // Step 2: Virtual Spartan + Cross-Step PC Continuity
     let vs_claims = verify_virtual_spartan_with_boundaries(
-        rom.rom_base,
-        rom.ram_base,
+        meta.rom_base,
+        meta.ram_base,
         vs_boundaries,
         n,
-        rom.uses_bus_aux(),
+        meta.uses_bus_aux,
         r1cs,
         &proof.virtual_spartan,
         &mut transcript,
@@ -2252,6 +3216,24 @@ pub(crate) fn verify_magnetar_before_open(
             expected_out_root *= out_r;
             mosaic_claims.extend(cls);
         }
+        if let (Some(ref cp), Some(cid)) = (pre.gf128_dot_proof.as_ref(), comp_gf128_dot) {
+            let sp = gf128_dot_coproc_spec();
+            let (in_r, out_r, cls) = verify_coproc_bus(
+                &sp,
+                cid,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                cp,
+                &mut transcript,
+            )?;
+            expected_in_root *= in_r;
+            expected_out_root *= out_r;
+            mosaic_claims.extend(cls);
+        }
 
         if pre.cpu_in_gp.root_prod != expected_in_root {
             return Err(MagnetarError::InvalidParams(
@@ -2276,9 +3258,7 @@ pub(crate) fn verify_magnetar_before_open(
     }
 
     // Step 6: Batched Bytecode BinaryShout
-    let shout_groups = build_shout_groups(
-        rom,
-        bc_addr_bits,
+    let shout_spec = derive_shout_challenges(
         n,
         &vs_claims,
         &r_reg_idx_bit,
@@ -2303,15 +3283,80 @@ pub(crate) fn verify_magnetar_before_open(
         }),
         &mut transcript,
     );
-    let bc_claims = verify_binary_shout(
-        bc_addr_bits,
-        bc_d,
-        4,
-        n,
-        &shout_groups,
-        &proof.bytecode_shout,
-        &mut transcript,
-    )?;
+    let bc_claims = match rom_oracle {
+        RomOracle::Inline(inline_rom) => {
+            let shout_groups = build_shout_groups(
+                inline_rom,
+                bc_addr_bits,
+                &shout_spec,
+                has_muldiv,
+                has_precompiles,
+            );
+            verify_binary_shout(
+                bc_addr_bits,
+                bc_d,
+                4,
+                n,
+                &shout_groups,
+                &proof.bytecode_shout,
+                &mut transcript,
+            )?
+        }
+        RomOracle::Committed(hdr) => {
+            let rom_open = proof
+                .rom_opening
+                .as_ref()
+                .ok_or(MagnetarError::InvalidParams("missing rom_opening"))?;
+            let r_js_ref: Vec<&[Gf128]> = shout_spec.r_js.iter().map(|v| v.as_slice()).collect();
+            let (claims, lams, r_k, read_final) = verify_binary_shout_deferred(
+                bc_addr_bits,
+                bc_d,
+                4,
+                n,
+                &shout_spec.group_claims,
+                &r_js_ref,
+                &proof.bytecode_shout,
+                &mut transcript,
+            )?;
+            let w = build_rom_col_weights(
+                &shout_spec,
+                &lams,
+                &proof.bytecode_shout.group_fetch_evals,
+            );
+            let (r_b, col_final) = verify_sumcheck(
+                &rom_open.col_sumcheck,
+                read_final,
+                ROM_ROW_LOG_BITS,
+                2,
+                &mut transcript,
+            )
+            .ok_or(MagnetarError::InvalidParams(
+                "committed ROM column sumcheck failed",
+            ))?;
+            if col_final != mle_eval(&w, &r_b) * rom_open.rom_point_eval {
+                return Err(MagnetarError::InvalidParams(
+                    "committed ROM column sumcheck terminal mismatch",
+                ));
+            }
+            transcript.absorb_gf128(b"rom-point-eval", rom_open.rom_point_eval);
+            let rom_layout = MosaicLayout::from_log_bits(&[bc_addr_bits + ROM_ROW_LOG_BITS])?;
+            let mut point = Vec::with_capacity(ROM_ROW_LOG_BITS + bc_addr_bits);
+            point.extend_from_slice(&r_b);
+            point.extend_from_slice(&r_k);
+            verify_mosaic(
+                &rom_layout,
+                &hdr.rom_commitment,
+                &[BitClaim {
+                    comp_id: 0,
+                    point,
+                    value: rom_open.rom_point_eval,
+                }],
+                &rom_open.mosaic_proof,
+                &mut transcript,
+            )?;
+            claims
+        }
+    };
     push_onehot_claims(&mut mosaic_claims, 16 + ram_d, &bc_claims);
 
     Ok(MagnetarVerifyPrepared {
@@ -2320,6 +3365,8 @@ pub(crate) fn verify_magnetar_before_open(
         transcript,
         ram_r_bit: vs_claims.r_bit,
         ram_r_k: ram_twist_claims.r_k,
+        comp_mem_words,
+        comp_mem_oh_base,
     })
 }
 
@@ -2811,5 +3858,157 @@ mod tests {
         let mut p_bad_out_root = proof;
         p_bad_out_root.precompiles.as_mut().unwrap().cpu_out_gp.root_prod += Gf128::ONE;
         assert!(verify_magnetar(&rom, &init, &p_bad_out_root, Some(&r1cs)).is_err());
+    }
+
+    #[test]
+    fn magnetar_gf128_dot16_end_to_end_and_tamper() {
+        use crate::rv64i::{check_dual_r1cs, execute_compact_sparse};
+        use magnetar_spec::syscall::SYS_GF128_DOT16;
+
+        let rom_base = 0x1000u64;
+        let ram_base = 0x8000_0000u64;
+
+        // words 0..2: acc_in
+        // words 2..34: a[0..16]
+        // words 34..66: b[0..16]
+        let acc_in = Gf128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128);
+        let mut pairs = vec![(0u32, acc_in.0 as u64), (1u32, (acc_in.0 >> 64) as u64)];
+        let mut a_vec = Vec::with_capacity(16);
+        let mut b_vec = Vec::with_capacity(16);
+        for i in 0..16u128 {
+            let av = Gf128(0x1000_0000_0000_0001u128 * (i + 1) ^ (i << 70));
+            let bv = Gf128(0x00ff_00ff_1234_5678u128 + (i << 64) + i * 97);
+            a_vec.push(av);
+            b_vec.push(bv);
+            pairs.push((2 + 2 * i as u32, av.0 as u64));
+            pairs.push((3 + 2 * i as u32, (av.0 >> 64) as u64));
+            pairs.push((34 + 2 * i as u32, bv.0 as u64));
+            pairs.push((35 + 2 * i as u32, (bv.0 >> 64) as u64));
+        }
+        let expected_acc = acc_in + Gf128::dot(&a_vec, &b_vec);
+        let init = SparseInitialRam::from_pairs(pairs);
+
+        let prog = vec![
+            enc(Op::Lui, 5, 0, 0, -0x8000_0000i64, 0),
+            enc(Op::Slli, 5, 5, 0, 0, 32),
+            enc(Op::Srli, 5, 5, 0, 0, 32), // x5 = ram_base
+            enc(Op::Add, 10, 5, 0, 0, 0),  // a0 = acc ptr
+            enc(Op::Addi, 11, 5, 0, 16, 0), // a1 = a ptr (word 2)
+            enc(Op::Addi, 12, 5, 0, 272, 0), // a2 = b ptr (word 34)
+            enc(Op::Addi, 17, 0, 0, SYS_GF128_DOT16 as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Ld, 20, 5, 0, 0, 0),
+            enc(Op::Ld, 21, 5, 0, 8, 0),
+            enc(Op::Addi, 17, 0, 0, 93, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+
+        let cfg = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 512,
+        };
+        let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+        assert!(rom.precompile_cfg.gf128_dot);
+
+        let trace = execute_compact_sparse(&rom, &init, 256).unwrap();
+        check_dual_r1cs(&rom, &trace).unwrap();
+        assert_eq!(trace.gf128_dot_events.len(), 1);
+        assert_eq!(trace.final_regs[20], expected_acc.0 as u64);
+        assert_eq!(trace.final_regs[21], (expected_acc.0 >> 64) as u64);
+
+        let (proof, _) = prove_magnetar(&rom, trace, None).unwrap();
+        verify_magnetar(&rom, &init, &proof, None).expect("gf128_dot16 VM verify MUST pass");
+
+        let mut bad = proof;
+        bad.precompiles
+            .as_mut()
+            .unwrap()
+            .gf128_dot_proof
+            .as_mut()
+            .unwrap()
+            .row_w_eval += Gf128::ONE;
+        assert!(verify_magnetar(&rom, &init, &bad, None).is_err());
+    }
+
+    #[test]
+    fn committed_rom_roundtrip_and_tamper() {
+        use crate::rv64i::execute_compact_sparse;
+        use magnetar_spec::syscall::{SYS_GF128_DOT16, SYS_GF128_MUL, SYS_SHA256_COMPRESS};
+        use magnetar_spec::{MachineConfig, Op, ProgramImage};
+
+        let rom_base = 0x1000u64;
+        let ram_base = 0x8000_0000u64;
+        let mut pairs = Vec::new();
+        for i in 0..36u32 {
+            pairs.push((i, 0x1111_2222_0000_0001u64 + i as u64));
+        }
+        let init = SparseInitialRam::from_pairs(pairs);
+        let prog = vec![
+            enc(Op::Lui, 5, 0, 0, -0x8000_0000i64, 0),
+            enc(Op::Slli, 5, 5, 0, 0, 32),
+            enc(Op::Srli, 5, 5, 0, 0, 32),
+            enc(Op::Addi, 6, 0, 0, 7, 0),
+            enc(Op::Mul, 7, 6, 6, 0, 0),
+            // GF128_MUL
+            enc(Op::Add, 10, 5, 0, 0, 0),
+            enc(Op::Addi, 11, 5, 0, 16, 0),
+            enc(Op::Addi, 17, 0, 0, SYS_GF128_MUL as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            // GF128_DOT16
+            enc(Op::Add, 10, 5, 0, 0, 0),
+            enc(Op::Addi, 11, 5, 0, 16, 0),
+            enc(Op::Addi, 12, 5, 0, 144, 0),
+            enc(Op::Addi, 17, 0, 0, SYS_GF128_DOT16 as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            // SHA256_COMPRESS
+            enc(Op::Add, 10, 5, 0, 0, 0),
+            enc(Op::Addi, 11, 5, 0, 32, 0),
+            enc(Op::Addi, 17, 0, 0, SYS_SHA256_COMPRESS as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 17, 0, 0, 93, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let cfg = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 19,
+            stack_top: ram_base + (1 << 19),
+            max_cycles: 512,
+        };
+        let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+        let crom = CommittedRom::from_rom(&rom).unwrap();
+        let trace = execute_compact_sparse(&rom, &init, 256).unwrap();
+        let (proof, _) = prove_magnetar_with_rom(&rom, &crom, trace, None).unwrap();
+        assert!(proof.rom_opening.is_some());
+        verify_magnetar_committed_rom(&crom.header, &init, &proof, None)
+            .expect("committed ROM verify MUST pass");
+
+        // Inline verifier rejects committed ROM proof
+        assert!(verify_magnetar(&rom, &init, &proof, None).is_err());
+
+        // Tamper rom_point_eval
+        let mut bad1 = proof.clone();
+        bad1.rom_opening.as_mut().unwrap().rom_point_eval += Gf128::ONE;
+        assert!(verify_magnetar_committed_rom(&crom.header, &init, &bad1, None).is_err());
+
+        // Tamper col_sumcheck
+        let mut bad2 = proof.clone();
+        bad2.rom_opening.as_mut().unwrap().col_sumcheck.rounds[0].coeffs[0] += Gf128::ONE;
+        assert!(verify_magnetar_committed_rom(&crom.header, &init, &bad2, None).is_err());
+
+        // Tamper rom_commitment.root
+        let mut bad_hdr = crom.header.clone();
+        bad_hdr.rom_commitment.root[0] ^= 1;
+        assert!(verify_magnetar_committed_rom(&bad_hdr, &init, &proof, None).is_err());
+
+        // Tamper uses_muldiv
+        let mut bad_hdr2 = crom.header.clone();
+        bad_hdr2.uses_muldiv = false;
+        assert!(verify_magnetar_committed_rom(&bad_hdr2, &init, &proof, None).is_err());
     }
 }

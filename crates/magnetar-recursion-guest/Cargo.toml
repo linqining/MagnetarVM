@@ -1,0 +1,15 @@
+[package]
+name = "magnetar-recursion-guest"
+version = "0.1.0"
+edition = "2021"
+description = "Bare-metal riscv64imac-unknown-none-elf self-referential recursive verifier binary for MagnetarVM"
+
+[dependencies]
+magnetar-verifier-guest = { path = "../magnetar-verifier-guest" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false

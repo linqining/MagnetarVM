@@ -1,4 +1,5 @@
 /target
+/crates/magnetar-recursion-guest/target/
 .DS_Store
 
 *.profraw

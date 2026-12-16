@@ -81,12 +81,12 @@ impl LigeritoConfig {
         let initial_log_m = log_size - initial_k;
 
         // Recursively fold by 4 variables per step (`16` columns = 256 B/row)
-        // until the remaining vector `yr` has length <= 256 (`log <= 8`).
+        // until the remaining vector `yr` has length <= 16 (`log <= 4`).
         let mut log_dims = Vec::new();
         let mut ks = Vec::new();
         let mut cur = initial_log_m;
         loop {
-            if cur <= 8 {
+            if cur <= 4 {
                 let k = (cur / 2).max(1);
                 let next_m = cur - k;
                 log_dims.push(next_m);
@@ -98,7 +98,7 @@ impl LigeritoConfig {
             log_dims.push(next_m);
             ks.push(k);
             cur = next_m;
-            if cur <= 8 {
+            if cur <= 4 {
                 break;
             }
         }
@@ -171,6 +171,7 @@ pub struct LigeritoCommitment {
 ///
 /// Stores the Level-0 encoded codeword column-major (`n_0` columns of length
 /// `4 * m_0`) and its Merkle tree so Step 7 opening requires ZERO re-encoding!
+#[derive(Clone)]
 pub struct LigeritoProverState {
     pub config: LigeritoConfig,
     pub rs0: BinaryRsCode,

@@ -11,14 +11,37 @@
 //! without `alloc` or `std`.
 
 #![no_std]
+extern crate alloc;
+
+pub mod bus;
+pub mod field;
+pub mod ligerito;
+pub mod merkle;
+pub mod mosaic;
+pub mod ntt;
+pub mod proof_types;
+pub mod r1cs;
+pub mod transcript;
+pub mod vm_verify;
 
 pub const SYS_EXIT: usize = 93;
 pub const SYS_SHA256_COMPRESS: usize = 0x0101;
 pub const SYS_GF128_MUL: usize = 0x0103;
+pub const SYS_GF128_DOT16: usize = 0x0104;
+pub const SYS_HINT: usize = 1000;
+pub const SYS_HINT_LEN: usize = 1002;
+pub const SYS_COMMIT: usize = 1003;
 
-/// Invoke `SYS_SHA256_COMPRESS`: compresses one 64-byte big-endian block into 8 `u32` state words.
-#[inline]
-pub fn sys_sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+#[repr(C, align(8))]
+struct AlignedBlock([u8; 64]);
+
+#[cfg(target_arch = "riscv64")]
+#[repr(C, align(8))]
+struct AlignedShaState([u32; 8]);
+
+/// Invoke `SYS_SHA256_COMPRESS` when `state` and `block` are statically known 8-byte aligned.
+#[inline(always)]
+pub(crate) fn sys_sha256_compress_aligned(state: &mut [u32; 8], block: &[u8; 64]) {
     #[cfg(target_arch = "riscv64")]
     unsafe {
         core::arch::asm!(
@@ -32,6 +55,26 @@ pub fn sys_sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     #[cfg(not(target_arch = "riscv64"))]
     {
         host_sha256_compress(state, block);
+    }
+}
+
+/// Invoke `SYS_SHA256_COMPRESS`: compresses one 64-byte big-endian block into 8 `u32` state words.
+#[inline]
+pub fn sys_sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        if ((state.as_ptr() as usize) & 7) == 0 && ((block.as_ptr() as usize) & 7) == 0 {
+            sys_sha256_compress_aligned(state, block);
+        } else {
+            let mut a_state = AlignedShaState(*state);
+            let a_block = AlignedBlock(*block);
+            sys_sha256_compress_aligned(&mut a_state.0, &a_block.0);
+            *state = a_state.0;
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        sys_sha256_compress_aligned(state, block);
     }
 }
 
@@ -58,6 +101,96 @@ pub fn sys_gf128_mul(a: &mut [u64; 2], b: &[u64; 2]) {
     }
 }
 
+/// Invoke `SYS_GF128_DOT16`: `*acc ^= sum_{i=0..16} a[i] * b[i]` in `GF(2^128)`.
+#[inline]
+pub fn sys_gf128_dot16(acc: &mut [u64; 2], a: &[[u64; 2]; 16], b: &[[u64; 2]; 16]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a0") acc.as_mut_ptr(),
+            in("a1") a.as_ptr(),
+            in("a2") b.as_ptr(),
+            in("a7") SYS_GF128_DOT16,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let mut sum = (acc[0] as u128) | ((acc[1] as u128) << 64);
+        let mut i = 0;
+        while i < 16 {
+            let lhs = (a[i][0] as u128) | ((a[i][1] as u128) << 64);
+            let rhs = (b[i][0] as u128) | ((b[i][1] as u128) << 64);
+            sum ^= host_gf128_mul(lhs, rhs);
+            i += 1;
+        }
+        acc[0] = sum as u64;
+        acc[1] = (sum >> 64) as u64;
+    }
+}
+
+/// Pop one `u64` word from the prover's private hint tape (`SYS_HINT = 1000`).
+#[inline]
+pub fn sys_hint_read() -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let out: u64;
+        core::arch::asm!(
+            "ecall",
+            in("a7") SYS_HINT,
+            lateout("a0") out,
+            options(nomem, nostack),
+        );
+        out
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        0
+    }
+}
+
+/// Query remaining `u64` words on the prover's hint tape (`SYS_HINT_LEN = 1002`).
+#[inline]
+pub fn sys_hint_len() -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let out: u64;
+        core::arch::asm!(
+            "ecall",
+            in("a7") SYS_HINT_LEN,
+            lateout("a0") out,
+            options(nomem, nostack),
+        );
+        out
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        0
+    }
+}
+
+/// Commit a 32-byte public digest into virtual registers `x36..x39` (`SYS_COMMIT = 1003`).
+#[inline]
+pub fn sys_commit(digest: &[u8; 32]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        #[repr(C, align(8))]
+        struct AlignedDigest([u8; 32]);
+        let aligned = AlignedDigest(*digest);
+        core::arch::asm!(
+            "ecall",
+            in("a0") aligned.0.as_ptr(),
+            in("a7") SYS_COMMIT,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = digest;
+    }
+}
+
 /// Halt the MagnetarVM guest cleanly.
 #[inline]
 pub fn sys_exit(code: usize) -> ! {
@@ -67,8 +200,11 @@ pub fn sys_exit(code: usize) -> ! {
             "ecall",
             in("a0") code,
             in("a7") SYS_EXIT,
-            options(noreturn),
+            options(nostack),
         );
+        loop {
+            core::arch::asm!("ebreak", options(nostack));
+        }
     }
     #[cfg(not(target_arch = "riscv64"))]
     {
@@ -170,6 +306,15 @@ impl GuestGf128 {
     }
 
     #[inline]
+    pub const fn bit(b: usize) -> Self {
+        if b < 64 {
+            Self([1u64 << b, 0])
+        } else {
+            Self([0, 1u64 << (b - 64)])
+        }
+    }
+
+    #[inline]
     pub const fn to_u128(self) -> u128 {
         (self.0[0] as u128) | ((self.0[1] as u128) << 64)
     }
@@ -197,7 +342,7 @@ impl GuestGf128 {
         Self([self.0[0] ^ rhs.0[0], self.0[1] ^ rhs.0[1]])
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn mul(self, rhs: Self) -> Self {
         let mut out = self.0;
         sys_gf128_mul(&mut out, &rhs.0);
@@ -211,10 +356,11 @@ impl GuestGf128 {
 }
 
 /// Zero-allocation incremental SHA-256 hasher powered by `SYS_SHA256_COMPRESS`.
+#[repr(C, align(8))]
 #[derive(Clone)]
 pub struct GuestSha256 {
     state: [u32; 8],
-    buf: [u8; 64],
+    buf: [core::mem::MaybeUninit<u8>; 64],
     buf_len: usize,
     total_bytes: u64,
 }
@@ -232,65 +378,104 @@ impl GuestSha256 {
     ];
 
     pub const fn new() -> Self {
+        Self::new_with_iv(Self::IV)
+    }
+
+    pub const fn new_with_iv(iv: [u32; 8]) -> Self {
         Self {
-            state: Self::IV,
-            buf: [0u8; 64],
+            state: iv,
+            buf: [const { core::mem::MaybeUninit::uninit() }; 64],
             buf_len: 0,
             total_bytes: 0,
         }
     }
 
+    #[inline(never)]
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    (self.buf.as_mut_ptr() as *mut u8).add(self.buf_len),
+                    take,
+                );
+            }
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == 64 {
-                sys_sha256_compress(&mut self.state, &self.buf);
+                sys_sha256_compress_aligned(&mut self.state, unsafe {
+                    &*(self.buf.as_ptr() as *const [u8; 64])
+                });
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut blk = [0u8; 64];
-            blk.copy_from_slice(&data[..64]);
-            sys_sha256_compress(&mut self.state, &blk);
-            data = &data[64..];
+        if data.len() >= 64 {
+            if ((data.as_ptr() as usize) & 7) == 0 {
+                while data.len() >= 64 {
+                    let blk = unsafe { &*(data.as_ptr() as *const [u8; 64]) };
+                    sys_sha256_compress_aligned(&mut self.state, blk);
+                    data = &data[64..];
+                }
+            } else {
+                let mut blk = AlignedBlock([0u8; 64]);
+                while data.len() >= 64 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(data.as_ptr(), blk.0.as_mut_ptr(), 64);
+                    }
+                    sys_sha256_compress_aligned(&mut self.state, &blk.0);
+                    data = &data[64..];
+                }
+            }
         }
         if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    self.buf.as_mut_ptr() as *mut u8,
+                    data.len(),
+                );
+            }
             self.buf_len = data.len();
         }
     }
 
-    pub fn finalize(mut self) -> [u8; 32] {
+    #[inline(never)]
+    pub fn finalize_into(&mut self, out: &mut [u8; 32]) {
         let total_bits = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
+        let bp = self.buf.as_mut_ptr() as *mut u8;
+        unsafe {
+            *bp.add(self.buf_len) = 0x80;
+        }
         self.buf_len += 1;
         if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..64] {
-                *b = 0;
+            unsafe {
+                core::ptr::write_bytes(bp.add(self.buf_len), 0, 64 - self.buf_len);
+                sys_sha256_compress_aligned(&mut self.state, &*(bp as *const [u8; 64]));
             }
-            sys_sha256_compress(&mut self.state, &self.buf);
             self.buf_len = 0;
         }
-        for b in &mut self.buf[self.buf_len..56] {
-            *b = 0;
+        unsafe {
+            core::ptr::write_bytes(bp.add(self.buf_len), 0, 56 - self.buf_len);
+            let bits_be = total_bits.to_be_bytes();
+            core::ptr::copy_nonoverlapping(bits_be.as_ptr(), bp.add(56), 8);
+            sys_sha256_compress_aligned(&mut self.state, &*(bp as *const [u8; 64]));
         }
-        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        sys_sha256_compress(&mut self.state, &self.buf);
+        crate::merkle::sha256_state_to_hash_into(&self.state, out);
+    }
 
+    #[inline(never)]
+    pub fn finalize(mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for (i, &w) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
-        }
+        self.finalize_into(&mut out);
         out
     }
 }
 
 /// Exact SHA-256 Fiat-Shamir transcript matching `magnetar_fast::transcript::Transcript`
 /// byte-for-byte in `#![no_std]`.
+#[repr(C, align(8))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestTranscript {
     pub state: [u8; 32],
@@ -309,16 +494,41 @@ impl GuestTranscript {
         }
     }
 
+    #[inline(never)]
+    fn init_absorb_hasher(&self, h: &mut GuestSha256, label: &[u8], data_len: u64) {
+        #[cfg(target_endian = "little")]
+        unsafe {
+            let s = self.state.as_ptr() as *const u64;
+            let d = h.buf.as_mut_ptr() as *mut u64;
+            let c = self.counter;
+            let llen = label.len() as u32;
+            *d = *s;
+            *d.add(1) = *s.add(1);
+            *d.add(2) = *s.add(2);
+            *d.add(3) = *s.add(3);
+            *d.add(4) = 0x01u64 | (c << 8);
+            *d.add(5) = (c >> 56) | ((llen as u64) << 8);
+        }
+        #[cfg(not(target_endian = "little"))]
+        unsafe {
+            let p = h.buf.as_mut_ptr() as *mut u8;
+            core::ptr::copy_nonoverlapping(self.state.as_ptr(), p, 32);
+            *p.add(32) = 0x01;
+            core::ptr::copy_nonoverlapping(self.counter.to_le_bytes().as_ptr(), p.add(33), 8);
+            core::ptr::copy_nonoverlapping((label.len() as u32).to_le_bytes().as_ptr(), p.add(41), 4);
+        }
+        h.buf_len = 45;
+        h.total_bytes = 45;
+        h.update(label);
+        h.update(&data_len.to_le_bytes());
+    }
+
+    #[inline(never)]
     pub fn absorb_bytes(&mut self, label: &[u8], data: &[u8]) {
         let mut h = GuestSha256::new();
-        h.update(&self.state);
-        h.update(&[0x01]);
-        h.update(&self.counter.to_le_bytes());
-        h.update(&(label.len() as u32).to_le_bytes());
-        h.update(label);
-        h.update(&(data.len() as u64).to_le_bytes());
+        self.init_absorb_hasher(&mut h, label, data.len() as u64);
         h.update(data);
-        self.state = h.finalize();
+        h.finalize_into(&mut self.state);
         self.counter = 0;
     }
 
@@ -330,35 +540,86 @@ impl GuestTranscript {
         self.absorb_bytes(label, hash);
     }
 
+    #[inline(never)]
     pub fn absorb_gf128(&mut self, label: &[u8], elem: GuestGf128) {
         self.absorb_bytes(label, &elem.to_le_bytes());
     }
 
+    #[inline(never)]
     pub fn absorb_gf128_slice(&mut self, label: &[u8], elems: &[GuestGf128]) {
         let mut h = GuestSha256::new();
-        h.update(&self.state);
-        h.update(&[0x01]);
-        h.update(&self.counter.to_le_bytes());
-        h.update(&(label.len() as u32).to_le_bytes());
-        h.update(label);
-        let byte_len = (elems.len() * 16) as u64;
-        h.update(&byte_len.to_le_bytes());
+        self.init_absorb_hasher(&mut h, label, (elems.len() * 16) as u64);
+        #[cfg(target_endian = "little")]
+        if !elems.is_empty() {
+            let raw = unsafe {
+                core::slice::from_raw_parts(elems.as_ptr() as *const u8, elems.len() * 16)
+            };
+            h.update(raw);
+        }
+        #[cfg(not(target_endian = "little"))]
         for &e in elems {
             h.update(&e.to_le_bytes());
         }
-        self.state = h.finalize();
+        h.finalize_into(&mut self.state);
         self.counter = 0;
     }
 
-    fn squeeze_block(&mut self) -> [u8; 32] {
-        let mut h = GuestSha256::new();
-        h.update(&self.state);
-        h.update(&[0x02]);
-        h.update(&self.counter.to_le_bytes());
-        self.counter += 1;
-        h.finalize()
+    #[inline(never)]
+    pub fn squeeze_block(&mut self) -> [u8; 32] {
+        #[repr(C, align(8))]
+        struct AlignedShaState([u32; 8]);
+
+        let mut state = AlignedShaState(GuestSha256::IV);
+        #[cfg(target_endian = "little")]
+        {
+            #[repr(C, align(8))]
+            struct AlignedWords([u64; 8]);
+
+            let s = self.state.as_ptr() as *const u64;
+            let c = self.counter;
+            let blk = unsafe {
+                AlignedWords([
+                    *s,
+                    *s.add(1),
+                    *s.add(2),
+                    *s.add(3),
+                    0x02u64 | (c << 8),
+                    (c >> 56) | (0x80u64 << 8),
+                    0,
+                    328u64.swap_bytes(),
+                ])
+            };
+            self.counter = c + 1;
+            sys_sha256_compress_aligned(&mut state.0, unsafe {
+                &*(blk.0.as_ptr() as *const [u8; 64])
+            });
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut blk = AlignedBlock([0u8; 64]);
+            unsafe {
+                let p = blk.0.as_mut_ptr();
+                core::ptr::copy_nonoverlapping(self.state.as_ptr(), p, 32);
+                *p.add(32) = 0x02;
+                let ctr = self.counter.to_le_bytes();
+                let mut i = 0;
+                while i < 8 {
+                    *p.add(33 + i) = ctr[i];
+                    i += 1;
+                }
+                *p.add(41) = 0x80;
+                *p.add(62) = 0x01;
+                *p.add(63) = 0x48;
+            }
+            self.counter += 1;
+            sys_sha256_compress_aligned(&mut state.0, &blk.0);
+        }
+        let mut out = [0u8; 32];
+        crate::merkle::sha256_state_to_hash_into(&state.0, &mut out);
+        out
     }
 
+    #[inline(never)]
     pub fn challenge_gf128(&mut self) -> GuestGf128 {
         let blk = self.squeeze_block();
         GuestGf128::from_le_bytes([

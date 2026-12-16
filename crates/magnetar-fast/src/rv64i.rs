@@ -43,16 +43,17 @@
 //!   - packed word selections, linear copies, load lane muxes, sign extension,
 //!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`, and load/store alignment!
 
-use crate::bus::{TAG_GF128, TAG_KECCAK, TAG_SHA256};
+use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_HINT, TAG_KECCAK, TAG_SHA256};
 use crate::field::Gf128;
 use crate::muldiv::{MulDivEvent, MulDivOp};
-use crate::precompile::gf128::Gf128Event;
+use crate::precompile::gf128::{Gf128DotEvent, Gf128Event};
 use crate::precompile::keccak::KeccakEvent;
 use crate::precompile::sha256::Sha256Event;
 use crate::precompile::PrecompileConfig;
 use crate::sparse_ram::{PagedRam, SparseInitialRam};
 use magnetar_spec::syscall::{
-    SYS_EXIT, SYS_GF128_MUL, SYS_KECCAK_PERMUTE, SYS_SHA256_COMPRESS,
+    SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_HINT_LEN,
+    SYS_KECCAK_PERMUTE, SYS_SHA256_COMPRESS,
 };
 use magnetar_spec::{decode, MachineConfig, Op, ProgramImage};
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,50 @@ pub const SCRATCH_REG: u8 = 32;
 pub const REG_PRECOMPILE_CID: u8 = 33;
 pub const REG_DMA_TMP: u8 = 34;
 pub const REG_RET_PC: u8 = 35;
+/// Virtual registers `x36..x39` holding the committed 32-byte `public_io_digest` via `SYS_COMMIT`.
+pub const REG_PUB_IO_0: u8 = 36;
+
+pub const DMA_OP_HINT_READ: u16 = encode_dma_op(TAG_HINT, true, 0);
+pub const DMA_OP_HINT_LEN: u16 = encode_dma_op(TAG_HINT, true, 1);
+
+/// Non-deterministic private witness stream consumed sequentially via `SYS_HINT` / `SYS_HINT_LEN`.
+#[derive(Clone, Debug, Default)]
+pub struct HintTape {
+    words: Vec<u64>,
+    cursor: usize,
+}
+
+impl HintTape {
+    #[inline]
+    pub fn new(words: Vec<u64>) -> Self {
+        Self { words, cursor: 0 }
+    }
+
+    /// Pack arbitrary bytes as little-endian 64-bit words (zero-padded to 8-byte boundary).
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut words = Vec::with_capacity((bytes.len() + 7) / 8);
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            words.push(u64::from_le_bytes(buf));
+        }
+        Self::new(words)
+    }
+
+    #[inline]
+    pub fn pop_u64(&mut self) -> u64 {
+        let v = self.words.get(self.cursor).copied().unwrap_or(0);
+        if self.cursor < self.words.len() {
+            self.cursor += 1;
+        }
+        v
+    }
+
+    #[inline]
+    pub fn remaining_words(&self) -> u64 {
+        self.words.len().saturating_sub(self.cursor) as u64
+    }
+}
 
 /// Pack `(tag, is_out, beat_idx)` into a non-zero `u16` per ROM entry.
 #[inline]
@@ -417,12 +462,12 @@ impl PreprocessedRom {
 
     #[inline]
     pub fn uses_precompiles(&self) -> bool {
-        self.precompile_cfg.any()
+        self.precompile_cfg.any_crypto()
     }
 
     #[inline]
     pub fn uses_bus_aux(&self) -> bool {
-        self.uses_muldiv() || self.uses_precompiles()
+        self.uses_muldiv() || self.precompile_cfg.any()
     }
 
     /// Returns `true` iff `mpc` lies inside a shared precompile dispatch/DMA stub
@@ -506,12 +551,18 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
     if !cfg.any() {
         return 0;
     }
-    let dispatch =
-        3 + 2 * (cfg.sha256 as usize + cfg.keccak as usize + cfg.gf128 as usize);
+    let dispatch = 3
+        + 2 * (cfg.sha256 as usize
+            + cfg.keccak as usize
+            + cfg.gf128 as usize
+            + cfg.gf128_dot as usize)
+        + if cfg.hint { 6 } else { 0 };
     let sha = if cfg.sha256 { 22 } else { 0 };
     let kec = if cfg.keccak { 77 } else { 0 };
     let gf = if cfg.gf128 { 10 } else { 0 };
-    dispatch + sha + kec + gf
+    let gf_dot = if cfg.gf128_dot { 72 } else { 0 };
+    let hint = if cfg.hint { 9 } else { 0 };
+    dispatch + sha + kec + gf + gf_dot + hint
 }
 
 /// Deterministically preprocess an RV64IM `ProgramImage` with explicit [`PrecompileConfig`].
@@ -1302,11 +1353,19 @@ pub fn preprocess_rv64i_with_precompiles(
         Vec::new()
     };
     if precompile_cfg.any() {
-        let dispatch_uops =
-            3 + 2 * (precompile_cfg.sha256 as usize + precompile_cfg.keccak as usize + precompile_cfg.gf128 as usize);
+        let dispatch_uops = 3
+            + 2 * (precompile_cfg.sha256 as usize
+                + precompile_cfg.keccak as usize
+                + precompile_cfg.gf128 as usize
+                + precompile_cfg.gf128_dot as usize)
+            + if precompile_cfg.hint { 6 } else { 0 };
         let sha_stub_mpc = dispatch_mpc + dispatch_uops as u16;
         let kec_stub_mpc = sha_stub_mpc + if precompile_cfg.sha256 { 22 } else { 0 };
         let gf_stub_mpc = kec_stub_mpc + if precompile_cfg.keccak { 77 } else { 0 };
+        let gf_dot_stub_mpc = gf_stub_mpc + if precompile_cfg.gf128 { 10 } else { 0 };
+        let hint_read_stub_mpc = gf_dot_stub_mpc + if precompile_cfg.gf128_dot { 72 } else { 0 };
+        let hint_len_stub_mpc = hint_read_stub_mpc + 2;
+        let commit_stub_mpc = hint_len_stub_mpc + 2;
         let mut push_stub = |row: BytecodeEntry, dma: u16| {
             entries.push(row);
             dma_ops.push(dma);
@@ -1364,6 +1423,46 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(m + 1, m + 2, gf_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        if precompile_cfg.gf128_dot {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_GF128_DOT16, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, gf_dot_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        if precompile_cfg.hint {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_HINT, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, hint_read_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_HINT_LEN, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, hint_len_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_COMMIT, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, commit_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
             );
             m += 2;
@@ -1452,6 +1551,106 @@ pub fn preprocess_rv64i_with_precompiles(
         }
         if precompile_cfg.gf128 {
             emit_dma_block(&mut push_stub, gf_stub_mpc, TAG_GF128, &[(10, 2), (11, 2)], 2);
+        }
+        if precompile_cfg.gf128_dot {
+            emit_dma_block(
+                &mut push_stub,
+                gf_dot_stub_mpc,
+                TAG_GF128_DOT,
+                &[(10, 2), (11, 32), (12, 32)],
+                2,
+            );
+        }
+        if precompile_cfg.hint {
+            // hint_read_stub (2 uops): non-deterministic u64 -> a0 (x10), JALR x0, REG_RET_PC
+            push_stub(
+                stub_row(
+                    hint_read_stub_mpc,
+                    hint_read_stub_mpc + 1,
+                    0,
+                    0,
+                    0,
+                    10,
+                    0,
+                    flag_bit(F_RD_MULDIV),
+                    StoreKind::None,
+                ),
+                DMA_OP_HINT_READ,
+            );
+            push_stub(
+                stub_row(
+                    hint_read_stub_mpc + 1,
+                    hint_read_stub_mpc + 2,
+                    0,
+                    REG_RET_PC,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            // hint_len_stub (2 uops): remaining hint word count -> a0 (x10), JALR x0, REG_RET_PC
+            push_stub(
+                stub_row(
+                    hint_len_stub_mpc,
+                    hint_len_stub_mpc + 1,
+                    0,
+                    0,
+                    0,
+                    10,
+                    0,
+                    flag_bit(F_RD_MULDIV),
+                    StoreKind::None,
+                ),
+                DMA_OP_HINT_LEN,
+            );
+            push_stub(
+                stub_row(
+                    hint_len_stub_mpc + 1,
+                    hint_len_stub_mpc + 2,
+                    0,
+                    REG_RET_PC,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            // commit_stub (5 uops): load 32-byte digest at *a0 into x36..x39, JALR x0, REG_RET_PC
+            for i in 0..4u8 {
+                push_stub(
+                    stub_row(
+                        commit_stub_mpc + i as u16,
+                        commit_stub_mpc + i as u16 + 1,
+                        0b111,
+                        10,
+                        0,
+                        REG_PUB_IO_0 + i,
+                        (i as u64) * 8,
+                        flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_MEM) | flag_bit(F_RD_LD),
+                        StoreKind::None,
+                    ),
+                    0,
+                );
+            }
+            push_stub(
+                stub_row(
+                    commit_stub_mpc + 4,
+                    commit_stub_mpc + 5,
+                    0,
+                    REG_RET_PC,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR),
+                    StoreKind::None,
+                ),
+                0,
+            );
         }
     }
     debug_assert_eq!(entries.len(), halt_mpc as usize);
@@ -1579,6 +1778,8 @@ pub struct CompactTrace {
     pub keccak_events: Vec<KeccakEvent>,
     /// Ordered active `SYS_GF128_MUL` coprocessor events.
     pub gf128_events: Vec<Gf128Event>,
+    /// Ordered active `SYS_GF128_DOT16` coprocessor events.
+    pub gf128_dot_events: Vec<Gf128DotEvent>,
 }
 
 /// Compute 64-bit ripple-carry adder carries `c_1..c_64` (`c_64` at bit 63) and `sum`.
@@ -1614,6 +1815,10 @@ pub struct SegmentExecution {
     pub halted: bool,
     pub next_mpc: u16,
     pub end_regs: [u64; NUM_VIRTUAL_REGS],
+    /// Sorted unique 32-bit word addresses accessed in this segment (always includes `0`).
+    pub touched_addrs: Vec<u32>,
+    /// Committed 32-byte guest public output digest (`SYS_COMMIT` -> virtual `x36..x39`).
+    pub public_io_digest: [u8; 32],
 }
 
 /// Execute a preprocessed RV64I program over sparse 4 KiB-paged RAM (`PagedRam`,
@@ -1624,11 +1829,23 @@ pub fn execute_compact_sparse(
     initial_ram: &SparseInitialRam,
     target_cycles: usize,
 ) -> Result<CompactTrace, Rv64Error> {
+    let mut hint = HintTape::default();
+    execute_compact_sparse_with_hints(rom, initial_ram, &mut hint, target_cycles)
+}
+
+/// Execute with non-deterministic private witness `hint_tape` (`SYS_HINT` / `SYS_HINT_LEN`).
+pub fn execute_compact_sparse_with_hints(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    target_cycles: usize,
+) -> Result<CompactTrace, Rv64Error> {
     let mut ram = PagedRam::from_initial(initial_ram);
-    let seg = execute_segment_in_place(
+    let seg = execute_segment_in_place_with_hints(
         rom,
         &mut ram,
         initial_ram.clone(),
+        hint_tape,
         rom.entry_mpc,
         [0u64; NUM_VIRTUAL_REGS],
         target_cycles,
@@ -1648,7 +1865,78 @@ pub fn execute_segment_in_place(
     target_cycles: usize,
     require_halt: bool,
 ) -> Result<SegmentExecution, Rv64Error> {
+    let mut hint = HintTape::default();
+    execute_segment_in_place_with_hints(
+        rom,
+        ram,
+        initial_ram_snapshot,
+        &mut hint,
+        start_mpc,
+        start_regs,
+        target_cycles,
+        require_halt,
+    )
+}
+
+/// Execute until clean halt (`halt_mpc`) and pad to the tightest power of two `>= 16`
+/// in a single pass with zero wasted padding cycles!
+pub fn execute_to_halt_auto_pad(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    max_cycles: usize,
+) -> Result<SegmentExecution, Rv64Error> {
+    let mut ram = PagedRam::from_initial(initial_ram);
+    execute_window_core(
+        rom,
+        &mut ram,
+        initial_ram.clone(),
+        hint_tape,
+        rom.entry_mpc,
+        [0u64; NUM_VIRTUAL_REGS],
+        None,
+        max_cycles,
+        true,
+    )
+}
+
+/// Execute a single fixed window in place on `ram` with mutable non-deterministic `hint_tape`.
+pub fn execute_segment_in_place_with_hints(
+    rom: &PreprocessedRom,
+    ram: &mut PagedRam,
+    initial_ram_snapshot: SparseInitialRam,
+    hint_tape: &mut HintTape,
+    start_mpc: u16,
+    start_regs: [u64; NUM_VIRTUAL_REGS],
+    target_cycles: usize,
+    require_halt: bool,
+) -> Result<SegmentExecution, Rv64Error> {
     assert!(target_cycles.is_power_of_two() && target_cycles >= 2);
+    execute_window_core(
+        rom,
+        ram,
+        initial_ram_snapshot,
+        hint_tape,
+        start_mpc,
+        start_regs,
+        Some(target_cycles),
+        target_cycles,
+        require_halt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_window_core(
+    rom: &PreprocessedRom,
+    ram: &mut PagedRam,
+    initial_ram_snapshot: SparseInitialRam,
+    hint_tape: &mut HintTape,
+    start_mpc: u16,
+    start_regs: [u64; NUM_VIRTUAL_REGS],
+    fixed_target: Option<usize>,
+    max_cycles: usize,
+    require_halt: bool,
+) -> Result<SegmentExecution, Rv64Error> {
     let ram_words = 1usize << rom.ram_addr_bits;
     let mut ram_word0 = ram.read_word(0);
     let initial_ram_owned = initial_ram_snapshot;
@@ -1656,25 +1944,36 @@ pub fn execute_segment_in_place(
     let mut regs = start_regs;
     let mut cur_mpc = start_mpc;
 
-    let mut mpc = vec![0u16; target_cycles];
-    let mut rs1_val = vec![0u64; target_cycles];
-    let mut rs2_val = vec![0u64; target_cycles];
-    let mut rd_val = vec![0u64; target_cycles];
-    let mut reg_inc = vec![0u64; target_cycles];
-    let mut ram_addr = vec![0u32; target_cycles];
-    let mut ram_old = vec![0u64; target_cycles];
-    let mut ram_inc = vec![0u64; target_cycles];
+    let cap = fixed_target.unwrap_or_else(|| max_cycles.min(4096));
+    let mut mpc = Vec::with_capacity(cap);
+    let mut rs1_val = Vec::with_capacity(cap);
+    let mut rs2_val = Vec::with_capacity(cap);
+    let mut rd_val = Vec::with_capacity(cap);
+    let mut reg_inc = Vec::with_capacity(cap);
+    let mut ram_addr = Vec::with_capacity(cap);
+    let mut ram_old = Vec::with_capacity(cap);
+    let mut ram_inc = Vec::with_capacity(cap);
 
-    let mut executed_cycles = target_cycles;
+    let mut executed_cycles = fixed_target.unwrap_or(0);
     let mut halted_recorded = false;
+    let mut target_limit = fixed_target;
     let mut muldiv_events = Vec::new();
     let mut sha256_events = Vec::new();
     let mut keccak_events = Vec::new();
     let mut gf128_events = Vec::new();
-    let mut dma_in_buf = [0u64; 25];
+    let mut gf128_dot_events = Vec::new();
+    let mut dma_in_buf = [0u64; 66];
     let mut dma_out_buf = [0u64; 25];
 
-    for cyc in 0..target_cycles {
+    loop {
+        let cyc = mpc.len();
+        if let Some(lim) = target_limit {
+            if cyc >= lim {
+                break;
+            }
+        } else if cyc >= max_cycles {
+            return Err(Rv64Error::CycleLimit(max_cycles));
+        }
         if cur_mpc == rom.trap_mpc {
             return Err(Rv64Error::Trap(cur_mpc));
         }
@@ -1684,6 +1983,9 @@ pub fn execute_segment_in_place(
         if cur_mpc == rom.halt_mpc && !halted_recorded {
             executed_cycles = cyc;
             halted_recorded = true;
+            if target_limit.is_none() {
+                target_limit = Some(cyc.next_power_of_two().max(16));
+            }
         }
 
         let r1 = regs[e.rs1 as usize];
@@ -1790,9 +2092,15 @@ pub fn execute_segment_in_place(
         // Shift
         let shift_out = e.shift_op.apply(alu_a, e.shift_amt);
 
-        // Execute precompile DMA input capture / output fetch cleanly before `rd_v` mux!
+        // Execute precompile DMA / non-deterministic Hint capture cleanly before `rd_v` mux!
         let precompile_out_rd = if let Some((tag, is_out, beat)) = dma_op {
-            if !is_out {
+            if tag == TAG_HINT {
+                match (is_out, beat) {
+                    (true, 0) => Some(hint_tape.pop_u64()),
+                    (true, 1) => Some(hint_tape.remaining_words()),
+                    _ => Some(0),
+                }
+            } else if !is_out {
                 dma_in_buf[beat as usize] = r_old;
                 match (tag, beat) {
                     (TAG_SHA256, 11) => {
@@ -1805,7 +2113,7 @@ pub fn execute_segment_in_place(
                         sha256_events.push(ev);
                     }
                     (TAG_KECCAK, 24) => {
-                        let ev = KeccakEvent::eval(r2, dma_in_buf);
+                        let ev = KeccakEvent::eval(r2, dma_in_buf[..25].try_into().unwrap());
                         dma_out_buf.copy_from_slice(&ev.state_out);
                         keccak_events.push(ev);
                     }
@@ -1820,6 +2128,12 @@ pub fn execute_segment_in_place(
                         dma_out_buf[0] = ev.c_lo;
                         dma_out_buf[1] = ev.c_hi;
                         gf128_events.push(ev);
+                    }
+                    (TAG_GF128_DOT, 65) => {
+                        let ev = Gf128DotEvent::from_dma_words(r2, &dma_in_buf);
+                        dma_out_buf[0] = ev.acc_out[0];
+                        dma_out_buf[1] = ev.acc_out[1];
+                        gf128_dot_events.push(ev);
                     }
                     _ => {}
                 }
@@ -1932,18 +2246,19 @@ pub fn execute_segment_in_place(
             e.fallthrough_mpc
         };
 
-        mpc[cyc] = cur_mpc;
-        rs1_val[cyc] = r1;
-        rs2_val[cyc] = r2;
-        rd_val[cyc] = rd_v;
-        reg_inc[cyc] = r_reg_inc;
-        ram_addr[cyc] = r_addr;
-        ram_old[cyc] = r_old;
-        ram_inc[cyc] = r_inc;
+        mpc.push(cur_mpc);
+        rs1_val.push(r1);
+        rs2_val.push(r2);
+        rd_val.push(rd_v);
+        reg_inc.push(r_reg_inc);
+        ram_addr.push(r_addr);
+        ram_old.push(r_old);
+        ram_inc.push(r_inc);
 
         cur_mpc = next_mpc;
     }
 
+    let target_cycles = mpc.len();
     let halted = halted_recorded || cur_mpc == rom.halt_mpc;
     if require_halt && !halted {
         return Err(Rv64Error::CycleLimit(target_cycles));
@@ -1951,6 +2266,17 @@ pub fn execute_segment_in_place(
 
     let mut final_regs = [0u64; 32];
     final_regs.copy_from_slice(&regs[..32]);
+
+    let mut touched_addrs = ram_addr.clone();
+    touched_addrs.push(0);
+    touched_addrs.sort_unstable();
+    touched_addrs.dedup();
+
+    let mut public_io_digest = [0u8; 32];
+    for i in 0..4 {
+        public_io_digest[i * 8..(i + 1) * 8]
+            .copy_from_slice(&regs[REG_PUB_IO_0 as usize + i].to_le_bytes());
+    }
 
     Ok(SegmentExecution {
         trace: CompactTrace {
@@ -1971,10 +2297,13 @@ pub fn execute_segment_in_place(
             sha256_events,
             keccak_events,
             gf128_events,
+            gf128_dot_events,
         },
         halted,
         next_mpc: cur_mpc,
         end_regs: regs,
+        touched_addrs,
+        public_io_digest,
     })
 }
 

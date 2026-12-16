@@ -11,12 +11,19 @@
 
 use crate::field::{eq_table, ByteBitLut, Gf128};
 use crate::magnetar::{
-    finish_magnetar_open, prove_magnetar_before_open, push_onehot_claims, push_word_claim,
-    verify_magnetar_before_open, MagnetarError, MagnetarProof, MagnetarTimings,
+    commit_magnetar_segment, finish_magnetar_open, prove_magnetar_committed, push_onehot_claims,
+    push_word_claim, rom_digest, verify_magnetar_before_open, MagnetarError, MagnetarProof,
+    MagnetarTimings,
+};
+use crate::mem_cont::{
+    commit_mem_scrub, prove_mem_cont_segment, prove_mem_scrub, verify_mem_cont_segment,
+    verify_mem_scrub, MemContChallenges, MemContError, MemContSegmentProof, MemScrubProof,
+    MemTableWitness,
 };
 use crate::mosaic::{verify_mosaic, BitClaim, MosaicError};
 use crate::rv64i::{
-    execute_segment_in_place, PreprocessedRom, Rv64Error, NUM_VIRTUAL_REGS, REG_ADDR_BITS,
+    execute_segment_in_place_with_hints, HintTape, PreprocessedRom, Rv64Error, NUM_VIRTUAL_REGS,
+    REG_ADDR_BITS, REG_PUB_IO_0,
 };
 use crate::sparse_ram::{PagedRam, SparseInitialRam, SplitEqLookup};
 use crate::sumcheck::{prove_product2, verify_sumcheck, SumcheckProof};
@@ -28,6 +35,7 @@ use crate::virtual_spartan::VirtualSpartanBoundaries;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -46,6 +54,8 @@ pub enum ContinuationError {
     TwistShout(#[from] TwistShoutError),
     #[error(transparent)]
     Mosaic(#[from] MosaicError),
+    #[error(transparent)]
+    MemCont(#[from] MemContError),
 }
 
 mod serde_regs64 {
@@ -128,15 +138,15 @@ pub struct DeltaLinkProof {
     pub addr_virt_proof: AddrVirtProof,
 }
 
-/// Proof for one fixed execution window + its outbound register & RAM boundary links.
+/// Proof for one fixed execution window + its O(1) outbound register & RAM links.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SegmentProof {
     pub boundary: SegmentBoundary,
     pub proof: MagnetarProof,
     /// Present iff `seg_idx + 1 < total_segments`.
     pub reg_end_link: Option<DeltaLinkProof>,
-    /// `ram_delta_links[k]` links `seg_idx` -> `seg_idx + 1 + k` at target `(r_bit, r_k)`.
-    pub ram_delta_links: Vec<DeltaLinkProof>,
+    /// O(1)-boundary cross-segment offline memory checking proof (`TAG_MEM_CONT`).
+    pub mem_cont: MemContSegmentProof,
 }
 
 /// Complete multi-segment Magnetar continuation proof!
@@ -144,12 +154,16 @@ pub struct SegmentProof {
 pub struct SegmentedProof {
     pub window_log_cycles: usize,
     pub segments: Vec<SegmentProof>,
+    /// Global InitScrub / FinalScrub proof closing all `mem_cont` accumulators.
+    pub mem_scrub: MemScrubProof,
     /// Final architectural registers `x0..x31` of the last halted segment.
     pub final_regs: [u64; 32],
+    /// Committed 32-byte guest public output digest (`SYS_COMMIT` -> `x36..x39`).
+    pub public_io_digest: [u8; 32],
 }
 
 #[inline]
-fn regs_to_sparse(regs: &[u64; NUM_VIRTUAL_REGS]) -> SparseInitialRam {
+pub(crate) fn regs_to_sparse(regs: &[u64; NUM_VIRTUAL_REGS]) -> SparseInitialRam {
     let entries = regs
         .iter()
         .enumerate()
@@ -160,7 +174,11 @@ fn regs_to_sparse(regs: &[u64; NUM_VIRTUAL_REGS]) -> SparseInitialRam {
 }
 
 #[inline]
-fn eval_reg_array_mle(regs: &[u64; NUM_VIRTUAL_REGS], r_bit: &[Gf128], r_k: &[Gf128]) -> Gf128 {
+pub(crate) fn eval_reg_array_mle(
+    regs: &[u64; NUM_VIRTUAL_REGS],
+    r_bit: &[Gf128],
+    r_k: &[Gf128],
+) -> Gf128 {
     let eq_bit = eq_table(r_bit);
     let lut = ByteBitLut::from_weights(&eq_bit);
     let eq_k = eq_table(r_k);
@@ -184,7 +202,7 @@ fn vs_boundaries_for(rom: &PreprocessedRom, b: &SegmentBoundary) -> VirtualSpart
     }
 }
 
-fn prove_delta_link(
+pub(crate) fn prove_delta_link(
     digits: &[&[u8]],
     c_bits: usize,
     base_comp: usize,
@@ -258,7 +276,7 @@ fn prove_delta_link(
     }
 }
 
-fn verify_delta_link(
+pub(crate) fn verify_delta_link(
     d: usize,
     c_bits: usize,
     base_comp: usize,
@@ -295,11 +313,42 @@ fn verify_delta_link(
     Ok(proof.delta_eval)
 }
 
+fn derive_mem_cont_challenges(
+    rom: &PreprocessedRom,
+    public_ram_digest: &[u8; 32],
+    boundaries: &[SegmentBoundary],
+    seg_roots: &[[u8; 32]],
+    scrub_root: &[u8; 32],
+) -> MemContChallenges {
+    let mut t = Transcript::new(b"magnetar-mem-cont-v1");
+    t.absorb_bytes(b"rom-digest", &rom_digest(rom));
+    t.absorb_bytes(b"init-ram-digest", public_ram_digest);
+    t.absorb_u64(b"num-segs", boundaries.len() as u64);
+    for (b, root) in boundaries.iter().zip(seg_roots.iter()) {
+        t.absorb_bytes(b"seg-boundary", &b.digest());
+        t.absorb_bytes(b"seg-root", root);
+    }
+    t.absorb_bytes(b"scrub-root", scrub_root);
+    MemContChallenges::sample(&mut t)
+}
+
 /// Execute `rom` across fixed windows of `2^window_log_cycles` virtual cycles, commit &
-/// prove all segments in parallel, and emit chained continuation proofs!
+/// prove all segments in parallel via 2-Pass `TAG_MEM_CONT` O(1) memory checking.
 pub fn prove_segmented(
     rom: &PreprocessedRom,
     initial_ram: &SparseInitialRam,
+    window_log_cycles: usize,
+    max_segments: usize,
+) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
+    let mut hint = HintTape::default();
+    prove_segmented_with_hints(rom, initial_ram, &mut hint, window_log_cycles, max_segments)
+}
+
+/// Execute & prove segmented RV64IM execution with a private [`HintTape`] (`SYS_HINT` / `SYS_COMMIT`).
+pub fn prove_segmented_with_hints(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
     window_log_cycles: usize,
     max_segments: usize,
 ) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
@@ -307,22 +356,27 @@ pub fn prove_segmented(
     let window_cycles = 1usize << window_log_cycles;
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
 
-    // 1. Sequential trace generation & window partitioning (10-100x faster than proving!)
+    // 1. Sequential trace generation & per-segment touched-address boundary extraction
     let mut ram = PagedRam::from_initial(initial_ram);
     let mut cur_mpc = rom.entry_mpc;
     let mut cur_regs = [0u64; NUM_VIRTUAL_REGS];
+    let mut ram_last_ts: HashMap<u32, u16> = HashMap::new();
 
     let mut seg_traces = Vec::new();
     let mut seg_boundaries = Vec::new();
     let mut seg_start_regs_sparse = Vec::new();
+    let mut seg_mem_witnesses = Vec::new();
+    let mut seg_touched_init_rams = Vec::new();
+    let mut touched_per_seg = Vec::new();
+    let mut public_io_digest = [0u8; 32];
 
     for seg_idx in 0..max_segments {
-        let ram_snap = ram.to_sparse_initial_ram();
         let start_regs_sparse = regs_to_sparse(&cur_regs);
-        let exec = execute_segment_in_place(
+        let exec = execute_segment_in_place_with_hints(
             rom,
             &mut ram,
-            ram_snap,
+            SparseInitialRam::new(),
+            hint_tape,
             cur_mpc,
             cur_regs,
             window_cycles,
@@ -346,9 +400,34 @@ pub fn prove_segmented(
         cur_mpc = exec.next_mpc;
         cur_regs = exec.end_regs;
         let halted = exec.halted;
+        public_io_digest = exec.public_io_digest;
+
+        // Determine exact `v_init` (first `ram_old` observed for each `addr`, fallback `ram.read_word(addr)`)
+        // and `v_final = ram.read_word(addr)` for each unique sorted `addr ∈ touched_addrs`.
+        let mut first_old: HashMap<u32, u64> = HashMap::with_capacity(exec.touched_addrs.len() * 2);
+        for (&addr, &old) in exec.trace.ram_addr.iter().zip(exec.trace.ram_old.iter()) {
+            first_old.entry(addr).or_insert(old);
+        }
+        let mut mem_entries = Vec::with_capacity(exec.touched_addrs.len());
+        let mut touched_nonzero = Vec::new();
+        for &addr in &exec.touched_addrs {
+            let vf = ram.read_word(addr);
+            let vi = first_old.get(&addr).copied().unwrap_or(vf);
+            let ts = ram_last_ts.get(&addr).copied().unwrap_or(0);
+            ram_last_ts.insert(addr, (seg_idx + 1) as u16);
+            mem_entries.push((addr, vi, vf, ts));
+            if vi != 0 {
+                touched_nonzero.push((addr, vi));
+            }
+        }
+        let witness = MemTableWitness::build(rom.ram_addr_bits, seg_idx as u16, mem_entries);
+
         seg_traces.push(exec.trace);
         seg_boundaries.push(boundary);
         seg_start_regs_sparse.push(start_regs_sparse);
+        seg_mem_witnesses.push(witness);
+        seg_touched_init_rams.push(SparseInitialRam::from_pairs(touched_nonzero));
+        touched_per_seg.push(exec.touched_addrs);
 
         if halted {
             break;
@@ -357,117 +436,152 @@ pub fn prove_segmented(
             return Err(ContinuationError::SegmentLimit(max_segments));
         }
     }
-    drop(ram);
-
     let s_count = seg_traces.len();
-    let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
 
-    // 2. Parallel pass: Commit P_G & prove Steps 2..6 for ALL `S` segments!
-    let prepared_res: Vec<Result<_, MagnetarError>> = seg_traces
+    // 2. Pass 1 (Parallel `rayon`): Commit all `S` segment `P_G`s + global `MemScrub`!
+    let scrub_committed = commit_mem_scrub(
+        rom.ram_addr_bits,
+        s_count,
+        initial_ram,
+        &mut ram,
+        &touched_per_seg,
+        &ram_last_ts,
+    )?;
+    drop(ram);
+    drop(touched_per_seg);
+    drop(ram_last_ts);
+
+    let committed_res: Vec<Result<_, MagnetarError>> = seg_traces
         .into_par_iter()
-        .zip(seg_boundaries.par_iter())
-        .zip(seg_start_regs_sparse.par_iter())
-        .map(|((trace, b), s_regs)| {
-            let bounds = vs_boundaries_for(rom, b);
-            let ctx = b.digest();
-            prove_magnetar_before_open(
-                rom,
-                trace,
-                bounds,
-                s_regs,
-                &public_ram_digest,
-                Some(&ctx),
-                true,
-                Some(&r1cs),
-            )
-        })
+        .zip(seg_mem_witnesses.par_iter())
+        .map(|(trace, mw)| commit_magnetar_segment(rom, trace, Some(mw)))
         .collect();
-    let mut prepared = Vec::with_capacity(s_count);
-    for r in prepared_res {
-        prepared.push(r?);
+    let mut committed_segs = Vec::with_capacity(s_count);
+    let mut seg_roots = Vec::with_capacity(s_count);
+    for res in committed_res {
+        let cs = res?;
+        seg_roots.push(cs.commitment.root);
+        committed_segs.push(cs);
     }
 
-    // Collect every segment's `(ram_r_bit, ram_r_k)` target point for chained RAM deltas!
-    let target_ram_pts: Vec<(Vec<Gf128>, Vec<Gf128>)> = prepared
-        .iter()
-        .map(|p| (p.ram_r_bit.clone(), p.ram_r_k.clone()))
-        .collect();
+    // 3. Derive global Fiat–Shamir `MemContChallenges` bound to ALL commitments!
+    let global_ch = derive_mem_cont_challenges(
+        rom,
+        &public_ram_digest,
+        &seg_boundaries,
+        &seg_roots,
+        &scrub_committed.commitment.root,
+    );
+    let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
 
-    // 3. Parallel pass: Emit `RegEndLink` + `RamDeltaLink`s + single `MosaicPCS` open per segment!
-    let finalized: Vec<Result<(SegmentProof, MagnetarTimings), MagnetarError>> = prepared
-        .into_par_iter()
-        .zip(seg_boundaries.into_par_iter())
-        .enumerate()
-        .map(|(u, (mut prep, boundary))| {
-            let reg_end_link = if u + 1 < s_count {
-                let r_end_bit = prep.transcript.challenge_vec(6);
-                let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
-                let wa_refs: Vec<&[u8]> = prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
-                let link = prove_delta_link(
-                    &wa_refs,
-                    3,
-                    14,
-                    &prep.reg_inc,
-                    8,
-                    &r_end_bit,
-                    &r_end_k,
-                    &mut prep.mosaic_claims,
-                    &mut prep.transcript,
-                );
-                debug_assert_eq!(
-                    link.delta_eval,
-                    eval_reg_array_mle(&boundary.start_regs, &r_end_bit, &r_end_k)
-                        + eval_reg_array_mle(&boundary.end_regs, &r_end_bit, &r_end_k)
-                );
-                Some(link)
-            } else {
-                None
-            };
+    // 4. Pass 2 (Parallel `rayon`): Prove CPU/Twist/Shout + `MemCont` + `RegEndLink` + `MosaicPCS` open!
+    let mut scrub_transcript = Transcript::new(b"magnetar-mem-scrub-v1");
+    scrub_transcript.absorb_bytes(b"rom-digest", &rom_digest(rom));
+    scrub_transcript.absorb_bytes(b"init-ram-digest", &public_ram_digest);
+    scrub_transcript.absorb_u64(b"num-segs", s_count as u64);
 
-            let ram_drefs: Vec<&[u8]> = prep.ram_digits.iter().map(|v| v.as_slice()).collect();
-            let mut ram_delta_links = Vec::with_capacity(s_count.saturating_sub(u + 1));
-            for s in (u + 1)..s_count {
-                let (ref r_bit_s, ref r_k_s) = target_ram_pts[s];
-                let link = prove_delta_link(
-                    &ram_drefs,
-                    4,
-                    16,
-                    &prep.ram_inc,
-                    9,
-                    r_bit_s,
-                    r_k_s,
-                    &mut prep.mosaic_claims,
-                    &mut prep.transcript,
-                );
-                ram_delta_links.push(link);
-            }
+    let (finalized_res, mem_scrub) = rayon::join(
+        || {
+            committed_segs
+                .into_par_iter()
+                .zip(seg_boundaries.into_par_iter())
+                .zip(seg_start_regs_sparse.par_iter())
+                .zip(seg_touched_init_rams.par_iter())
+                .zip(seg_mem_witnesses.par_iter())
+                .enumerate()
+                .map(|(u, ((((cs, boundary), s_regs), t_ram), mw))| {
+                    let bounds = vs_boundaries_for(rom, &boundary);
+                    let ctx = boundary.digest();
+                    let mut prep = prove_magnetar_committed(
+                        rom,
+                        cs,
+                        bounds,
+                        s_regs,
+                        &public_ram_digest,
+                        Some(&ctx),
+                        Some(t_ram),
+                        true,
+                        Some(&r1cs),
+                    )?;
 
-            // Free temporary continuation slices BEFORE Ligerito open!
-            prep.reg_wa_digits.clear();
-            prep.reg_wa_digits.shrink_to_fit();
-            prep.ram_digits.clear();
-            prep.ram_digits.shrink_to_fit();
-            prep.reg_inc.clear();
-            prep.reg_inc.shrink_to_fit();
-            prep.ram_inc.clear();
-            prep.ram_inc.shrink_to_fit();
+                    let cw = prep.comp_mem_words.expect("mem_cont enabled");
+                    let coh = prep.comp_mem_oh_base.expect("mem_cont enabled");
+                    let ram_drefs: Vec<&[u8]> =
+                        prep.ram_digits.iter().map(|v| v.as_slice()).collect();
+                    let mem_cont = prove_mem_cont_segment(
+                        u,
+                        boundary.log_cycles,
+                        rom.ram_addr_bits,
+                        cw,
+                        coh,
+                        &prep.ram_addr,
+                        &ram_drefs,
+                        &prep.ram_inc,
+                        &prep.ram_r_bit,
+                        &prep.ram_r_k,
+                        prep.ram_m0_eval,
+                        mw,
+                        &global_ch,
+                        &mut prep.mosaic_claims,
+                        &mut prep.transcript,
+                    );
 
-            let (proof, timings) = finish_magnetar_open(prep)?;
-            Ok((
-                SegmentProof {
-                    boundary,
-                    proof,
-                    reg_end_link,
-                    ram_delta_links,
-                },
-                timings,
-            ))
-        })
-        .collect();
+                    let reg_end_link = if u + 1 < s_count {
+                        let r_end_bit = prep.transcript.challenge_vec(6);
+                        let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+                        let wa_refs: Vec<&[u8]> =
+                            prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
+                        let link = prove_delta_link(
+                            &wa_refs,
+                            3,
+                            14,
+                            &prep.reg_inc,
+                            8,
+                            &r_end_bit,
+                            &r_end_k,
+                            &mut prep.mosaic_claims,
+                            &mut prep.transcript,
+                        );
+                        debug_assert_eq!(
+                            link.delta_eval,
+                            eval_reg_array_mle(&boundary.start_regs, &r_end_bit, &r_end_k)
+                                + eval_reg_array_mle(&boundary.end_regs, &r_end_bit, &r_end_k)
+                        );
+                        Some(link)
+                    } else {
+                        None
+                    };
+
+                    prep.reg_wa_digits.clear();
+                    prep.reg_wa_digits.shrink_to_fit();
+                    prep.ram_digits.clear();
+                    prep.ram_digits.shrink_to_fit();
+                    prep.ram_addr.clear();
+                    prep.ram_addr.shrink_to_fit();
+                    prep.reg_inc.clear();
+                    prep.reg_inc.shrink_to_fit();
+                    prep.ram_inc.clear();
+                    prep.ram_inc.shrink_to_fit();
+
+                    let (proof, timings) = finish_magnetar_open(prep)?;
+                    Ok::<_, MagnetarError>((
+                        SegmentProof {
+                            boundary,
+                            proof,
+                            reg_end_link,
+                            mem_cont,
+                        },
+                        timings,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        },
+        || prove_mem_scrub(scrub_committed, &global_ch, &mut scrub_transcript),
+    );
 
     let mut segments = Vec::with_capacity(s_count);
     let mut timings = Vec::with_capacity(s_count);
-    for item in finalized {
+    for item in finalized_res {
         let (sp, tm) = item?;
         segments.push(sp);
         timings.push(tm);
@@ -480,7 +594,9 @@ pub fn prove_segmented(
         SegmentedProof {
             window_log_cycles,
             segments,
+            mem_scrub: mem_scrub?,
             final_regs,
+            public_io_digest,
         },
         timings,
     ))
@@ -551,61 +667,87 @@ pub fn verify_segmented(
             if proof.final_regs != expected_final_32 {
                 return Err(ContinuationError::Verify("final_regs mismatch with last segment end_regs"));
             }
-        }
-        if seg.ram_delta_links.len() != s_count - 1 - s {
-            return Err(ContinuationError::Verify("ram_delta_links length mismatch"));
+            let mut expected_pub_io = [0u8; 32];
+            for i in 0..4 {
+                expected_pub_io[i * 8..(i + 1) * 8]
+                    .copy_from_slice(&b.end_regs[REG_PUB_IO_0 as usize + i].to_le_bytes());
+            }
+            if proof.public_io_digest != expected_pub_io {
+                return Err(ContinuationError::Verify(
+                    "public_io_digest mismatch with last segment x36..x39",
+                ));
+            }
         }
     }
 
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
+    let boundaries: Vec<SegmentBoundary> =
+        proof.segments.iter().map(|s| s.boundary.clone()).collect();
+    let seg_roots: Vec<[u8; 32]> = proof
+        .segments
+        .iter()
+        .map(|s| s.proof.commitment.root)
+        .collect();
+    let global_ch = derive_mem_cont_challenges(
+        rom,
+        &public_ram_digest,
+        &boundaries,
+        &seg_roots,
+        &proof.mem_scrub.commitment.root,
+    );
     let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
-    let ram_d = rom.ram_addr_bits / 4;
 
-    // 2. Verify Steps 2..6 of each segment `s`, resolving `M_s(r_bit, r_k) = M_0^pub + sum_{u < s} Delta_u`
-    let mut prepared = Vec::with_capacity(s_count);
+    // 2. Verify every segment `s` (Steps 2..6 + `MemCont` + `RegEndLink` + single `MosaicPCS` open)
+    let mut total_seg_read = Gf128::ONE;
+    let mut total_seg_write = Gf128::ONE;
+
     for (s, seg) in proof.segments.iter().enumerate() {
         let b = &seg.boundary;
         let bounds = vs_boundaries_for(rom, b);
         let ctx = b.digest();
         let start_regs_sparse = regs_to_sparse(&b.start_regs);
 
-        let mut resolver = |r_bit: &[Gf128], r_k: &[Gf128]| -> Result<Gf128, TwistShoutError> {
-            let mut m = if initial_ram.is_empty() {
-                Gf128::ZERO
-            } else {
-                let eq_bit = eq_table(r_bit);
-                let lut = ByteBitLut::from_weights(&eq_bit);
-                initial_ram.eval_mle(&lut, r_k)
-            };
-            for u in 0..s {
-                m += proof.segments[u].ram_delta_links[s - u - 1].delta_eval;
-            }
-            Ok(m)
+        let mut resolver = |_: &[Gf128], _: &[Gf128]| -> Result<Gf128, TwistShoutError> {
+            Ok(seg.mem_cont.m_init_eval)
         };
 
-        let prep = verify_magnetar_before_open(
+        let mut prep = verify_magnetar_before_open(
             rom,
             &public_ram_digest,
-            if s == 0 { Some(initial_ram) } else { None },
-            if s > 0 { Some(&mut resolver) } else { None },
+            None,
+            Some(&mut resolver),
             &start_regs_sparse,
             bounds,
             Some(&ctx),
+            Some(seg.mem_cont.table.log_rows),
             &seg.proof,
             Some(&r1cs),
         )?;
-        prepared.push(prep);
-    }
 
-    // 3. Verify `RegEndLink` + all outbound `RamDeltaLink`s, then verify each segment's single `MosaicPCS` opening!
-    let target_ram_pts: Vec<(Vec<Gf128>, Vec<Gf128>)> = prepared
-        .iter()
-        .map(|p| (p.ram_r_bit.clone(), p.ram_r_k.clone()))
-        .collect();
+        let cw = prep
+            .comp_mem_words
+            .ok_or(ContinuationError::Verify("missing comp_mem_words"))?;
+        let coh = prep
+            .comp_mem_oh_base
+            .ok_or(ContinuationError::Verify("missing comp_mem_oh_base"))?;
 
-    for (u, (mut prep, seg)) in prepared.into_iter().zip(proof.segments.iter()).enumerate() {
-        let b = &seg.boundary;
-        if u + 1 < s_count {
+        let (read_prod, write_prod) = verify_mem_cont_segment(
+            s,
+            b.log_cycles,
+            rom.ram_addr_bits,
+            cw,
+            coh,
+            &prep.ram_r_bit,
+            &prep.ram_r_k,
+            &global_ch,
+            &seg.mem_cont,
+            &mut prep.mosaic_claims,
+            &mut prep.transcript,
+        )?;
+        total_seg_read *= read_prod;
+        total_seg_write *= write_prod;
+
+        if s + 1 < s_count {
             let r_end_bit = prep.transcript.challenge_vec(6);
             let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
             let link = seg.reg_end_link.as_ref().unwrap();
@@ -627,22 +769,6 @@ pub fn verify_segmented(
                 return Err(ContinuationError::Verify("reg_end_link boundary mismatch"));
             }
         }
-        for s in (u + 1)..s_count {
-            let (ref r_bit_s, ref r_k_s) = target_ram_pts[s];
-            let link = &seg.ram_delta_links[s - u - 1];
-            verify_delta_link(
-                ram_d,
-                4,
-                16,
-                9,
-                b.log_cycles,
-                r_bit_s,
-                r_k_s,
-                link,
-                &mut prep.mosaic_claims,
-                &mut prep.transcript,
-            )?;
-        }
 
         verify_mosaic(
             &prep.layout,
@@ -651,6 +777,26 @@ pub fn verify_segmented(
             &seg.proof.mosaic_proof,
             &mut prep.transcript,
         )?;
+    }
+
+    // 3. Verify global `InitScrub` / `FinalScrub` and check multiset product balance!
+    let mut scrub_transcript = Transcript::new(b"magnetar-mem-scrub-v1");
+    scrub_transcript.absorb_bytes(b"rom-digest", &rom_digest(rom));
+    scrub_transcript.absorb_bytes(b"init-ram-digest", &public_ram_digest);
+    scrub_transcript.absorb_u64(b"num-segs", s_count as u64);
+    let (init_write_prod, final_read_prod) = verify_mem_scrub(
+        rom.ram_addr_bits,
+        s_count,
+        initial_ram,
+        &global_ch,
+        &proof.mem_scrub,
+        &mut scrub_transcript,
+    )?;
+
+    if init_write_prod * total_seg_write != total_seg_read * final_read_prod {
+        return Err(ContinuationError::Verify(
+            "global TAG_MEM_CONT multiset product mismatch",
+        ));
     }
 
     Ok(())
@@ -774,18 +920,31 @@ mod tests {
         bad_reg.segments[1].boundary.start_regs[7] ^= 1;
         assert!(verify_segmented(&rom, &init_ram, &bad_reg).is_err());
 
-        // Adversarial 2: tampering chained RAM delta value MUST fail!
+        // Adversarial 2: tampering `mem_cont` accumulators, `m_init_eval`, or `mem_scrub` MUST fail!
         let mut bad_ram = seg_proof.clone();
-        bad_ram.segments[0].ram_delta_links[0].delta_eval += Gf128::ONE;
+        bad_ram.segments[0].mem_cont.write_bus.root_prod += Gf128::ONE;
         assert!(verify_segmented(&rom, &init_ram, &bad_ram).is_err());
 
-        // Adversarial 3: tampering control-flow `next_mpc`/`start_mpc` MUST fail!
+        let mut bad_m0 = seg_proof.clone();
+        bad_m0.segments[1].mem_cont.m_init_eval += Gf128::ONE;
+        assert!(verify_segmented(&rom, &init_ram, &bad_m0).is_err());
+
+        let mut bad_scrub = seg_proof.clone();
+        bad_scrub.mem_scrub.init_ram_eval += Gf128::ONE;
+        assert!(verify_segmented(&rom, &init_ram, &bad_scrub).is_err());
+
+        // Adversarial 3: tampering completeness product (`comp_v_valid`) MUST fail!
+        let mut bad_comp = seg_proof.clone();
+        bad_comp.segments[0].mem_cont.comp_v_valid += Gf128::ONE;
+        assert!(verify_segmented(&rom, &init_ram, &bad_comp).is_err());
+
+        // Adversarial 4: tampering control-flow `next_mpc`/`start_mpc` MUST fail!
         let mut bad_pc = seg_proof.clone();
         bad_pc.segments[0].boundary.next_mpc ^= 1;
         bad_pc.segments[1].boundary.start_mpc ^= 1;
         assert!(verify_segmented(&rom, &init_ram, &bad_pc).is_err());
 
-        // Adversarial 4: tampering `seg_idx` in boundary MUST fail!
+        // Adversarial 5: tampering `seg_idx` in boundary MUST fail!
         let mut bad_idx = seg_proof.clone();
         bad_idx.segments[0].boundary.seg_idx = 1;
         assert!(verify_segmented(&rom, &init_ram, &bad_idx).is_err());
@@ -869,5 +1028,135 @@ mod tests {
             Err(ContinuationError::CrossSegmentPrecompileStub(_)) => {}
             other => panic!("expected CrossSegmentPrecompileStub, got {:?}", other.err()),
         }
+    }
+
+    #[test]
+    fn hint_and_commit_private_witness_end_to_end() {
+        use crate::magnetar::{prove_magnetar, verify_magnetar};
+        use crate::precompile::sha256::Sha256Event;
+        use crate::rv64i::execute_compact_sparse_with_hints;
+        use magnetar_spec::syscall::{SYS_COMMIT, SYS_HINT, SYS_HINT_LEN};
+
+        let rom_base = 0x1000u64;
+        let ram_base = 0x8000_0000u64;
+        let ram_addr_bits = 16;
+
+        // Untouched non-zero words in `initial_ram` verify `InitScrub`/`FinalScrub` preservation too!
+        let init_ram = SparseInitialRam::from_pairs(vec![(777, 0xfeed_face_cafebabe)]);
+
+        // Secret witness delivered ONLY via `HintTape` (never in `init_ram`!):
+        // Two secret u64s `a`, `b`, hashed via SHA-256 over IV and committed with `SYS_COMMIT`.
+        let secret_a = 0x1122_3344_5566_7788u64;
+        let secret_b = 0x99aa_bbcc_ddee_ff01u64;
+        let iv: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut msg = [0u8; 64];
+        msg[0..8].copy_from_slice(&secret_a.to_le_bytes());
+        msg[8..16].copy_from_slice(&secret_b.to_le_bytes());
+        let mut expected_hash = iv;
+        Sha256Event::compress256_block(&mut expected_hash, &msg);
+        let mut expected_digest = [0u8; 32];
+        for i in 0..4 {
+            let w = (expected_hash[2 * i] as u64) | ((expected_hash[2 * i + 1] as u64) << 32);
+            expected_digest[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Program:
+        // - Loads x5 = ram_base
+        // - Reads SYS_HINT_LEN -> x20 (must be 2), reads SYS_HINT twice -> x21, x22
+        // - Stores SHA-256 IV at ram_base[0..4] & secret (x21, x22) at ram_base[4..6]
+        // - Invokes SYS_SHA256_COMPRESS -> overwrites ram_base[0..4] with hash
+        // - Invokes SYS_COMMIT(a0 = ram_base) -> sets x36..x39 = digest
+        // - Loops 25 times multiplying so segmented execution spans >= 2 segments (`window = 64`)
+        let mut prog = vec![
+            enc(Op::Lui, 5, 0, 0, -0x8000_0000i64, 0),
+            enc(Op::Slli, 5, 5, 0, 0, 32),
+            enc(Op::Srli, 5, 5, 0, 0, 32), // x5 = ram_base
+            enc(Op::Addi, 17, 0, 0, SYS_HINT_LEN as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Add, 20, 10, 0, 0, 0), // x20 = 2
+            enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Add, 21, 10, 0, 0, 0), // x21 = secret_a
+            enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Add, 22, 10, 0, 0, 0), // x22 = secret_b
+        ];
+        // Write SHA-256 IV into x5[0..4] (via Lui/Addi? Pack directly using LuI/Addi or simply write 32-bit pairs with LUI+ADDI):
+        for i in 0..4usize {
+            let w = (iv[2 * i] as u64) | ((iv[2 * i + 1] as u64) << 32);
+            // Put lo 32b in x6, hi 32b in x7 via helper:
+            let lo = (w & 0xffff_ffff) as u32;
+            let hi = (w >> 32) as u32;
+            let hi_lo = (lo.wrapping_add(0x800) & 0xffff_f000) as i32 as i64;
+            let lo_lo = ((lo & 0xfff) as i32 as i64) - (((lo & 0x800) as i64) << 1);
+            let hi_hi = (hi.wrapping_add(0x800) & 0xffff_f000) as i32 as i64;
+            let lo_hi = ((hi & 0xfff) as i32 as i64) - (((hi & 0x800) as i64) << 1);
+            prog.push(enc(Op::Lui, 6, 0, 0, hi_lo, 0));
+            prog.push(enc(Op::Addi, 6, 6, 0, lo_lo, 0));
+            prog.push(enc(Op::Slli, 6, 6, 0, 0, 32));
+            prog.push(enc(Op::Srli, 6, 6, 0, 0, 32));
+            prog.push(enc(Op::Lui, 7, 0, 0, hi_hi, 0));
+            prog.push(enc(Op::Addi, 7, 7, 0, lo_hi, 0));
+            prog.push(enc(Op::Slli, 7, 7, 0, 0, 32));
+            prog.push(enc(Op::Or, 6, 6, 7, 0, 0));
+            prog.push(enc(Op::Sd, 0, 5, 6, (i * 8) as i64, 0));
+        }
+        prog.push(enc(Op::Sd, 0, 5, 21, 32, 0));
+        prog.push(enc(Op::Sd, 0, 5, 22, 40, 0));
+        // SHA-256 compress
+        prog.push(enc(Op::Add, 10, 5, 0, 0, 0));
+        prog.push(enc(Op::Addi, 11, 5, 0, 32, 0));
+        prog.push(enc(Op::Addi, 17, 0, 0, SYS_SHA256_COMPRESS as i64, 0));
+        prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+        // SYS_COMMIT(ram_base)
+        prog.push(enc(Op::Add, 10, 5, 0, 0, 0));
+        prog.push(enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0));
+        prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+        // Small Mul loop to cross segments
+        prog.push(enc(Op::Addi, 6, 0, 0, 12, 0));
+        prog.push(enc(Op::Addi, 7, 0, 0, 1, 0));
+        prog.push(enc(Op::Addi, 8, 0, 0, 7, 0));
+        prog.push(enc(Op::Mul, 7, 7, 8, 0, 0));
+        prog.push(enc(Op::Addi, 6, 6, 0, -1, 0));
+        prog.push(enc(Op::Bne, 0, 6, 0, -8, 0));
+        prog.push(enc(Op::Addi, 17, 0, 0, 93, 0));
+        prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+
+        let cfg = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1usize << (ram_addr_bits + 3),
+            stack_top: ram_base + (1u64 << (ram_addr_bits + 3)),
+            max_cycles: 2048,
+        };
+        let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, ram_addr_bits).unwrap();
+        assert!(rom.precompile_cfg.hint);
+
+        // 1. Single-shot `prove_magnetar` + `verify_magnetar` with HintTape
+        let mut hint1 = HintTape::new(vec![secret_a, secret_b]);
+        let trace1 = execute_compact_sparse_with_hints(&rom, &init_ram, &mut hint1, 256).unwrap();
+        assert_eq!(trace1.final_regs[20], 2);
+        assert_eq!(trace1.final_regs[21], secret_a);
+        assert_eq!(trace1.final_regs[22], secret_b);
+        let (single_proof, _) = prove_magnetar(&rom, trace1, None).unwrap();
+        verify_magnetar(&rom, &init_ram, &single_proof, None)
+            .expect("single-shot hint + commit proof MUST verify!");
+
+        // 2. Multi-segment `prove_segmented_with_hints` + `verify_segmented`
+        let mut hint2 = HintTape::new(vec![secret_a, secret_b]);
+        let (seg_proof, _) = prove_segmented_with_hints(&rom, &init_ram, &mut hint2, 6, 16).unwrap();
+        assert!(seg_proof.segments.len() >= 2);
+        assert_eq!(seg_proof.public_io_digest, expected_digest);
+        verify_segmented(&rom, &init_ram, &seg_proof)
+            .expect("segmented hint + commit proof MUST verify!");
+
+        // Adversarial: tampering public_io_digest fails!
+        let mut bad_pub = seg_proof;
+        bad_pub.public_io_digest[0] ^= 1;
+        assert!(verify_segmented(&rom, &init_ram, &bad_pub).is_err());
     }
 }

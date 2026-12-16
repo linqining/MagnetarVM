@@ -5,10 +5,10 @@
 //! by instruction category and ELF `.symtab` function symbol, and estimates
 //! single-shot and segmented proving latency & peak memory.
 
-use crate::bus::{TAG_GF128, TAG_KECCAK, TAG_SHA256};
+use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_KECCAK, TAG_SHA256};
 use crate::elf::ElfSymbol;
 use crate::muldiv::MulDivOp;
-use crate::precompile::gf128::Gf128Event;
+use crate::precompile::gf128::{Gf128DotEvent, Gf128Event};
 use crate::precompile::keccak::KeccakEvent;
 use crate::precompile::sha256::Sha256Event;
 use crate::rv64i::{
@@ -302,7 +302,7 @@ pub fn profile_execution_sparse(
     let mut touched_words: HashSet<usize> = HashSet::new();
     let mut ram_reads = 0usize;
     let mut ram_writes = 0usize;
-    let mut dma_in_buf = [0u64; 25];
+    let mut dma_in_buf = [0u64; 66];
     let mut dma_out_buf = [0u64; 25];
 
     // Function accounting: key = symbol index or usize::MAX for `<unattributed>`
@@ -445,7 +445,9 @@ pub fn profile_execution_sparse(
         let shift_out = e.shift_op.apply(alu_a, e.shift_amt);
 
         let precompile_out_rd = if let Some((tag, is_out, beat)) = decode_dma_op(rom.dma_op(cur_mpc)) {
-            if !is_out {
+            if tag == crate::bus::TAG_HINT {
+                Some(0)
+            } else if !is_out {
                 dma_in_buf[beat as usize] = r_old;
                 match (tag, beat) {
                     (TAG_SHA256, 11) => {
@@ -457,7 +459,7 @@ pub fn profile_execution_sparse(
                         dma_out_buf[..4].copy_from_slice(&ev.state_out);
                     }
                     (TAG_KECCAK, 24) => {
-                        let ev = KeccakEvent::eval(r2, dma_in_buf);
+                        let ev = KeccakEvent::eval(r2, dma_in_buf[..25].try_into().unwrap());
                         dma_out_buf.copy_from_slice(&ev.state_out);
                     }
                     (TAG_GF128, 3) => {
@@ -470,6 +472,11 @@ pub fn profile_execution_sparse(
                         );
                         dma_out_buf[0] = ev.c_lo;
                         dma_out_buf[1] = ev.c_hi;
+                    }
+                    (TAG_GF128_DOT, 65) => {
+                        let ev = Gf128DotEvent::from_dma_words(r2, &dma_in_buf);
+                        dma_out_buf[0] = ev.acc_out[0];
+                        dma_out_buf[1] = ev.acc_out[1];
                     }
                     _ => {}
                 }

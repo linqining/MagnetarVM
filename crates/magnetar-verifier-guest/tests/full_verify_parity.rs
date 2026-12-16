@@ -1,0 +1,558 @@
+use magnetar_fast::field::Gf128;
+use magnetar_fast::guest_wire::{
+    encode_committed_rom_header, encode_magnetar_proof, encode_preprocessed_rom,
+    encode_sparse_initial_ram,
+};
+use magnetar_fast::magnetar::{
+    prove_magnetar, prove_magnetar_with_rom, verify_magnetar, verify_magnetar_committed_rom,
+    CommittedRom,
+};
+use magnetar_fast::rv64i::{
+    build_dual_cpu_r1cs, execute_compact_sparse, execute_compact_sparse_with_hints,
+    preprocess_rv64i, HintTape, S1_LOG_ROWS, S2_LOG_ROWS,
+};
+use magnetar_fast::sparse_ram::SparseInitialRam;
+use magnetar_fast::virtual_spartan::eval_combined_base_matrices;
+use magnetar_spec::syscall::{
+    SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_HINT_LEN,
+    SYS_KECCAK_PERMUTE, SYS_SHA256_COMPRESS,
+};
+use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
+use magnetar_verifier_guest::mosaic::{inv_moore_matrix, TRACE_DUAL_BASIS};
+use magnetar_verifier_guest::proof_types::{
+    decode_committed_rom_header, decode_magnetar_proof, decode_preprocessed_rom,
+    decode_sparse_initial_ram,
+};
+use magnetar_verifier_guest::r1cs::eval_dual_cpu_matrices;
+use magnetar_verifier_guest::vm_verify::{verify_magnetar_guest, verify_magnetar_guest_committed_rom};
+use magnetar_verifier_guest::GuestGf128;
+
+fn enc(op: Op, rd: u8, rs1: u8, rs2: u8, imm: i64, shamt: u8) -> u32 {
+    Instruction {
+        op,
+        rd,
+        rs1,
+        rs2,
+        imm,
+        shamt,
+    }
+    .encode()
+}
+
+fn to_guest_vec(v: &[Gf128]) -> Vec<GuestGf128> {
+    v.iter().map(|x| GuestGf128::from_u128(x.0)).collect()
+}
+
+#[test]
+fn trace_dual_basis_matches_inv_moore_matrix() {
+    let inv_m = inv_moore_matrix();
+    let mut cur: [GuestGf128; 128] = core::array::from_fn(|j| GuestGf128(TRACE_DUAL_BASIS[j]));
+    for k in 0..128 {
+        for j in 0..128 {
+            assert_eq!(cur[j], inv_m[k][j], "mismatch at k={k}, j={j}");
+            if k + 1 < 128 {
+                cur[j] = cur[j].square();
+            }
+        }
+    }
+}
+
+#[test]
+fn dual_cpu_r1cs_matrix_parity() {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+
+    let r1: Vec<Gf128> = (0..S1_LOG_ROWS)
+        .map(|i| Gf128(0x1111_0001u128 + (i as u128) * 0x0101_0003))
+        .collect();
+    let r2: Vec<Gf128> = (0..S2_LOG_ROWS)
+        .map(|i| Gf128(0x2222_0007u128 + (i as u128) * 0x0203_0005))
+        .collect();
+    let alpha = [
+        Gf128(0xdead_beef),
+        Gf128(0xcafe_babe),
+        Gf128(0x1234_5678),
+        Gf128(0x9abc_def0),
+        Gf128(0x5555_aaaa),
+    ];
+    let gamma = Gf128(0x7777_3333_1111);
+
+    let g_r1 = to_guest_vec(&r1);
+    let g_r2 = to_guest_vec(&r2);
+    let g_alpha: [GuestGf128; 5] = to_guest_vec(&alpha).try_into().unwrap();
+    let g_gamma = GuestGf128::from_u128(gamma.0);
+
+    for with_bus_aux in [false, true] {
+        let (host_m, host_c) =
+            eval_combined_base_matrices(&r1cs, &r1, &r2, &alpha, gamma, with_bus_aux);
+        let (guest_m, guest_c) = eval_dual_cpu_matrices(
+            rom_base,
+            ram_base,
+            &g_r1,
+            &g_r2,
+            &g_alpha,
+            g_gamma,
+            with_bus_aux,
+        );
+        assert_eq!(guest_c.to_u128(), host_c.0);
+        assert_eq!(guest_m.len(), host_m.len());
+        for (idx, (&hm, &gm)) in host_m.iter().zip(&guest_m).enumerate() {
+            assert_eq!(
+                gm.to_u128(),
+                hm.0,
+                "mismatch at col {idx} (with_bus_aux={with_bus_aux})"
+            );
+        }
+    }
+}
+
+#[test]
+fn pure_rv64i_parity_and_tamper() {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    let prog = vec![
+        enc(Op::Lui, 10, 0, 0, 0x1000_0000, 0),
+        enc(Op::Addi, 1, 0, 0, -5, 0),
+        enc(Op::Addi, 2, 0, 0, 17, 0),
+        enc(Op::Add, 3, 1, 2, 0, 0),
+        enc(Op::Sll, 4, 2, 3, 0, 0),
+        enc(Op::Sb, 0, 10, 2, 3, 0),
+        enc(Op::Lb, 5, 10, 0, 3, 0),
+        enc(Op::Sd, 0, 10, 4, 8, 0),
+        enc(Op::Ld, 6, 10, 0, 8, 0),
+        enc(Op::Jal, 20, 0, 0, 8, 0),
+        enc(Op::Addi, 30, 0, 0, 999, 0),
+        enc(Op::Auipc, 31, 0, 0, 0, 0),
+        enc(Op::Jalr, 31, 31, 0, 12, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 30, 0, 0, 42, 0),
+        enc(Op::Jalr, 0, 31, 0, -8, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 256,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+    let init = SparseInitialRam::from_pairs([(10, 0xdead_beef_cafe_babe)]);
+    let trace = execute_compact_sparse(&rom, &init, 64).unwrap();
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+    let (proof, _) = prove_magnetar(&rom, trace, Some(&r1cs)).unwrap();
+    verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
+
+    let rom_bytes = encode_preprocessed_rom(&rom);
+    let ram_bytes = encode_sparse_initial_ram(&init);
+    let proof_bytes = encode_magnetar_proof(&proof);
+
+    let g_rom = decode_preprocessed_rom(&rom_bytes).unwrap();
+    let g_ram = decode_sparse_initial_ram(&ram_bytes).unwrap();
+    let g_proof = decode_magnetar_proof(&proof_bytes).unwrap();
+
+    verify_magnetar_guest(&g_rom, &g_ram, &g_proof).expect("guest verifier must accept valid RV64I proof");
+
+    // Truncated wire stream rejected at decode
+    assert!(decode_magnetar_proof(&proof_bytes[..proof_bytes.len() - 1]).is_err());
+
+    // Tamper 1: Virtual Spartan seg_eval
+    let mut p = proof.clone();
+    p.virtual_spartan.seg_evals[0] += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 2: Reg Twist rw_val_eval
+    let mut p = proof.clone();
+    p.reg_twist.rw_val_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 3: RAM Twist val_inc_eval
+    let mut p = proof.clone();
+    p.ram_twist.val_inc_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 4: Shift Router stage1_a_eval
+    let mut p = proof.clone();
+    p.shift_router.stage1_a_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 5: Store Router inc_ram_eval
+    let mut p = proof.clone();
+    p.store_router.inc_ram_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 6: Bytecode Shout group_fetch_eval
+    let mut p = proof.clone();
+    p.bytecode_shout.group_fetch_evals[0] += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 7: Mosaic batch sumcheck
+    let mut p = proof.clone();
+    p.mosaic_proof.batch_sumcheck.rounds[0].coeffs[0] += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 8: Mosaic rs_partials
+    let mut p = proof.clone();
+    p.mosaic_proof.rs_partials[0] += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 9: Ligerito opened row
+    let mut p = proof.clone();
+    p.mosaic_proof.ligerito_proof.initial_proof.opened_rows[0][0] += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 10: Ligerito Merkle sibling
+    let mut p = proof.clone();
+    if let Some(s) = p
+        .mosaic_proof
+        .ligerito_proof
+        .initial_proof
+        .merkle_proof
+        .siblings
+        .first_mut()
+    {
+        s[0] ^= 0xff;
+    } else {
+        p.commitment.root[0] ^= 0xff;
+    }
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    // Tamper 11: Public Initial RAM
+    let mut bad_ram = g_ram.clone();
+    bad_ram.entries[0].1 ^= 1;
+    assert!(verify_magnetar_guest(&g_rom, &bad_ram, &g_proof).is_err());
+
+    // Tamper 12: Public ROM imm
+    let mut bad_rom = g_rom.clone();
+    bad_rom.entries[0].imm ^= 1;
+    assert!(verify_magnetar_guest(&bad_rom, &g_ram, &g_proof).is_err());
+}
+
+#[test]
+fn full_rv64im_and_all_precompiles_parity_and_tamper() {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+
+    const IV: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = [0u8; 64];
+    msg[0..3].copy_from_slice(b"abc");
+    msg[3] = 0x80;
+    msg[62..64].copy_from_slice(&24u16.to_be_bytes());
+
+    let mut init_pairs: Vec<(u32, u64)> = Vec::new();
+    for i in 0..4u32 {
+        init_pairs.push((
+            i,
+            (IV[2 * i as usize] as u64) | ((IV[2 * i as usize + 1] as u64) << 32),
+        ));
+    }
+    for i in 0..8u32 {
+        init_pairs.push((
+            4 + i,
+            u64::from_le_bytes(msg[(i as usize) * 8..(i as usize + 1) * 8].try_into().unwrap()),
+        ));
+    }
+    // GF128 operands at word 38..42 (byte +304, +320)
+    let gf_a = Gf128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128);
+    let gf_b = Gf128(0xa1b2_c3d4_e5f6_0718_192a_3b4c_5d6e_7f80u128);
+    init_pairs.push((38, gf_a.0 as u64));
+    init_pairs.push((39, (gf_a.0 >> 64) as u64));
+    init_pairs.push((40, gf_b.0 as u64));
+    init_pairs.push((41, (gf_b.0 >> 64) as u64));
+
+    // DOT16 operands: acc at word 42..44 (+336), a[16] at 44..76 (+352), b[16] at 76..108 (+608)
+    for k in 0..16u32 {
+        let av = 0x100 + k as u64;
+        let bv = 0x200 + k as u64;
+        init_pairs.push((44 + 2 * k, av));
+        init_pairs.push((76 + 2 * k, bv));
+    }
+    // Public IO commit digest at word 110..114 (+880)
+    for i in 0..4u32 {
+        init_pairs.push((110 + i, 0xaa00 + i as u64));
+    }
+
+    let init = SparseInitialRam::from_pairs(init_pairs);
+    let mut hint_tape = HintTape::new(vec![0x1122_3344_5566_7788]);
+
+    let prog = vec![
+        // RV64M Mul & Div
+        enc(Op::Addi, 1, 0, 0, 7, 0),
+        enc(Op::Addi, 2, 0, 0, 13, 0),
+        enc(Op::Mul, 3, 1, 2, 0, 0),
+        enc(Op::Divu, 4, 2, 1, 0, 0),
+        // SYS_HINT_LEN + SYS_HINT + SYS_COMMIT
+        enc(Op::Addi, 17, 0, 0, SYS_HINT_LEN as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Add, 18, 10, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Add, 19, 10, 0, 0, 0),
+        enc(Op::Lui, 5, 0, 0, 0x1000_0000, 0),
+        enc(Op::Addi, 10, 5, 0, 880, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // SHA256
+        enc(Op::Add, 10, 5, 0, 0, 0),
+        enc(Op::Addi, 11, 5, 0, 32, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_SHA256_COMPRESS as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // Keccak
+        enc(Op::Addi, 10, 5, 0, 96, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_KECCAK_PERMUTE as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // GF128
+        enc(Op::Addi, 10, 5, 0, 304, 0),
+        enc(Op::Addi, 11, 5, 0, 320, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GF128_MUL as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // GF128_DOT16
+        enc(Op::Addi, 10, 5, 0, 336, 0),
+        enc(Op::Addi, 11, 5, 0, 352, 0),
+        enc(Op::Addi, 12, 5, 0, 608, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GF128_DOT16 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // Exit
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 1024,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+    assert!(rom.uses_muldiv());
+    assert!(rom.precompile_cfg.sha256);
+    assert!(rom.precompile_cfg.keccak);
+    assert!(rom.precompile_cfg.gf128);
+    assert!(rom.precompile_cfg.gf128_dot);
+    assert!(rom.precompile_cfg.hint);
+
+    let trace = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape, 512).unwrap();
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+    let (proof, _) = prove_magnetar(&rom, trace, Some(&r1cs)).unwrap();
+    verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
+
+    let g_rom = decode_preprocessed_rom(&encode_preprocessed_rom(&rom)).unwrap();
+    let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+    let g_proof = decode_magnetar_proof(&encode_magnetar_proof(&proof)).unwrap();
+
+    verify_magnetar_guest(&g_rom, &g_ram, &g_proof)
+        .expect("guest verifier must accept RV64IM + all 4 crypto precompiles + hint/commit");
+
+    // Adversarial tamper on each coprocessor sub-proof
+    let mut p = proof.clone();
+    p.muldiv.as_mut().unwrap().muldiv_proof.row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.precompiles
+        .as_mut()
+        .unwrap()
+        .sha256_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.precompiles
+        .as_mut()
+        .unwrap()
+        .keccak_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.precompiles
+        .as_mut()
+        .unwrap()
+        .gf128_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.precompiles
+        .as_mut()
+        .unwrap()
+        .gf128_dot_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+}
+
+#[test]
+fn sparse_28bit_ram_parity_and_tamper() {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1_0000_0000u64; // aligned to 2^(28+3) = 2 GiB!
+    let high_off = 0x3fff_0000i64; // word index ~ 0x07ff_e000 > 2^26
+    let prog = vec![
+        enc(Op::Lui, 10, 0, 0, high_off, 0),
+        enc(Op::Addi, 11, 0, 0, 1, 0),
+        enc(Op::Slli, 11, 11, 0, 0, 32), // x11 = 0x1_0000_0000
+        enc(Op::Add, 10, 10, 11, 0, 0),
+        enc(Op::Ld, 12, 10, 0, 0, 0),
+        enc(Op::Addi, 12, 12, 0, 77, 0),
+        enc(Op::Sd, 0, 10, 12, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 31, // 28-bit word addresses = 2 GiB
+        stack_top: ram_base + (1 << 31),
+        max_cycles: 128,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 28).unwrap();
+    let high_word = (high_off as u64 >> 3) as u32;
+    let init = SparseInitialRam::from_pairs([(high_word, 1000)]);
+    let trace = execute_compact_sparse(&rom, &init, 32).unwrap();
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+    let (proof, _) = prove_magnetar(&rom, trace, Some(&r1cs)).unwrap();
+    verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
+
+    let g_rom = decode_preprocessed_rom(&encode_preprocessed_rom(&rom)).unwrap();
+    let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+    let g_proof = decode_magnetar_proof(&encode_magnetar_proof(&proof)).unwrap();
+
+    verify_magnetar_guest(&g_rom, &g_ram, &g_proof)
+        .expect("guest verifier must accept 28-bit sparse RAM proof");
+
+    let mut bad_ram = g_ram.clone();
+    bad_ram.entries[0].1 += 1;
+    assert!(verify_magnetar_guest(&g_rom, &bad_ram, &g_proof).is_err());
+}
+
+#[test]
+fn committed_rom_parity_and_tamper() {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+
+    const IV: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = [0u8; 64];
+    msg[0..3].copy_from_slice(b"abc");
+    msg[3] = 0x80;
+    msg[62..64].copy_from_slice(&24u16.to_be_bytes());
+
+    let mut init_pairs: Vec<(u32, u64)> = Vec::new();
+    for i in 0..4u32 {
+        init_pairs.push((
+            i,
+            (IV[2 * i as usize] as u64) | ((IV[2 * i as usize + 1] as u64) << 32),
+        ));
+    }
+    for i in 0..8u32 {
+        init_pairs.push((
+            4 + i,
+            u64::from_le_bytes(msg[(i as usize) * 8..(i as usize + 1) * 8].try_into().unwrap()),
+        ));
+    }
+    let gf_a = Gf128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128);
+    let gf_b = Gf128(0xa1b2_c3d4_e5f6_0718_192a_3b4c_5d6e_7f80u128);
+    init_pairs.push((38, gf_a.0 as u64));
+    init_pairs.push((39, (gf_a.0 >> 64) as u64));
+    init_pairs.push((40, gf_b.0 as u64));
+    init_pairs.push((41, (gf_b.0 >> 64) as u64));
+    for k in 0..16u32 {
+        init_pairs.push((44 + 2 * k, 0x100 + k as u64));
+        init_pairs.push((76 + 2 * k, 0x200 + k as u64));
+    }
+    for i in 0..4u32 {
+        init_pairs.push((110 + i, 0xaa00 + i as u64));
+    }
+
+    let init = SparseInitialRam::from_pairs(init_pairs);
+    let mut hint_tape = HintTape::new(vec![0x1122_3344_5566_7788]);
+    let prog = vec![
+        enc(Op::Addi, 1, 0, 0, 7, 0),
+        enc(Op::Addi, 2, 0, 0, 13, 0),
+        enc(Op::Mul, 3, 1, 2, 0, 0),
+        enc(Op::Divu, 4, 2, 1, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT_LEN as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Lui, 5, 0, 0, 0x1000_0000, 0),
+        enc(Op::Addi, 10, 5, 0, 880, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Add, 10, 5, 0, 0, 0),
+        enc(Op::Addi, 11, 5, 0, 32, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_SHA256_COMPRESS as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 96, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_KECCAK_PERMUTE as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 304, 0),
+        enc(Op::Addi, 11, 5, 0, 320, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GF128_MUL as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 336, 0),
+        enc(Op::Addi, 11, 5, 0, 352, 0),
+        enc(Op::Addi, 12, 5, 0, 608, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GF128_DOT16 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 1024,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+    let crom = CommittedRom::from_rom(&rom).unwrap();
+    let trace = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape, 512).unwrap();
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+    let (proof, _) = prove_magnetar_with_rom(&rom, &crom, trace, Some(&r1cs)).unwrap();
+    verify_magnetar_committed_rom(&crom.header, &init, &proof, Some(&r1cs)).unwrap();
+
+    let g_hdr = decode_committed_rom_header(&encode_committed_rom_header(&crom.header)).unwrap();
+    let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+    let g_proof = decode_magnetar_proof(&encode_magnetar_proof(&proof)).unwrap();
+
+    verify_magnetar_guest_committed_rom(&g_hdr, &g_ram, &g_proof)
+        .expect("guest verifier must accept CommittedRom RV64IM + all precompiles proof");
+
+    let mut p = proof.clone();
+    p.rom_opening.as_mut().unwrap().rom_point_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest_committed_rom(&g_hdr, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.rom_opening.as_mut().unwrap().col_sumcheck.rounds[0].coeffs[0] += Gf128::ONE;
+    assert!(verify_magnetar_guest_committed_rom(&g_hdr, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.rom_opening.as_mut().unwrap().mosaic_proof.v_star += Gf128::ONE;
+    assert!(verify_magnetar_guest_committed_rom(&g_hdr, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut bad_hdr = g_hdr.clone();
+    bad_hdr.rom_commitment.root[0] ^= 1;
+    assert!(verify_magnetar_guest_committed_rom(&bad_hdr, &g_ram, &g_proof).is_err());
+
+    let mut bad_hdr2 = g_hdr.clone();
+    bad_hdr2.uses_muldiv = false;
+    assert!(verify_magnetar_guest_committed_rom(&bad_hdr2, &g_ram, &g_proof).is_err());
+}
