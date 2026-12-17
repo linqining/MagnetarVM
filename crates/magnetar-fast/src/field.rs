@@ -147,6 +147,16 @@ impl Gf128 {
                 return unsafe { mul_u64_neon(self.0, rhs) };
             }
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+        {
+            return unsafe { mul_u64_x86(self.0, rhs) };
+        }
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "pclmulqdq")))]
+        {
+            if std::is_x86_feature_detected!("pclmulqdq") {
+                return unsafe { mul_u64_x86(self.0, rhs) };
+            }
+        }
         #[allow(unreachable_code)]
         {
             self * Self(rhs as u128)
@@ -726,6 +736,20 @@ unsafe fn mul_x86(a: u128, b: u128) -> Gf128 {
     let z1 = _mm_xor_si128(z1a, z1b);
     let lo: u128 = core::mem::transmute(_mm_xor_si128(z0, _mm_slli_si128(z1, 8)));
     let hi: u128 = core::mem::transmute(_mm_xor_si128(z2, _mm_srli_si128(z1, 8)));
+    Gf128(reduce_gf128(lo, hi))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2")]
+#[inline]
+unsafe fn mul_u64_x86(a: u128, b: u64) -> Gf128 {
+    use core::arch::x86_64::*;
+    let av = _mm_set_epi64x((a >> 64) as i64, a as i64);
+    let bv = _mm_set_epi64x(0, b as i64);
+    let z0 = _mm_clmulepi64_si128(av, bv, 0x00);
+    let z1 = _mm_clmulepi64_si128(av, bv, 0x01);
+    let lo: u128 = core::mem::transmute(_mm_xor_si128(z0, _mm_slli_si128(z1, 8)));
+    let hi: u128 = core::mem::transmute(_mm_srli_si128(z1, 8));
     Gf128(reduce_gf128(lo, hi))
 }
 

@@ -1,0 +1,6 @@
+target/
+**/target/
+.git/
+*.bin
+!website/assets/*.bin
+!website/assets/*.wasm

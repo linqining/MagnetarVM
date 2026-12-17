@@ -11,6 +11,7 @@ Welcome to the **MagnetarVM** documentation hub. MagnetarVM is a high-performanc
 | [Guest Development Guide](guest-guide.md) | Writing `no_std` RV64IM guests with `magnetar-guest`, memory map, precompiles, and profiling |
 | [Host SDK Reference](sdk-reference.md) | `ProverClient`, `StdinBuilder`, `PublicOutputs`, `ProofBundle`, ZK & segmented proving |
 | [Syscall & ABI Specification](syscall-abi.md) | Complete register conventions, `ecall` numbers, DMA precompiles, and `SYS_COMMIT` semantics |
+| [Security & Audit Scope](security-and-audit.md) | 120-bit UDR assumptions, F-1..F-5 boundary defenses, EVM outer wrapper, and audit checklist |
 
 ## Quick Links
 

@@ -21,6 +21,8 @@
 //! client.verify(&vk, &bundle).unwrap();
 //! ```
 
+pub mod evm;
+
 use magnetar_fast::continuation::{
     prove_segmented_with_hints, prove_segmented_with_hints_zk, verify_segmented,
     verify_segmented_zk, ContinuationError, SegmentedProof, SegmentedZkProof,
