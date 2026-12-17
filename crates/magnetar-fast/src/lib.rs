@@ -27,6 +27,7 @@ pub mod workloads;
 pub mod zk_sumcheck;
 
 /// Current peak RSS of this process in bytes (macOS `ru_maxrss` is in bytes; Linux is KiB).
+#[cfg(unix)]
 pub fn peak_rss_bytes() -> u64 {
     unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
@@ -43,4 +44,10 @@ pub fn peak_rss_bytes() -> u64 {
             0
         }
     }
+}
+
+/// Current peak RSS of this process in bytes (unavailable without platform-specific APIs on non-Unix targets).
+#[cfg(not(unix))]
+pub fn peak_rss_bytes() -> u64 {
+    0
 }

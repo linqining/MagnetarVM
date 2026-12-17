@@ -8,4 +8,8 @@ rustflags = [
     "-C", "link-arg=-Tmemory.x",
     "-C", "link-arg=--icf=all",
     "-Z", "trap-unreachable=no",
+    "-Z", "location-detail=none",
+    "-Z", "fmt-debug=none",
+    "-Z", "unstable-options",
+    "-C", "panic=immediate-abort",
 ]

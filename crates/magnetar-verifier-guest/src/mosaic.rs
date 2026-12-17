@@ -25,15 +25,12 @@ pub struct GuestMosaicLayout {
 
 impl GuestMosaicLayout {
     pub fn from_log_bits(log_bits_list: &[usize]) -> Result<Self, &'static str> {
-        let mut order: Vec<(usize, usize)> = log_bits_list
-            .iter()
-            .enumerate()
-            .map(|(id, &lb)| (id, lb))
-            .collect();
-        for &(_id, lb) in &order {
+        let mut order: Vec<(usize, usize)> = Vec::with_capacity(log_bits_list.len());
+        for (id, &lb) in log_bits_list.iter().enumerate() {
             if lb < 7 {
                 return Err("component log_bits must be >= 7");
             }
+            order.push((id, lb));
         }
         for i in 1..order.len() {
             let cur = order[i];
@@ -228,6 +225,7 @@ fn square_slice_in_place(xs: &mut [GuestGf128]) {
     }
 }
 
+#[inline(never)]
 pub(crate) fn eval_ring_switch_eq_indicator(
     r_pp: &[GuestGf128],
     r_g_hi: &[GuestGf128],
@@ -256,6 +254,281 @@ pub(crate) fn eval_ring_switch_eq_indicator(
 }
 
 #[inline(never)]
+pub(crate) fn eval_ring_switch_partials_target(
+    rs_partials: &[GuestGf128],
+    r_g_lo: &[GuestGf128],
+    v_g: GuestGf128,
+    transcript: &mut GuestTranscript,
+) -> Result<(Vec<GuestGf128>, GuestGf128), &'static str> {
+    if rs_partials.len() != 128 {
+        return Err("rs_partials length != 128");
+    }
+    let eq_r_g_lo = eq_table(r_g_lo);
+    let recomposed_vg = dot(rs_partials, &eq_r_g_lo);
+    if recomposed_vg != v_g {
+        return Err("ring switch partial sum != v_g");
+    }
+    transcript.absorb_gf128_slice(b"rs-partials", rs_partials);
+    let r_pp = transcript.challenge_vec(7);
+
+    let mut t_raw = [0u128; 128];
+    for (u, &su) in rs_partials.iter().enumerate() {
+        let bit_u = 1u128 << u;
+        let mut raw = su.to_u128();
+        while raw != 0 {
+            let j = raw.trailing_zeros() as usize;
+            t_raw[j] |= bit_u;
+            raw &= raw - 1;
+        }
+    }
+    let t_vec: [GuestGf128; 128] = core::array::from_fn(|j| GuestGf128::from_u128(t_raw[j]));
+    let eq_r_pp = eq_table(&r_pp);
+    let rs_target = dot(&t_vec, &eq_r_pp);
+    Ok((r_pp, rs_target))
+}
+
+#[cfg(feature = "zk")]
+pub(crate) enum AnyMosaic<'a, 'b> {
+    Plain {
+        claims: &'a [GuestBitClaim],
+        proof: &'a GuestMosaicProof,
+    },
+    Zk {
+        mc: &'a crate::zk::ZkMosaicClaims,
+        proof: &'a crate::zk::GuestMosaicZkSharedProof,
+        zk: &'a mut crate::zk::GuestZkVerifierCtx<'b>,
+    },
+}
+
+#[cfg(not(feature = "zk"))]
+pub(crate) enum AnyMosaic<'a, 'b> {
+    Plain {
+        claims: &'a [GuestBitClaim],
+        proof: &'a GuestMosaicProof,
+    },
+    #[allow(dead_code)]
+    _Phantom(core::marker::PhantomData<&'b ()>),
+}
+
+#[inline(never)]
+pub(crate) fn verify_mosaic_impl<'a, 'b>(
+    layout: &GuestMosaicLayout,
+    commitment: &GuestLigeritoCommitment,
+    mut any: AnyMosaic<'a, 'b>,
+    transcript: &mut GuestTranscript,
+) -> Result<(), &'static str> {
+    if layout.total_log_bits != layout.packed_log_len + 7 || commitment.log_size != layout.packed_log_len {
+        return Err("invalid Mosaic layout or commitment log_size");
+    }
+    let (num_claims, rs_partials_slice, v_g, v_star) = match &any {
+        AnyMosaic::Plain { claims, proof } => {
+            if claims.is_empty() || layout.packed_log_len < 6 {
+                return Err("invalid Mosaic claims or layout");
+            }
+            (claims.len(), &proof.rs_partials, proof.v_g, proof.v_star)
+        }
+        #[cfg(feature = "zk")]
+        AnyMosaic::Zk { mc, proof, .. } => {
+            if mc.claims.is_empty() || layout.packed_log_len < crate::zk::LIGERITO_ZK_MIN_LOG_SIZE {
+                return Err("invalid ZK-Mosaic claims or layout");
+            }
+            let cfg = crate::zk::ligerito_config_for_log_size_zk(layout.packed_log_len)?;
+            let blind_words = crate::zk::LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);
+            for spec in &layout.components {
+                let wlen = 1usize << (spec.log_bits - 7);
+                if spec.word_offset + wlen > (1usize << layout.packed_log_len) - blind_words {
+                    return Err("ZK-Mosaic component overlaps blinding region");
+                }
+            }
+            (mc.claims.len(), &proof.rs_partials, proof.v_g, proof.v_star)
+        }
+        #[cfg(not(feature = "zk"))]
+        AnyMosaic::_Phantom(_) => unreachable!(),
+    };
+
+    for i in 0..num_claims {
+        let (cid, pt_len) = match &any {
+            AnyMosaic::Plain { claims, .. } => (claims[i].comp_id, claims[i].point.len()),
+            #[cfg(feature = "zk")]
+            AnyMosaic::Zk { mc, .. } => (mc.claims[i].comp_id as usize, mc.claims[i].pt_len as usize),
+            #[cfg(not(feature = "zk"))]
+            AnyMosaic::_Phantom(_) => unreachable!(),
+        };
+        let spec = layout
+            .components
+            .get(cid)
+            .ok_or("invalid Mosaic component id")?;
+        if pt_len != spec.log_bits {
+            return Err("claim point length mismatch");
+        }
+    }
+
+    transcript.absorb_u64(b"mosaic-num-claims", num_claims as u64);
+    for i in 0..num_claims {
+        match &any {
+            AnyMosaic::Plain { claims, .. } => {
+                transcript.absorb_u64(b"mosaic-cid", claims[i].comp_id as u64);
+                transcript.absorb_gf128_slice(b"mosaic-pt", &claims[i].point);
+                transcript.absorb_gf128(b"mosaic-val", claims[i].value);
+            }
+            #[cfg(feature = "zk")]
+            AnyMosaic::Zk { mc, .. } => {
+                let c = &mc.claims[i];
+                transcript.absorb_u64(b"mosaic-cid", c.comp_id as u64);
+                transcript.absorb_gf128_slice(b"mosaic-pt", mc.pt_slice(c));
+            }
+            #[cfg(not(feature = "zk"))]
+            AnyMosaic::_Phantom(_) => unreachable!(),
+        }
+    }
+    let alphas = transcript.challenge_vec(num_claims);
+
+    #[cfg(feature = "zk")]
+    let mut batch_final_zk = crate::zk::ZkLin::public(GuestGf128::ZERO);
+
+    let (r_g, batch_final_plain) = match &mut any {
+        AnyMosaic::Plain { claims, proof } => {
+            let mut batch_target = GuestGf128::ZERO;
+            for (c, &a) in claims.iter().zip(&alphas) {
+                batch_target += a * c.value;
+            }
+            let (rg, bf) = verify_sumcheck(
+                &proof.batch_sumcheck,
+                batch_target,
+                layout.total_log_bits,
+                2,
+                transcript,
+            )
+            .ok_or("batch sumcheck failed")?;
+            (rg, bf)
+        }
+        #[cfg(feature = "zk")]
+        AnyMosaic::Zk { mc, proof, zk } => {
+            let mut batch_pairs = Vec::with_capacity(num_claims);
+            for (c, &alpha) in mc.claims.iter().zip(&alphas) {
+                batch_pairs.push((c.value_lin, alpha));
+            }
+            let batch_target_lin = zk.lin_comb(GuestGf128::ZERO, &batch_pairs);
+            let mut rg = Vec::new();
+            let bf_lin = zk.verify_sumcheck_into(
+                &proof.batch_sumcheck,
+                batch_target_lin,
+                layout.total_log_bits,
+                2,
+                &mut rg,
+                transcript,
+            )?;
+            batch_final_zk = bf_lin;
+            (rg, GuestGf128::ZERO)
+        }
+        #[cfg(not(feature = "zk"))]
+        AnyMosaic::_Phantom(_) => unreachable!(),
+    };
+
+    let mut w_at_rg = GuestGf128::ZERO;
+    for (i, &alpha) in alphas.iter().enumerate() {
+        let (cid, pt): (usize, &[GuestGf128]) = match &any {
+            AnyMosaic::Plain { claims, .. } => (claims[i].comp_id, &claims[i].point),
+            #[cfg(feature = "zk")]
+            AnyMosaic::Zk { mc, .. } => (mc.claims[i].comp_id as usize, mc.pt_slice(&mc.claims[i])),
+            #[cfg(not(feature = "zk"))]
+            AnyMosaic::_Phantom(_) => unreachable!(),
+        };
+        let spec = &layout.components[cid];
+        let local_eq = eq_eval(pt, &r_g[..spec.log_bits]);
+        let suffix_eq = eq_eval_bool(&r_g[spec.log_bits..], spec.suffix);
+        w_at_rg += alpha * local_eq * suffix_eq;
+    }
+    let expected_rg = v_g * w_at_rg;
+    match &mut any {
+        AnyMosaic::Plain { .. } => {
+            if batch_final_plain != expected_rg {
+                return Err("batch sumcheck terminal mismatch");
+            }
+        }
+        #[cfg(feature = "zk")]
+        AnyMosaic::Zk { zk, .. } => {
+            zk.assert_eq(batch_final_zk, crate::zk::ZkLin::public(expected_rg));
+        }
+        #[cfg(not(feature = "zk"))]
+        AnyMosaic::_Phantom(_) => unreachable!(),
+    }
+    transcript.absorb_gf128(b"mosaic-vg", v_g);
+
+    let (r_pp, rs_target) =
+        eval_ring_switch_partials_target(rs_partials_slice, &r_g[..7], v_g, transcript)?;
+
+    #[cfg(feature = "zk")]
+    let mut rs_final_zk = crate::zk::ZkLin::public(GuestGf128::ZERO);
+
+    let (r_star, rs_final_plain) = match &mut any {
+        AnyMosaic::Plain { proof, .. } => {
+            let (rs, rf) = verify_sumcheck(
+                &proof.rs_sumcheck,
+                rs_target,
+                layout.packed_log_len,
+                2,
+                transcript,
+            )
+            .ok_or("ring switch sumcheck failed")?;
+            (rs, rf)
+        }
+        #[cfg(feature = "zk")]
+        AnyMosaic::Zk { proof, zk, .. } => {
+            let mut rs = Vec::new();
+            let rf_lin = zk.verify_sumcheck_into(
+                &proof.rs_sumcheck,
+                crate::zk::ZkLin::public(rs_target),
+                layout.packed_log_len,
+                2,
+                &mut rs,
+                transcript,
+            )?;
+            rs_final_zk = rf_lin;
+            (rs, GuestGf128::ZERO)
+        }
+        #[cfg(not(feature = "zk"))]
+        AnyMosaic::_Phantom(_) => unreachable!(),
+    };
+    let a_at_rstar = eval_ring_switch_eq_indicator(&r_pp, &r_g[7..], &r_star);
+    let expected_rs = v_star * a_at_rstar;
+    match &mut any {
+        AnyMosaic::Plain { .. } => {
+            if rs_final_plain != expected_rs {
+                return Err("ring switch terminal mismatch");
+            }
+        }
+        #[cfg(feature = "zk")]
+        AnyMosaic::Zk { zk, .. } => {
+            zk.assert_eq(rs_final_zk, crate::zk::ZkLin::public(expected_rs));
+        }
+        #[cfg(not(feature = "zk"))]
+        AnyMosaic::_Phantom(_) => unreachable!(),
+    }
+    transcript.absorb_gf128(b"rs-vstar", v_star);
+
+    match any {
+        AnyMosaic::Plain { proof, .. } => verify_multilinear(
+            commitment,
+            &r_star,
+            v_star,
+            &proof.ligerito_proof,
+            transcript,
+        ),
+        #[cfg(feature = "zk")]
+        AnyMosaic::Zk { proof, .. } => crate::zk::verify_multilinear_zk(
+            commitment,
+            &r_star,
+            v_star,
+            &proof.ligerito_proof,
+            transcript,
+        ),
+        #[cfg(not(feature = "zk"))]
+        AnyMosaic::_Phantom(_) => unreachable!(),
+    }
+}
+
+#[inline(never)]
 pub fn verify_mosaic(
     layout: &GuestMosaicLayout,
     commitment: &GuestLigeritoCommitment,
@@ -263,134 +536,10 @@ pub fn verify_mosaic(
     proof: &GuestMosaicProof,
     transcript: &mut GuestTranscript,
 ) -> Result<(), &'static str> {
-    if claims.is_empty() {
-        return Err("empty claim list");
-    }
-    if layout.total_log_bits != layout.packed_log_len + 7 || layout.packed_log_len < 6 {
-        return Err("invalid Mosaic layout dimensions");
-    }
-    if commitment.log_size != layout.packed_log_len {
-        return Err("commitment log_size mismatch");
-    }
-    for claim in claims {
-        let spec = layout
-            .components
-            .get(claim.comp_id)
-            .ok_or("invalid Mosaic component id")?;
-        if claim.point.len() != spec.log_bits {
-            return Err("claim point length mismatch");
-        }
-    }
-
-    transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
-    for claim in claims {
-        transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);
-        transcript.absorb_gf128_slice(b"mosaic-pt", &claim.point);
-        transcript.absorb_gf128(b"mosaic-val", claim.value);
-    }
-    let alphas = transcript.challenge_vec(claims.len());
-    let mut batch_target = GuestGf128::ZERO;
-    for (c, &a) in claims.iter().zip(&alphas) {
-        batch_target += a * c.value;
-    }
-
-    let (r_g, batch_final) = verify_sumcheck(
-        &proof.batch_sumcheck,
-        batch_target,
-        layout.total_log_bits,
-        2,
-        transcript,
-    )
-    .ok_or("batch sumcheck failed")?;
-
-    let mut w_at_rg = GuestGf128::ZERO;
-    for (claim, &alpha) in claims.iter().zip(&alphas) {
-        let spec = &layout.components[claim.comp_id];
-        let local_eq = eq_eval(&claim.point, &r_g[..spec.log_bits]);
-        let suffix_eq = eq_eval_bool(&r_g[spec.log_bits..], spec.suffix);
-        w_at_rg += alpha * local_eq * suffix_eq;
-    }
-    if batch_final != proof.v_g * w_at_rg {
-        return Err("batch sumcheck terminal mismatch");
-    }
-    transcript.absorb_gf128(b"mosaic-vg", proof.v_g);
-
-    if proof.rs_partials.len() != 128 {
-        return Err("rs_partials length != 128");
-    }
-    let eq_r_g_lo = eq_table(&r_g[..7]);
-    let recomposed_vg = dot(&proof.rs_partials, &eq_r_g_lo);
-    if recomposed_vg != proof.v_g {
-        return Err("ring switch partial sum != v_g");
-    }
-    transcript.absorb_gf128_slice(b"rs-partials", &proof.rs_partials);
-    let r_pp = transcript.challenge_vec(7);
-
-    let eq_r_pp = eq_table(&r_pp);
-    let mut eq_nib = [[GuestGf128::ZERO; 16]; 32];
-    for nib in 0..32 {
-        let base = nib * 4;
-        let e0 = eq_r_pp[base];
-        let e1 = eq_r_pp[base + 1];
-        let e2 = eq_r_pp[base + 2];
-        let e3 = eq_r_pp[base + 3];
-        let tbl = &mut eq_nib[nib];
-        tbl[1] = e0;
-        tbl[2] = e1;
-        tbl[3] = e0 + e1;
-        tbl[4] = e2;
-        tbl[5] = e2 + e0;
-        tbl[6] = e2 + e1;
-        tbl[7] = e2 + tbl[3];
-        tbl[8] = e3;
-        for m in 1..8usize {
-            tbl[8 + m] = e3 + tbl[m];
-        }
-    }
-    let mut row_dot = [GuestGf128::ZERO; 128];
-    let mut pow_x = [GuestGf128::ZERO; 128];
-    for u in 0..128 {
-        let su = proof.rs_partials[u];
-        let lo = su.0[0];
-        let hi = su.0[1];
-        let mut acc = GuestGf128::ZERO;
-        for i in 0..16 {
-            let d_lo = ((lo >> (i * 4)) & 0xf) as usize;
-            if d_lo != 0 {
-                acc += eq_nib[i][d_lo];
-            }
-            let d_hi = ((hi >> (i * 4)) & 0xf) as usize;
-            if d_hi != 0 {
-                acc += eq_nib[16 + i][d_hi];
-            }
-        }
-        row_dot[u] = acc;
-        pow_x[u] = GuestGf128::bit(u);
-    }
-    let rs_target = dot(&row_dot, &pow_x);
-
-    let (r_star, rs_final) = verify_sumcheck(
-        &proof.rs_sumcheck,
-        rs_target,
-        layout.packed_log_len,
-        2,
-        transcript,
-    )
-    .ok_or("ring switch sumcheck failed")?;
-
-    let a_at_rstar = eval_ring_switch_eq_indicator(&r_pp, &r_g[7..], &r_star);
-    if rs_final != proof.v_star * a_at_rstar {
-        return Err("ring switch terminal mismatch");
-    }
-    transcript.absorb_gf128(b"rs-vstar", proof.v_star);
-
-    verify_multilinear(
+    verify_mosaic_impl(
+        layout,
         commitment,
-        &r_star,
-        proof.v_star,
-        &proof.ligerito_proof,
+        AnyMosaic::Plain { claims, proof },
         transcript,
-    )?;
-
-    Ok(())
+    )
 }

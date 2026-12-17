@@ -442,10 +442,8 @@ pub fn zk_aux_budget(
     }
     if let Some(mc_l) = coproc.mem_cont_log_rows {
         let (r, p) = gp_cost(mc_l);
-        rand += r;
-        prods += p;
-        rand += 16 * mc_l + 128;
-        prods += 16;
+        rand += 2 * r + (3 * ram_d + 24) * mc_l + (2 * ram_d + 6) * n + 16 * ram_d + 384;
+        prods += 2 * p + 8 * ram_d + 24;
     }
 
     (rand, prods)

@@ -7,6 +7,7 @@
 
 use crate::field::{fold_lsb_in_place, Gf128};
 use crate::transcript::Transcript;
+use crate::zk_sumcheck::ZkRoundMasker;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -408,8 +409,18 @@ pub fn prove_eq_r1cs_gruen(
 /// Multi-factor product sumcheck: `sum_x f_0[x] * f_1[x] * ... * f_{d-1}[x] = claim`
 /// (degree `d` in each variable, LSB-first).
 pub fn prove_multi_product(
+    factors: Vec<Vec<Gf128>>,
+    num_rounds: usize,
+    transcript: &mut Transcript,
+) -> (SumcheckProof, Vec<Gf128>, Vec<Gf128>) {
+    prove_multi_product_inner(factors, num_rounds, None, transcript)
+}
+
+/// Inner multi-factor product sumcheck with optional ZK round masker.
+pub(crate) fn prove_multi_product_inner(
     mut factors: Vec<Vec<Gf128>>,
     num_rounds: usize,
+    mut masker: Option<&mut ZkRoundMasker>,
     transcript: &mut Transcript,
 ) -> (SumcheckProof, Vec<Gf128>, Vec<Gf128>) {
     let d = factors.len();
@@ -421,7 +432,7 @@ pub fn prove_multi_product(
     let mut rounds = Vec::with_capacity(num_rounds);
     let mut challenges = Vec::with_capacity(num_rounds);
 
-    for _ in 0..num_rounds {
+    for round_idx in 0..num_rounds {
         let half = factors[0].len() / 2;
         let evals = if half >= 4096 {
             (0..half)
@@ -485,9 +496,8 @@ pub fn prove_multi_product(
         };
 
         let rp = RoundPoly::from_evals(&evals, &domain);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
-        rounds.push(rp);
+        let (sent_rp, r) = ZkRoundMasker::opt_mask_round(masker.as_deref_mut(), round_idx, rp, transcript);
+        rounds.push(sent_rp);
         challenges.push(r);
 
         for f in &mut factors {

@@ -11,17 +11,23 @@
 
 use crate::field::{eq_table, ByteBitLut, Gf128};
 use crate::magnetar::{
-    commit_magnetar_segment, finish_magnetar_open, prove_magnetar_committed, push_onehot_claims,
-    push_word_claim, push_zk_onehot_claims, push_zk_verify_onehot_claims,
+    commit_magnetar_segment, commit_magnetar_segment_zk, finish_magnetar_open,
+    finish_magnetar_open_zk, prove_magnetar_committed, prove_magnetar_committed_zk,
+    push_onehot_claims, push_word_claim, push_zk_onehot_claims, push_zk_verify_onehot_claims,
     push_zk_verify_word_claim, push_zk_word_claim, rom_digest, verify_magnetar_before_open,
-    MagnetarError, MagnetarProof, MagnetarTimings,
+    verify_magnetar_zk_before_open, MagnetarError, MagnetarProof, MagnetarTimings,
+    MagnetarZkProof,
 };
 use crate::mem_cont::{
-    commit_mem_scrub, prove_mem_cont_segment, prove_mem_scrub, verify_mem_cont_segment,
-    verify_mem_scrub, MemContChallenges, MemContError, MemContSegmentProof, MemScrubProof,
-    MemTableWitness,
+    commit_mem_scrub, commit_mem_scrub_zk, prove_mem_cont_segment, prove_mem_cont_segment_inner,
+    prove_mem_scrub, prove_mem_scrub_zk, verify_mem_cont_segment, verify_mem_cont_segment_inner,
+    verify_mem_scrub, verify_mem_scrub_zk, MemContChallenges, MemContError, MemContSegmentProof,
+    MemScrubProof, MemScrubZkProof, MemTableWitness, ProverClaims, VerifierClaims,
 };
-use crate::mosaic::{verify_mosaic, BitClaim, MosaicError, ZkBitClaim, ZkVerifyBitClaim};
+use crate::mosaic::{
+    verify_mosaic, verify_mosaic_zk_with_ctx, BitClaim, MosaicError, ZkBitClaim,
+    ZkVerifyBitClaim,
+};
 use crate::rng::ZkRng;
 use crate::rv64i::{
     execute_segment_in_place_with_hints, HintTape, PreprocessedRom, Rv64Error, NUM_VIRTUAL_REGS,
@@ -50,6 +56,8 @@ pub enum ContinuationError {
     Exec(usize, Rv64Error),
     #[error("segment {0} boundary split inside a precompile DMA stub (adjust window_log_cycles)")]
     CrossSegmentPrecompileStub(usize),
+    #[error("invalid continuation parameters: {0}")]
+    InvalidParams(&'static str),
     #[error("program did not halt within max_segments={0}")]
     SegmentLimit(usize),
     #[error("continuation verification failed: {0}")]
@@ -200,6 +208,32 @@ pub struct SegmentedProof {
     pub segments: Vec<SegmentProof>,
     /// Global InitScrub / FinalScrub proof closing all `mem_cont` accumulators.
     pub mem_scrub: MemScrubProof,
+    /// Final architectural registers `x0..x31` of the last halted segment.
+    pub final_regs: [u64; 32],
+    /// Committed 32-byte guest public output digest (`SYS_COMMIT` -> `x36..x39`).
+    pub public_io_digest: [u8; 32],
+}
+
+/// 120-bit Zero-Knowledge proof for one fixed execution window + salted boundary commitment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SegmentZkProof {
+    pub boundary: SegmentBoundary,
+    pub boundary_salt: [u8; 32],
+    pub boundary_commitment: SaltedBoundaryCommitment,
+    pub proof: MagnetarZkProof,
+    /// Present iff `seg_idx + 1 < total_segments`.
+    pub reg_end_link: Option<DeltaLinkProof>,
+    /// O(1)-boundary cross-segment offline memory checking proof (`TAG_MEM_CONT`, ZK-masked).
+    pub mem_cont: MemContSegmentProof,
+}
+
+/// Complete multi-segment 120-bit Zero-Knowledge Magnetar continuation proof!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SegmentedZkProof {
+    pub window_log_cycles: usize,
+    pub segments: Vec<SegmentZkProof>,
+    /// Zero-Knowledge global InitScrub / FinalScrub proof closing all `mem_cont` accumulators.
+    pub mem_scrub: MemScrubZkProof,
     /// Final architectural registers `x0..x31` of the last halted segment.
     pub final_regs: [u64; 32],
     /// Committed 32-byte guest public output digest (`SYS_COMMIT` -> `x36..x39`).
@@ -517,6 +551,25 @@ pub(crate) fn verify_delta_link(
     .map(|(v, _)| v)
 }
 
+fn derive_mem_cont_challenges_digests(
+    rom: &PreprocessedRom,
+    public_ram_digest: &[u8; 32],
+    boundary_digests: &[[u8; 32]],
+    seg_roots: &[[u8; 32]],
+    scrub_root: &[u8; 32],
+) -> MemContChallenges {
+    let mut t = Transcript::new(b"magnetar-mem-cont-v1");
+    t.absorb_bytes(b"rom-digest", &rom_digest(rom));
+    t.absorb_bytes(b"init-ram-digest", public_ram_digest);
+    t.absorb_u64(b"num-segs", boundary_digests.len() as u64);
+    for (bd, root) in boundary_digests.iter().zip(seg_roots.iter()) {
+        t.absorb_bytes(b"seg-boundary", bd);
+        t.absorb_bytes(b"seg-root", root);
+    }
+    t.absorb_bytes(b"scrub-root", scrub_root);
+    MemContChallenges::sample(&mut t)
+}
+
 fn derive_mem_cont_challenges(
     rom: &PreprocessedRom,
     public_ram_digest: &[u8; 32],
@@ -524,16 +577,8 @@ fn derive_mem_cont_challenges(
     seg_roots: &[[u8; 32]],
     scrub_root: &[u8; 32],
 ) -> MemContChallenges {
-    let mut t = Transcript::new(b"magnetar-mem-cont-v1");
-    t.absorb_bytes(b"rom-digest", &rom_digest(rom));
-    t.absorb_bytes(b"init-ram-digest", public_ram_digest);
-    t.absorb_u64(b"num-segs", boundaries.len() as u64);
-    for (b, root) in boundaries.iter().zip(seg_roots.iter()) {
-        t.absorb_bytes(b"seg-boundary", &b.digest());
-        t.absorb_bytes(b"seg-root", root);
-    }
-    t.absorb_bytes(b"scrub-root", scrub_root);
-    MemContChallenges::sample(&mut t)
+    let digests: Vec<[u8; 32]> = boundaries.iter().map(|b| b.digest()).collect();
+    derive_mem_cont_challenges_digests(rom, public_ram_digest, &digests, seg_roots, scrub_root)
 }
 
 /// Execute `rom` across fixed windows of `2^window_log_cycles` virtual cycles, commit &
@@ -556,7 +601,16 @@ pub fn prove_segmented_with_hints(
     window_log_cycles: usize,
     max_segments: usize,
 ) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
-    assert!(window_log_cycles >= 4 && max_segments >= 1);
+    if window_log_cycles < 4 {
+        return Err(ContinuationError::InvalidParams(
+            "window_log_cycles must be >= 4",
+        ));
+    }
+    if max_segments == 0 || max_segments > u16::MAX as usize {
+        return Err(ContinuationError::InvalidParams(
+            "max_segments must be in 1..=65535",
+        ));
+    }
     let window_cycles = 1usize << window_log_cycles;
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
 
@@ -989,6 +1043,573 @@ pub fn verify_segmented(
     scrub_transcript.absorb_bytes(b"init-ram-digest", &public_ram_digest);
     scrub_transcript.absorb_u64(b"num-segs", s_count as u64);
     let (init_write_prod, final_read_prod) = verify_mem_scrub(
+        rom.ram_addr_bits,
+        s_count,
+        initial_ram,
+        &global_ch,
+        &proof.mem_scrub,
+        &mut scrub_transcript,
+    )?;
+
+    if init_write_prod * total_seg_write != total_seg_read * final_read_prod {
+        return Err(ContinuationError::Verify(
+            "global TAG_MEM_CONT multiset product mismatch",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Execute `rom` across fixed windows of `2^window_log_cycles` virtual cycles, commit &
+/// prove all segments in parallel with 120-bit Zero-Knowledge via `TAG_MEM_CONT` + `SaltedBoundaryCommitment`.
+pub fn prove_segmented_zk(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    window_log_cycles: usize,
+    max_segments: usize,
+    rng: &mut ZkRng,
+) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
+    let mut hint = HintTape::default();
+    prove_segmented_with_hints_zk(
+        rom,
+        initial_ram,
+        &mut hint,
+        window_log_cycles,
+        max_segments,
+        rng,
+    )
+}
+
+/// Execute & prove segmented RV64IM execution in 120-bit Zero-Knowledge with a private [`HintTape`].
+pub fn prove_segmented_with_hints_zk(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+    rng: &mut ZkRng,
+) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
+    if window_log_cycles < 4 {
+        return Err(ContinuationError::InvalidParams(
+            "window_log_cycles must be >= 4",
+        ));
+    }
+    if max_segments == 0 || max_segments > u16::MAX as usize {
+        return Err(ContinuationError::InvalidParams(
+            "max_segments must be in 1..=65535",
+        ));
+    }
+    let window_cycles = 1usize << window_log_cycles;
+    let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
+
+    // 1. Sequential trace generation & per-segment touched-address boundary extraction
+    let mut ram = PagedRam::from_initial(initial_ram);
+    let mut cur_mpc = rom.entry_mpc;
+    let mut cur_regs = [0u64; NUM_VIRTUAL_REGS];
+    let mut ram_last_ts: HashMap<u32, u16> = HashMap::new();
+
+    let mut seg_traces = Vec::new();
+    let mut seg_boundaries = Vec::new();
+    let mut seg_salts = Vec::new();
+    let mut seg_boundary_cms = Vec::new();
+    let mut seg_start_regs_sparse = Vec::new();
+    let mut seg_mem_witnesses = Vec::new();
+    let mut seg_touched_init_rams = Vec::new();
+    let mut touched_per_seg = Vec::new();
+    let mut public_io_digest = [0u8; 32];
+
+    for seg_idx in 0..max_segments {
+        let start_regs_sparse = regs_to_sparse(&cur_regs);
+        let exec = execute_segment_in_place_with_hints(
+            rom,
+            &mut ram,
+            SparseInitialRam::new(),
+            hint_tape,
+            cur_mpc,
+            cur_regs,
+            window_cycles,
+            false,
+        )
+        .map_err(|e| ContinuationError::Exec(seg_idx, e))?;
+
+        let final_mpc = exec.trace.mpc[window_cycles - 1];
+        if !exec.halted && rom.is_in_precompile_stub(exec.next_mpc) {
+            return Err(ContinuationError::CrossSegmentPrecompileStub(seg_idx));
+        }
+        let boundary = SegmentBoundary {
+            seg_idx,
+            log_cycles: window_log_cycles,
+            start_mpc: cur_mpc,
+            final_mpc,
+            next_mpc: exec.next_mpc,
+            start_regs: cur_regs,
+            end_regs: exec.end_regs,
+        };
+        let (b_cm, b_salt) = commit_salted_boundary(&boundary, rng);
+        cur_mpc = exec.next_mpc;
+        cur_regs = exec.end_regs;
+        let halted = exec.halted;
+        public_io_digest = exec.public_io_digest;
+
+        let mut first_old: HashMap<u32, u64> = HashMap::with_capacity(exec.touched_addrs.len() * 2);
+        for (&addr, &old) in exec.trace.ram_addr.iter().zip(exec.trace.ram_old.iter()) {
+            first_old.entry(addr).or_insert(old);
+        }
+        let mut mem_entries = Vec::with_capacity(exec.touched_addrs.len());
+        let mut touched_nonzero = Vec::new();
+        for &addr in &exec.touched_addrs {
+            let vf = ram.read_word(addr);
+            let vi = first_old.get(&addr).copied().unwrap_or(vf);
+            let ts = ram_last_ts.get(&addr).copied().unwrap_or(0);
+            ram_last_ts.insert(addr, (seg_idx + 1) as u16);
+            mem_entries.push((addr, vi, vf, ts));
+            if vi != 0 {
+                touched_nonzero.push((addr, vi));
+            }
+        }
+        let witness = MemTableWitness::build(rom.ram_addr_bits, seg_idx as u16, mem_entries);
+
+        seg_traces.push(exec.trace);
+        seg_boundaries.push(boundary);
+        seg_salts.push(b_salt);
+        seg_boundary_cms.push(b_cm);
+        seg_start_regs_sparse.push(start_regs_sparse);
+        seg_mem_witnesses.push(witness);
+        seg_touched_init_rams.push(SparseInitialRam::from_pairs(touched_nonzero));
+        touched_per_seg.push(exec.touched_addrs);
+
+        if halted {
+            break;
+        }
+        if seg_idx + 1 == max_segments {
+            return Err(ContinuationError::SegmentLimit(max_segments));
+        }
+    }
+    let s_count = seg_traces.len();
+
+    // Derive independent per-segment & scrub ZK RNGs cleanly prior to `rayon` fan-out.
+    let mut seg_commit_rngs: Vec<ZkRng> = (0..s_count)
+        .map(|_| {
+            let mut seed = [0u8; 32];
+            rng.fill_bytes(&mut seed);
+            ZkRng::from_seed(seed)
+        })
+        .collect();
+    let mut seg_prove_rngs: Vec<ZkRng> = (0..s_count)
+        .map(|_| {
+            let mut seed = [0u8; 32];
+            rng.fill_bytes(&mut seed);
+            ZkRng::from_seed(seed)
+        })
+        .collect();
+    let mut scrub_seed = [0u8; 32];
+    rng.fill_bytes(&mut scrub_seed);
+    let mut scrub_rng = ZkRng::from_seed(scrub_seed);
+
+    // 2. Pass 1: Commit all `S` segment ZK `P_G`s + global ZK `MemScrub`!
+    let scrub_committed = commit_mem_scrub_zk(
+        rom.ram_addr_bits,
+        s_count,
+        initial_ram,
+        &mut ram,
+        &touched_per_seg,
+        &ram_last_ts,
+        &mut scrub_rng,
+    )?;
+    drop(ram);
+    drop(touched_per_seg);
+    drop(ram_last_ts);
+
+    let committed_res: Vec<Result<_, MagnetarError>> = seg_traces
+        .into_par_iter()
+        .zip(seg_mem_witnesses.par_iter())
+        .zip(seg_commit_rngs.par_iter_mut())
+        .map(|((trace, mw), crng)| commit_magnetar_segment_zk(rom, trace, Some(mw), crng))
+        .collect();
+    let mut committed_segs = Vec::with_capacity(s_count);
+    let mut seg_roots = Vec::with_capacity(s_count);
+    for res in committed_res {
+        let cs = res?;
+        seg_roots.push(cs.commitment.root);
+        committed_segs.push(cs);
+    }
+
+    // 3. Derive global Fiat–Shamir `MemContChallenges` bound to salted boundary commitments!
+    let boundary_digests: Vec<[u8; 32]> = seg_boundary_cms.iter().map(|c| c.digest).collect();
+    let global_ch = derive_mem_cont_challenges_digests(
+        rom,
+        &public_ram_digest,
+        &boundary_digests,
+        &seg_roots,
+        &scrub_committed.commitment.root,
+    );
+    let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
+
+    // 4. Pass 2 (Parallel `rayon`): Prove ZK CPU/Twist/Shout + `MemCont` + `RegEndLink` + `MosaicZK` + `ZkAux`!
+    let mut scrub_transcript = Transcript::new(b"magnetar-mem-scrub-v1");
+    scrub_transcript.absorb_bytes(b"rom-digest", &rom_digest(rom));
+    scrub_transcript.absorb_bytes(b"init-ram-digest", &public_ram_digest);
+    scrub_transcript.absorb_u64(b"num-segs", s_count as u64);
+
+    let (finalized_res, mem_scrub) = rayon::join(
+        || {
+            committed_segs
+                .into_par_iter()
+                .zip(seg_boundaries.into_par_iter())
+                .zip(seg_salts.into_par_iter())
+                .zip(seg_boundary_cms.into_par_iter())
+                .zip(seg_start_regs_sparse.par_iter())
+                .zip(seg_touched_init_rams.par_iter())
+                .zip(seg_mem_witnesses.par_iter())
+                .zip(seg_prove_rngs.par_iter_mut())
+                .enumerate()
+                .map(
+                    |(u, (((((((cs, boundary), boundary_salt), boundary_commitment), s_regs), t_ram), mw), prng))| {
+                        let bounds = vs_boundaries_for(rom, &boundary);
+                        let ctx = boundary_commitment.digest;
+                        let mut prep = prove_magnetar_committed_zk(
+                            rom,
+                            cs,
+                            bounds,
+                            s_regs,
+                            &public_ram_digest,
+                            Some(&ctx),
+                            Some(t_ram),
+                            true,
+                            Some(&r1cs),
+                            prng,
+                        )?;
+
+                        let cw = prep.comp_mem_words.expect("mem_cont enabled");
+                        let coh = prep.comp_mem_oh_base.expect("mem_cont enabled");
+                        let ram_drefs: Vec<&[u8]> =
+                            prep.ram_digits.iter().map(|v| v.as_slice()).collect();
+                        let mem_cont = {
+                            let mut sink = ProverClaims::Zk(&mut prep.mosaic_claims);
+                            prove_mem_cont_segment_inner(
+                                u,
+                                boundary.log_cycles,
+                                rom.ram_addr_bits,
+                                cw,
+                                coh,
+                                &prep.ram_addr,
+                                &ram_drefs,
+                                &prep.ram_inc,
+                                &prep.ram_r_bit,
+                                &prep.ram_r_k,
+                                prep.ram_m0_eval,
+                                mw,
+                                &global_ch,
+                                Some(&mut prep.zk),
+                                &mut sink,
+                                &mut prep.transcript,
+                            )
+                        };
+
+                        let reg_end_link = if u + 1 < s_count {
+                            let r_end_bit = prep.transcript.challenge_vec(6);
+                            let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+                            let wa_refs: Vec<&[u8]> =
+                                prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
+                            let expected_delta =
+                                eval_reg_array_mle(&boundary.start_regs, &r_end_bit, &r_end_k)
+                                    + eval_reg_array_mle(&boundary.end_regs, &r_end_bit, &r_end_k);
+                            let exp_lin = ZkLinear::public(expected_delta);
+                            let mut tmp_plain = Vec::new();
+                            let (link, _) = prove_delta_link_inner(
+                                &wa_refs,
+                                3,
+                                14,
+                                &prep.reg_inc,
+                                8,
+                                &r_end_bit,
+                                &r_end_k,
+                                Some(&exp_lin),
+                                Some(&mut prep.zk),
+                                &mut tmp_plain,
+                                Some(&mut prep.mosaic_claims),
+                                &mut prep.transcript,
+                            );
+                            debug_assert_eq!(link.delta_eval, expected_delta);
+                            Some(link)
+                        } else {
+                            None
+                        };
+
+                        prep.reg_wa_digits.clear();
+                        prep.reg_wa_digits.shrink_to_fit();
+                        prep.ram_digits.clear();
+                        prep.ram_digits.shrink_to_fit();
+                        prep.ram_addr.clear();
+                        prep.ram_addr.shrink_to_fit();
+                        prep.reg_inc.clear();
+                        prep.reg_inc.shrink_to_fit();
+                        prep.ram_inc.clear();
+                        prep.ram_inc.shrink_to_fit();
+
+                        let (proof, timings) = finish_magnetar_open_zk(prep)?;
+                        Ok::<_, MagnetarError>((
+                            SegmentZkProof {
+                                boundary,
+                                boundary_salt,
+                                boundary_commitment,
+                                proof,
+                                reg_end_link,
+                                mem_cont,
+                            },
+                            timings,
+                        ))
+                    },
+                )
+                .collect::<Vec<_>>()
+        },
+        || {
+            prove_mem_scrub_zk(
+                scrub_committed,
+                &global_ch,
+                &mut scrub_transcript,
+                &mut scrub_rng,
+            )
+        },
+    );
+
+    let mut segments = Vec::with_capacity(s_count);
+    let mut timings = Vec::with_capacity(s_count);
+    for item in finalized_res {
+        let (sp, tm) = item?;
+        segments.push(sp);
+        timings.push(tm);
+    }
+
+    let mut final_regs = [0u64; 32];
+    final_regs.copy_from_slice(&segments[s_count - 1].boundary.end_regs[..32]);
+
+    Ok((
+        SegmentedZkProof {
+            window_log_cycles,
+            segments,
+            mem_scrub: mem_scrub?,
+            final_regs,
+            public_io_digest,
+        },
+        timings,
+    ))
+}
+
+/// Statement-only 120-bit Zero-Knowledge verifier for a multi-segment [`SegmentedZkProof`].
+pub fn verify_segmented_zk(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    proof: &SegmentedZkProof,
+) -> Result<(), ContinuationError> {
+    rom.validate()
+        .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
+    initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
+
+    let s_count = proof.segments.len();
+    if s_count == 0 {
+        return Err(ContinuationError::Verify("empty segmented ZK proof"));
+    }
+
+    // 1. Validate contiguous control-flow, salted boundary openings, and register chaining
+    for (s, seg) in proof.segments.iter().enumerate() {
+        let b = &seg.boundary;
+        if !verify_salted_boundary(b, &seg.boundary_salt, &seg.boundary_commitment) {
+            return Err(ContinuationError::Verify("salted boundary commitment mismatch"));
+        }
+        if b.seg_idx != s
+            || b.log_cycles != proof.window_log_cycles
+            || seg.proof.log_cycles != b.log_cycles
+        {
+            return Err(ContinuationError::Verify("segment index or log_cycles mismatch"));
+        }
+        if b.start_regs[0] != 0 || b.end_regs[0] != 0 {
+            return Err(ContinuationError::Verify(
+                "register x0 must remain zero across boundaries",
+            ));
+        }
+        if (b.start_mpc as usize) >= rom.entries.len()
+            || (b.final_mpc as usize) >= rom.entries.len()
+            || (b.next_mpc as usize) >= rom.entries.len()
+        {
+            return Err(ContinuationError::Verify("boundary micro-PC out of ROM range"));
+        }
+        if s == 0 {
+            if b.start_mpc != rom.entry_mpc {
+                return Err(ContinuationError::Verify("segment 0 start_mpc != rom.entry_mpc"));
+            }
+            if b.start_regs.iter().any(|&v| v != 0) {
+                return Err(ContinuationError::Verify("segment 0 start_regs must be zero"));
+            }
+        }
+        if s + 1 < s_count {
+            let next_b = &proof.segments[s + 1].boundary;
+            if b.next_mpc != next_b.start_mpc {
+                return Err(ContinuationError::Verify(
+                    "cross-segment control-flow mismatch",
+                ));
+            }
+            if b.end_regs != next_b.start_regs {
+                return Err(ContinuationError::Verify(
+                    "cross-segment register state mismatch",
+                ));
+            }
+            if seg.reg_end_link.is_none() {
+                return Err(ContinuationError::Verify("missing reg_end_link"));
+            }
+        } else {
+            if b.final_mpc != rom.halt_mpc || b.next_mpc != rom.halt_mpc {
+                return Err(ContinuationError::Verify(
+                    "final segment did not halt at halt_mpc",
+                ));
+            }
+            if seg.reg_end_link.is_some() {
+                return Err(ContinuationError::Verify(
+                    "unexpected reg_end_link on final segment",
+                ));
+            }
+            let mut expected_final_32 = [0u64; 32];
+            expected_final_32.copy_from_slice(&b.end_regs[..32]);
+            if proof.final_regs != expected_final_32 {
+                return Err(ContinuationError::Verify(
+                    "final_regs mismatch with last segment end_regs",
+                ));
+            }
+            let mut expected_pub_io = [0u8; 32];
+            for i in 0..4 {
+                expected_pub_io[i * 8..(i + 1) * 8]
+                    .copy_from_slice(&b.end_regs[REG_PUB_IO_0 as usize + i].to_le_bytes());
+            }
+            if proof.public_io_digest != expected_pub_io {
+                return Err(ContinuationError::Verify(
+                    "public_io_digest mismatch with last segment x36..x39",
+                ));
+            }
+        }
+    }
+
+    let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
+    let boundary_digests: Vec<[u8; 32]> = proof
+        .segments
+        .iter()
+        .map(|s| s.boundary_commitment.digest)
+        .collect();
+    let seg_roots: Vec<[u8; 32]> = proof
+        .segments
+        .iter()
+        .map(|s| s.proof.commitment.root)
+        .collect();
+    let global_ch = derive_mem_cont_challenges_digests(
+        rom,
+        &public_ram_digest,
+        &boundary_digests,
+        &seg_roots,
+        &proof.mem_scrub.commitment.root,
+    );
+    let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
+
+    // 2. Verify every ZK segment + `MemCont` + `RegEndLink` + `MosaicZK` + `ZkAux`
+    let mut total_seg_read = Gf128::ONE;
+    let mut total_seg_write = Gf128::ONE;
+
+    for (s, seg) in proof.segments.iter().enumerate() {
+        let b = &seg.boundary;
+        let bounds = vs_boundaries_for(rom, b);
+        let ctx = seg.boundary_commitment.digest;
+        let start_regs_sparse = regs_to_sparse(&b.start_regs);
+
+        let mut resolver = |_: &[Gf128], _: &[Gf128]| -> Result<Gf128, TwistShoutError> {
+            Ok(seg.mem_cont.m_init_eval)
+        };
+
+        let mut prep = verify_magnetar_zk_before_open(
+            rom,
+            &public_ram_digest,
+            None,
+            Some(&mut resolver),
+            &start_regs_sparse,
+            bounds,
+            Some(&ctx),
+            Some(seg.mem_cont.table.log_rows),
+            &seg.proof,
+            Some(&r1cs),
+        )?;
+
+        let cw = prep
+            .comp_mem_words
+            .ok_or(ContinuationError::Verify("missing comp_mem_words"))?;
+        let coh = prep
+            .comp_mem_oh_base
+            .ok_or(ContinuationError::Verify("missing comp_mem_oh_base"))?;
+
+        let (read_prod, write_prod) = {
+            let mut sink = VerifierClaims::Zk(&mut prep.mosaic_claims);
+            verify_mem_cont_segment_inner(
+                s,
+                b.log_cycles,
+                rom.ram_addr_bits,
+                cw,
+                coh,
+                &prep.ram_r_bit,
+                &prep.ram_r_k,
+                &global_ch,
+                &seg.mem_cont,
+                Some(&mut prep.zk),
+                &mut sink,
+                &mut prep.transcript,
+            )?
+        };
+        total_seg_read *= read_prod;
+        total_seg_write *= write_prod;
+
+        if s + 1 < s_count {
+            let r_end_bit = prep.transcript.challenge_vec(6);
+            let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+            let link = seg.reg_end_link.as_ref().unwrap();
+            let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
+                + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
+            let exp_lin = ZkLinear::public(expected);
+            let (got, _) = verify_delta_link_inner(
+                2,
+                3,
+                14,
+                8,
+                b.log_cycles,
+                &r_end_bit,
+                &r_end_k,
+                Some(&exp_lin),
+                link,
+                Some(&mut prep.zk),
+                &mut Vec::new(),
+                Some(&mut prep.mosaic_claims),
+                &mut prep.transcript,
+            )?;
+            if got != expected {
+                return Err(ContinuationError::Verify("reg_end_link boundary mismatch"));
+            }
+        }
+
+        verify_mosaic_zk_with_ctx(
+            &prep.layout,
+            &seg.proof.commitment,
+            &prep.mosaic_claims,
+            &seg.proof.mosaic_zk_proof,
+            &mut prep.zk,
+            &mut prep.transcript,
+        )?;
+        prep.zk
+            .finish(&seg.proof.zk_aux_proof, &mut prep.transcript)
+            .map_err(ContinuationError::Verify)?;
+    }
+
+    // 3. Verify global ZK `InitScrub` / `FinalScrub` and check multiset product balance!
+    let mut scrub_transcript = Transcript::new(b"magnetar-mem-scrub-v1");
+    scrub_transcript.absorb_bytes(b"rom-digest", &rom_digest(rom));
+    scrub_transcript.absorb_bytes(b"init-ram-digest", &public_ram_digest);
+    scrub_transcript.absorb_u64(b"num-segs", s_count as u64);
+    let (init_write_prod, final_read_prod) = verify_mem_scrub_zk(
         rom.ram_addr_bits,
         s_count,
         initial_ram,
@@ -1497,5 +2118,87 @@ mod tests {
         )
         .unwrap();
         assert!(v_ctx2.finish(&zk_aux_proof, &mut v_tr2).is_err());
+    }
+
+    #[test]
+    fn continuation_zk_multi_segment_hints_and_tamper() {
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let ram_addr_bits = 12;
+
+        // Program reads 2 secret HintTape words, writes + reads RAM across multiple segments, commits digest, halts.
+        let prog = vec![
+            enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+            enc(Op::Addi, 17, 0, 0, 1000, 0), // SYS_HINT -> secret0 = 17
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 5, 10, 0, 0, 0),    // x5 = secret0
+            enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+            enc(Op::Addi, 17, 0, 0, 1000, 0), // SYS_HINT -> secret1 = 25
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Add, 6, 5, 10, 0, 0),     // x6 = secret0 + secret1 = 42
+            enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+            enc(Op::Sd, 0, 10, 6, 64, 0),     // RAM[base+64] = 42
+            // Loop 8 iterations incrementing RAM[base+64] so execution spans multiple 32-cycle segments!
+            enc(Op::Addi, 8, 0, 0, 8, 0),
+            // loop_head (idx 11):
+            enc(Op::Ld, 7, 10, 0, 64, 0),
+            enc(Op::Addi, 7, 7, 0, 1, 0),
+            enc(Op::Sd, 0, 10, 7, 64, 0),
+            enc(Op::Addi, 8, 8, 0, -1, 0),
+            enc(Op::Bne, 0, 8, 0, -16, 0),
+            enc(Op::Ld, 7, 10, 0, 64, 0),     // x7 = 50
+            enc(Op::Sd, 0, 10, 7, 0, 0),
+            enc(Op::Addi, 17, 0, 0, 1003, 0), // SYS_COMMIT(a0 = ram_base)
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 17, 0, 0, 93, 0),   // SYS_EXIT
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let image = ProgramImage::new(rom_base, prog);
+        let cfg = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << (ram_addr_bits + 3),
+            stack_top: ram_base + (1 << (ram_addr_bits + 3)),
+            max_cycles: 512,
+        };
+        let rom = preprocess_rv64i(&image, &cfg, ram_addr_bits).unwrap();
+        let init_ram = SparseInitialRam::from_pairs(vec![(8, 0x1111_2222)]);
+        let mut hint = HintTape::new(vec![17, 25]);
+
+        let mut rng = ZkRng::from_seed([0x42u8; 32]);
+        let (zk_proof, _timings) =
+            prove_segmented_with_hints_zk(&rom, &init_ram, &mut hint, 5, 16, &mut rng)
+                .expect("ZK multi-segment prove failed");
+        assert!(zk_proof.segments.len() >= 2, "expected multi-segment execution");
+        assert_eq!(zk_proof.final_regs[7], 50);
+        verify_segmented_zk(&rom, &init_ram, &zk_proof).expect("ZK multi-segment verify failed");
+
+        // Tamper 1: flip salted boundary commitment digest
+        let mut bad_salted = zk_proof.clone();
+        bad_salted.segments[0].boundary_commitment.digest[0] ^= 1;
+        assert!(verify_segmented_zk(&rom, &init_ram, &bad_salted).is_err());
+
+        // Tamper 2: wrong initial RAM
+        let bad_ram = SparseInitialRam::from_pairs(vec![(8, 0x1111_2223)]);
+        assert!(verify_segmented_zk(&rom, &bad_ram, &zk_proof).is_err());
+
+        // Tamper 3: flip mem_scrub table eval
+        let mut bad_scrub = zk_proof.clone();
+        bad_scrub.mem_scrub.init_ram_eval += Gf128::ONE;
+        assert!(verify_segmented_zk(&rom, &init_ram, &bad_scrub).is_err());
+
+        // Tamper 4: flip cross-segment register state consistently on both sides without changing proof
+        let mut bad_link = zk_proof.clone();
+        bad_link.segments[0].boundary.end_regs[7] ^= 1;
+        bad_link.segments[1].boundary.start_regs[7] ^= 1;
+        assert!(verify_segmented_zk(&rom, &init_ram, &bad_link).is_err());
+
+        // Parameter validation check (`max_segments > u16::MAX` returns InvalidParams)
+        let mut rng2 = ZkRng::from_seed([0x43u8; 32]);
+        assert!(matches!(
+            prove_segmented_zk(&rom, &init_ram, 6, (u16::MAX as usize) + 1, &mut rng2),
+            Err(ContinuationError::InvalidParams(_))
+        ));
     }
 }

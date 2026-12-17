@@ -78,6 +78,10 @@ impl LigeritoConfig {
 
     pub fn for_log_size_with_queries(log_size: usize, num_queries: usize) -> Self {
         assert!(log_size >= 6, "Ligerito log_size must be >= 6");
+        assert!(
+            log_size <= LIGERITO_MAX_LOG_SIZE,
+            "Ligerito log_size {log_size} exceeds LIGERITO_MAX_LOG_SIZE ({LIGERITO_MAX_LOG_SIZE})"
+        );
         // Choose `initial_k` so Level-0 Merkle tree memory, NTT coset size, and proof size
         // stay balanced across scales: 64 cols (1 KiB/row) for 2^21..2^22 halves the Merkle
         // tree RAM (256 MiB -> 128 MiB at 2^22) and saves 1 NTT layer!
@@ -133,6 +137,10 @@ impl LigeritoConfig {
         assert!(
             log_size >= LIGERITO_ZK_MIN_LOG_SIZE,
             "ZK-Ligerito log_size must be >= {LIGERITO_ZK_MIN_LOG_SIZE}"
+        );
+        assert!(
+            log_size <= LIGERITO_MAX_LOG_SIZE,
+            "ZK-Ligerito log_size {log_size} exceeds LIGERITO_MAX_LOG_SIZE ({LIGERITO_MAX_LOG_SIZE})"
         );
         let initial_k = if log_size >= 24 {
             6

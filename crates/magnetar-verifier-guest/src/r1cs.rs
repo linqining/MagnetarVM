@@ -198,6 +198,11 @@ impl R1csCombAccum {
     }
 
     #[inline(never)]
+    fn push_s1_1bit(&mut self, a: u16, b: u16, c: u16) {
+        self.push_s1(&[a], &[b], &[c]);
+    }
+
+    #[inline(never)]
     fn push_s1(&mut self, a: &[u16], b: &[u16], c: &[u16]) {
         let er = self.eq_r1[self.s1_idx];
         self.s1_idx += 1;
@@ -249,6 +254,28 @@ impl R1csCombAccum {
         self.acc_f2_slice(a, self.alpha[2] * er);
         self.acc_gf_slice(b, self.alpha[3] * er);
         self.acc_gf_slice(c, self.a4_gamma * er);
+    }
+
+    #[inline(never)]
+    fn push_s2_bits(&mut self, a: &[u16], b: &[u16], c: &[u16]) {
+        let er = self.eq_r2[self.s2_idx];
+        self.s2_idx += 1;
+        if er.is_zero() {
+            return;
+        }
+        self.acc_f2_slice(a, self.alpha[2] * er);
+        self.acc_f2_slice(b, self.alpha[3] * er);
+        self.acc_f2_slice(c, self.a4_gamma * er);
+    }
+
+    #[inline(never)]
+    fn push_s2_gate_u(&mut self, gate: u16, b: &[(u16, GuestGf128)]) {
+        self.push_s2_u(&[gate], b, &[]);
+    }
+
+    #[inline(never)]
+    fn push_s2_gate_eq(&mut self, gate: u16, w1: usize, w2: usize, bits: usize) {
+        self.push_s2_packed_eq(&[gate], w1, bits, Some((w2, bits)), &[]);
     }
 
     #[inline(never)]
@@ -464,69 +491,102 @@ pub fn eval_dual_cpu_matrices(
     }
 
     // s2 (58 live rows)
-    let one = GuestGf128::ONE;
-    let c1 = COL_CONST_ONE as u16;
-    let all_ones_64 = GuestGf128::from_u128(u64::MAX as u128);
-    let fl = |bit: usize| (COL_BC_FLAGS + bit) as u16;
-    let cout_col = (COL_ADDER_CARRY + 63) as u16;
-
-    // 1. ALU A selection (3 rows)
-    acc.push_s2_packed_eq(&[fl(F_A_RS1)], COL_ALU_A, 64, Some((COL_REG_RS1, 64)), &[]);
-    {
-        let mut b = vec![(c1, all_ones_64)];
-        push_packed_word(&mut b, COL_ALU_A, 64, 0);
-        push_packed_word(&mut b, COL_REG_RS1, 64, 0);
-        push_packed_word(&mut b, COL_REG_RS2, 64, 0);
-        acc.push_s2_u(&[fl(F_A_EQ)], &b, &[]);
+    const C1: u16 = COL_CONST_ONE as u16;
+    const fn flc(bit: usize) -> u16 {
+        (COL_BC_FLAGS + bit) as u16
     }
-    acc.push_s2_packed_eq(
-        &[c1, fl(F_A_RS1), fl(F_A_EQ)],
-        COL_ALU_A,
-        64,
-        None,
-        &[],
-    );
-
-    // 2. ALU B selection (5 rows)
-    let ones_term = [(c1, all_ones_64)];
-    for &(flag, src_col, invert) in &[
+    const COUT_COL: u16 = (COL_ADDER_CARRY + 63) as u16;
+    const FL_A_NONE: &[u16] = &[C1, flc(F_A_RS1), flc(F_A_EQ)];
+    const FL_B_NONE: &[u16] = &[C1, flc(F_B_RS2), flc(F_B_NOT_RS2), flc(F_B_IMM), flc(F_B_NOT_IMM)];
+    const FL_SEXT_NONE: &[u16] = &[
+        C1,
+        flc(F_RD_SUMW),
+        flc(F_SEXT_W32),
+        flc(F_SEXT_W16),
+        flc(F_SEXT_W8),
+    ];
+    const FL_BR_NONE: &[u16] = &[
+        C1,
+        flc(F_BR_CARRY),
+        flc(F_BR_NOT_CARRY),
+        flc(F_BR_LTS),
+        flc(F_BR_GES),
+    ];
+    const FL_RD_NONE: &[u16] = &[
+        C1,
+        flc(F_RD_SUM),
+        flc(F_RD_SUMW),
+        flc(F_RD_AND),
+        flc(F_RD_XOR),
+        flc(F_RD_OR),
+        flc(F_RD_LTU),
+        flc(F_RD_LTS),
+        flc(F_RD_SHIFT),
+        flc(F_RD_COND_SHIFT),
+        flc(F_RD_IMM),
+        flc(F_RD_LD),
+        flc(F_RD_LW),
+        flc(F_RD_LH),
+        flc(F_RD_LB),
+        flc(F_RD_MULDIV),
+    ];
+    const B_CASES: &[(usize, usize, bool)] = &[
         (F_B_RS2, COL_REG_RS2, false),
         (F_B_NOT_RS2, COL_REG_RS2, true),
         (F_B_IMM, COL_BC_IMM, false),
         (F_B_NOT_IMM, COL_BC_IMM, true),
-    ] {
+    ];
+    const SEXT_CASES: &[(usize, usize)] = &[
+        (F_SEXT_W32, COL_W32 + 31),
+        (F_SEXT_W16, COL_W16 + 15),
+        (F_SEXT_W8, COL_W8 + 7),
+    ];
+    const RD_EXT_CASES: &[(usize, usize, usize)] = &[
+        (F_RD_IMM, COL_BC_IMM, 64),
+        (F_RD_LD, COL_MEM_OLD_COPY, 64),
+        (F_RD_LW, COL_W32, 32),
+        (F_RD_LH, COL_W16, 16),
+        (F_RD_LB, COL_W8, 8),
+    ];
+    let all_ones_64 = GuestGf128::from_u128(u64::MAX as u128);
+    let mut scratch: Vec<(u16, GuestGf128)> = Vec::with_capacity(256);
+
+    // 1. ALU A selection (3 rows)
+    acc.push_s2_gate_eq(flc(F_A_RS1), COL_ALU_A, COL_REG_RS1, 64);
+    scratch.clear();
+    scratch.push((C1, all_ones_64));
+    push_packed_word(&mut scratch, COL_ALU_A, 64, 0);
+    push_packed_word(&mut scratch, COL_REG_RS1, 64, 0);
+    push_packed_word(&mut scratch, COL_REG_RS2, 64, 0);
+    acc.push_s2_gate_u(flc(F_A_EQ), &scratch);
+    acc.push_s2_packed_eq(FL_A_NONE, COL_ALU_A, 64, None, &[]);
+
+    // 2. ALU B selection (5 rows)
+    let ones_term = [(C1, all_ones_64)];
+    for &(flag, src_col, invert) in B_CASES {
         acc.push_s2_packed_eq(
-            &[fl(flag)],
+            &[flc(flag)],
             COL_ALU_B,
             64,
             Some((src_col, 64)),
             if invert { &ones_term } else { &[] },
         );
     }
-    acc.push_s2_packed_eq(
-        &[c1, fl(F_B_RS2), fl(F_B_NOT_RS2), fl(F_B_IMM), fl(F_B_NOT_IMM)],
-        COL_ALU_B,
-        64,
-        None,
-        &[],
-    );
+    acc.push_s2_packed_eq(FL_B_NONE, COL_ALU_B, 64, None, &[]);
 
     // 3. Direct copies + low_addr + RAM address binding (5 rows)
-    acc.push_s2_packed_eq(&[c1], COL_MEM_OLD_COPY, 64, Some((COL_RAM_OLD, 64)), &[]);
-    acc.push_s2_packed_eq(&[c1], COL_RS2_COPY, 64, Some((COL_REG_RS2, 64)), &[]);
-    {
-        let mut b = Vec::with_capacity(16);
-        push_packed_word(&mut b, COL_LOW_ADDR, 3, 0);
-        push_adder_sum_packed(&mut b, 0, 3);
-        acc.push_s2_u(&[c1], &b, &[]);
-    }
-    {
-        let mut b = vec![(c1, GuestGf128::from_u128((ram_base >> 3) as u128))];
-        push_packed_word(&mut b, COL_RAM_ADDR, 32, 0);
-        push_adder_sum_packed(&mut b, 3, 61);
-        acc.push_s2_u(&[fl(F_IS_MEM)], &b, &[]);
-    }
-    acc.push_s2_packed_eq(&[c1, fl(F_IS_MEM)], COL_RAM_ADDR, 32, None, &[]);
+    acc.push_s2_gate_eq(C1, COL_MEM_OLD_COPY, COL_RAM_OLD, 64);
+    acc.push_s2_gate_eq(C1, COL_RS2_COPY, COL_REG_RS2, 64);
+    scratch.clear();
+    push_packed_word(&mut scratch, COL_LOW_ADDR, 3, 0);
+    push_adder_sum_packed(&mut scratch, 0, 3);
+    acc.push_s2_gate_u(C1, &scratch);
+    scratch.clear();
+    scratch.push((C1, GuestGf128::from_u128((ram_base >> 3) as u128)));
+    push_packed_word(&mut scratch, COL_RAM_ADDR, 32, 0);
+    push_adder_sum_packed(&mut scratch, 3, 61);
+    acc.push_s2_gate_u(flc(F_IS_MEM), &scratch);
+    acc.push_s2_packed_eq(&[C1, flc(F_IS_MEM)], COL_RAM_ADDR, 32, None, &[]);
 
     // 4. Sub-word load lane extraction muxes (3 rows)
     acc.push_s2_mux(COL_LOW_ADDR + 2, COL_MEM_OLD_COPY, COL_MEM_OLD_COPY + 32, COL_W32, 32);
@@ -534,186 +594,102 @@ pub fn eval_dual_cpu_matrices(
     acc.push_s2_mux(COL_LOW_ADDR, COL_W16, COL_W16 + 8, COL_W8, 8);
 
     // 5. Sign extension bit `rd_sign_bit` (5 rows)
-    {
-        let mut b = vec![(COL_RD_SIGN_BIT as u16, one)];
-        push_adder_sum_packed(&mut b, 31, 1);
-        acc.push_s2(&[(fl(F_RD_SUMW), one)], &b, &[]);
+    scratch.clear();
+    scratch.push((COL_RD_SIGN_BIT as u16, GuestGf128::ONE));
+    push_adder_sum_packed(&mut scratch, 31, 1);
+    acc.push_s2_gate_u(flc(F_RD_SUMW), &scratch);
+    for &(flag, bit_col) in SEXT_CASES {
+        acc.push_s2_bits(&[flc(flag)], &[COL_RD_SIGN_BIT as u16, bit_col as u16], &[]);
     }
-    for &(flag, bit_col) in &[
-        (F_SEXT_W32, COL_W32 + 31),
-        (F_SEXT_W16, COL_W16 + 15),
-        (F_SEXT_W8, COL_W8 + 7),
-    ] {
-        acc.push_s2(
-            &[(fl(flag), one)],
-            &[(COL_RD_SIGN_BIT as u16, one), (bit_col as u16, one)],
-            &[],
-        );
-    }
-    acc.push_s2(
-        &[
-            (c1, one),
-            (fl(F_RD_SUMW), one),
-            (fl(F_SEXT_W32), one),
-            (fl(F_SEXT_W16), one),
-            (fl(F_SEXT_W8), one),
-        ],
-        &[(COL_RD_SIGN_BIT as u16, one)],
-        &[],
-    );
+    acc.push_s2_bits(FL_SEXT_NONE, &[COL_RD_SIGN_BIT as u16], &[]);
 
     // 6. Signed comparison `lt_signed` (1 row)
-    acc.push_s2(
-        &[((COL_ALU_A + 63) as u16, one), ((COL_ALU_B + 63) as u16, one)],
-        &[((COL_ALU_A + 63) as u16, one), (c1, one), (cout_col, one)],
-        &[(COL_LT_SIGNED as u16, one), ((COL_ALU_A + 63) as u16, one)],
+    acc.push_s2_bits(
+        &[(COL_ALU_A + 63) as u16, (COL_ALU_B + 63) as u16],
+        &[(COL_ALU_A + 63) as u16, C1, COUT_COL],
+        &[COL_LT_SIGNED as u16, (COL_ALU_A + 63) as u16],
     );
 
     // 7. Branch condition `branch_taken` (3 rows)
-    acc.push_s2(
-        &[(fl(F_BR_CARRY), one), (fl(F_BR_NOT_CARRY), one)],
-        &[(COL_BRANCH_TAKEN as u16, one), (cout_col, one), (fl(F_BR_NOT_CARRY), one)],
+    acc.push_s2_bits(
+        &[flc(F_BR_CARRY), flc(F_BR_NOT_CARRY)],
+        &[COL_BRANCH_TAKEN as u16, COUT_COL, flc(F_BR_NOT_CARRY)],
         &[],
     );
-    acc.push_s2(
-        &[(fl(F_BR_LTS), one), (fl(F_BR_GES), one)],
-        &[(COL_BRANCH_TAKEN as u16, one), (COL_LT_SIGNED as u16, one), (fl(F_BR_GES), one)],
+    acc.push_s2_bits(
+        &[flc(F_BR_LTS), flc(F_BR_GES)],
+        &[COL_BRANCH_TAKEN as u16, COL_LT_SIGNED as u16, flc(F_BR_GES)],
         &[],
     );
-    acc.push_s2(
-        &[
-            (c1, one),
-            (fl(F_BR_CARRY), one),
-            (fl(F_BR_NOT_CARRY), one),
-            (fl(F_BR_LTS), one),
-            (fl(F_BR_GES), one),
-        ],
-        &[(COL_BRANCH_TAKEN as u16, one), (fl(F_IS_JAL), one)],
-        &[],
-    );
+    acc.push_s2_bits(FL_BR_NONE, &[COL_BRANCH_TAKEN as u16, flc(F_IS_JAL)], &[]);
 
     // 8. `next_mpc` and `jalr_target` (2 rows)
     acc.push_s2_mux(COL_BRANCH_TAKEN, COL_FALLTHROUGH_MPC, COL_BRANCH_MPC, COL_NEXT_MPC, 16);
-    {
-        let mut b = vec![
-            (c1, GuestGf128::from_u128(((rom_base >> 17) as u128) << 16)),
-            ((COL_JALR_TARGET + 15) as u16, GuestGf128::from_u128(1u128 << 63)),
-        ];
-        push_packed_word(&mut b, COL_JALR_TARGET, 15, 1);
-        push_adder_sum_packed(&mut b, 1, 63);
-        acc.push_s2_u(&[fl(F_IS_JALR)], &b, &[]);
-    }
+    scratch.clear();
+    scratch.push((C1, GuestGf128::from_u128(((rom_base >> 17) as u128) << 16)));
+    scratch.push(((COL_JALR_TARGET + 15) as u16, GuestGf128::from_u128(1u128 << 63)));
+    push_packed_word(&mut scratch, COL_JALR_TARGET, 15, 1);
+    push_adder_sum_packed(&mut scratch, 1, 63);
+    acc.push_s2_gate_u(flc(F_IS_JALR), &scratch);
 
     // 9. `rd_val` selection (17 rows)
-    {
-        let mut b = Vec::with_capacity(256);
-        push_packed_word(&mut b, COL_REG_RD, 64, 0);
-        push_adder_sum_packed(&mut b, 0, 64);
-        acc.push_s2_u(&[fl(F_RD_SUM)], &b, &[]);
-    }
-    {
-        let mut b = vec![(COL_RD_SIGN_BIT as u16, mask_bits_gf128(32, 64))];
-        push_packed_word(&mut b, COL_REG_RD, 64, 0);
-        push_adder_sum_packed(&mut b, 0, 32);
-        acc.push_s2_u(&[fl(F_RD_SUMW)], &b, &[]);
-    }
-    acc.push_s2_packed_eq(&[fl(F_RD_AND)], COL_REG_RD, 64, Some((COL_AND_OUT, 64)), &[]);
-    {
-        let mut b = Vec::with_capacity(192);
-        push_packed_word(&mut b, COL_REG_RD, 64, 0);
-        push_packed_word(&mut b, COL_ALU_A, 64, 0);
-        push_packed_word(&mut b, COL_ALU_B, 64, 0);
-        acc.push_s2_u(&[fl(F_RD_XOR)], &b, &[]);
-    }
-    {
-        let mut b = Vec::with_capacity(256);
-        push_packed_word(&mut b, COL_REG_RD, 64, 0);
-        push_packed_word(&mut b, COL_ALU_A, 64, 0);
-        push_packed_word(&mut b, COL_ALU_B, 64, 0);
-        push_packed_word(&mut b, COL_AND_OUT, 64, 0);
-        acc.push_s2_u(&[fl(F_RD_OR)], &b, &[]);
-    }
-    acc.push_s2_packed_eq(&[fl(F_RD_LTU)], COL_REG_RD, 64, None, &[(c1, one), (cout_col, one)]);
-    acc.push_s2_packed_eq(&[fl(F_RD_LTS)], COL_REG_RD, 64, None, &[(COL_LT_SIGNED as u16, one)]);
-    acc.push_s2_packed_eq(&[fl(F_RD_SHIFT)], COL_REG_RD, 64, Some((COL_SHIFT_OUT, 64)), &[]);
-    acc.push_s2_u(
-        &[fl(F_RD_COND_SHIFT)],
-        &[(COL_COND_SHIFT_BIT as u16, one)],
-        &[(COL_CSHIFT_EN as u16, one)],
-    );
-    acc.push_s2_packed_eq(&[COL_CSHIFT_EN as u16], COL_REG_RD, 64, Some((COL_SHIFT_OUT, 64)), &[]);
+    scratch.clear();
+    push_packed_word(&mut scratch, COL_REG_RD, 64, 0);
+    push_adder_sum_packed(&mut scratch, 0, 64);
+    acc.push_s2_gate_u(flc(F_RD_SUM), &scratch);
+    scratch.clear();
+    scratch.push((COL_RD_SIGN_BIT as u16, mask_bits_gf128(32, 64)));
+    push_packed_word(&mut scratch, COL_REG_RD, 64, 0);
+    push_adder_sum_packed(&mut scratch, 0, 32);
+    acc.push_s2_gate_u(flc(F_RD_SUMW), &scratch);
+    acc.push_s2_gate_eq(flc(F_RD_AND), COL_REG_RD, COL_AND_OUT, 64);
+    scratch.clear();
+    push_packed_word(&mut scratch, COL_REG_RD, 64, 0);
+    push_packed_word(&mut scratch, COL_ALU_A, 64, 0);
+    push_packed_word(&mut scratch, COL_ALU_B, 64, 0);
+    acc.push_s2_gate_u(flc(F_RD_XOR), &scratch);
+    push_packed_word(&mut scratch, COL_AND_OUT, 64, 0);
+    acc.push_s2_gate_u(flc(F_RD_OR), &scratch);
+    let one = GuestGf128::ONE;
+    acc.push_s2_packed_eq(&[flc(F_RD_LTU)], COL_REG_RD, 64, None, &[(C1, one), (COUT_COL, one)]);
+    acc.push_s2_packed_eq(&[flc(F_RD_LTS)], COL_REG_RD, 64, None, &[(COL_LT_SIGNED as u16, one)]);
+    acc.push_s2_gate_eq(flc(F_RD_SHIFT), COL_REG_RD, COL_SHIFT_OUT, 64);
+    acc.push_s2_bits(&[flc(F_RD_COND_SHIFT)], &[COL_COND_SHIFT_BIT as u16], &[COL_CSHIFT_EN as u16]);
+    acc.push_s2_gate_eq(COL_CSHIFT_EN as u16, COL_REG_RD, COL_SHIFT_OUT, 64);
     acc.push_s2_packed_eq(
-        &[fl(F_RD_COND_SHIFT), COL_CSHIFT_EN as u16],
+        &[flc(F_RD_COND_SHIFT), COL_CSHIFT_EN as u16],
         COL_REG_RD,
         64,
         Some((COL_REG_RS1, 64)),
         &[],
     );
-    for &(flag, src_col, bits) in &[
-        (F_RD_IMM, COL_BC_IMM, 64usize),
-        (F_RD_LD, COL_MEM_OLD_COPY, 64),
-        (F_RD_LW, COL_W32, 32),
-        (F_RD_LH, COL_W16, 16),
-        (F_RD_LB, COL_W8, 8),
-    ] {
+    for &(flag, src_col, bits) in RD_EXT_CASES {
         let sign_ext = [(COL_RD_SIGN_BIT as u16, mask_bits_gf128(bits, 64))];
-        acc.push_s2_packed_eq(
-            &[fl(flag)],
-            COL_REG_RD,
-            64,
-            Some((src_col, bits)),
-            if bits < 64 { &sign_ext } else { &[] },
-        );
+        let extra: &[(u16, GuestGf128)] = if bits < 64 { &sign_ext } else { &[] };
+        acc.push_s2_packed_eq(&[flc(flag)], COL_REG_RD, 64, Some((src_col, bits)), extra);
     }
-    acc.push_s2_packed_eq(
-        &[
-            c1,
-            fl(F_RD_SUM),
-            fl(F_RD_SUMW),
-            fl(F_RD_AND),
-            fl(F_RD_XOR),
-            fl(F_RD_OR),
-            fl(F_RD_LTU),
-            fl(F_RD_LTS),
-            fl(F_RD_SHIFT),
-            fl(F_RD_COND_SHIFT),
-            fl(F_RD_IMM),
-            fl(F_RD_LD),
-            fl(F_RD_LW),
-            fl(F_RD_LH),
-            fl(F_RD_LB),
-            fl(F_RD_MULDIV),
-        ],
-        COL_REG_RD,
-        64,
-        None,
-        &[],
-    );
+    acc.push_s2_packed_eq(FL_RD_NONE, COL_REG_RD, 64, None, &[]);
 
     // 10. Conditional shift selector mask & `cond_shift_bit` (8 rows)
-    acc.push_s2_packed_eq(&[fl(F_RD_COND_SHIFT)], COL_CSHIFT_MASK, 6, Some((COL_BRANCH_MPC, 6)), &[]);
-    acc.push_s2_packed_eq(&[c1, fl(F_RD_COND_SHIFT)], COL_CSHIFT_MASK, 6, None, &[]);
+    acc.push_s2_gate_eq(flc(F_RD_COND_SHIFT), COL_CSHIFT_MASK, COL_BRANCH_MPC, 6);
+    acc.push_s2_packed_eq(&[C1, flc(F_RD_COND_SHIFT)], COL_CSHIFT_MASK, 6, None, &[]);
     for s in 0..6 {
-        acc.push_s2_u(
+        acc.push_s2_bits(
             &[(COL_CSHIFT_MASK + s) as u16],
-            &[(COL_COND_SHIFT_BIT as u16, one), ((COL_REG_RS2 + s) as u16, one)],
+            &[COL_COND_SHIFT_BIT as u16, (COL_REG_RS2 + s) as u16],
             &[],
         );
     }
 
     // 11. Memory alignment enforcement (5 rows)
-    acc.push_s2_packed_eq(&[fl(F_IS_MEM)], COL_ALIGN_MASK, 3, Some((COL_BRANCH_MPC, 3)), &[]);
-    acc.push_s2_packed_eq(&[c1, fl(F_IS_MEM)], COL_ALIGN_MASK, 3, None, &[]);
+    acc.push_s2_gate_eq(flc(F_IS_MEM), COL_ALIGN_MASK, COL_BRANCH_MPC, 3);
+    acc.push_s2_packed_eq(&[C1, flc(F_IS_MEM)], COL_ALIGN_MASK, 3, None, &[]);
     for s in 0..3 {
-        acc.push_s2_u(
-            &[(COL_ALIGN_MASK + s) as u16],
-            &[((COL_LOW_ADDR + s) as u16, one)],
-            &[],
-        );
+        acc.push_s2_bits(&[(COL_ALIGN_MASK + s) as u16], &[(COL_LOW_ADDR + s) as u16], &[]);
     }
 
     // 12. RV64M GKR bus output bridge (row 57)
-    acc.push_s2_packed_eq(&[fl(F_RD_MULDIV)], COL_REG_RD, 64, Some((COL_BUS_AUX, 64)), &[]);
+    acc.push_s2_gate_eq(flc(F_RD_MULDIV), COL_REG_RD, COL_BUS_AUX, 64);
 
     acc.finish()
 }
@@ -1054,101 +1030,47 @@ fn push_packed_mul(
     }
 }
 
-#[inline]
-fn l0_sum_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L0_SUM_LO + t) * 64 + b
-    } else if b == 64 {
-        W_L0_SUM64 * 64 + t
-    } else {
-        W_L0_COUT * 64 + t
-    }
-}
-
-#[inline]
-fn l0_car_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L0_CAR_LO + t) * 64 + b
-    } else if b == 64 {
-        W_L0_CAR64 * 64 + t
-    } else {
-        W_L0_COUT * 64 + t
-    }
-}
-
-#[inline]
-fn l1_sum_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L1_SUM_LO + t) * 64 + b
-    } else if b < 68 {
-        W_L1_TOP * 64 + t * 4 + (b - 64)
-    } else {
-        (W_L1_TOP + 2) * 64 + t
-    }
-}
-
-#[inline]
-fn l1_car_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L1_CAR_LO + t) * 64 + b
-    } else if b < 68 {
-        (W_L1_TOP + 1) * 64 + t * 4 + (b - 64)
-    } else {
-        (W_L1_TOP + 2) * 64 + t
-    }
-}
-
-#[inline]
-fn l2_sum_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L2_SUM_LO + t) * 64 + b
-    } else {
-        (W_L2_SUM_HI + t / 4) * 64 + (t % 4) * 16 + (b - 64)
-    }
-}
-
-#[inline]
-fn l2_car_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L2_CAR_LO + t) * 64 + b
-    } else {
-        (W_L2_CAR_HI + t / 4) * 64 + (t % 4) * 16 + (b - 64)
-    }
-}
-
-#[inline]
-fn l3_sum_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L3_SUM_LO + t) * 64 + b
-    } else {
-        (W_L3_SUM_HI + t) * 64 + (b - 64)
-    }
-}
-
-#[inline]
-fn l3_car_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L3_CAR_LO + t) * 64 + b
-    } else {
-        (W_L3_CAR_HI + t) * 64 + (b - 64)
-    }
-}
-
-#[inline]
-fn l4_sum_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L4_SUM_LO + t) * 64 + b
-    } else {
-        (W_L4_SUM_HI + t) * 64 + (b - 64)
-    }
-}
-
-#[inline]
-fn l4_car_bit(t: usize, b: usize) -> usize {
-    if b < 64 {
-        (W_L4_CAR_LO + t) * 64 + b
-    } else {
-        (W_L4_CAR_HI + t) * 64 + (b - 64)
+fn muldiv_tree_bit(lvl: usize, car: bool, t: usize, b: usize) -> usize {
+    match lvl {
+        0 => {
+            if b < 64 {
+                (if car { W_L0_CAR_LO } else { W_L0_SUM_LO } + t) * 64 + b
+            } else if b == 64 {
+                (if car { W_L0_CAR64 } else { W_L0_SUM64 }) * 64 + t
+            } else {
+                W_L0_COUT * 64 + t
+            }
+        }
+        1 => {
+            if b < 64 {
+                (if car { W_L1_CAR_LO } else { W_L1_SUM_LO } + t) * 64 + b
+            } else if b < 68 {
+                (if car { W_L1_TOP + 1 } else { W_L1_TOP }) * 64 + t * 4 + (b - 64)
+            } else {
+                (W_L1_TOP + 2) * 64 + t
+            }
+        }
+        2 => {
+            if b < 64 {
+                (if car { W_L2_CAR_LO } else { W_L2_SUM_LO } + t) * 64 + b
+            } else {
+                (if car { W_L2_CAR_HI } else { W_L2_SUM_HI } + t / 4) * 64 + (t % 4) * 16 + (b - 64)
+            }
+        }
+        3 => {
+            if b < 64 {
+                (if car { W_L3_CAR_LO } else { W_L3_SUM_LO } + t) * 64 + b
+            } else {
+                (if car { W_L3_CAR_HI } else { W_L3_SUM_HI } + t) * 64 + (b - 64)
+            }
+        }
+        _ => {
+            if b < 64 {
+                (if car { W_L4_CAR_LO } else { W_L4_SUM_LO } + t) * 64 + b
+            } else {
+                (if car { W_L4_CAR_HI } else { W_L4_SUM_HI } + t) * 64 + (b - 64)
+            }
+        }
     }
 }
 
@@ -1217,26 +1139,29 @@ fn push_muldiv_neg_carries(
 #[inline(never)]
 fn push_sum_bits_gf(
     dst: &mut Vec<(u16, GuestGf128)>,
-    f: fn(usize, usize) -> usize,
+    lvl: usize,
+    car: bool,
     t: usize,
     len: usize,
     shift: usize,
 ) {
     for b in 0..len {
-        dst.push((f(t, b) as u16, GuestGf128::bit(shift + b)));
+        dst.push((muldiv_tree_bit(lvl, car, t, b) as u16, GuestGf128::bit(shift + b)));
     }
 }
 
 #[inline(never)]
 fn push_muldiv_oh_sum_check(acc: &mut R1csCombAccum, c1: u16, flag_bit: usize, mask: u16) {
-    let one = GuestGf128::ONE;
-    let mut b = vec![(md_col(W_CTRL, flag_bit), one)];
+    let mut b = [0u16; 14];
+    b[0] = md_col(W_CTRL, flag_bit);
+    let mut n = 1usize;
     for o in 0..13usize {
         if (mask & (1u16 << o)) != 0 {
-            b.push((md_col(W_CTRL, M_BIT_OH + o), one));
+            b[n] = md_col(W_CTRL, M_BIT_OH + o);
+            n += 1;
         }
     }
-    acc.push_s2_u(&[c1], &b, &[]);
+    acc.push_s2_bits(&[c1], &b[..n], &[]);
 }
 
 #[inline(never)]
@@ -1287,7 +1212,7 @@ fn push_muldiv_cond_neg_sum(
     push_packed_mul(&mut b, out_w, 0, 64, 0);
     push_packed_mul(&mut b, src_w, 0, 64, 0);
     push_packed_mul(&mut b, car_w, 0, 63, 1);
-    acc.push_s2_u(&[c1], &b, &[]);
+    acc.push_s2_gate_u(c1, &b);
 }
 
 #[inline(never)]
@@ -1306,16 +1231,11 @@ pub fn eval_muldiv_matrices_comb(
         gamma,
     );
     let c1 = MULDIV_COL_CONST_ONE as u16;
-    let one = GuestGf128::ONE;
 
     // s1 1. Partial products
     for k in 0..64 {
         for i in 0..64 {
-            acc.push_s1(
-                &[md_col(W_UX, i)],
-                &[md_col(W_UY, k)],
-                &[md_col(W_PP_BASE + k, i)],
-            );
+            acc.push_s1_1bit(md_col(W_UX, i), md_col(W_UY, k), md_col(W_PP_BASE + k, i));
         }
     }
 
@@ -1324,29 +1244,29 @@ pub fn eval_muldiv_matrices_comb(
         for b in 0..65 {
             let va = (b < 64).then(|| (W_PP_BASE + 2 * t) * 64 + b);
             let vb = (b >= 1).then(|| (W_PP_BASE + 2 * t + 1) * 64 + (b - 1));
-            let cin = (b > 0).then(|| l0_car_bit(t, b - 1));
-            push_muldiv_ripple_step(&mut acc, va, vb, cin, l0_car_bit(t, b));
+            let cin = (b > 0).then(|| muldiv_tree_bit(0, true, t, b - 1));
+            push_muldiv_ripple_step(&mut acc, va, vb, cin, muldiv_tree_bit(0, true, t, b));
         }
     }
-    let tree_levels: [(usize, usize, usize, usize, usize, fn(usize, usize) -> usize, fn(usize, usize) -> usize, fn(usize, usize) -> usize); 4] = [
-        (16, 68, 66, 2, 69, l0_sum_bit, l1_sum_bit, l1_car_bit),
-        (8, 73, 69, 4, 74, l1_sum_bit, l2_sum_bit, l2_car_bit),
-        (4, 81, 74, 8, 82, l2_sum_bit, l3_sum_bit, l3_car_bit),
-        (2, 97, 82, 16, 98, l3_sum_bit, l4_sum_bit, l4_car_bit),
+    const TREE_LEVELS: [(usize, usize, usize, usize, usize); 4] = [
+        (16, 68, 66, 2, 69),
+        (8, 73, 69, 4, 74),
+        (4, 81, 74, 8, 82),
+        (2, 97, 82, 16, 98),
     ];
-    for &(cnt, car_steps, in_len, sh_b, _out_len, f_in, _f_out, f_car) in &tree_levels {
+    for (idx, &(cnt, car_steps, in_len, sh_b, _out_len)) in TREE_LEVELS.iter().enumerate() {
         for t in 0..cnt {
             for b in 0..car_steps {
-                let va = (b < in_len).then(|| f_in(2 * t, b));
-                let vb = (b >= sh_b).then(|| f_in(2 * t + 1, b - sh_b));
-                let cin = (b > 0).then(|| f_car(t, b - 1));
-                push_muldiv_ripple_step(&mut acc, va, vb, cin, f_car(t, b));
+                let va = (b < in_len).then(|| muldiv_tree_bit(idx, false, 2 * t, b));
+                let vb = (b >= sh_b).then(|| muldiv_tree_bit(idx, false, 2 * t + 1, b - sh_b));
+                let cin = (b > 0).then(|| muldiv_tree_bit(idx + 1, true, t, b - 1));
+                push_muldiv_ripple_step(&mut acc, va, vb, cin, muldiv_tree_bit(idx + 1, true, t, b));
             }
         }
     }
     for b in 0..128 {
-        let va = (b < 98).then(|| l4_sum_bit(0, b));
-        let vb = (b >= 32).then(|| l4_sum_bit(1, b - 32));
+        let va = (b < 98).then(|| muldiv_tree_bit(4, false, 0, b));
+        let vb = (b >= 32).then(|| muldiv_tree_bit(4, false, 1, b - 32));
         let cin = (b > 0).then(|| {
             if b - 1 < 64 {
                 W_L5_CAR_LO * 64 + (b - 1)
@@ -1382,19 +1302,19 @@ pub fn eval_muldiv_matrices_comb(
         } else {
             md_col(W_DECODE_TMP, DT_FORBID_OP_BASE + (op_code - 13))
         };
-        acc.push_s1(
-            &[md_col(W_DECODE_TMP, DT_LO_BASE + (op_code & 3))],
-            &[md_col(W_DECODE_TMP, DT_HI_BASE + (op_code >> 2))],
-            &[dst],
+        acc.push_s1_1bit(
+            md_col(W_DECODE_TMP, DT_LO_BASE + (op_code & 3)),
+            md_col(W_DECODE_TMP, DT_HI_BASE + (op_code >> 2)),
+            dst,
         );
     }
     acc.push_s1(&[md_col(W_CTRL, M_BIT_IS_DIV)], &[c1, md_col(W_CTRL, M_BIT_B_IS_ZERO)], &[md_col(W_CTRL, M_BIT_DIV_NZ)]);
-    acc.push_s1(&[md_col(W_CTRL, M_BIT_A_SIGNED)], &[md_col(W_EFF_A, 63)], &[md_col(W_CTRL, M_BIT_A_NEG)]);
-    acc.push_s1(&[md_col(W_CTRL, M_BIT_B_SIGNED)], &[md_col(W_EFF_B, 63)], &[md_col(W_CTRL, M_BIT_B_NEG)]);
+    acc.push_s1_1bit(md_col(W_CTRL, M_BIT_A_SIGNED), md_col(W_EFF_A, 63), md_col(W_CTRL, M_BIT_A_NEG));
+    acc.push_s1_1bit(md_col(W_CTRL, M_BIT_B_SIGNED), md_col(W_EFF_B, 63), md_col(W_CTRL, M_BIT_B_NEG));
     acc.push_s1(&[md_col(W_CTRL, M_BIT_IS_DIV)], &[md_col(W_CTRL, M_BIT_A_NEG), md_col(W_CTRL, M_BIT_B_NEG)], &[md_col(W_CTRL, M_BIT_Q_NEG)]);
-    acc.push_s1(&[md_col(W_CTRL, M_BIT_IS_DIV)], &[md_col(W_CTRL, M_BIT_A_NEG)], &[md_col(W_CTRL, M_BIT_R_NEG)]);
-    acc.push_s1(&[md_col(W_CTRL, M_BIT_WORD_S)], &[md_col(W_A, 31)], &[md_col(W_CTRL, M_BIT_EFF_A_S31)]);
-    acc.push_s1(&[md_col(W_CTRL, M_BIT_WORD_S)], &[md_col(W_B, 31)], &[md_col(W_CTRL, M_BIT_EFF_B_S31)]);
+    acc.push_s1_1bit(md_col(W_CTRL, M_BIT_IS_DIV), md_col(W_CTRL, M_BIT_A_NEG), md_col(W_CTRL, M_BIT_R_NEG));
+    acc.push_s1_1bit(md_col(W_CTRL, M_BIT_WORD_S), md_col(W_A, 31), md_col(W_CTRL, M_BIT_EFF_A_S31));
+    acc.push_s1_1bit(md_col(W_CTRL, M_BIT_WORD_S), md_col(W_B, 31), md_col(W_CTRL, M_BIT_EFF_B_S31));
 
     // s1 4. 64-bit ripple adders
     const NEG_SPECS: [(usize, usize, usize, usize, usize); 6] = [
@@ -1447,45 +1367,46 @@ pub fn eval_muldiv_matrices_comb(
     }
 
     // s2 1. L0..L5
+    let mut r_buf: Vec<(u16, GuestGf128)> = Vec::with_capacity(450);
     for t in 0..32 {
-        let mut r = Vec::with_capacity(259);
-        push_sum_bits_gf(&mut r, l0_sum_bit, t, 66, 0);
+        r_buf.clear();
+        push_sum_bits_gf(&mut r_buf, 0, false, t, 66, 0);
         for b in 0..64 {
-            r.push((((W_PP_BASE + 2 * t) * 64 + b) as u16, GuestGf128::bit(b)));
-            r.push((((W_PP_BASE + 2 * t + 1) * 64 + b) as u16, GuestGf128::bit(b + 1)));
+            r_buf.push((((W_PP_BASE + 2 * t) * 64 + b) as u16, GuestGf128::bit(b)));
+            r_buf.push((((W_PP_BASE + 2 * t + 1) * 64 + b) as u16, GuestGf128::bit(b + 1)));
         }
-        push_sum_bits_gf(&mut r, l0_car_bit, t, 65, 1);
-        acc.push_s2_u(&[c1], &r, &[]);
+        push_sum_bits_gf(&mut r_buf, 0, true, t, 65, 1);
+        acc.push_s2_gate_u(c1, &r_buf);
     }
-    for &(cnt, car_steps, in_len, sh_b, out_len, f_in, f_out, f_car) in &tree_levels {
+    for (idx, &(cnt, car_steps, in_len, sh_b, out_len)) in TREE_LEVELS.iter().enumerate() {
         for t in 0..cnt {
-            let mut r = Vec::with_capacity(out_len + in_len * 2 + car_steps);
-            push_sum_bits_gf(&mut r, f_out, t, out_len, 0);
-            push_sum_bits_gf(&mut r, f_in, 2 * t, in_len, 0);
-            push_sum_bits_gf(&mut r, f_in, 2 * t + 1, in_len, sh_b);
-            push_sum_bits_gf(&mut r, f_car, t, car_steps, 1);
-            acc.push_s2_u(&[c1], &r, &[]);
+            r_buf.clear();
+            push_sum_bits_gf(&mut r_buf, idx + 1, false, t, out_len, 0);
+            push_sum_bits_gf(&mut r_buf, idx, false, 2 * t, in_len, 0);
+            push_sum_bits_gf(&mut r_buf, idx, false, 2 * t + 1, in_len, sh_b);
+            push_sum_bits_gf(&mut r_buf, idx + 1, true, t, car_steps, 1);
+            acc.push_s2_gate_u(c1, &r_buf);
         }
     }
     {
-        let mut r = Vec::with_capacity(449);
-        push_packed_mul(&mut r, W_PLO, 0, 64, 0);
-        push_packed_mul(&mut r, W_PHI, 0, 64, 64);
-        push_sum_bits_gf(&mut r, l4_sum_bit, 0, 98, 0);
-        push_sum_bits_gf(&mut r, l4_sum_bit, 1, 96, 32);
+        r_buf.clear();
+        push_packed_mul(&mut r_buf, W_PLO, 0, 64, 0);
+        push_packed_mul(&mut r_buf, W_PHI, 0, 64, 64);
+        push_sum_bits_gf(&mut r_buf, 4, false, 0, 98, 0);
+        push_sum_bits_gf(&mut r_buf, 4, false, 1, 96, 32);
         for b in 0..63 {
-            r.push(((W_L5_CAR_LO * 64 + b) as u16, GuestGf128::bit(b + 1)));
+            r_buf.push(((W_L5_CAR_LO * 64 + b) as u16, GuestGf128::bit(b + 1)));
         }
         for b in 0..64 {
             let car = if b == 0 { W_L5_CAR_LO * 64 + 63 } else { W_L5_CAR_HI * 64 + (b - 1) };
-            r.push((car as u16, GuestGf128::bit(64 + b)));
+            r_buf.push((car as u16, GuestGf128::bit(64 + b)));
         }
-        acc.push_s2_u(&[c1], &r, &[]);
+        acc.push_s2_gate_u(c1, &r_buf);
     }
 
     // s2 2. Forbid >= 13 & linear control flags
     for k in 0..3 {
-        acc.push_s2_u(&[c1], &[(md_col(W_DECODE_TMP, DT_FORBID_OP_BASE + k), one)], &[]);
+        acc.push_s2_bits(&[c1], &[md_col(W_DECODE_TMP, DT_FORBID_OP_BASE + k)], &[]);
     }
     const OH_SUM_SPECS: [(usize, u16); 7] = [
         (M_BIT_IS_MUL, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)),
@@ -1500,9 +1421,17 @@ pub fn eval_muldiv_matrices_comb(
         push_muldiv_oh_sum_check(&mut acc, c1, flag_bit, mask);
     }
 
-    acc.push_s2_u(&[c1], &[(md_col(W_CTRL, M_BIT_P_NEG), one), (md_col(W_CTRL, M_BIT_A_NEG), one), (md_col(W_CTRL, M_BIT_B_NEG), one)], &[]);
-    acc.push_s2_u(&[md_col(W_CTRL, M_BIT_P_NEG)], &[(md_col(W_CAR_SLO, 63), one)], &[(md_col(W_CTRL, M_BIT_SLO_COUT), one)]);
-    acc.push_s2_u(&[c1], &[(md_col(W_CTRL, M_BIT_B_IS_ZERO), one), (md_col(W_CAR_BZERO, 63), one)], &[]);
+    acc.push_s2_bits(
+        &[c1],
+        &[md_col(W_CTRL, M_BIT_P_NEG), md_col(W_CTRL, M_BIT_A_NEG), md_col(W_CTRL, M_BIT_B_NEG)],
+        &[],
+    );
+    acc.push_s2_bits(
+        &[md_col(W_CTRL, M_BIT_P_NEG)],
+        &[md_col(W_CAR_SLO, 63)],
+        &[md_col(W_CTRL, M_BIT_SLO_COUT)],
+    );
+    acc.push_s2_bits(&[c1], &[md_col(W_CTRL, M_BIT_B_IS_ZERO), md_col(W_CAR_BZERO, 63)], &[]);
 
     // s2 3. eff_a & eff_b checks
     push_muldiv_eff_checks(&mut acc, c1, W_A, W_EFF_A, M_BIT_EFF_A_S31);
@@ -1514,28 +1443,24 @@ pub fn eval_muldiv_matrices_comb(
     }
 
     // s2 5. Multiplier input routing
-    acc.push_s2_packed_eq(&[c1], W_UY * 64, 64, Some((W_B_ABS * 64, 64)), &[]);
-    acc.push_s2_packed_eq(&[md_col(W_CTRL, M_BIT_IS_MUL)], W_UX * 64, 64, Some((W_A_ABS * 64, 64)), &[]);
-    acc.push_s2_packed_eq(&[md_col(W_CTRL, M_BIT_IS_DIV)], W_UX * 64, 64, Some((W_QU * 64, 64)), &[]);
+    acc.push_s2_gate_eq(c1, W_UY * 64, W_B_ABS * 64, 64);
+    acc.push_s2_gate_eq(md_col(W_CTRL, M_BIT_IS_MUL), W_UX * 64, W_A_ABS * 64, 64);
+    acc.push_s2_gate_eq(md_col(W_CTRL, M_BIT_IS_DIV), W_UX * 64, W_QU * 64, 64);
 
     // s2 6. Division verification
     acc.push_s2_packed_eq(&[md_col(W_CTRL, M_BIT_DIV_NZ)], W_PHI * 64, 64, None, &[]);
     {
-        let mut b = Vec::with_capacity(256);
-        push_packed_mul(&mut b, W_PLO, 0, 64, 0);
-        push_packed_mul(&mut b, W_RU, 0, 64, 0);
-        push_packed_mul(&mut b, W_A_ABS, 0, 64, 0);
-        push_packed_mul(&mut b, W_CAR_DIVSUM, 0, 64, 1);
-        acc.push_s2_u(&[md_col(W_CTRL, M_BIT_DIV_NZ)], &b, &[]);
+        r_buf.clear();
+        push_packed_mul(&mut r_buf, W_PLO, 0, 64, 0);
+        push_packed_mul(&mut r_buf, W_RU, 0, 64, 0);
+        push_packed_mul(&mut r_buf, W_A_ABS, 0, 64, 0);
+        push_packed_mul(&mut r_buf, W_CAR_DIVSUM, 0, 64, 1);
+        acc.push_s2_gate_u(md_col(W_CTRL, M_BIT_DIV_NZ), &r_buf);
     }
-    acc.push_s2_u(
-        &[md_col(W_CTRL, M_BIT_DIV_NZ)],
-        &[(md_col(W_CAR_DIVLT, 63), one)],
-        &[],
-    );
+    acc.push_s2_bits(&[md_col(W_CTRL, M_BIT_DIV_NZ)], &[md_col(W_CAR_DIVLT, 63)], &[]);
 
     // s2 7. rd output selection
-    acc.push_s2_packed_eq(&[md_col(W_CTRL, M_BIT_OH)], W_RD * 64, 64, Some((W_SLO * 64, 64)), &[]);
+    acc.push_s2_gate_eq(md_col(W_CTRL, M_BIT_OH), W_RD * 64, W_SLO * 64, 64);
     acc.push_s2_packed_eq(
         &[
             md_col(W_CTRL, M_BIT_OH + 1),
@@ -1548,16 +1473,17 @@ pub fn eval_muldiv_matrices_comb(
         &[],
     );
     let sign_hi_32 = GuestGf128::from_u128(0xffff_ffff_0000_0000);
+    let sign_extra = [(md_col(W_CTRL, M_BIT_RD_S31), sign_hi_32)];
     acc.push_s2_packed_eq(
         &[md_col(W_CTRL, M_BIT_OH + 4)],
         W_RD * 64,
         64,
         Some((W_PLO * 64, 32)),
-        &[(md_col(W_CTRL, M_BIT_RD_S31), sign_hi_32)],
+        &sign_extra,
     );
-    acc.push_s2_u(
+    acc.push_s2_bits(
         &[md_col(W_CTRL, M_BIT_IS_WORD)],
-        &[(md_col(W_CTRL, M_BIT_RD_S31), one), (md_col(W_RD, 31), one)],
+        &[md_col(W_CTRL, M_BIT_RD_S31), md_col(W_RD, 31)],
         &[],
     );
     acc.push_s2_packed_eq(
@@ -1575,7 +1501,6 @@ pub fn eval_muldiv_matrices_comb(
         (DT_R64_NZ, W_RS, false),
         (DT_RW_NZ, W_RS, true),
     ];
-    let sign_extra = [(md_col(W_CTRL, M_BIT_RD_S31), sign_hi_32)];
     for &(dt, src_w, is_w32) in &RD_DIV_SPECS {
         let (bits, extra): (usize, &[(u16, GuestGf128)]) =
             if is_w32 { (32, &sign_extra) } else { (64, &[]) };
@@ -1816,39 +1741,60 @@ const K256: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[derive(Clone, Copy)]
+struct KTerms {
+    len: u8,
+    cols: [u16; 16],
+}
+
+impl KTerms {
+    const EMPTY: Self = Self {
+        len: 0,
+        cols: [0; 16],
+    };
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u16] {
+        &self.cols[..self.len as usize]
+    }
+}
+
 #[inline(never)]
-fn xor_expr(a: &[u16], b: &[u16]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
+fn xor_kterms(a: &[u16], b: &[u16]) -> KTerms {
+    let mut out = KTerms::EMPTY;
+    let mut n = 0usize;
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
         let va = a[i];
         let vb = b[j];
         if va < vb {
-            out.push(va);
+            out.cols[n] = va;
+            n += 1;
             i += 1;
         } else if vb < va {
-            out.push(vb);
+            out.cols[n] = vb;
+            n += 1;
             j += 1;
         } else {
             i += 1;
             j += 1;
         }
     }
-    if i < a.len() {
-        out.extend_from_slice(&a[i..]);
+    while i < a.len() {
+        out.cols[n] = a[i];
+        n += 1;
+        i += 1;
     }
-    if j < b.len() {
-        out.extend_from_slice(&b[j..]);
+    while j < b.len() {
+        out.cols[n] = b[j];
+        n += 1;
+        j += 1;
     }
+    out.len = n as u8;
     out
 }
 
 type Word32Val = [GuestGf128; 32];
-
-#[inline(never)]
-fn word32_val(eq_col: &[GuestGf128], start_col: usize) -> Word32Val {
-    core::array::from_fn(|b| eq_col[start_col + b])
-}
 
 #[inline(never)]
 fn sigma_val(w: &Word32Val, r1: usize, r2: usize, r3: usize, is_shr3: bool, out: &mut Word32Val) {
@@ -1899,10 +1845,9 @@ impl ShaEvalStream {
     }
 
     #[inline(never)]
-    fn alloc_word32(&mut self) -> (usize, Word32Val) {
+    fn alloc_word32_into(&mut self, out: &mut Word32Val) {
         let off = self.alloc_bits(32);
-        let w = word32_val(&self.eq_col, off);
-        (off, w)
+        out.copy_from_slice(&self.eq_col[off..off + 32]);
     }
 
     #[inline(always)]
@@ -1921,18 +1866,17 @@ impl ShaEvalStream {
 
     #[inline(never)]
     fn flush_n(&mut self, n: usize) {
-        let block_idx = (self.s1_idx - n) >> 4;
-        let hi = self.eq_r1_hi[block_idx];
+        let hi = self.eq_r1_hi[(self.s1_idx - n) >> 4];
         let eq_lo = &self.eq_r1_lo[..n];
-        let mut pa = crate::field::dot(&self.buf_a[..n], eq_lo);
-        crate::sys_gf128_mul(&mut pa.0, &hi.0);
-        self.acc_a1 += pa;
-        let mut pb = crate::field::dot(&self.buf_b[..n], eq_lo);
-        crate::sys_gf128_mul(&mut pb.0, &hi.0);
-        self.acc_b1 += pb;
-        let mut pc = crate::field::dot(&self.buf_c[..n], eq_lo);
-        crate::sys_gf128_mul(&mut pc.0, &hi.0);
-        self.acc_c1 += pc;
+        for (buf, acc) in [
+            (&self.buf_a, &mut self.acc_a1),
+            (&self.buf_b, &mut self.acc_b1),
+            (&self.buf_c, &mut self.acc_c1),
+        ] {
+            let mut p = crate::field::dot(&buf[..n], eq_lo);
+            crate::sys_gf128_mul(&mut p.0, &hi.0);
+            *acc += p;
+        }
     }
 
     fn flush_s1(&mut self) {
@@ -1986,28 +1930,25 @@ impl ShaEvalStream {
     }
 
     #[inline(never)]
-    fn emit_ripple_add(&mut self, x: &Word32Val, y: &Word32Val) -> Word32Val {
-        let (_, out) = self.alloc_word32();
-        self.emit_ripple_add_into(x, y, &out);
-        out
+    fn emit_ripple_add_buf(&mut self, x: &Word32Val, y: &Word32Val, out: &mut Word32Val) {
+        self.alloc_word32_into(out);
+        self.emit_ripple_add_into(x, y, out);
     }
 
     #[inline(never)]
-    fn emit_ch(&mut self, e: &Word32Val, f: &Word32Val, g: &Word32Val) -> Word32Val {
-        let (_, out) = self.alloc_word32();
+    fn emit_ch(&mut self, e: &Word32Val, f: &Word32Val, g: &Word32Val, out: &mut Word32Val) {
+        self.alloc_word32_into(out);
         for i in 0..32 {
             self.push_s1(e[i], f[i] + g[i], out[i] + g[i]);
         }
-        out
     }
 
     #[inline(never)]
-    fn emit_maj(&mut self, a: &Word32Val, b: &Word32Val, c: &Word32Val) -> Word32Val {
-        let (_, out) = self.alloc_word32();
+    fn emit_maj(&mut self, a: &Word32Val, b: &Word32Val, c: &Word32Val, out: &mut Word32Val) {
+        self.alloc_word32_into(out);
         for i in 0..32 {
             self.push_s1(a[i] + b[i], c[i] + a[i], out[i] + a[i]);
         }
-        out
     }
 }
 
@@ -2059,76 +2000,79 @@ pub fn eval_sha256_at(
         acc_s2_b: GuestGf128::ZERO,
     };
 
-    let state_in: [Word32Val; 8] = core::array::from_fn(|i| {
+    // Single heap buffer: 0..64 = w_sched, 64..72 = state_in, 72..80 = reg, 80..93 = scratch.
+    let mut buf: Vec<Word32Val> = vec![[GuestGf128::ZERO; 32]; 93];
+    for i in 0..8 {
         let w_idx = 2 + (i / 2);
         let bit_off = (i & 1) * 32;
-        word32_val(&s.eq_col, w_idx * 64 + bit_off)
-    });
-
-    let mut w_sched: Vec<Word32Val> = Vec::with_capacity(64);
+        for b in 0..32 {
+            let v = s.eq_col[w_idx * 64 + bit_off + b];
+            buf[64 + i][b] = v;
+            buf[72 + i][b] = v;
+        }
+    }
     for t in 0..16 {
         let w_idx = 6 + (t / 2);
         let u32_off = (t & 1) * 32;
-        let val: Word32Val = core::array::from_fn(|bit| {
+        for bit in 0..32 {
             let be_byte = bit >> 3;
             let le_byte = 3 - be_byte;
             let col = w_idx * 64 + u32_off + le_byte * 8 + (bit & 7);
-            s.eq_col[col]
-        });
-        w_sched.push(val);
+            buf[t][bit] = s.eq_col[col];
+        }
     }
 
-    let mut s0 = [GuestGf128::ZERO; 32];
-    let mut s1 = [GuestGf128::ZERO; 32];
-    let mut u1 = [GuestGf128::ZERO; 32];
-    let mut v1 = [GuestGf128::ZERO; 32];
-    let mut u2 = [GuestGf128::ZERO; 32];
-    let mut v2 = [GuestGf128::ZERO; 32];
-    let mut u3 = [GuestGf128::ZERO; 32];
-    let mut v3 = [GuestGf128::ZERO; 32];
-    let mut kt = [GuestGf128::ZERO; 32];
+    let (w_sched, rest) = buf.split_at_mut(64);
+    let (state_in, rest) = rest.split_at_mut(8);
+    let (reg, scr) = rest.split_at_mut(8);
+    let [s0, s1, u1, v1, u2, v2, u3, v3, kt, ch, maj, t1, tmp_out] = scr else {
+        unreachable!()
+    };
 
     for t in 16..64 {
-        sigma_val(&w_sched[t - 15], 7, 18, 3, true, &mut s0);
-        sigma_val(&w_sched[t - 2], 17, 19, 10, true, &mut s1);
-        s.emit_csa(&s1, &w_sched[t - 7], &s0, &mut u1, &mut v1);
-        s.emit_csa(&u1, &v1, &w_sched[t - 16], &mut u2, &mut v2);
-        let wt = s.emit_ripple_add(&u2, &v2);
-        w_sched.push(wt);
+        sigma_val(&w_sched[t - 15], 7, 18, 3, true, s0);
+        sigma_val(&w_sched[t - 2], 17, 19, 10, true, s1);
+        s.emit_csa(s1, &w_sched[t - 7], s0, u1, v1);
+        s.emit_csa(u1, v1, &w_sched[t - 16], u2, v2);
+        s.emit_ripple_add_buf(u2, v2, &mut w_sched[t]);
     }
 
-    let [mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg, mut rh] = state_in;
+    let mut off = 0usize;
     for t in 0..64 {
-        sigma_val(&re, 6, 11, 25, false, &mut s1);
-        let ch = s.emit_ch(&re, &rf, &rg);
-        sigma_val(&ra, 2, 13, 22, false, &mut s0);
-        let maj = s.emit_maj(&ra, &rb, &rc);
+        let ia = off;
+        let ib = (off + 1) & 7;
+        let ic = (off + 2) & 7;
+        let id = (off + 3) & 7;
+        let ie = (off + 4) & 7;
+        let if_ = (off + 5) & 7;
+        let ig = (off + 6) & 7;
+        let ih = (off + 7) & 7;
 
-        s.emit_csa(&rh, &s1, &ch, &mut u1, &mut v1);
-        s.emit_csa(&u1, &v1, &w_sched[t], &mut u2, &mut v2);
-        const_w32_val(K256[t], en_val, &mut kt);
-        s.emit_csa(&u2, &v2, &kt, &mut u3, &mut v3);
-        let t1 = s.emit_ripple_add(&u3, &v3);
-        let e_new = s.emit_ripple_add(&rd, &t1);
-        s.emit_csa(&t1, &s0, &maj, &mut u1, &mut v1);
-        let a_new = s.emit_ripple_add(&u1, &v1);
+        sigma_val(&reg[ie], 6, 11, 25, false, s1);
+        s.emit_ch(&reg[ie], &reg[if_], &reg[ig], ch);
+        sigma_val(&reg[ia], 2, 13, 22, false, s0);
+        s.emit_maj(&reg[ia], &reg[ib], &reg[ic], maj);
 
-        rh = rg;
-        rg = rf;
-        rf = re;
-        re = e_new;
-        rd = rc;
-        rc = rb;
-        rb = ra;
-        ra = a_new;
+        s.emit_csa(&reg[ih], s1, ch, u1, v1);
+        s.emit_csa(u1, v1, &w_sched[t], u2, v2);
+        const_w32_val(K256[t], en_val, kt);
+        s.emit_csa(u2, v2, kt, u3, v3);
+        s.emit_ripple_add_buf(u3, v3, t1);
+        s.emit_ripple_add_buf(&reg[id], t1, tmp_out);
+        reg[id] = *tmp_out;
+        s.emit_csa(t1, s0, maj, u1, v1);
+        s.emit_ripple_add_buf(u1, v1, tmp_out);
+        reg[ih] = *tmp_out;
+        off = ih;
     }
 
-    let working = [ra, rb, rc, rd, re, rf, rg, rh];
     for i in 0..8 {
         let w_idx = 14 + (i / 2);
         let bit_off = (i & 1) * 32;
-        let out_i = word32_val(&s.eq_col, w_idx * 64 + bit_off);
-        s.emit_ripple_add_into(&state_in[i], &working[i], &out_i);
+        for b in 0..32 {
+            tmp_out[b] = s.eq_col[w_idx * 64 + bit_off + b];
+        }
+        s.emit_ripple_add_into(&state_in[i], &reg[(off + i) & 7], tmp_out);
     }
 
     s.flush_s1();
@@ -2159,16 +2103,9 @@ fn keccak_round_word_base(rnd: usize) -> usize {
     }
 }
 
-#[inline(never)]
-fn keccak_state_cols(base_word: usize) -> [[u16; 64]; 25] {
-    let mut out = [[0u16; 64]; 25];
-    for lane in 0..25 {
-        let start = (base_word + lane) * 64;
-        for z in 0..64 {
-            out[lane][z] = (start + z) as u16;
-        }
-    }
-    out
+#[inline(always)]
+fn keccak_bit(base_word: usize, lane: usize, z: usize) -> u16 {
+    ((base_word + lane) * 64 + z) as u16
 }
 
 #[inline(never)]
@@ -2183,21 +2120,20 @@ pub fn eval_keccak_matrices(
     let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u16;
     let mut acc = R1csCombAccum::new(row_bits, row_bits, r_row_1, r_row_2, *alpha, gamma);
 
-    let mut cur_in: [[u16; 64]; 25] = keccak_state_cols(2);
-    let mut c: [[[u16; 5]; 64]; 5] = [[[0; 5]; 64]; 5];
-    let mut d: Vec<Vec<u16>> = vec![Vec::new(); 5 * 64];
-    let mut b: Vec<Vec<u16>> = vec![Vec::new(); 25 * 64];
-    let mut a_terms = Vec::with_capacity(16);
+    let mut cur_in_base = 2usize;
+    let mut c = vec![[0u16; 5]; 5 * 64];
+    let mut d = vec![KTerms::EMPTY; 5 * 64];
+    let mut b = vec![KTerms::EMPTY; 25 * 64];
 
     for rnd in 0..24 {
         for x in 0..5 {
             for z in 0..64 {
-                c[x][z] = [
-                    cur_in[x][z],
-                    cur_in[x + 5][z],
-                    cur_in[x + 10][z],
-                    cur_in[x + 15][z],
-                    cur_in[x + 20][z],
+                c[x * 64 + z] = [
+                    keccak_bit(cur_in_base, x, z),
+                    keccak_bit(cur_in_base, x + 5, z),
+                    keccak_bit(cur_in_base, x + 10, z),
+                    keccak_bit(cur_in_base, x + 15, z),
+                    keccak_bit(cur_in_base, x + 20, z),
                 ];
             }
         }
@@ -2206,7 +2142,7 @@ pub fn eval_keccak_matrices(
             let n = (x + 1) % 5;
             for z in 0..64 {
                 let rz = (z + 63) & 63;
-                d[x * 64 + z] = xor_expr(&c[p][z], &c[n][rz]);
+                d[x * 64 + z] = xor_kterms(&c[p * 64 + z], &c[n * 64 + rz]);
             }
         }
         for y in 0..5 {
@@ -2216,11 +2152,12 @@ pub fn eval_keccak_matrices(
                 let nidx = y + 5 * ((2 * x + 3 * y) % 5);
                 for z in 0..64 {
                     let nz = (z + r) & 63;
-                    b[nidx * 64 + nz] = xor_expr(&[cur_in[idx][z]], &d[x * 64 + z]);
+                    b[nidx * 64 + nz] =
+                        xor_kterms(&[keccak_bit(cur_in_base, idx, z)], d[x * 64 + z].as_slice());
                 }
             }
         }
-        let out_cols = keccak_state_cols(keccak_round_word_base(rnd));
+        let out_base = keccak_round_word_base(rnd);
         let rc = KECCAK_RC[rnd];
         for y in 0..5 {
             for x in 0..5 {
@@ -2228,22 +2165,22 @@ pub fn eval_keccak_matrices(
                 let idx1 = ((x + 1) % 5) + 5 * y;
                 let idx2 = ((x + 2) % 5) + 5 * y;
                 for z in 0..64 {
-                    let out_col = out_cols[idx][z];
-                    let b0 = &b[idx * 64 + z];
-                    let b1 = &b[idx1 * 64 + z];
-                    let b2 = &b[idx2 * 64 + z];
-                    a_terms.clear();
-                    a_terms.push(col_const_one);
-                    a_terms.extend_from_slice(b1);
-                    let mut c_cols = xor_expr(b0, &[out_col]);
+                    let out_col = keccak_bit(out_base, idx, z);
+                    let b0 = b[idx * 64 + z].as_slice();
+                    let b1 = b[idx1 * 64 + z].as_slice();
+                    let b2 = b[idx2 * 64 + z].as_slice();
+                    let mut a_terms = [0u16; 17];
+                    a_terms[0] = col_const_one;
+                    a_terms[1..1 + b1.len()].copy_from_slice(b1);
+                    let mut c_cols = xor_kterms(b0, &[out_col]);
                     if x == 0 && y == 0 && ((rc >> z) & 1) != 0 {
-                        c_cols = xor_expr(&c_cols, &[col_en]);
+                        c_cols = xor_kterms(c_cols.as_slice(), &[col_en]);
                     }
-                    acc.push_s1(&a_terms, b2, &c_cols);
+                    acc.push_s1(&a_terms[..1 + b1.len()], b2, c_cols.as_slice());
                 }
             }
         }
-        cur_in = out_cols;
+        cur_in_base = out_base;
     }
 
     acc.finish()
@@ -2251,13 +2188,15 @@ pub fn eval_keccak_matrices(
 
 // --- GF(2^128) & GF(2^128) DOT16 ---
 
-fn pack_128_terms(start_word: usize) -> Vec<(u16, GuestGf128)> {
-    let mut terms = Vec::with_capacity(128);
+// trailing helper cleanup
+
+#[inline(never)]
+fn fill_128_terms(dst: &mut Vec<(u16, GuestGf128)>, start_word: usize) {
+    dst.clear();
     let base = start_word * 64;
     for i in 0..128 {
-        terms.push(((base + i) as u16, GuestGf128::from_u128(1u128 << i)));
+        dst.push(((base + i) as u16, GuestGf128::from_u128(1u128 << i)));
     }
-    terms
 }
 
 #[inline(never)]
@@ -2273,9 +2212,12 @@ pub fn eval_gf128_matrices(
     let one = GuestGf128::ONE;
     let mut acc = R1csCombAccum::new(row_bits, row_bits, r_row_1, r_row_2, *alpha, gamma);
 
-    let a_t = pack_128_terms(2);
-    let b_t = pack_128_terms(4);
-    let c_t = pack_128_terms(6);
+    let mut a_t = Vec::with_capacity(128);
+    let mut b_t = Vec::with_capacity(128);
+    let mut c_t = Vec::with_capacity(128);
+    fill_128_terms(&mut a_t, 2);
+    fill_128_terms(&mut b_t, 4);
+    fill_128_terms(&mut c_t, 6);
     let inactive = [(c1, one), (col_en, one)];
     acc.push_s2(&a_t, &b_t, &c_t);
     acc.push_s2(&inactive, &a_t, &[]);
@@ -2297,18 +2239,23 @@ pub fn eval_gf128_dot_matrices(
     let one = GuestGf128::ONE;
     let mut acc = R1csCombAccum::new(row_bits, row_bits, r_row_1, r_row_2, *alpha, gamma);
 
-    let mut acc_rhs = pack_128_terms(2);
+    let mut acc_rhs = Vec::with_capacity(128 * 17);
+    fill_128_terms(&mut acc_rhs, 2);
+    let mut a_t = Vec::with_capacity(128);
+    let mut b_t = Vec::with_capacity(128);
+    let mut p_t = Vec::with_capacity(128);
     for i in 0..16 {
-        let a_t = pack_128_terms(4 + 2 * i);
-        let b_t = pack_128_terms(36 + 2 * i);
-        let p_t = pack_128_terms(68 + 2 * i);
+        fill_128_terms(&mut a_t, 4 + 2 * i);
+        fill_128_terms(&mut b_t, 36 + 2 * i);
+        fill_128_terms(&mut p_t, 68 + 2 * i);
         acc_rhs.extend_from_slice(&p_t);
         acc.push_s2(&a_t, &b_t, &p_t);
     }
-    let acc_out_t = pack_128_terms(100);
-    acc.push_s2(&[(col_en, one)], &acc_rhs, &acc_out_t);
+    fill_128_terms(&mut a_t, 100);
+    acc.push_s2(&[(col_en, one)], &acc_rhs, &a_t);
     let inactive = [(c1, one), (col_en, one)];
-    acc.push_s2(&inactive, &pack_128_terms(2), &[]);
-    acc.push_s2(&inactive, &acc_out_t, &[]);
+    fill_128_terms(&mut b_t, 2);
+    acc.push_s2(&inactive, &b_t, &[]);
+    acc.push_s2(&inactive, &a_t, &[]);
     acc.finish()
 }

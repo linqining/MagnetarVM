@@ -125,15 +125,23 @@ pub(crate) fn verify_pruned_owned(
         return false;
     }
     let num_leaves = 1usize << log_leaves;
-    if queries.windows(2).any(|w| w[0] >= w[1]) || *queries.last().unwrap() >= num_leaves {
+    if queries[queries.len() - 1] >= num_leaves {
         return false;
+    }
+    for i in 1..queries.len() {
+        if queries[i - 1] >= queries[i] {
+            return false;
+        }
     }
     if log_leaves == 0 {
         return proof.siblings.is_empty() && &cur_hash[0] == root;
     }
 
     let n = queries.len();
-    let mut cur_idx: Vec<usize> = queries.iter().map(|&q| q + num_leaves).collect();
+    let mut cur_idx = Vec::with_capacity(n);
+    for &q in queries {
+        cur_idx.push(q + num_leaves);
+    }
     let mut next_idx: Vec<usize> = vec![0usize; n];
     let mut next_hash: Vec<Hash> = vec![[0u8; 32]; n];
     let mut cur_len = n;

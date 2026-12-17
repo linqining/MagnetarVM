@@ -400,3 +400,155 @@ fn real_riscv_elf_merge_two_full_prove_64gb() {
         magnetar_fast::peak_rss_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
     );
 }
+
+fn recursion_zk_elf_bytes() -> Vec<u8> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let elf_path = manifest_dir.join(
+        "../magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-zk-guest",
+    );
+    std::fs::read(&elf_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read ZK recursive verifier ELF at {}: {e}\nRun `bash crates/magnetar-recursion-guest/build-elf.sh` first.",
+            elf_path.display()
+        )
+    })
+}
+
+fn prove_base_zk_leaf(
+    rom: &PreprocessedRom,
+    init_ram: &SparseInitialRam,
+    r1cs: &magnetar_fast::rv64i::DualCpuR1cs,
+    hint_word: u64,
+    rng: &mut magnetar_fast::rng::ZkRng,
+) -> magnetar_fast::tree_recursion::CommittedZkProof {
+    let mut hint = HintTape::new(vec![hint_word]);
+    let seg_exec = execute_to_halt_auto_pad(rom, init_ram, &mut hint, 256).unwrap();
+    let (committed, _) =
+        magnetar_fast::tree_recursion::prove_committed_magnetar_zk(rom, seg_exec, Some(r1cs), rng)
+            .unwrap();
+    committed
+}
+
+#[test]
+fn real_riscv_zk_elf_wrap_leaf_exec_and_tamper() {
+    use magnetar_fast::guest_wire::encode_wrap_leaf_zk_hint;
+    use magnetar_fast::rng::ZkRng;
+
+    let zk_elf = recursion_zk_elf_bytes();
+    let loaded = load_elf64_riscv(&zk_elf, 24).expect("ZK ELF must load cleanly as RV64IM");
+    let v_rom = loaded.preprocess().expect("ZK ELF ROM must preprocess cleanly");
+    assert!(
+        v_rom.rom_addr_bits <= 16,
+        "ZK verifier rom_addr_bits={} exceeds 16",
+        v_rom.rom_addr_bits
+    );
+
+    let prover = RecursiveProver::from_elf_bytes(&zk_elf, 1 << 26).unwrap();
+    let (app_rom, app_init_ram, app_r1cs) = build_hint_commit_app();
+    let mut rng = ZkRng::from_seed([0xA5u8; 32]);
+    let leaf = prove_base_zk_leaf(&app_rom, &app_init_ram, &app_r1cs, 0xfeed_face_cafe_0001, &mut rng);
+
+    let t_exec = Instant::now();
+    let mut hint = encode_wrap_leaf_zk_hint(
+        &prover.verifier_rom_digest,
+        &prover.verifier_init_ram_digest,
+        &app_rom,
+        &app_init_ram,
+        &leaf,
+    );
+    let exec_ok = execute_to_halt_auto_pad(
+        &prover.verifier_rom,
+        &prover.verifier_init_ram,
+        &mut hint,
+        prover.max_cycles,
+    )
+    .unwrap_or_else(|e| panic!("WrapLeafZk bare-metal exec failed: {e:?}"));
+    let expected_stmt = RecursionStatement {
+        verifier_rom_digest: prover.verifier_rom_digest,
+        verifier_init_ram_digest: prover.verifier_init_ram_digest,
+        app_rom_digest: magnetar_fast::magnetar::rom_digest(&app_rom),
+        app_init_ram_digest: app_init_ram.digest(app_rom.ram_addr_bits),
+        folded_io_digest: leaf.public_io_digest(),
+        num_verified_proofs: 1,
+        recursion_depth: 1,
+    };
+    assert_eq!(exec_ok.public_io_digest, expected_stmt.digest());
+    eprintln!(
+        "[WrapLeafZk exec] rom_entries={}, executed_cycles={}, log_cycles={}, elapsed={:.2?}",
+        v_rom.entries.len(),
+        exec_ok.trace.executed_cycles,
+        exec_ok.trace.log_cycles,
+        t_exec.elapsed()
+    );
+
+    // Tamper 1: spoofed pub_out_words must cause ZK guest ELF to trap.
+    let mut bad_leaf = leaf.clone();
+    bad_leaf.pub_out_words[0] ^= 1;
+    let mut bad_hint = encode_wrap_leaf_zk_hint(
+        &prover.verifier_rom_digest,
+        &prover.verifier_init_ram_digest,
+        &app_rom,
+        &app_init_ram,
+        &bad_leaf,
+    );
+    assert!(
+        execute_to_halt_auto_pad(
+            &prover.verifier_rom,
+            &prover.verifier_init_ram,
+            &mut bad_hint,
+            prover.max_cycles,
+        )
+        .is_err(),
+        "tampered CommittedZkProof MUST cause ZK guest verifier ELF to trap"
+    );
+
+    #[cfg(not(debug_assertions))]
+    {
+        let (stmt, rec_zk_proof, cycles) = prover
+            .wrap_leaf_zk_committed(&app_rom, &app_init_ram, &leaf, &mut rng)
+            .expect("wrap_leaf_zk_committed must succeed");
+        prover
+            .verify_recursive_root_zk(&stmt, &rec_zk_proof)
+            .expect("verify_recursive_root_zk must accept wrap_leaf_zk_committed root");
+        assert_eq!(stmt, expected_stmt);
+        eprintln!("[WrapLeafZk prove+verify] cycles={cycles}");
+
+        let mut forged = stmt;
+        forged.folded_io_digest[0] ^= 1;
+        assert!(prover.verify_recursive_root_zk(&forged, &rec_zk_proof).is_err());
+    }
+}
+
+#[test]
+#[cfg(not(debug_assertions))]
+fn real_riscv_zk_elf_self_referential_tree_and_ivc() {
+    use magnetar_fast::rng::ZkRng;
+
+    let zk_elf = recursion_zk_elf_bytes();
+    let prover = RecursiveProver::from_elf_bytes(&zk_elf, 1 << 26).unwrap();
+    let (app_rom, app_init_ram, app_r1cs) = build_hint_commit_app();
+    let mut rng = ZkRng::from_seed([0xB7u8; 32]);
+
+    let leaf_a = prove_base_zk_leaf(&app_rom, &app_init_ram, &app_r1cs, 0x1111_0001, &mut rng);
+    let leaf_b = prove_base_zk_leaf(&app_rom, &app_init_ram, &app_r1cs, 0x2222_0002, &mut rng);
+
+    let (tree_stmt, tree_proof) = prover
+        .prove_tree_zk(&app_rom, &app_init_ram, &[leaf_a.clone(), leaf_b.clone()], &mut rng)
+        .expect("prove_tree_zk must succeed");
+    prover
+        .verify_recursive_root_zk(&tree_stmt, &tree_proof)
+        .expect("verify_recursive_root_zk must accept prove_tree_zk root");
+    assert_eq!(tree_stmt.num_verified_proofs, 2);
+    assert_eq!(tree_stmt.recursion_depth, 2);
+
+    let (wrap_a_stmt, wrap_a_proof, _) = prover
+        .wrap_leaf_zk_committed(&app_rom, &app_init_ram, &leaf_a, &mut rng)
+        .unwrap();
+    let (ivc_stmt, ivc_proof, _) = prover
+        .step_ivc_zk(&wrap_a_stmt, &wrap_a_proof, &app_rom, &app_init_ram, &leaf_b, &mut rng)
+        .expect("step_ivc_zk must succeed");
+    prover
+        .verify_recursive_root_zk(&ivc_stmt, &ivc_proof)
+        .expect("verify_recursive_root_zk must accept step_ivc_zk root");
+    assert_eq!(ivc_stmt.digest(), tree_stmt.digest());
+}

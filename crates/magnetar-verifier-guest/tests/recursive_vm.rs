@@ -521,3 +521,226 @@ fn in_vm_recursive_aggregator_proves_and_verifies_end_to_end() {
     forged.reg_idx_evals[0] += Gf128::ONE;
     assert!(verify_magnetar(&agg_rom, &valid_ram, &forged, None).is_err());
 }
+
+#[test]
+fn zk_wire_encode_decode_and_execute_recursion_step_parity() {
+    use magnetar_fast::guest_wire::{
+        encode_committed_rom_header, encode_committed_zk_proof, encode_magnetar_zk_proof,
+        encode_merge_two_zk_hint, encode_preprocessed_rom, encode_sparse_initial_ram,
+        encode_step_ivc_zk_hint, encode_wrap_leaf_zk_hint,
+    };
+    use magnetar_fast::magnetar::{committed_rom_digest, rom_digest, CommittedRom};
+    use magnetar_fast::rng::ZkRng;
+    use magnetar_fast::rv64i::execute_to_halt_auto_pad;
+    use magnetar_fast::tree_recursion::{
+        prove_committed_magnetar_zk_with_rom_commitment,
+        verify_committed_magnetar_zk_with_rom_header, CommittedZkProof, RecursionStatement,
+    };
+    use magnetar_spec::syscall::{SYS_COMMIT, SYS_HINT};
+    use magnetar_verifier_guest::proof_types::{
+        decode_committed_zk_proof, decode_magnetar_zk_proof, decode_preprocessed_rom,
+        decode_recursion_input, decode_sparse_initial_ram, RecursionInput,
+    };
+    use magnetar_verifier_guest::vm_verify::execute_recursion_step;
+    use magnetar_verifier_guest::zk::{
+        verify_committed_magnetar_zk_guest, verify_magnetar_zk_guest,
+    };
+
+    fn hint_payload(mut tape: magnetar_fast::rv64i::HintTape) -> Vec<u8> {
+        let len = tape.pop_u64().unwrap() as usize;
+        let mut out = Vec::with_capacity(len);
+        while let Some(w) = tape.pop_u64() {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    // App: reads 1 u64 hint, writes it to ram_base, SYS_COMMITs 32 bytes, exits.
+    let app_prog = vec![
+        enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Lui, 11, 0, 0, ram_base as i64, 0),
+        enc(Op::Sd, 0, 11, 10, 0, 0),
+        enc(Op::Addi, 10, 11, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    // Mock verifier ROM: reads 4 u64s from SYS_HINT into ram_base[0..32], SYS_COMMITs, exits.
+    let mock_v_prog = vec![
+        enc(Op::Lui, 11, 0, 0, ram_base as i64, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Sd, 0, 11, 10, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Sd, 0, 11, 10, 8, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Sd, 0, 11, 10, 16, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Sd, 0, 11, 10, 24, 0),
+        enc(Op::Addi, 10, 11, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 256,
+    };
+    let app_rom = preprocess_rv64i(&ProgramImage::new(rom_base, app_prog), &cfg, 16).unwrap();
+    let app_init = SparseInitialRam::new();
+    let v_rom = preprocess_rv64i(&ProgramImage::new(rom_base, mock_v_prog), &cfg, 16).unwrap();
+    let v_crom = CommittedRom::from_rom(&v_rom).unwrap();
+    let v_init = SparseInitialRam::new();
+    let v_rom_d = committed_rom_digest(&v_crom.header);
+    let v_ram_d = v_init.digest(v_rom.ram_addr_bits);
+    let app_rom_d = rom_digest(&app_rom);
+    let app_ram_d = app_init.digest(app_rom.ram_addr_bits);
+
+    let mut rng = ZkRng::from_seed([0x99u8; 32]);
+    let mut prove_leaf = |val: u64| -> CommittedZkProof {
+        let mut h = magnetar_fast::rv64i::HintTape::new(vec![val]);
+        let seg = execute_to_halt_auto_pad(&app_rom, &app_init, &mut h, 256).unwrap();
+        let (p, _) =
+            prove_committed_magnetar_zk_with_rom_commitment(&app_rom, None, seg, None, &mut rng)
+                .unwrap();
+        verify_committed_magnetar_zk_with_rom_header(&CommittedRom::from_rom(&app_rom).unwrap().header, &app_init, &p, None).ok();
+        p
+    };
+    let leaf_a = prove_leaf(0x1111_2222_3333_4444);
+    let leaf_b = prove_leaf(0x5555_6666_7777_8888);
+
+    // 1. Bare proof & committed ZK wire roundtrip + guest verifier check.
+    let raw_mag = encode_magnetar_zk_proof(&leaf_a.proof);
+    let g_mag = decode_magnetar_zk_proof(&raw_mag).expect("decode_magnetar_zk_proof");
+    let g_app_rom = decode_preprocessed_rom(&encode_preprocessed_rom(&app_rom)).unwrap();
+    let g_app_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&app_init)).unwrap();
+    let _ = g_app_rom;
+    let _ = g_app_ram;
+    let _ = encode_committed_rom_header(&v_crom.header);
+    let _ = verify_magnetar_zk_guest; // typecheck public entrypoint
+    assert_eq!(g_mag.log_cycles, leaf_a.proof.log_cycles);
+
+    let raw_czk = encode_committed_zk_proof(&leaf_a);
+    let g_czk = decode_committed_zk_proof(&raw_czk).expect("decode_committed_zk_proof");
+    verify_committed_magnetar_zk_guest(&g_app_rom, &g_app_ram, &g_czk)
+        .expect("guest committed ZK verifier must accept decoded leaf_a");
+
+    // 2. WrapLeafZk hint roundtrip & execute_recursion_step
+    let wrap_a_hint =
+        encode_wrap_leaf_zk_hint(&v_rom_d, &v_ram_d, &app_rom, &app_init, &leaf_a);
+    let wrap_a_in = decode_recursion_input(&hint_payload(wrap_a_hint)).expect("decode WrapLeafZk");
+    assert!(matches!(wrap_a_in, RecursionInput::WrapLeafZk { .. }));
+    let g_stmt_a = execute_recursion_step(&wrap_a_in).expect("execute WrapLeafZk A");
+    let stmt_a = RecursionStatement {
+        verifier_rom_digest: v_rom_d,
+        verifier_init_ram_digest: v_ram_d,
+        app_rom_digest: app_rom_d,
+        app_init_ram_digest: app_ram_d,
+        folded_io_digest: leaf_a.public_io_digest(),
+        num_verified_proofs: 1,
+        recursion_depth: 1,
+    };
+    assert_eq!(g_stmt_a.digest(), stmt_a.digest());
+
+    let stmt_b = RecursionStatement {
+        verifier_rom_digest: v_rom_d,
+        verifier_init_ram_digest: v_ram_d,
+        app_rom_digest: app_rom_d,
+        app_init_ram_digest: app_ram_d,
+        folded_io_digest: leaf_b.public_io_digest(),
+        num_verified_proofs: 1,
+        recursion_depth: 1,
+    };
+
+    let mut prove_mock_child = |stmt: &RecursionStatement| -> CommittedZkProof {
+        let d = stmt.digest();
+        let words: Vec<u64> = (0..4)
+            .map(|i| u64::from_le_bytes(d[i * 8..(i + 1) * 8].try_into().unwrap()))
+            .collect();
+        let mut h = magnetar_fast::rv64i::HintTape::new(words);
+        let seg = execute_to_halt_auto_pad(&v_rom, &v_init, &mut h, 256).unwrap();
+        assert_eq!(seg.public_io_digest, d);
+        let (p, _) = prove_committed_magnetar_zk_with_rom_commitment(
+            &v_rom,
+            Some(&v_crom),
+            seg,
+            None,
+            &mut rng,
+        )
+        .unwrap();
+        p
+    };
+    let child_a = prove_mock_child(&stmt_a);
+    let child_b = prove_mock_child(&stmt_b);
+
+    // 3. MergeTwoZk hint roundtrip & execute_recursion_step + tamper rejection
+    let merge_hint =
+        encode_merge_two_zk_hint(&v_crom.header, &v_init, &stmt_a, &child_a, &stmt_b, &child_b);
+    let merge_in = decode_recursion_input(&hint_payload(merge_hint)).expect("decode MergeTwoZk");
+    assert!(matches!(merge_in, RecursionInput::MergeTwoZk { .. }));
+    let g_merged = execute_recursion_step(&merge_in).expect("execute MergeTwoZk");
+    let exp_merged = RecursionStatement {
+        verifier_rom_digest: v_rom_d,
+        verifier_init_ram_digest: v_ram_d,
+        app_rom_digest: app_rom_d,
+        app_init_ram_digest: app_ram_d,
+        folded_io_digest: RecursionStatement::fold_io_digests(
+            &stmt_a.folded_io_digest,
+            &stmt_b.folded_io_digest,
+        ),
+        num_verified_proofs: 2,
+        recursion_depth: 2,
+    };
+    assert_eq!(g_merged.digest(), exp_merged.digest());
+
+    let mut bad_stmt_b = stmt_b;
+    bad_stmt_b.folded_io_digest[0] ^= 1;
+    let bad_merge_hint =
+        encode_merge_two_zk_hint(&v_crom.header, &v_init, &stmt_a, &child_a, &bad_stmt_b, &child_b);
+    let bad_merge_in = decode_recursion_input(&hint_payload(bad_merge_hint)).unwrap();
+    assert!(execute_recursion_step(&bad_merge_in).is_err());
+
+    // 4. StepIvcZk hint roundtrip & execute_recursion_step + tamper rejection
+    let ivc_hint = encode_step_ivc_zk_hint(
+        &v_crom.header,
+        &v_init,
+        &stmt_a,
+        &child_a,
+        &app_rom,
+        &app_init,
+        &leaf_b,
+    );
+    let ivc_in = decode_recursion_input(&hint_payload(ivc_hint)).expect("decode StepIvcZk");
+    assert!(matches!(ivc_in, RecursionInput::StepIvcZk { .. }));
+    let g_ivc = execute_recursion_step(&ivc_in).expect("execute StepIvcZk");
+    assert_eq!(g_ivc.digest(), exp_merged.digest());
+
+    let mut forged_leaf = leaf_b;
+    forged_leaf.pub_out_words[0] ^= 1;
+    let bad_ivc_hint = encode_step_ivc_zk_hint(
+        &v_crom.header,
+        &v_init,
+        &stmt_a,
+        &child_a,
+        &app_rom,
+        &app_init,
+        &forged_leaf,
+    );
+    let bad_ivc_in = decode_recursion_input(&hint_payload(bad_ivc_hint)).unwrap();
+    assert!(execute_recursion_step(&bad_ivc_in).is_err());
+}

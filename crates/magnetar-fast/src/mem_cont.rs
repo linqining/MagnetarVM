@@ -9,32 +9,41 @@
 //! memory state stays constant size (`32` bytes) for arbitrary segment counts `S`.
 
 use crate::bus::{
-    prove_bus_leaf, prove_grand_product, verify_bus_leaf, verify_grand_product, BusError,
-    BusLeafProof, GrandProductProof, TAG_MEM_CONT,
+    prove_bus_leaf_inner, prove_grand_product_inner, verify_bus_leaf_inner,
+    verify_grand_product_inner, BusError, BusLeafProof, GrandProductProof, TAG_MEM_CONT,
 };
 use crate::continuation::{
-    prove_delta_link, verify_delta_link, ContinuationError, DeltaLinkProof,
+    prove_delta_link_inner, verify_delta_link_inner, ContinuationError, DeltaLinkProof,
 };
 use crate::field::{eq_eval, eq_table, ByteBitLut, Gf128};
-use crate::magnetar::push_onehot_claims;
-use crate::mosaic::{
-    commit_mosaic, open_mosaic, verify_mosaic, BitClaim, MosaicCommitted, MosaicError,
-    MosaicLayout, MosaicProof,
-};
 use crate::ligerito::LigeritoCommitment;
-use crate::precompile::{
-    prove_coproc_r1cs, verify_coproc_r1cs, CoprocR1csProof, CoprocSpec, PrecompileError,
-    PrecompileKind,
+use crate::magnetar::{
+    push_onehot_claims, push_zk_onehot_claims, push_zk_verify_onehot_claims,
 };
+use crate::mosaic::{
+    commit_mosaic, commit_mosaic_zk, open_mosaic, open_mosaic_zk_with_ctx, verify_mosaic,
+    verify_mosaic_zk_with_ctx, BitClaim, MosaicCommitted, MosaicError, MosaicLayout, MosaicProof,
+    MosaicZkSharedProof, ZkBitClaim, ZkVerifyBitClaim,
+};
+use crate::precompile::{
+    prove_coproc_r1cs_inner, verify_coproc_r1cs_inner, CoprocR1csProof, CoprocSpec,
+    PrecompileError, PrecompileKind,
+};
+use crate::rng::ZkRng;
 use crate::rv64i::SparseRow;
 use crate::sparse_ram::{PagedRam, SparseInitialRam, SplitEqLookup};
 use crate::sumcheck::{
-    prove_multi_product, small_eval_domain, verify_sumcheck, RoundPoly, SumcheckProof,
+    prove_multi_product_inner, small_eval_domain, verify_sumcheck, RoundPoly, SumcheckProof,
 };
 use crate::transcript::Transcript;
 use crate::twist_shout::{
-    pack_onehot_into_bytes, prove_addr_virtualization, split_addr_digits_u32,
-    verify_addr_virtualization, AddrVirtProof, TwistShoutError,
+    pack_onehot_into_bytes, prove_addr_virtualization_inner, split_addr_digits_u32,
+    verify_addr_virtualization_inner, AddrVirtProof, OneHotClaim, TwistShoutError,
+    ZkOneHotClaim, ZkVerifyOneHotClaim,
+};
+use crate::zk_sumcheck::{
+    BlindedProductProof, ZkLinear, ZkProverCtx, ZkRoundMasker, ZkSmallVectorProof, ZkVal,
+    ZkVerifierCtx,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -420,37 +429,121 @@ pub fn eq_next_eval(tau: &[Gf128], r: &[Gf128]) -> Gf128 {
     acc
 }
 
-/// Push a single-bit claim at column `col_bit ∈ 0..512` and row coordinate `r_row`.
+pub(crate) enum ProverClaims<'a> {
+    Plain(&'a mut Vec<BitClaim>),
+    Zk(&'a mut Vec<ZkBitClaim>),
+}
+
+impl ProverClaims<'_> {
+    #[inline]
+    fn push_raw(&mut self, comp_id: usize, point: Vec<Gf128>, plain: Gf128, zv: Option<ZkVal>) {
+        match self {
+            ProverClaims::Plain(v) => v.push(BitClaim {
+                comp_id,
+                point,
+                value: plain,
+            }),
+            ProverClaims::Zk(v) => v.push(ZkBitClaim {
+                comp_id,
+                point,
+                value: zv.unwrap_or(ZkVal {
+                    val: plain,
+                    lin: ZkLinear::public(plain),
+                }),
+            }),
+        }
+    }
+
+    #[inline]
+    fn push_oh_bundle(
+        &mut self,
+        base_comp: usize,
+        plain: Option<Vec<OneHotClaim>>,
+        zk: Option<Vec<ZkOneHotClaim>>,
+    ) {
+        match self {
+            ProverClaims::Plain(v) => push_onehot_claims(v, base_comp, &plain.unwrap()),
+            ProverClaims::Zk(v) => push_zk_onehot_claims(v, base_comp, &zk.unwrap()),
+        }
+    }
+}
+
+pub(crate) enum VerifierClaims<'a> {
+    Plain(&'a mut Vec<BitClaim>),
+    Zk(&'a mut Vec<ZkVerifyBitClaim>),
+}
+
+impl VerifierClaims<'_> {
+    #[inline]
+    fn push_raw(&mut self, comp_id: usize, point: Vec<Gf128>, plain: Gf128, lin: Option<ZkLinear>) {
+        match self {
+            VerifierClaims::Plain(v) => v.push(BitClaim {
+                comp_id,
+                point,
+                value: plain,
+            }),
+            VerifierClaims::Zk(v) => v.push(ZkVerifyBitClaim {
+                comp_id,
+                point,
+                value_lin: lin.unwrap_or_else(|| ZkLinear::public(plain)),
+            }),
+        }
+    }
+
+    #[inline]
+    fn push_oh_bundle(
+        &mut self,
+        base_comp: usize,
+        plain: Option<Vec<OneHotClaim>>,
+        zk: Option<Vec<ZkVerifyOneHotClaim>>,
+    ) {
+        match self {
+            VerifierClaims::Plain(v) => push_onehot_claims(v, base_comp, &plain.unwrap()),
+            VerifierClaims::Zk(v) => push_zk_verify_onehot_claims(v, base_comp, &zk.unwrap()),
+        }
+    }
+}
+
 #[inline]
-fn push_bit_col_claim(
-    claims: &mut Vec<BitClaim>,
-    comp_id: usize,
-    col_bit: usize,
-    r_row: &[Gf128],
-    value: Gf128,
-) {
+fn zk_prod_chain_prover(
+    z: &mut ZkProverCtx,
+    mut acc: ZkVal,
+    factors: &[ZkVal],
+    transcript: &mut Transcript,
+) -> ZkVal {
+    for f in factors {
+        acc = z.prove_product(&acc, f, transcript);
+    }
+    acc
+}
+
+#[inline]
+fn zk_prod_chain_verifier(
+    z: &mut ZkVerifierCtx<'_>,
+    mut acc: ZkLinear,
+    factors: &[ZkLinear],
+    transcript: &mut Transcript,
+) -> Result<ZkLinear, MemContError> {
+    for f in factors {
+        acc = z
+            .verify_product(&acc, f, transcript)
+            .map_err(MemContError::Verify)?;
+    }
+    Ok(acc)
+}
+
+#[inline]
+fn bit_col_point(col_bit: usize, r_row: &[Gf128]) -> Vec<Gf128> {
     let mut pt = Vec::with_capacity(MEM_CONT_ROW_LOG_BITS + r_row.len());
     for b in 0..MEM_CONT_ROW_LOG_BITS {
         pt.push(Gf128::from_bool(((col_bit >> b) & 1) != 0));
     }
     pt.extend_from_slice(r_row);
-    claims.push(BitClaim {
-        comp_id,
-        point: pt,
-        value,
-    });
+    pt
 }
 
-/// Push a 32-bit half-word claim inside a 512-bit row (`half_idx ∈ 0..16`, here `0` for `Word 0 low32` or `10` for `Word 5 low32`).
 #[inline]
-fn push_half32_claim(
-    claims: &mut Vec<BitClaim>,
-    comp_id: usize,
-    half_idx: usize,
-    r_bit5: &[Gf128],
-    r_row: &[Gf128],
-    value: Gf128,
-) {
+fn half32_point(half_idx: usize, r_bit5: &[Gf128], r_row: &[Gf128]) -> Vec<Gf128> {
     debug_assert_eq!(r_bit5.len(), 5);
     let mut pt = Vec::with_capacity(MEM_CONT_ROW_LOG_BITS + r_row.len());
     pt.extend_from_slice(r_bit5);
@@ -458,11 +551,7 @@ fn push_half32_claim(
         pt.push(Gf128::from_bool(((half_idx >> b) & 1) != 0));
     }
     pt.extend_from_slice(r_row);
-    claims.push(BitClaim {
-        comp_id,
-        point: pt,
-        value,
-    });
+    pt
 }
 
 /// Proof of structural well-formedness for a [`MemTableWitness`] (`R1CS` + `not_row0` + shift sorting + exact 1-hot nibbles).
@@ -489,6 +578,24 @@ pub fn prove_mem_table(
     mosaic_claims: &mut Vec<BitClaim>,
     transcript: &mut Transcript,
 ) -> MemTableProof {
+    prove_mem_table_inner(
+        witness,
+        comp_words,
+        comp_oh_base,
+        None,
+        &mut ProverClaims::Plain(mosaic_claims),
+        transcript,
+    )
+}
+
+pub(crate) fn prove_mem_table_inner(
+    witness: &MemTableWitness,
+    comp_words: usize,
+    comp_oh_base: usize,
+    mut zk: Option<&mut ZkProverCtx>,
+    mosaic_claims: &mut ProverClaims<'_>,
+    transcript: &mut Transcript,
+) -> MemTableProof {
     let m = 1usize << witness.log_rows;
     let log_rows = witness.log_rows;
     let ram_addr_bits = witness.ram_addr_bits;
@@ -496,25 +603,29 @@ pub fn prove_mem_table(
     let spec = build_mem_table_spec(ram_addr_bits, witness.ts_bound);
 
     // 1. Row-local F_2 R1CS
-    let (r1cs, r1cs_claim) = prove_coproc_r1cs(
+    let (r1cs, r1cs_claim, r1cs_zk) = prove_coproc_r1cs_inner(
         &spec,
         comp_words,
         &witness.flat_rows,
         log_rows,
+        zk.as_deref_mut(),
         transcript,
     );
-    mosaic_claims.push(r1cs_claim);
+    match (&mut *mosaic_claims, r1cs_zk) {
+        (ProverClaims::Plain(v), _) => v.push(r1cs_claim),
+        (ProverClaims::Zk(v), Some(zc)) => v.push(zc),
+        (ProverClaims::Zk(_), None) => unreachable!("missing ZK R1CS claim"),
+    }
 
     // 2. `not_row0[i] == (i > 0)` check at random `r_zero_chk`
     let r_zero_chk = transcript.challenge_vec(log_rows);
     let eq_zero_pt = vec![Gf128::ZERO; log_rows];
     let not_row0_eval = Gf128::ONE + eq_eval(&eq_zero_pt, &r_zero_chk);
-    push_bit_col_claim(
-        mosaic_claims,
+    mosaic_claims.push_raw(
         comp_words,
-        COL_NOT_ROW0,
-        &r_zero_chk,
+        bit_col_point(COL_NOT_ROW0, &r_zero_chk),
         not_row0_eval,
+        None,
     );
 
     // 3. Shift continuity `(en_prev[i], addr_prev[i]) == (en[i-1], addr[i-1])`, `(en_prev[0], addr_prev[0]) == (1, 0)`.
@@ -553,13 +664,26 @@ pub fn prove_mem_table(
             shift_v_f += w * fs;
         }
     }
-    transcript.absorb_gf128(b"mem-sh-vf", shift_v_f);
+    let (sent_shift_v_f, vf_zv) = if let Some(z) = zk.as_deref_mut() {
+        let (svf, zv) = z.blind_wire(shift_v_f, b"mem-sh-vf", transcript);
+        (svf, Some(zv))
+    } else {
+        transcript.absorb_gf128(b"mem-sh-vf", shift_v_f);
+        (shift_v_f, None)
+    };
     let eta_sh = transcript.challenge_gf128();
-    let claim_sh = shift_v_f + eta_sh * (shift_v_f + eq_ones * beta_sh);
+    let mut running_sh = shift_v_f + eta_sh * (shift_v_f + eq_ones * beta_sh);
+    let mut sh_masker = zk.as_deref_mut().map(|z| {
+        let vf_lin = vf_zv.as_ref().unwrap().lin.clone();
+        let sh_lin = vf_lin
+            .scale(Gf128::ONE + eta_sh)
+            .add(&ZkLinear::public(eta_sh * eq_ones * beta_sh));
+        z.begin_sumcheck(log_rows, 2, running_sh, &sh_lin, transcript)
+    });
 
     let mut shift_rounds = Vec::with_capacity(log_rows);
     let mut r_sh_row = Vec::with_capacity(log_rows);
-    for _ in 0..log_rows {
+    for round_idx in 0..log_rows {
         let half = f_state.len() / 2;
         let mut c0 = Gf128::ZERO;
         let mut c2 = Gf128::ZERO;
@@ -574,15 +698,22 @@ pub fn prove_mem_table(
         let rp = RoundPoly {
             coeffs: vec![c0, c2],
         };
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
-        shift_rounds.push(rp);
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(sh_masker.as_mut(), round_idx, rp.clone(), transcript);
+        running_sh = rp.eval_at(running_sh, r);
+        shift_rounds.push(sent_rp);
         r_sh_row.push(r);
         crate::field::fold_lsb_in_place(&mut w_f, r);
         crate::field::fold_lsb_in_place(&mut f_state, r);
         crate::field::fold_lsb_in_place(&mut w_g, r);
         crate::field::fold_lsb_in_place(&mut g_state, r);
     }
+
+    let sh_final_zv = sh_masker.map(|mk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(mk, &r_sh_row, running_sh)
+    });
 
     let eq_sh_row = eq_table(&r_sh_row);
     let mut shift_f_addr = Gf128::ZERO;
@@ -601,15 +732,48 @@ pub fn prove_mem_table(
             shift_g_en += ew;
         }
     }
-    let _ = claim_sh;
-    transcript.absorb_gf128_slice(
-        b"mem-sh-evals",
-        &[shift_f_addr, shift_f_en, shift_g_addr, shift_g_en],
+    let sh_plain_evals = [shift_f_addr, shift_f_en, shift_g_addr, shift_g_en];
+    let (sent_sh_evals, sh_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent, zvs) = z.blind_wires(&sh_plain_evals, b"mem-sh-evals", transcript);
+        let ones_pt = vec![Gf128::ONE; log_rows];
+        let w_f_eval = eq_eval(&tau_sh, &r_sh_row) + eq_ones * eq_eval(&ones_pt, &r_sh_row);
+        let w_g_eval = eq_next_eval(&tau_sh, &r_sh_row) + eq_ones * eq_eval(&eq_zero_pt, &r_sh_row);
+        let f_lin = zvs[0].lin.add(&zvs[1].lin.scale(beta_sh));
+        let g_lin = zvs[2].lin.add(&zvs[3].lin.scale(beta_sh));
+        let expected_lin = f_lin
+            .scale(w_f_eval)
+            .add(&g_lin.scale(eta_sh * w_g_eval));
+        z.assert_eq(&sh_final_zv.unwrap().lin, &expected_lin);
+        (sent, Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"mem-sh-evals", &sh_plain_evals);
+        (sh_plain_evals.to_vec(), None)
+    };
+    let sh_zv = |idx: usize| sh_zvs.as_ref().map(|v| v[idx].clone());
+    mosaic_claims.push_raw(
+        comp_words,
+        half32_point(0, &r_sh5, &r_sh_row),
+        shift_f_addr,
+        sh_zv(0),
     );
-    push_half32_claim(mosaic_claims, comp_words, 0, &r_sh5, &r_sh_row, shift_f_addr);
-    push_bit_col_claim(mosaic_claims, comp_words, COL_EN, &r_sh_row, shift_f_en);
-    push_half32_claim(mosaic_claims, comp_words, 10, &r_sh5, &r_sh_row, shift_g_addr);
-    push_bit_col_claim(mosaic_claims, comp_words, COL_EN_PREV, &r_sh_row, shift_g_en);
+    mosaic_claims.push_raw(
+        comp_words,
+        bit_col_point(COL_EN, &r_sh_row),
+        shift_f_en,
+        sh_zv(1),
+    );
+    mosaic_claims.push_raw(
+        comp_words,
+        half32_point(10, &r_sh5, &r_sh_row),
+        shift_g_addr,
+        sh_zv(2),
+    );
+    mosaic_claims.push_raw(
+        comp_words,
+        bit_col_point(COL_EN_PREV, &r_sh_row),
+        shift_g_en,
+        sh_zv(3),
+    );
 
     // 4. Exact one-hot check: for all `c ∈ 0..ram_d` & `i ∈ 0..m`, `oh_c(tau_oh, i) == prod_{b=0..3} (1 + tau_oh[b] + nib_{c,b}[i])`!
     let tau_oh_row = transcript.challenge_vec(log_rows);
@@ -628,7 +792,6 @@ pub fn prove_mem_table(
     }
 
     let mut f_eq = eq_oh_row;
-    // Build factor arrays `bit_vec[b_global][i] = 1 + tau_oh[b_global & 3] + addr_bit[b_global][i]`
     let mut bit_vecs: Vec<Vec<Gf128>> = (0..ram_addr_bits)
         .map(|b| {
             let t_b = Gf128::ONE + tau_oh[b & 3];
@@ -654,13 +817,28 @@ pub fn prove_mem_table(
         oh_evals[c] = s;
         oh_claim += eta_pows[c] * s;
     }
-    transcript.absorb_gf128_slice(b"mem-oh-evals", &oh_evals);
+    let (sent_oh_evals, oh_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent, zvs) = z.blind_wires(&oh_evals, b"mem-oh-evals", transcript);
+        (sent, Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"mem-oh-evals", &oh_evals);
+        (oh_evals.clone(), None)
+    };
+    let mut running_oh = oh_claim;
+    let mut oh_masker = zk.as_deref_mut().map(|z| {
+        let zvs = oh_zvs.as_ref().unwrap();
+        let mut init_lin = ZkLinear::zero();
+        for (c, zv) in zvs.iter().enumerate() {
+            init_lin.add_scaled_in_place(&zv.lin, eta_pows[c]);
+        }
+        z.begin_sumcheck(log_rows, 5, running_oh, &init_lin, transcript)
+    });
 
     // Degree-5 sumcheck (`eq_tau_row * sum_c eta^c * prod_{b=0..3} bit_{4c+b}`) over `log_rows` rounds
     let domain6 = small_eval_domain(6);
     let mut oh_rounds = Vec::with_capacity(log_rows);
     let mut r_oh_row = Vec::with_capacity(log_rows);
-    for _ in 0..log_rows {
+    for round_idx in 0..log_rows {
         let half = f_eq.len() / 2;
         let mut acc = [Gf128::ZERO; 6];
         for i in 0..half {
@@ -697,16 +875,21 @@ pub fn prove_mem_table(
             }
         }
         let rp = RoundPoly::from_evals(&acc, &domain6);
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
-        oh_rounds.push(rp);
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(oh_masker.as_mut(), round_idx, rp.clone(), transcript);
+        running_oh = rp.eval_at(running_oh, r);
+        oh_rounds.push(sent_rp);
         r_oh_row.push(r);
         crate::field::fold_lsb_in_place(&mut f_eq, r);
         for bv in &mut bit_vecs {
             crate::field::fold_lsb_in_place(bv, r);
         }
     }
-    let _ = oh_claim;
+    let oh_final_zv = oh_masker.map(|mk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(mk, &r_oh_row, running_oh)
+    });
 
     let eq_oh_final = eq_table(&r_oh_row);
     let addr_bit_evals: Vec<Gf128> = (0..ram_addr_bits)
@@ -721,37 +904,66 @@ pub fn prove_mem_table(
             s
         })
         .collect();
-    transcript.absorb_gf128_slice(b"mem-oh-addr-bits", &addr_bit_evals);
+    let (sent_addr_bit_evals, bit_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent, b_zvs) = z.blind_wires(&addr_bit_evals, b"mem-oh-addr-bits", transcript);
+        let eq_oh_scalar = eq_eval(&tau_oh_row, &r_oh_row);
+        let mut sum_lin = ZkLinear::zero();
+        for c in 0..ram_d {
+            let shifted: Vec<ZkVal> = (0..4)
+                .map(|b| {
+                    let bz = &b_zvs[4 * c + b];
+                    let off = Gf128::ONE + tau_oh[b];
+                    ZkVal {
+                        val: bz.val + off,
+                        lin: bz.lin.add(&ZkLinear::public(off)),
+                    }
+                })
+                .collect();
+            let p_c = zk_prod_chain_prover(z, shifted[0].clone(), &shifted[1..], transcript);
+            sum_lin.add_scaled_in_place(&p_c.lin, eta_pows[c]);
+        }
+        z.assert_eq(&oh_final_zv.unwrap().lin, &sum_lin.scale(eq_oh_scalar));
+        (sent, Some(b_zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"mem-oh-addr-bits", &addr_bit_evals);
+        (addr_bit_evals.clone(), None)
+    };
 
     for (c, &ov) in oh_evals.iter().enumerate() {
         let mut pt = Vec::with_capacity(4 + log_rows);
         pt.extend_from_slice(&tau_oh);
         pt.extend_from_slice(&tau_oh_row);
-        mosaic_claims.push(BitClaim {
-            comp_id: comp_oh_base + c,
-            point: pt,
-            value: ov,
-        });
+        mosaic_claims.push_raw(
+            comp_oh_base + c,
+            pt,
+            ov,
+            oh_zvs.as_ref().map(|v| v[c].clone()),
+        );
     }
     for (b, &av) in addr_bit_evals.iter().enumerate() {
-        push_bit_col_claim(mosaic_claims, comp_words, COL_ADDR_BASE + b, &r_oh_row, av);
+        mosaic_claims.push_raw(
+            comp_words,
+            bit_col_point(COL_ADDR_BASE + b, &r_oh_row),
+            av,
+            bit_zvs.as_ref().map(|v| v[b].clone()),
+        );
     }
 
     MemTableProof {
         log_rows,
         r1cs,
         not_row0_eval,
-        shift_v_f,
+        shift_v_f: sent_shift_v_f,
         shift_sumcheck: SumcheckProof {
             rounds: shift_rounds,
         },
-        shift_f_addr,
-        shift_f_en,
-        shift_g_addr,
-        shift_g_en,
+        shift_f_addr: sent_sh_evals[0],
+        shift_f_en: sent_sh_evals[1],
+        shift_g_addr: sent_sh_evals[2],
+        shift_g_en: sent_sh_evals[3],
         oh_sc: SumcheckProof { rounds: oh_rounds },
-        oh_evals,
-        addr_bit_evals,
+        oh_evals: sent_oh_evals,
+        addr_bit_evals: sent_addr_bit_evals,
     }
 }
 
@@ -764,6 +976,29 @@ pub fn verify_mem_table(
     mosaic_claims: &mut Vec<BitClaim>,
     transcript: &mut Transcript,
 ) -> Result<(), MemContError> {
+    verify_mem_table_inner(
+        ram_addr_bits,
+        ts_bound,
+        comp_words,
+        comp_oh_base,
+        proof,
+        None,
+        &mut VerifierClaims::Plain(mosaic_claims),
+        transcript,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_mem_table_inner(
+    ram_addr_bits: usize,
+    ts_bound: u16,
+    comp_words: usize,
+    comp_oh_base: usize,
+    proof: &MemTableProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    mosaic_claims: &mut VerifierClaims<'_>,
+    transcript: &mut Transcript,
+) -> Result<(), MemContError> {
     let log_rows = proof.log_rows;
     if log_rows < MEM_CONT_MIN_LOG_ROWS || log_rows > 28 || proof.r1cs.log_rows != log_rows {
         return Err(MemContError::Verify("mem_table log_rows out of range or mismatch"));
@@ -772,8 +1007,18 @@ pub fn verify_mem_table(
     let spec = build_mem_table_spec(ram_addr_bits, ts_bound);
 
     // 1. Row-local R1CS
-    let r1cs_claim = verify_coproc_r1cs(&spec, comp_words, &proof.r1cs, transcript)?;
-    mosaic_claims.push(r1cs_claim);
+    let (r1cs_claim, r1cs_zk) = verify_coproc_r1cs_inner(
+        &spec,
+        comp_words,
+        &proof.r1cs,
+        zk.as_deref_mut(),
+        transcript,
+    )?;
+    match (&mut *mosaic_claims, r1cs_zk) {
+        (VerifierClaims::Plain(v), _) => v.push(r1cs_claim),
+        (VerifierClaims::Zk(v), Some(zc)) => v.push(zc),
+        (VerifierClaims::Zk(_), None) => return Err(MemContError::Verify("missing ZK R1CS claim")),
+    }
 
     // 2. `not_row0` check
     let r_zero_chk = transcript.challenge_vec(log_rows);
@@ -782,66 +1027,97 @@ pub fn verify_mem_table(
     if proof.not_row0_eval != expected_not_row0 {
         return Err(MemContError::Verify("not_row0 eval mismatch"));
     }
-    push_bit_col_claim(
-        mosaic_claims,
+    mosaic_claims.push_raw(
         comp_words,
-        COL_NOT_ROW0,
-        &r_zero_chk,
+        bit_col_point(COL_NOT_ROW0, &r_zero_chk),
         proof.not_row0_eval,
+        None,
     );
 
     // 3. Shift continuity
     let tau_sh = transcript.challenge_vec(log_rows);
     let r_sh5 = transcript.challenge_vec(5);
     let beta_sh = transcript.challenge_gf128();
-    transcript.absorb_gf128(b"mem-sh-vf", proof.shift_v_f);
+    let vf_lin = if let Some(z) = zk.as_deref_mut() {
+        Some(
+            z.unblind_wire(proof.shift_v_f, b"mem-sh-vf", transcript)
+                .map_err(MemContError::Verify)?,
+        )
+    } else {
+        transcript.absorb_gf128(b"mem-sh-vf", proof.shift_v_f);
+        None
+    };
     let eta_sh = transcript.challenge_gf128();
     let ones_pt = vec![Gf128::ONE; log_rows];
     let eq_ones = eq_eval(&tau_sh, &ones_pt);
-    let claim_sh = proof.shift_v_f + eta_sh * (proof.shift_v_f + eq_ones * beta_sh);
 
-    let (r_sh_row, sh_final) =
-        verify_sumcheck(&proof.shift_sumcheck, claim_sh, log_rows, 2, transcript)
+    let (r_sh_row, sh_final_plain, sh_final_lin) = if let Some(z) = zk.as_deref_mut() {
+        let claim_lin = vf_lin
+            .unwrap()
+            .scale(Gf128::ONE + eta_sh)
+            .add(&ZkLinear::public(eta_sh * eq_ones * beta_sh));
+        let (rr, flin) = z
+            .verify_sumcheck(&proof.shift_sumcheck, &claim_lin, log_rows, 2, transcript)
+            .map_err(MemContError::Verify)?;
+        (rr, Gf128::ZERO, Some(flin))
+    } else {
+        let claim_sh = proof.shift_v_f + eta_sh * (proof.shift_v_f + eq_ones * beta_sh);
+        let (rr, fval) = verify_sumcheck(&proof.shift_sumcheck, claim_sh, log_rows, 2, transcript)
             .ok_or(MemContError::Verify("mem_table shift sumcheck failed"))?;
+        (rr, fval, None)
+    };
     let w_f_eval = eq_eval(&tau_sh, &r_sh_row) + eq_ones * eq_eval(&ones_pt, &r_sh_row);
     let w_g_eval = eq_next_eval(&tau_sh, &r_sh_row) + eq_ones * eq_eval(&eq_zero_pt, &r_sh_row);
-    let f_eval = proof.shift_f_addr + beta_sh * proof.shift_f_en;
-    let g_eval = proof.shift_g_addr + beta_sh * proof.shift_g_en;
-    if sh_final != w_f_eval * f_eval + eta_sh * w_g_eval * g_eval {
-        return Err(MemContError::Verify("mem_table shift final mismatch"));
-    }
-    transcript.absorb_gf128_slice(
-        b"mem-sh-evals",
-        &[
-            proof.shift_f_addr,
-            proof.shift_f_en,
-            proof.shift_g_addr,
-            proof.shift_g_en,
-        ],
-    );
-    push_half32_claim(
-        mosaic_claims,
-        comp_words,
-        0,
-        &r_sh5,
-        &r_sh_row,
+    let sh_evals = [
         proof.shift_f_addr,
-    );
-    push_bit_col_claim(mosaic_claims, comp_words, COL_EN, &r_sh_row, proof.shift_f_en);
-    push_half32_claim(
-        mosaic_claims,
-        comp_words,
-        10,
-        &r_sh5,
-        &r_sh_row,
+        proof.shift_f_en,
         proof.shift_g_addr,
-    );
-    push_bit_col_claim(
-        mosaic_claims,
-        comp_words,
-        COL_EN_PREV,
-        &r_sh_row,
         proof.shift_g_en,
+    ];
+    let sh_lins = if let Some(z) = zk.as_deref_mut() {
+        let lins = z
+            .unblind_wires(&sh_evals, b"mem-sh-evals", transcript)
+            .map_err(MemContError::Verify)?;
+        let f_lin = lins[0].add(&lins[1].scale(beta_sh));
+        let g_lin = lins[2].add(&lins[3].scale(beta_sh));
+        let expected_lin = f_lin
+            .scale(w_f_eval)
+            .add(&g_lin.scale(eta_sh * w_g_eval));
+        z.assert_eq(&sh_final_lin.unwrap(), &expected_lin);
+        Some(lins)
+    } else {
+        let f_eval = proof.shift_f_addr + beta_sh * proof.shift_f_en;
+        let g_eval = proof.shift_g_addr + beta_sh * proof.shift_g_en;
+        if sh_final_plain != w_f_eval * f_eval + eta_sh * w_g_eval * g_eval {
+            return Err(MemContError::Verify("mem_table shift final mismatch"));
+        }
+        transcript.absorb_gf128_slice(b"mem-sh-evals", &sh_evals);
+        None
+    };
+    let sh_lin = |idx: usize| sh_lins.as_ref().map(|v| v[idx].clone());
+    mosaic_claims.push_raw(
+        comp_words,
+        half32_point(0, &r_sh5, &r_sh_row),
+        proof.shift_f_addr,
+        sh_lin(0),
+    );
+    mosaic_claims.push_raw(
+        comp_words,
+        bit_col_point(COL_EN, &r_sh_row),
+        proof.shift_f_en,
+        sh_lin(1),
+    );
+    mosaic_claims.push_raw(
+        comp_words,
+        half32_point(10, &r_sh5, &r_sh_row),
+        proof.shift_g_addr,
+        sh_lin(2),
+    );
+    mosaic_claims.push_raw(
+        comp_words,
+        bit_col_point(COL_EN_PREV, &r_sh_row),
+        proof.shift_g_en,
+        sh_lin(3),
     );
 
     // 4. Exact one-hot nibble check
@@ -853,44 +1129,85 @@ pub fn verify_mem_table(
     let eta_oh = transcript.challenge_gf128();
     let mut eta_pows = Vec::with_capacity(ram_d);
     let mut cur_eta = Gf128::ONE;
-    let mut oh_claim = Gf128::ZERO;
-    for &ov in &proof.oh_evals {
+    for _ in 0..ram_d {
         eta_pows.push(cur_eta);
-        oh_claim += cur_eta * ov;
         cur_eta *= eta_oh;
     }
-    transcript.absorb_gf128_slice(b"mem-oh-evals", &proof.oh_evals);
 
-    let (r_oh_row, oh_final) = verify_sumcheck(&proof.oh_sc, oh_claim, log_rows, 5, transcript)
-        .ok_or(MemContError::Verify("mem_table oh sumcheck failed"))?;
-    transcript.absorb_gf128_slice(b"mem-oh-addr-bits", &proof.addr_bit_evals);
-
-    let mut rhs_oh = Gf128::ZERO;
-    for c in 0..ram_d {
-        let mut prod = eta_pows[c];
-        for b in 0..4 {
-            let bit_val = proof.addr_bit_evals[4 * c + b];
-            prod *= Gf128::ONE + tau_oh[b] + bit_val;
+    let (oh_lins, r_oh_row, oh_final_plain, oh_final_lin) = if let Some(z) = zk.as_deref_mut() {
+        let lins = z
+            .unblind_wires(&proof.oh_evals, b"mem-oh-evals", transcript)
+            .map_err(MemContError::Verify)?;
+        let mut claim_lin = ZkLinear::zero();
+        for (c, l) in lins.iter().enumerate() {
+            claim_lin.add_scaled_in_place(l, eta_pows[c]);
         }
-        rhs_oh += prod;
-    }
-    rhs_oh *= eq_eval(&tau_oh_row, &r_oh_row);
-    if oh_final != rhs_oh {
-        return Err(MemContError::Verify("mem_table oh final mismatch"));
-    }
+        let (rr, flin) = z
+            .verify_sumcheck(&proof.oh_sc, &claim_lin, log_rows, 5, transcript)
+            .map_err(MemContError::Verify)?;
+        (Some(lins), rr, Gf128::ZERO, Some(flin))
+    } else {
+        let mut oh_claim = Gf128::ZERO;
+        for (c, &ov) in proof.oh_evals.iter().enumerate() {
+            oh_claim += eta_pows[c] * ov;
+        }
+        transcript.absorb_gf128_slice(b"mem-oh-evals", &proof.oh_evals);
+        let (rr, fval) = verify_sumcheck(&proof.oh_sc, oh_claim, log_rows, 5, transcript)
+            .ok_or(MemContError::Verify("mem_table oh sumcheck failed"))?;
+        (None, rr, fval, None)
+    };
+
+    let eq_oh_scalar = eq_eval(&tau_oh_row, &r_oh_row);
+    let bit_lins = if let Some(z) = zk.as_deref_mut() {
+        let blins = z
+            .unblind_wires(&proof.addr_bit_evals, b"mem-oh-addr-bits", transcript)
+            .map_err(MemContError::Verify)?;
+        let mut sum_lin = ZkLinear::zero();
+        for c in 0..ram_d {
+            let shifted: Vec<ZkLinear> = (0..4)
+                .map(|b| blins[4 * c + b].add(&ZkLinear::public(Gf128::ONE + tau_oh[b])))
+                .collect();
+            let p_c = zk_prod_chain_verifier(z, shifted[0].clone(), &shifted[1..], transcript)?;
+            sum_lin.add_scaled_in_place(&p_c, eta_pows[c]);
+        }
+        z.assert_eq(&oh_final_lin.unwrap(), &sum_lin.scale(eq_oh_scalar));
+        Some(blins)
+    } else {
+        transcript.absorb_gf128_slice(b"mem-oh-addr-bits", &proof.addr_bit_evals);
+        let mut rhs_oh = Gf128::ZERO;
+        for c in 0..ram_d {
+            let mut prod = eta_pows[c];
+            for b in 0..4 {
+                let bit_val = proof.addr_bit_evals[4 * c + b];
+                prod *= Gf128::ONE + tau_oh[b] + bit_val;
+            }
+            rhs_oh += prod;
+        }
+        rhs_oh *= eq_oh_scalar;
+        if oh_final_plain != rhs_oh {
+            return Err(MemContError::Verify("mem_table oh final mismatch"));
+        }
+        None
+    };
 
     for (c, &ov) in proof.oh_evals.iter().enumerate() {
         let mut pt = Vec::with_capacity(4 + log_rows);
         pt.extend_from_slice(&tau_oh);
         pt.extend_from_slice(&tau_oh_row);
-        mosaic_claims.push(BitClaim {
-            comp_id: comp_oh_base + c,
-            point: pt,
-            value: ov,
-        });
+        mosaic_claims.push_raw(
+            comp_oh_base + c,
+            pt,
+            ov,
+            oh_lins.as_ref().map(|v| v[c].clone()),
+        );
     }
     for (b, &av) in proof.addr_bit_evals.iter().enumerate() {
-        push_bit_col_claim(mosaic_claims, comp_words, COL_ADDR_BASE + b, &r_oh_row, av);
+        mosaic_claims.push_raw(
+            comp_words,
+            bit_col_point(COL_ADDR_BASE + b, &r_oh_row),
+            av,
+            bit_lins.as_ref().map(|v| v[b].clone()),
+        );
     }
 
     Ok(())
@@ -899,14 +1216,7 @@ pub fn verify_mem_table(
 /// Helper proving `sum_i en[i] * word_eval[i] * prod_{c} oh_c(r_k_c, i) == target_eval`
 /// via `prove_multi_product` (`ram_d + 2` factors, `log_rows` rounds).
 #[inline]
-fn push_word_in_512(
-    claims: &mut Vec<BitClaim>,
-    comp_id: usize,
-    word_idx: usize,
-    r_bit6: &[Gf128],
-    r_row: &[Gf128],
-    value: Gf128,
-) {
+fn word_in_512_point(word_idx: usize, r_bit6: &[Gf128], r_row: &[Gf128]) -> Vec<Gf128> {
     debug_assert_eq!(r_bit6.len(), 6);
     debug_assert!(word_idx < MEM_CONT_ROW_WORDS);
     let mut pt = Vec::with_capacity(MEM_CONT_ROW_LOG_BITS + r_row.len());
@@ -915,11 +1225,7 @@ fn push_word_in_512(
         pt.push(Gf128::from_bool(((word_idx >> b) & 1) != 0));
     }
     pt.extend_from_slice(r_row);
-    claims.push(BitClaim {
-        comp_id,
-        point: pt,
-        value,
-    });
+    pt
 }
 
 /// Proof reducing `sum_i en[i] * (sum_{w in word_indices} w(r_bit, i)) * prod_{c} oh_c(r_k_c, i)`
@@ -932,7 +1238,8 @@ pub struct TableMProof {
     pub oh_evals: Vec<Gf128>,
 }
 
-fn prove_table_m_eval(
+#[allow(clippy::too_many_arguments)]
+fn prove_table_m_eval_inner(
     witness: &MemTableWitness,
     comp_words: usize,
     comp_oh_base: usize,
@@ -940,7 +1247,9 @@ fn prove_table_m_eval(
     values_words: &[&[u64]],
     r_bit: &[Gf128],
     r_k: &[Gf128],
-    mosaic_claims: &mut Vec<BitClaim>,
+    expected_claim_lin: Option<&ZkLinear>,
+    mut zk: Option<&mut ZkProverCtx>,
+    mosaic_claims: &mut ProverClaims<'_>,
     transcript: &mut Transcript,
 ) -> (Gf128, TableMProof) {
     let m = 1usize << witness.log_rows;
@@ -977,7 +1286,19 @@ fn prove_table_m_eval(
         factors.push(oh_f);
     }
 
-    let (sc, r_row, finals) = prove_multi_product(factors, witness.log_rows, transcript);
+    let mut masker = zk.as_deref_mut().map(|z| {
+        let default_lin = ZkLinear::public(total_eval);
+        let init_lin = expected_claim_lin.unwrap_or(&default_lin);
+        z.begin_sumcheck(witness.log_rows, ram_d + 2, total_eval, init_lin, transcript)
+    });
+    let (sc, r_row, finals) =
+        prove_multi_product_inner(factors, witness.log_rows, masker.as_mut(), transcript);
+    let plain_final: Gf128 = finals.iter().copied().fold(Gf128::ONE, |a, b| a * b);
+    let sc_final_zv = masker.map(|mk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(mk, &r_row, plain_final)
+    });
     let en_eval = finals[0];
     let oh_evals = finals[2..].to_vec();
     let eq_row = eq_table(&r_row);
@@ -999,37 +1320,68 @@ fn prove_table_m_eval(
             .collect()
     };
 
-    transcript.absorb_gf128(b"mem-m-en", en_eval);
-    transcript.absorb_gf128_slice(b"mem-m-words", &word_evals);
-    transcript.absorb_gf128_slice(b"mem-m-oh", &oh_evals);
+    let (sent_en, en_zv, sent_words, word_zvs, sent_oh, oh_zvs) =
+        if let Some(z) = zk.as_deref_mut() {
+            let (s_en, en_zv) = z.blind_wire(en_eval, b"mem-m-en", transcript);
+            let (s_w, w_zvs) = z.blind_wires(&word_evals, b"mem-m-words", transcript);
+            let (s_oh, oh_zvs) = z.blind_wires(&oh_evals, b"mem-m-oh", transcript);
+            let mut w_sum_zv = w_zvs[0].clone();
+            for wz in &w_zvs[1..] {
+                w_sum_zv = ZkVal {
+                    val: w_sum_zv.val + wz.val,
+                    lin: w_sum_zv.lin.add(&wz.lin),
+                };
+            }
+            let en_w = z.prove_product(&en_zv, &w_sum_zv, transcript);
+            let full_prod = zk_prod_chain_prover(z, en_w, &oh_zvs, transcript);
+            z.assert_eq(&sc_final_zv.unwrap().lin, &full_prod.lin);
+            (s_en, Some(en_zv), s_w, Some(w_zvs), s_oh, Some(oh_zvs))
+        } else {
+            transcript.absorb_gf128(b"mem-m-en", en_eval);
+            transcript.absorb_gf128_slice(b"mem-m-words", &word_evals);
+            transcript.absorb_gf128_slice(b"mem-m-oh", &oh_evals);
+            (en_eval, None, word_evals.clone(), None, oh_evals.clone(), None)
+        };
 
-    push_bit_col_claim(mosaic_claims, comp_words, COL_EN, &r_row, en_eval);
-    for (&widx, &weval) in word_indices.iter().zip(&word_evals) {
-        push_word_in_512(mosaic_claims, comp_words, widx, r_bit, &r_row, weval);
+    mosaic_claims.push_raw(
+        comp_words,
+        bit_col_point(COL_EN, &r_row),
+        en_eval,
+        en_zv,
+    );
+    for (idx, (&widx, &weval)) in word_indices.iter().zip(&word_evals).enumerate() {
+        mosaic_claims.push_raw(
+            comp_words,
+            word_in_512_point(widx, r_bit, &r_row),
+            weval,
+            word_zvs.as_ref().map(|v| v[idx].clone()),
+        );
     }
     for (c, &oeval) in oh_evals.iter().enumerate() {
         let mut pt = Vec::with_capacity(4 + witness.log_rows);
         pt.extend_from_slice(&r_k[4 * c..4 * c + 4]);
         pt.extend_from_slice(&r_row);
-        mosaic_claims.push(BitClaim {
-            comp_id: comp_oh_base + c,
-            point: pt,
-            value: oeval,
-        });
+        mosaic_claims.push_raw(
+            comp_oh_base + c,
+            pt,
+            oeval,
+            oh_zvs.as_ref().map(|v| v[c].clone()),
+        );
     }
 
     (
         total_eval,
         TableMProof {
             sc,
-            en_eval,
-            word_evals,
-            oh_evals,
+            en_eval: sent_en,
+            word_evals: sent_words,
+            oh_evals: sent_oh,
         },
     )
 }
 
-fn verify_table_m_eval(
+#[allow(clippy::too_many_arguments)]
+fn verify_table_m_eval_inner(
     log_rows: usize,
     ram_addr_bits: usize,
     comp_words: usize,
@@ -1038,46 +1390,91 @@ fn verify_table_m_eval(
     r_bit: &[Gf128],
     r_k: &[Gf128],
     expected_claim: Gf128,
+    expected_claim_lin: Option<&ZkLinear>,
     proof: &TableMProof,
-    mosaic_claims: &mut Vec<BitClaim>,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    mosaic_claims: &mut VerifierClaims<'_>,
     transcript: &mut Transcript,
 ) -> Result<(), MemContError> {
     let ram_d = ram_addr_bits / 4;
     if proof.word_evals.len() != word_indices.len() || proof.oh_evals.len() != ram_d {
         return Err(MemContError::Verify("table_m evals len mismatch"));
     }
-    let (r_row, final_eval) =
-        verify_sumcheck(&proof.sc, expected_claim, log_rows, ram_d + 2, transcript)
+    let (r_row, final_plain, final_lin) = if let Some(z) = zk.as_deref_mut() {
+        let default_lin = ZkLinear::public(expected_claim);
+        let init_lin = expected_claim_lin.unwrap_or(&default_lin);
+        let (rr, flin) = z
+            .verify_sumcheck(&proof.sc, init_lin, log_rows, ram_d + 2, transcript)
+            .map_err(MemContError::Verify)?;
+        (rr, Gf128::ZERO, Some(flin))
+    } else {
+        let (rr, fval) = verify_sumcheck(&proof.sc, expected_claim, log_rows, ram_d + 2, transcript)
             .ok_or(MemContError::Verify("table_m sumcheck failed"))?;
-    let mut w_sum = Gf128::ZERO;
-    for &we in &proof.word_evals {
-        w_sum += we;
-    }
-    let mut rhs = proof.en_eval * w_sum;
-    for &oe in &proof.oh_evals {
-        rhs *= oe;
-    }
-    if final_eval != rhs {
-        return Err(MemContError::Verify("table_m final product mismatch"));
-    }
+        (rr, fval, None)
+    };
 
-    transcript.absorb_gf128(b"mem-m-en", proof.en_eval);
-    transcript.absorb_gf128_slice(b"mem-m-words", &proof.word_evals);
-    transcript.absorb_gf128_slice(b"mem-m-oh", &proof.oh_evals);
+    let (en_lin, word_lins, oh_lins) = if let Some(z) = zk.as_deref_mut() {
+        let en_l = z
+            .unblind_wire(proof.en_eval, b"mem-m-en", transcript)
+            .map_err(MemContError::Verify)?;
+        let w_ls = z
+            .unblind_wires(&proof.word_evals, b"mem-m-words", transcript)
+            .map_err(MemContError::Verify)?;
+        let oh_ls = z
+            .unblind_wires(&proof.oh_evals, b"mem-m-oh", transcript)
+            .map_err(MemContError::Verify)?;
+        let mut w_sum = ZkLinear::zero();
+        for wl in &w_ls {
+            w_sum.add_scaled_in_place(wl, Gf128::ONE);
+        }
+        let en_w = z
+            .verify_product(&en_l, &w_sum, transcript)
+            .map_err(MemContError::Verify)?;
+        let full_prod = zk_prod_chain_verifier(z, en_w, &oh_ls, transcript)?;
+        z.assert_eq(&final_lin.unwrap(), &full_prod);
+        (Some(en_l), Some(w_ls), Some(oh_ls))
+    } else {
+        let mut w_sum = Gf128::ZERO;
+        for &we in &proof.word_evals {
+            w_sum += we;
+        }
+        let mut rhs = proof.en_eval * w_sum;
+        for &oe in &proof.oh_evals {
+            rhs *= oe;
+        }
+        if final_plain != rhs {
+            return Err(MemContError::Verify("table_m final product mismatch"));
+        }
+        transcript.absorb_gf128(b"mem-m-en", proof.en_eval);
+        transcript.absorb_gf128_slice(b"mem-m-words", &proof.word_evals);
+        transcript.absorb_gf128_slice(b"mem-m-oh", &proof.oh_evals);
+        (None, None, None)
+    };
 
-    push_bit_col_claim(mosaic_claims, comp_words, COL_EN, &r_row, proof.en_eval);
-    for (&widx, &weval) in word_indices.iter().zip(&proof.word_evals) {
-        push_word_in_512(mosaic_claims, comp_words, widx, r_bit, &r_row, weval);
+    mosaic_claims.push_raw(
+        comp_words,
+        bit_col_point(COL_EN, &r_row),
+        proof.en_eval,
+        en_lin,
+    );
+    for (idx, (&widx, &weval)) in word_indices.iter().zip(&proof.word_evals).enumerate() {
+        mosaic_claims.push_raw(
+            comp_words,
+            word_in_512_point(widx, r_bit, &r_row),
+            weval,
+            word_lins.as_ref().map(|v| v[idx].clone()),
+        );
     }
     for (c, &oeval) in proof.oh_evals.iter().enumerate() {
         let mut pt = Vec::with_capacity(4 + log_rows);
         pt.extend_from_slice(&r_k[4 * c..4 * c + 4]);
         pt.extend_from_slice(&r_row);
-        mosaic_claims.push(BitClaim {
-            comp_id: comp_oh_base + c,
-            point: pt,
-            value: oeval,
-        });
+        mosaic_claims.push_raw(
+            comp_oh_base + c,
+            pt,
+            oeval,
+            oh_lins.as_ref().map(|v| v[c].clone()),
+        );
     }
 
     Ok(())
@@ -1094,14 +1491,16 @@ pub struct MemGpHalfProof {
     pub words: Vec<Gf128>,
 }
 
-fn prove_mem_gp_half(
+#[allow(clippy::too_many_arguments)]
+fn prove_mem_gp_half_inner(
     witness: &MemTableWitness,
     comp_words: usize,
     val_word_idx: usize,
     val_slice: &[u64],
     ts_const: Option<u64>,
     ch: &MemContChallenges,
-    mosaic_claims: &mut Vec<BitClaim>,
+    mut zk: Option<&mut ZkProverCtx>,
+    mosaic_claims: &mut ProverClaims<'_>,
     transcript: &mut Transcript,
 ) -> MemGpHalfProof {
     let m = 1usize << witness.log_rows;
@@ -1126,9 +1525,25 @@ fn prove_mem_gp_half(
         leaves[i] = h;
     }
 
-    let (gp, r_gp_leaf, v_gp_leaf) = prove_grand_product(leaves, transcript);
-    let root_prod = gp.root_prod;
-    let (leaf, r_prime) = prove_bus_leaf(&en_bits, &h_vals, &r_gp_leaf, v_gp_leaf, transcript);
+    let (gp, r_gp_leaf, v_gp_leaf, gp_zk) =
+        prove_grand_product_inner(leaves, zk.as_deref_mut(), transcript);
+    let root_prod = gp_zk.as_ref().map(|(_, rz)| rz.val).unwrap_or(gp.root_prod);
+    let (v_leaf_lin, root_zv) = gp_zk
+        .as_ref()
+        .map(|(vl, rz)| (Some(&vl.lin), Some(rz)))
+        .unwrap_or((None, None));
+    if let (Some(z), Some(rz)) = (zk.as_deref_mut(), root_zv) {
+        z.assert_eq(&rz.lin, &ZkLinear::public(rz.val));
+    }
+    let (leaf, r_prime, leaf_zk) = prove_bus_leaf_inner(
+        &en_bits,
+        &h_vals,
+        &r_gp_leaf,
+        v_gp_leaf,
+        v_leaf_lin,
+        zk.as_deref_mut(),
+        transcript,
+    );
 
     let eq_p = eq_table(&r_prime);
     let mut a_eval = Gf128::ZERO;
@@ -1147,91 +1562,161 @@ fn prove_mem_gp_half(
     if ts_const.is_none() {
         words.push(t_eval);
     }
-    transcript.absorb_gf128_slice(b"mem-gp-words", &words);
+    let (sent_words, word_zvs) = if let Some(z) = zk.as_deref_mut() {
+        let (sent, zvs) = z.blind_wires(&words, b"mem-gp-words", transcript);
+        let (en_zv, h_zv) = leaf_zk.as_ref().unwrap();
+        let ts_term_lin = if let Some(t) = ts_const {
+            en_zv.lin.scale(lut6.eval_u64(t))
+        } else {
+            zvs[2].lin.clone()
+        };
+        let expected_h_lin = en_zv
+            .lin
+            .scale(ch.gamma + ch.beta[0].mul_u64(TAG_MEM_CONT))
+            .add(&zvs[0].lin.scale(ch.beta[1]))
+            .add(&zvs[1].lin.scale(ch.beta[2]))
+            .add(&ts_term_lin.scale(ch.beta[3]));
+        z.assert_eq(&h_zv.lin, &expected_h_lin);
+        (sent, Some(zvs))
+    } else {
+        transcript.absorb_gf128_slice(b"mem-gp-words", &words);
+        (words.clone(), None)
+    };
 
-    push_bit_col_claim(mosaic_claims, comp_words, COL_EN, &r_prime, leaf.en_eval);
-    push_word_in_512(mosaic_claims, comp_words, 0, &ch.r_bit6, &r_prime, a_eval);
-    push_word_in_512(
-        mosaic_claims,
+    mosaic_claims.push_raw(
         comp_words,
-        val_word_idx,
-        &ch.r_bit6,
-        &r_prime,
+        bit_col_point(COL_EN, &r_prime),
+        leaf.en_eval,
+        leaf_zk.as_ref().map(|(ez, _)| ez.clone()),
+    );
+    mosaic_claims.push_raw(
+        comp_words,
+        word_in_512_point(0, &ch.r_bit6, &r_prime),
+        a_eval,
+        word_zvs.as_ref().map(|v| v[0].clone()),
+    );
+    mosaic_claims.push_raw(
+        comp_words,
+        word_in_512_point(val_word_idx, &ch.r_bit6, &r_prime),
         v_eval,
+        word_zvs.as_ref().map(|v| v[1].clone()),
     );
     if ts_const.is_none() {
-        push_word_in_512(mosaic_claims, comp_words, 3, &ch.r_bit6, &r_prime, t_eval);
+        mosaic_claims.push_raw(
+            comp_words,
+            word_in_512_point(3, &ch.r_bit6, &r_prime),
+            t_eval,
+            word_zvs.as_ref().map(|v| v[2].clone()),
+        );
     }
 
     MemGpHalfProof {
         root_prod,
         gp,
         leaf,
-        words,
+        words: sent_words,
     }
 }
 
-fn verify_mem_gp_half(
+#[allow(clippy::too_many_arguments)]
+fn verify_mem_gp_half_inner(
     log_rows: usize,
     comp_words: usize,
     val_word_idx: usize,
     ts_const: Option<u64>,
     ch: &MemContChallenges,
     proof: &MemGpHalfProof,
-    mosaic_claims: &mut Vec<BitClaim>,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    mosaic_claims: &mut VerifierClaims<'_>,
     transcript: &mut Transcript,
 ) -> Result<Gf128, MemContError> {
     let expected_words = if ts_const.is_some() { 2 } else { 3 };
     if proof.words.len() != expected_words {
         return Err(MemContError::Verify("mem_gp word count mismatch"));
     }
-    if proof.gp.root_prod != proof.root_prod {
+    if zk.is_none() && proof.gp.root_prod != proof.root_prod {
         return Err(MemContError::Verify("mem_gp root_prod mismatch"));
     }
-    let (r_gp_leaf, v_gp_leaf) = verify_grand_product(log_rows, &proof.gp, transcript)?;
-    let r_prime = verify_bus_leaf(&r_gp_leaf, v_gp_leaf, &proof.leaf, transcript)?;
-
-    let ts_term = if let Some(t) = ts_const {
-        let eq6 = eq_table(&ch.r_bit6);
-        let lut6 = ByteBitLut::from_weights(&eq6);
-        proof.leaf.en_eval * lut6.eval_u64(t)
-    } else {
-        proof.words[2]
-    };
-    let expected_h = (ch.gamma + ch.beta[0].mul_u64(TAG_MEM_CONT)) * proof.leaf.en_eval
-        + ch.beta[1] * proof.words[0]
-        + ch.beta[2] * proof.words[1]
-        + ch.beta[3] * ts_term;
-    if proof.leaf.h_eval != expected_h {
-        return Err(MemContError::Verify("mem_gp h_eval mismatch"));
+    let (r_gp_leaf, v_gp_leaf, gp_zk) =
+        verify_grand_product_inner(log_rows, &proof.gp, zk.as_deref_mut(), transcript)?;
+    let (v_leaf_lin, root_lin) = gp_zk
+        .as_ref()
+        .map(|(vl, rl)| (Some(vl), Some(rl)))
+        .unwrap_or((None, None));
+    if let (Some(z), Some(rl)) = (zk.as_deref_mut(), root_lin) {
+        z.assert_eq(rl, &ZkLinear::public(proof.root_prod));
     }
-    transcript.absorb_gf128_slice(b"mem-gp-words", &proof.words);
+    let (r_prime, leaf_zk) = verify_bus_leaf_inner(
+        &r_gp_leaf,
+        v_gp_leaf,
+        v_leaf_lin,
+        &proof.leaf,
+        zk.as_deref_mut(),
+        transcript,
+    )?;
 
-    push_bit_col_claim(mosaic_claims, comp_words, COL_EN, &r_prime, proof.leaf.en_eval);
-    push_word_in_512(
-        mosaic_claims,
+    let (en_lin, word_lins) = if let Some(z) = zk.as_deref_mut() {
+        let w_ls = z
+            .unblind_wires(&proof.words, b"mem-gp-words", transcript)
+            .map_err(MemContError::Verify)?;
+        let (en_l, h_l) = leaf_zk.unwrap();
+        let ts_term_lin = if let Some(t) = ts_const {
+            let eq6 = eq_table(&ch.r_bit6);
+            let lut6 = ByteBitLut::from_weights(&eq6);
+            en_l.scale(lut6.eval_u64(t))
+        } else {
+            w_ls[2].clone()
+        };
+        let expected_h_lin = en_l
+            .scale(ch.gamma + ch.beta[0].mul_u64(TAG_MEM_CONT))
+            .add(&w_ls[0].scale(ch.beta[1]))
+            .add(&w_ls[1].scale(ch.beta[2]))
+            .add(&ts_term_lin.scale(ch.beta[3]));
+        z.assert_eq(&h_l, &expected_h_lin);
+        (Some(en_l), Some(w_ls))
+    } else {
+        let ts_term = if let Some(t) = ts_const {
+            let eq6 = eq_table(&ch.r_bit6);
+            let lut6 = ByteBitLut::from_weights(&eq6);
+            proof.leaf.en_eval * lut6.eval_u64(t)
+        } else {
+            proof.words[2]
+        };
+        let expected_h = (ch.gamma + ch.beta[0].mul_u64(TAG_MEM_CONT)) * proof.leaf.en_eval
+            + ch.beta[1] * proof.words[0]
+            + ch.beta[2] * proof.words[1]
+            + ch.beta[3] * ts_term;
+        if proof.leaf.h_eval != expected_h {
+            return Err(MemContError::Verify("mem_gp h_eval mismatch"));
+        }
+        transcript.absorb_gf128_slice(b"mem-gp-words", &proof.words);
+        (None, None)
+    };
+
+    mosaic_claims.push_raw(
         comp_words,
-        0,
-        &ch.r_bit6,
-        &r_prime,
-        proof.words[0],
+        bit_col_point(COL_EN, &r_prime),
+        proof.leaf.en_eval,
+        en_lin,
     );
-    push_word_in_512(
-        mosaic_claims,
+    mosaic_claims.push_raw(
         comp_words,
-        val_word_idx,
-        &ch.r_bit6,
-        &r_prime,
+        word_in_512_point(0, &ch.r_bit6, &r_prime),
+        proof.words[0],
+        word_lins.as_ref().map(|v| v[0].clone()),
+    );
+    mosaic_claims.push_raw(
+        comp_words,
+        word_in_512_point(val_word_idx, &ch.r_bit6, &r_prime),
         proof.words[1],
+        word_lins.as_ref().map(|v| v[1].clone()),
     );
     if ts_const.is_none() {
-        push_word_in_512(
-            mosaic_claims,
+        mosaic_claims.push_raw(
             comp_words,
-            3,
-            &ch.r_bit6,
-            &r_prime,
+            word_in_512_point(3, &ch.r_bit6, &r_prime),
             proof.words[2],
+            word_lins.as_ref().map(|v| v[2].clone()),
         );
     }
 
@@ -1279,6 +1764,45 @@ pub fn prove_mem_cont_segment(
     mosaic_claims: &mut Vec<BitClaim>,
     transcript: &mut Transcript,
 ) -> MemContSegmentProof {
+    prove_mem_cont_segment_inner(
+        seg_idx,
+        log_cycles,
+        ram_addr_bits,
+        comp_mem_words,
+        comp_mem_oh_base,
+        ram_addr,
+        ram_digits,
+        ram_inc,
+        ram_r_bit,
+        ram_r_k,
+        m_init_eval,
+        witness,
+        global_ch,
+        None,
+        &mut ProverClaims::Plain(mosaic_claims),
+        transcript,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_mem_cont_segment_inner(
+    seg_idx: usize,
+    log_cycles: usize,
+    ram_addr_bits: usize,
+    comp_mem_words: usize,
+    comp_mem_oh_base: usize,
+    ram_addr: &[u32],
+    ram_digits: &[&[u8]],
+    ram_inc: &[u64],
+    ram_r_bit: &[Gf128],
+    ram_r_k: &[Gf128],
+    m_init_eval: Gf128,
+    witness: &MemTableWitness,
+    global_ch: &MemContChallenges,
+    mut zk: Option<&mut ZkProverCtx>,
+    mosaic_claims: &mut ProverClaims<'_>,
+    transcript: &mut Transcript,
+) -> MemContSegmentProof {
     let t = 1usize << log_cycles;
     let m = 1usize << witness.log_rows;
     let ram_d = ram_addr_bits / 4;
@@ -1286,10 +1810,11 @@ pub fn prove_mem_cont_segment(
     let ram_oh_base = 16;
 
     // 1. `MemTableProof` (R1CS + not_row0 + shift + exact one-hot)
-    let table = prove_mem_table(
+    let table = prove_mem_table_inner(
         witness,
         comp_mem_words,
         comp_mem_oh_base,
+        zk.as_deref_mut(),
         mosaic_claims,
         transcript,
     );
@@ -1316,7 +1841,17 @@ pub fn prove_mem_cont_segment(
         .collect();
     let mut comp_rounds = Vec::with_capacity(ram_addr_bits);
     let mut r_k_val = Vec::with_capacity(ram_addr_bits);
-    for _round in 0..ram_addr_bits {
+    let mut running_comp = Gf128::ONE;
+    let mut comp_masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(
+            ram_addr_bits,
+            2,
+            running_comp,
+            &ZkLinear::public(running_comp),
+            transcript,
+        )
+    });
+    for round_idx in 0..ram_addr_bits {
         let mut c0 = Gf128::ZERO;
         let mut c2 = Gf128::ZERO;
         let mut idx = 0usize;
@@ -1339,9 +1874,10 @@ pub fn prove_mem_cont_segment(
         let rp = RoundPoly {
             coeffs: vec![c0, c2],
         };
-        transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-        let r = transcript.challenge_gf128();
-        comp_rounds.push(rp);
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(comp_masker.as_mut(), round_idx, rp.clone(), transcript);
+        running_comp = rp.eval_at(running_comp, r);
+        comp_rounds.push(sent_rp);
         r_k_val.push(r);
 
         let mut next_pairs = Vec::with_capacity(sparse_pairs.len());
@@ -1375,23 +1911,38 @@ pub fn prove_mem_cont_segment(
         }
         sparse_pairs = next_pairs;
     }
+    let comp_final_zv = comp_masker.map(|mk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(mk, &r_k_val, running_comp)
+    });
     let (comp_v_ra, comp_v_valid) = if sparse_pairs.is_empty() {
         (Gf128::ZERO, Gf128::ZERO)
     } else {
         (sparse_pairs[0].1, sparse_pairs[0].2)
     };
-    transcript.absorb_gf128_slice(b"mem-comp-vals", &[comp_v_ra, comp_v_valid]);
+    let (sent_comp_ra, sent_comp_valid, ra_zv, valid_zv) = if let Some(z) = zk.as_deref_mut() {
+        let (sent, zvs) = z.blind_wires(&[comp_v_ra, comp_v_valid], b"mem-comp-vals", transcript);
+        let prod_zv = z.prove_product(&zvs[0], &zvs[1], transcript);
+        z.assert_eq(&comp_final_zv.unwrap().lin, &prod_zv.lin);
+        (sent[0], sent[1], Some(zvs[0].clone()), Some(zvs[1].clone()))
+    } else {
+        transcript.absorb_gf128_slice(b"mem-comp-vals", &[comp_v_ra, comp_v_valid]);
+        (comp_v_ra, comp_v_valid, None, None)
+    };
 
-    let (comp_ra_virt, ra_oh_claims) = prove_addr_virtualization(
+    let (comp_ra_virt, ra_oh_plain, ra_oh_zk) = prove_addr_virtualization_inner(
         ram_digits,
         4,
         &r_k_val,
         &[&r_j_val],
         &[Gf128::ONE],
         comp_v_ra,
+        ra_zv.as_ref().map(|v| &v.lin),
+        zk.as_deref_mut(),
         transcript,
     );
-    push_onehot_claims(mosaic_claims, ram_oh_base, &ra_oh_claims);
+    mosaic_claims.push_oh_bundle(ram_oh_base, Some(ra_oh_plain), ra_oh_zk);
 
     let mut valid_factors = Vec::with_capacity(ram_d + 1);
     let mut en_arr = vec![Gf128::ZERO; m];
@@ -1405,32 +1956,57 @@ pub fn prove_mem_cont_segment(
                 .collect(),
         );
     }
+    let mut valid_masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(
+            witness.log_rows,
+            ram_d + 1,
+            comp_v_valid,
+            &valid_zv.as_ref().unwrap().lin,
+            transcript,
+        )
+    });
     let (comp_valid_sc, r_v_row, v_finals) =
-        prove_multi_product(valid_factors, witness.log_rows, transcript);
+        prove_multi_product_inner(valid_factors, witness.log_rows, valid_masker.as_mut(), transcript);
+    let valid_final_plain: Gf128 = v_finals.iter().copied().fold(Gf128::ONE, |a, b| a * b);
+    let valid_final_zv = valid_masker.map(|mk| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(mk, &r_v_row, valid_final_plain)
+    });
     let comp_valid_en = v_finals[0];
     let comp_valid_oh = v_finals[1..].to_vec();
-    transcript.absorb_gf128(b"mem-comp-ven", comp_valid_en);
-    transcript.absorb_gf128_slice(b"mem-comp-voh", &comp_valid_oh);
-    push_bit_col_claim(
-        mosaic_claims,
+    let (sent_valid_en, valid_en_zv, sent_valid_oh, valid_oh_zvs) =
+        if let Some(z) = zk.as_deref_mut() {
+            let (s_en, en_zv) = z.blind_wire(comp_valid_en, b"mem-comp-ven", transcript);
+            let (s_oh, oh_zvs) = z.blind_wires(&comp_valid_oh, b"mem-comp-voh", transcript);
+            let full_prod = zk_prod_chain_prover(z, en_zv.clone(), &oh_zvs, transcript);
+            z.assert_eq(&valid_final_zv.unwrap().lin, &full_prod.lin);
+            (s_en, Some(en_zv), s_oh, Some(oh_zvs))
+        } else {
+            transcript.absorb_gf128(b"mem-comp-ven", comp_valid_en);
+            transcript.absorb_gf128_slice(b"mem-comp-voh", &comp_valid_oh);
+            (comp_valid_en, None, comp_valid_oh.clone(), None)
+        };
+    mosaic_claims.push_raw(
         comp_mem_words,
-        COL_EN,
-        &r_v_row,
+        bit_col_point(COL_EN, &r_v_row),
         comp_valid_en,
+        valid_en_zv,
     );
     for (c, &vo) in comp_valid_oh.iter().enumerate() {
         let mut pt = Vec::with_capacity(4 + witness.log_rows);
         pt.extend_from_slice(&r_k_val[4 * c..4 * c + 4]);
         pt.extend_from_slice(&r_v_row);
-        mosaic_claims.push(BitClaim {
-            comp_id: comp_mem_oh_base + c,
-            point: pt,
-            value: vo,
-        });
+        mosaic_claims.push_raw(
+            comp_mem_oh_base + c,
+            pt,
+            vo,
+            valid_oh_zvs.as_ref().map(|v| v[c].clone()),
+        );
     }
 
     // 3. Initial RAM Binding (`M_init_s(ram_r_bit, ram_r_k)`)
-    let (got_m_init, m_init_proof) = prove_table_m_eval(
+    let (got_m_init, m_init_proof) = prove_table_m_eval_inner(
         witness,
         comp_mem_words,
         comp_mem_oh_base,
@@ -1438,6 +2014,8 @@ pub fn prove_mem_cont_segment(
         &[witness.v_init.as_slice()],
         ram_r_bit,
         ram_r_k,
+        None,
+        zk.as_deref_mut(),
         mosaic_claims,
         transcript,
     );
@@ -1446,18 +2024,40 @@ pub fn prove_mem_cont_segment(
     // 4. Final RAM Binding (`M_init_s + Delta_s == M_final_s`)
     let r_bit_f = transcript.challenge_vec(6);
     let r_k_f = transcript.challenge_vec(ram_addr_bits);
-    let delta_link = prove_delta_link(
-        ram_digits,
-        4,
-        ram_oh_base,
-        ram_inc,
-        ram_inc_comp,
-        &r_bit_f,
-        &r_k_f,
-        mosaic_claims,
-        transcript,
-    );
-    let (got_delta_tbl, delta_table_proof) = prove_table_m_eval(
+    let (delta_link, delta_zv) = {
+        let mut tmp_plain = Vec::new();
+        match mosaic_claims {
+            ProverClaims::Plain(v) => prove_delta_link_inner(
+                ram_digits,
+                4,
+                ram_oh_base,
+                ram_inc,
+                ram_inc_comp,
+                &r_bit_f,
+                &r_k_f,
+                None,
+                zk.as_deref_mut(),
+                v,
+                None,
+                transcript,
+            ),
+            ProverClaims::Zk(v) => prove_delta_link_inner(
+                ram_digits,
+                4,
+                ram_oh_base,
+                ram_inc,
+                ram_inc_comp,
+                &r_bit_f,
+                &r_k_f,
+                None,
+                zk.as_deref_mut(),
+                &mut tmp_plain,
+                Some(v),
+                transcript,
+            ),
+        }
+    };
+    let (got_delta_tbl, delta_table_proof) = prove_table_m_eval_inner(
         witness,
         comp_mem_words,
         comp_mem_oh_base,
@@ -1465,29 +2065,35 @@ pub fn prove_mem_cont_segment(
         &[witness.v_init.as_slice(), witness.v_final.as_slice()],
         &r_bit_f,
         &r_k_f,
+        delta_zv.as_ref().map(|d| &d.lin),
+        zk.as_deref_mut(),
         mosaic_claims,
         transcript,
     );
-    debug_assert_eq!(got_delta_tbl, delta_link.delta_eval);
+    if zk.is_none() {
+        debug_assert_eq!(got_delta_tbl, delta_link.delta_eval);
+    }
 
     // 5. Global `TAG_MEM_CONT` Grand-Product Accumulators
-    let read_bus = prove_mem_gp_half(
+    let read_bus = prove_mem_gp_half_inner(
         witness,
         comp_mem_words,
         1,
         &witness.v_init,
         None,
         global_ch,
+        zk.as_deref_mut(),
         mosaic_claims,
         transcript,
     );
-    let write_bus = prove_mem_gp_half(
+    let write_bus = prove_mem_gp_half_inner(
         witness,
         comp_mem_words,
         2,
         &witness.v_final,
         Some((seg_idx + 1) as u64),
         global_ch,
+        zk,
         mosaic_claims,
         transcript,
     );
@@ -1497,12 +2103,12 @@ pub fn prove_mem_cont_segment(
         comp_sumcheck: SumcheckProof {
             rounds: comp_rounds,
         },
-        comp_v_ra,
-        comp_v_valid,
+        comp_v_ra: sent_comp_ra,
+        comp_v_valid: sent_comp_valid,
         comp_ra_virt,
         comp_valid_sc,
-        comp_valid_en,
-        comp_valid_oh,
+        comp_valid_en: sent_valid_en,
+        comp_valid_oh: sent_valid_oh,
         m_init_eval,
         m_init_proof,
         delta_link,
@@ -1526,91 +2132,176 @@ pub fn verify_mem_cont_segment(
     mosaic_claims: &mut Vec<BitClaim>,
     transcript: &mut Transcript,
 ) -> Result<(Gf128, Gf128), ContinuationError> {
+    verify_mem_cont_segment_inner(
+        seg_idx,
+        log_cycles,
+        ram_addr_bits,
+        comp_mem_words,
+        comp_mem_oh_base,
+        ram_r_bit,
+        ram_r_k,
+        global_ch,
+        proof,
+        None,
+        &mut VerifierClaims::Plain(mosaic_claims),
+        transcript,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_mem_cont_segment_inner(
+    seg_idx: usize,
+    log_cycles: usize,
+    ram_addr_bits: usize,
+    comp_mem_words: usize,
+    comp_mem_oh_base: usize,
+    ram_r_bit: &[Gf128],
+    ram_r_k: &[Gf128],
+    global_ch: &MemContChallenges,
+    proof: &MemContSegmentProof,
+    mut zk: Option<&mut ZkVerifierCtx<'_>>,
+    mosaic_claims: &mut VerifierClaims<'_>,
+    transcript: &mut Transcript,
+) -> Result<(Gf128, Gf128), ContinuationError> {
     let ram_d = ram_addr_bits / 4;
     let ram_inc_comp = 9;
     let ram_oh_base = 16;
     let log_rows = proof.table.log_rows;
 
     // 1. `MemTableProof`
-    verify_mem_table(
+    verify_mem_table_inner(
         ram_addr_bits,
         seg_idx as u16,
         comp_mem_words,
         comp_mem_oh_base,
         &proof.table,
+        zk.as_deref_mut(),
         mosaic_claims,
         transcript,
     )?;
 
     // 2. Completeness
     let r_j_val = transcript.challenge_vec(log_cycles);
-    let (r_k_val, comp_final) = verify_sumcheck(
-        &proof.comp_sumcheck,
-        Gf128::ONE,
-        ram_addr_bits,
-        2,
-        transcript,
-    )
-    .ok_or(ContinuationError::Verify("mem_cont completeness sumcheck failed"))?;
-    if comp_final != proof.comp_v_ra * proof.comp_v_valid {
-        return Err(ContinuationError::Verify(
-            "mem_cont completeness product mismatch",
-        ));
-    }
-    transcript.absorb_gf128_slice(b"mem-comp-vals", &[proof.comp_v_ra, proof.comp_v_valid]);
+    let (r_k_val, comp_final_plain, comp_final_lin) = if let Some(z) = zk.as_deref_mut() {
+        let (rk, flin) = z
+            .verify_sumcheck(
+                &proof.comp_sumcheck,
+                &ZkLinear::public(Gf128::ONE),
+                ram_addr_bits,
+                2,
+                transcript,
+            )
+            .map_err(ContinuationError::Verify)?;
+        (rk, Gf128::ZERO, Some(flin))
+    } else {
+        let (rk, fval) = verify_sumcheck(&proof.comp_sumcheck, Gf128::ONE, ram_addr_bits, 2, transcript)
+            .ok_or(ContinuationError::Verify("mem_cont completeness sumcheck failed"))?;
+        (rk, fval, None)
+    };
+    let (ra_lin, valid_lin) = if let Some(z) = zk.as_deref_mut() {
+        let cls = z
+            .unblind_wires(
+                &[proof.comp_v_ra, proof.comp_v_valid],
+                b"mem-comp-vals",
+                transcript,
+            )
+            .map_err(ContinuationError::Verify)?;
+        let prod = z
+            .verify_product(&cls[0], &cls[1], transcript)
+            .map_err(ContinuationError::Verify)?;
+        z.assert_eq(&comp_final_lin.unwrap(), &prod);
+        (Some(cls[0].clone()), Some(cls[1].clone()))
+    } else {
+        if comp_final_plain != proof.comp_v_ra * proof.comp_v_valid {
+            return Err(ContinuationError::Verify(
+                "mem_cont completeness product mismatch",
+            ));
+        }
+        transcript.absorb_gf128_slice(b"mem-comp-vals", &[proof.comp_v_ra, proof.comp_v_valid]);
+        (None, None)
+    };
 
-    let ra_oh_claims = verify_addr_virtualization(
+    let (ra_oh_plain, ra_oh_zk) = verify_addr_virtualization_inner(
         ram_d,
         4,
         &r_k_val,
         &[&r_j_val],
         &[Gf128::ONE],
         proof.comp_v_ra,
+        ra_lin.as_ref(),
         &proof.comp_ra_virt,
+        zk.as_deref_mut(),
         transcript,
     )?;
-    push_onehot_claims(mosaic_claims, ram_oh_base, &ra_oh_claims);
+    mosaic_claims.push_oh_bundle(ram_oh_base, ra_oh_plain, ra_oh_zk);
 
     if proof.comp_valid_oh.len() != ram_d {
         return Err(MemContError::Verify("comp_valid_oh len mismatch").into());
     }
-    let (r_v_row, valid_final) = verify_sumcheck(
-        &proof.comp_valid_sc,
-        proof.comp_v_valid,
-        log_rows,
-        ram_d + 1,
-        transcript,
-    )
-    .ok_or(ContinuationError::Verify("mem_cont valid_sc failed"))?;
-    let mut rhs_v = proof.comp_valid_en;
-    for &vo in &proof.comp_valid_oh {
-        rhs_v *= vo;
-    }
-    if valid_final != rhs_v {
-        return Err(ContinuationError::Verify("mem_cont valid product mismatch"));
-    }
-    transcript.absorb_gf128(b"mem-comp-ven", proof.comp_valid_en);
-    transcript.absorb_gf128_slice(b"mem-comp-voh", &proof.comp_valid_oh);
-    push_bit_col_claim(
-        mosaic_claims,
+    let (r_v_row, valid_final_plain, valid_final_lin) = if let Some(z) = zk.as_deref_mut() {
+        let (rv, flin) = z
+            .verify_sumcheck(
+                &proof.comp_valid_sc,
+                valid_lin.as_ref().unwrap(),
+                log_rows,
+                ram_d + 1,
+                transcript,
+            )
+            .map_err(ContinuationError::Verify)?;
+        (rv, Gf128::ZERO, Some(flin))
+    } else {
+        let (rv, fval) = verify_sumcheck(
+            &proof.comp_valid_sc,
+            proof.comp_v_valid,
+            log_rows,
+            ram_d + 1,
+            transcript,
+        )
+        .ok_or(ContinuationError::Verify("mem_cont valid_sc failed"))?;
+        (rv, fval, None)
+    };
+    let (valid_en_lin, valid_oh_lins) = if let Some(z) = zk.as_deref_mut() {
+        let en_l = z
+            .unblind_wire(proof.comp_valid_en, b"mem-comp-ven", transcript)
+            .map_err(ContinuationError::Verify)?;
+        let oh_ls = z
+            .unblind_wires(&proof.comp_valid_oh, b"mem-comp-voh", transcript)
+            .map_err(ContinuationError::Verify)?;
+        let full_prod = zk_prod_chain_verifier(z, en_l.clone(), &oh_ls, transcript)?;
+        z.assert_eq(&valid_final_lin.unwrap(), &full_prod);
+        (Some(en_l), Some(oh_ls))
+    } else {
+        let mut rhs_v = proof.comp_valid_en;
+        for &vo in &proof.comp_valid_oh {
+            rhs_v *= vo;
+        }
+        if valid_final_plain != rhs_v {
+            return Err(ContinuationError::Verify("mem_cont valid product mismatch"));
+        }
+        transcript.absorb_gf128(b"mem-comp-ven", proof.comp_valid_en);
+        transcript.absorb_gf128_slice(b"mem-comp-voh", &proof.comp_valid_oh);
+        (None, None)
+    };
+    mosaic_claims.push_raw(
         comp_mem_words,
-        COL_EN,
-        &r_v_row,
+        bit_col_point(COL_EN, &r_v_row),
         proof.comp_valid_en,
+        valid_en_lin,
     );
     for (c, &vo) in proof.comp_valid_oh.iter().enumerate() {
         let mut pt = Vec::with_capacity(4 + log_rows);
         pt.extend_from_slice(&r_k_val[4 * c..4 * c + 4]);
         pt.extend_from_slice(&r_v_row);
-        mosaic_claims.push(BitClaim {
-            comp_id: comp_mem_oh_base + c,
-            point: pt,
-            value: vo,
-        });
+        mosaic_claims.push_raw(
+            comp_mem_oh_base + c,
+            pt,
+            vo,
+            valid_oh_lins.as_ref().map(|v| v[c].clone()),
+        );
     }
 
     // 3. Initial RAM binding
-    verify_table_m_eval(
+    verify_table_m_eval_inner(
         log_rows,
         ram_addr_bits,
         comp_mem_words,
@@ -1619,7 +2310,9 @@ pub fn verify_mem_cont_segment(
         ram_r_bit,
         ram_r_k,
         proof.m_init_eval,
+        None,
         &proof.m_init_proof,
+        zk.as_deref_mut(),
         mosaic_claims,
         transcript,
     )?;
@@ -1627,19 +2320,42 @@ pub fn verify_mem_cont_segment(
     // 4. Final RAM binding
     let r_bit_f = transcript.challenge_vec(6);
     let r_k_f = transcript.challenge_vec(ram_addr_bits);
-    let delta_eval = verify_delta_link(
-        ram_d,
-        4,
-        ram_oh_base,
-        ram_inc_comp,
-        log_cycles,
-        &r_bit_f,
-        &r_k_f,
-        &proof.delta_link,
-        mosaic_claims,
-        transcript,
-    )?;
-    verify_table_m_eval(
+    let (delta_eval, delta_lin) = {
+        let mut tmp_plain = Vec::new();
+        match mosaic_claims {
+            VerifierClaims::Plain(v) => verify_delta_link_inner(
+                ram_d,
+                4,
+                ram_oh_base,
+                ram_inc_comp,
+                log_cycles,
+                &r_bit_f,
+                &r_k_f,
+                None,
+                &proof.delta_link,
+                zk.as_deref_mut(),
+                v,
+                None,
+                transcript,
+            )?,
+            VerifierClaims::Zk(v) => verify_delta_link_inner(
+                ram_d,
+                4,
+                ram_oh_base,
+                ram_inc_comp,
+                log_cycles,
+                &r_bit_f,
+                &r_k_f,
+                None,
+                &proof.delta_link,
+                zk.as_deref_mut(),
+                &mut tmp_plain,
+                Some(v),
+                transcript,
+            )?,
+        }
+    };
+    verify_table_m_eval_inner(
         log_rows,
         ram_addr_bits,
         comp_mem_words,
@@ -1648,29 +2364,33 @@ pub fn verify_mem_cont_segment(
         &r_bit_f,
         &r_k_f,
         delta_eval,
+        delta_lin.as_ref(),
         &proof.delta_table_proof,
+        zk.as_deref_mut(),
         mosaic_claims,
         transcript,
     )?;
 
     // 5. Global `TAG_MEM_CONT` Grand-Product Accumulators
-    let read_prod = verify_mem_gp_half(
+    let read_prod = verify_mem_gp_half_inner(
         log_rows,
         comp_mem_words,
         1,
         None,
         global_ch,
         &proof.read_bus,
+        zk.as_deref_mut(),
         mosaic_claims,
         transcript,
     )?;
-    let write_prod = verify_mem_gp_half(
+    let write_prod = verify_mem_gp_half_inner(
         log_rows,
         comp_mem_words,
         2,
         Some((seg_idx + 1) as u64),
         global_ch,
         &proof.write_bus,
+        zk,
         mosaic_claims,
         transcript,
     )?;
@@ -1765,12 +2485,13 @@ pub fn prove_mem_scrub(
     transcript.absorb_bytes(b"mem-scrub-root", &scrub.commitment.root);
     let ram_addr_bits = scrub.witness.ram_addr_bits;
     let mut claims = Vec::new();
+    let mut sink = ProverClaims::Plain(&mut claims);
 
-    let table = prove_mem_table(&scrub.witness, 0, 1, &mut claims, transcript);
+    let table = prove_mem_table_inner(&scrub.witness, 0, 1, None, &mut sink, transcript);
 
     let r_bit_init = transcript.challenge_vec(6);
     let r_k_init = transcript.challenge_vec(ram_addr_bits);
-    let (init_ram_eval, init_ram_proof) = prove_table_m_eval(
+    let (init_ram_eval, init_ram_proof) = prove_table_m_eval_inner(
         &scrub.witness,
         0,
         1,
@@ -1778,34 +2499,36 @@ pub fn prove_mem_scrub(
         &[scrub.witness.v_init.as_slice()],
         &r_bit_init,
         &r_k_init,
-        &mut claims,
+        None,
+        None,
+        &mut sink,
         transcript,
     );
 
-    let init_write_bus = prove_mem_gp_half(
+    let init_write_bus = prove_mem_gp_half_inner(
         &scrub.witness,
         0,
         1,
         &scrub.witness.v_init,
         Some(0),
         global_ch,
-        &mut claims,
+        None,
+        &mut sink,
         transcript,
     );
-    let final_read_bus = prove_mem_gp_half(
+    let final_read_bus = prove_mem_gp_half_inner(
         &scrub.witness,
         0,
         2,
         &scrub.witness.v_final,
         None,
         global_ch,
-        &mut claims,
+        None,
+        &mut sink,
         transcript,
     );
 
-    let layout = scrub.committed.layout.clone();
     let mosaic_proof = open_mosaic(scrub.committed, &claims, transcript)?;
-    let _ = layout;
 
     Ok(MemScrubProof {
         commitment: scrub.commitment,
@@ -1832,14 +2555,16 @@ pub fn verify_mem_scrub(
     }
     transcript.absorb_bytes(b"mem-scrub-root", &proof.commitment.root);
     let mut claims = Vec::new();
+    let mut sink = VerifierClaims::Plain(&mut claims);
 
-    verify_mem_table(
+    verify_mem_table_inner(
         ram_addr_bits,
         total_segments as u16,
         0,
         1,
         &proof.table,
-        &mut claims,
+        None,
+        &mut sink,
         transcript,
     )?;
 
@@ -1855,7 +2580,7 @@ pub fn verify_mem_scrub(
     if proof.init_ram_eval != expected_init {
         return Err(MemContError::Verify("mem_scrub init_ram MLE mismatch"));
     }
-    verify_table_m_eval(
+    verify_table_m_eval_inner(
         proof.table.log_rows,
         ram_addr_bits,
         0,
@@ -1864,29 +2589,33 @@ pub fn verify_mem_scrub(
         &r_bit_init,
         &r_k_init,
         proof.init_ram_eval,
+        None,
         &proof.init_ram_proof,
-        &mut claims,
+        None,
+        &mut sink,
         transcript,
     )?;
 
-    let init_write_prod = verify_mem_gp_half(
+    let init_write_prod = verify_mem_gp_half_inner(
         proof.table.log_rows,
         0,
         1,
         Some(0),
         global_ch,
         &proof.init_write_bus,
-        &mut claims,
+        None,
+        &mut sink,
         transcript,
     )?;
-    let final_read_prod = verify_mem_gp_half(
+    let final_read_prod = verify_mem_gp_half_inner(
         proof.table.log_rows,
         0,
         2,
         None,
         global_ch,
         &proof.final_read_bus,
-        &mut claims,
+        None,
+        &mut sink,
         transcript,
     )?;
 
@@ -1897,6 +2626,283 @@ pub fn verify_mem_scrub(
         &proof.mosaic_proof,
         transcript,
     )?;
+
+    Ok((init_write_prod, final_read_prod))
+}
+
+/// 120-bit Zero-Knowledge global scrub proof anchoring `InitScrub`/`FinalScrub`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemScrubZkProof {
+    pub commitment: LigeritoCommitment,
+    pub cm_zk_aux: crate::merkle::Hash,
+    pub zk_aux_log_m: usize,
+    pub zk_num_rand_slots: usize,
+    pub zk_num_prods: usize,
+    pub zk_sc_inits: Vec<Gf128>,
+    pub zk_products: Vec<BlindedProductProof>,
+    pub table: MemTableProof,
+    pub init_ram_eval: Gf128,
+    pub init_ram_proof: TableMProof,
+    pub init_write_bus: MemGpHalfProof,
+    pub final_read_bus: MemGpHalfProof,
+    pub mosaic_zk_proof: MosaicZkSharedProof,
+    pub zk_aux_proof: ZkSmallVectorProof,
+}
+
+#[inline]
+pub fn scrub_zk_budget(log_rows: usize, ram_addr_bits: usize) -> (usize, usize) {
+    let ram_d = ram_addr_bits / 4;
+    let gp_r = 2 * log_rows * log_rows + 8 * log_rows + 32;
+    let gp_p = log_rows + 4;
+    let rand = 2 * gp_r + (ram_d + 24) * log_rows + 16 * ram_d + 384;
+    let prods = 2 * gp_p + 4 * ram_d + 24;
+    (rand, prods)
+}
+
+pub fn scrub_mosaic_layout_zk(
+    log_rows: usize,
+    ram_addr_bits: usize,
+) -> Result<MosaicLayout, MemContError> {
+    let ram_d = ram_addr_bits / 4;
+    let mut log_bits = Vec::with_capacity(1 + ram_d);
+    log_bits.push(log_rows + MEM_CONT_ROW_LOG_BITS);
+    for _ in 0..ram_d {
+        log_bits.push(log_rows + 4);
+    }
+    Ok(MosaicLayout::from_log_bits_zk(&log_bits)?)
+}
+
+pub fn commit_mem_scrub_zk(
+    ram_addr_bits: usize,
+    total_segments: usize,
+    initial_ram: &SparseInitialRam,
+    final_ram: &mut PagedRam,
+    touched_per_seg: &[Vec<u32>],
+    last_ts: &HashMap<u32, u16>,
+    rng: &mut ZkRng,
+) -> Result<ScrubCommitted, MemContError> {
+    let mut all_addrs: Vec<u32> = Vec::new();
+    all_addrs.push(0);
+    for &(k, _) in &initial_ram.entries {
+        all_addrs.push(k);
+    }
+    for t in touched_per_seg {
+        all_addrs.extend_from_slice(t);
+    }
+    all_addrs.sort_unstable();
+    all_addrs.dedup();
+
+    let mut init_map = HashMap::with_capacity(initial_ram.entries.len() * 2 + 1);
+    for &(k, v) in &initial_ram.entries {
+        init_map.insert(k, v);
+    }
+
+    let entries: Vec<(u32, u64, u64, u16)> = all_addrs
+        .into_iter()
+        .map(|addr| {
+            let vi = init_map.get(&addr).copied().unwrap_or(0);
+            let vf = final_ram.read_word(addr);
+            let ts = last_ts.get(&addr).copied().unwrap_or(0);
+            (addr, vi, vf, ts)
+        })
+        .collect();
+
+    let witness = MemTableWitness::build(ram_addr_bits, total_segments as u16, entries);
+    let layout = scrub_mosaic_layout_zk(witness.log_rows, ram_addr_bits)?;
+    let mut packed = vec![Gf128::ZERO; layout.packed_len()];
+    witness.pack_into_components(0, 1, &layout, &mut packed);
+    let committed = commit_mosaic_zk(layout, packed, rng)?;
+    let commitment = committed.commitment().clone();
+    Ok(ScrubCommitted {
+        witness,
+        committed,
+        commitment,
+    })
+}
+
+pub fn prove_mem_scrub_zk(
+    scrub: ScrubCommitted,
+    global_ch: &MemContChallenges,
+    transcript: &mut Transcript,
+    rng: &mut ZkRng,
+) -> Result<MemScrubZkProof, MemContError> {
+    let ram_addr_bits = scrub.witness.ram_addr_bits;
+    let (zk_num_rand_slots, zk_num_prods) = scrub_zk_budget(scrub.witness.log_rows, ram_addr_bits);
+    let mut zk = ZkProverCtx::new(zk_num_rand_slots, zk_num_prods, rng);
+    let cm_zk_aux = zk.commitment();
+    let zk_aux_log_m = zk.log_m();
+
+    transcript.absorb_bytes(b"mem-scrub-root", &scrub.commitment.root);
+    transcript.absorb_bytes(b"mem-scrub-zk-aux", &cm_zk_aux);
+    let mut claims = Vec::new();
+    let mut sink = ProverClaims::Zk(&mut claims);
+
+    let table = prove_mem_table_inner(&scrub.witness, 0, 1, Some(&mut zk), &mut sink, transcript);
+
+    let r_bit_init = transcript.challenge_vec(6);
+    let r_k_init = transcript.challenge_vec(ram_addr_bits);
+    let (init_ram_eval, init_ram_proof) = prove_table_m_eval_inner(
+        &scrub.witness,
+        0,
+        1,
+        &[1],
+        &[scrub.witness.v_init.as_slice()],
+        &r_bit_init,
+        &r_k_init,
+        None,
+        Some(&mut zk),
+        &mut sink,
+        transcript,
+    );
+
+    let init_write_bus = prove_mem_gp_half_inner(
+        &scrub.witness,
+        0,
+        1,
+        &scrub.witness.v_init,
+        Some(0),
+        global_ch,
+        Some(&mut zk),
+        &mut sink,
+        transcript,
+    );
+    let final_read_bus = prove_mem_gp_half_inner(
+        &scrub.witness,
+        0,
+        2,
+        &scrub.witness.v_final,
+        None,
+        global_ch,
+        Some(&mut zk),
+        &mut sink,
+        transcript,
+    );
+
+    let mosaic_zk_proof = open_mosaic_zk_with_ctx(scrub.committed, &claims, &mut zk, rng, transcript)?;
+    let (zk_sc_inits, zk_products, zk_aux_proof) = zk.finish(rng, transcript);
+
+    Ok(MemScrubZkProof {
+        commitment: scrub.commitment,
+        cm_zk_aux,
+        zk_aux_log_m,
+        zk_num_rand_slots,
+        zk_num_prods,
+        zk_sc_inits,
+        zk_products,
+        table,
+        init_ram_eval,
+        init_ram_proof,
+        init_write_bus,
+        final_read_bus,
+        mosaic_zk_proof,
+        zk_aux_proof,
+    })
+}
+
+pub fn verify_mem_scrub_zk(
+    ram_addr_bits: usize,
+    total_segments: usize,
+    initial_ram: &SparseInitialRam,
+    global_ch: &MemContChallenges,
+    proof: &MemScrubZkProof,
+    transcript: &mut Transcript,
+) -> Result<(Gf128, Gf128), MemContError> {
+    let layout = scrub_mosaic_layout_zk(proof.table.log_rows, ram_addr_bits)?;
+    if proof.commitment.log_size != layout.packed_log_len {
+        return Err(MemContError::Verify("mem_scrub commitment log_size mismatch"));
+    }
+    let (exp_rand, exp_prods) = scrub_zk_budget(proof.table.log_rows, ram_addr_bits);
+    if proof.zk_num_rand_slots != exp_rand || proof.zk_num_prods != exp_prods {
+        return Err(MemContError::Verify("mem_scrub zk budget mismatch"));
+    }
+
+    let mut zk = ZkVerifierCtx::new(
+        proof.cm_zk_aux,
+        proof.zk_aux_log_m,
+        proof.zk_num_rand_slots,
+        proof.zk_num_prods,
+        &proof.zk_sc_inits,
+        &proof.zk_products,
+    )
+    .map_err(MemContError::Verify)?;
+
+    transcript.absorb_bytes(b"mem-scrub-root", &proof.commitment.root);
+    transcript.absorb_bytes(b"mem-scrub-zk-aux", &proof.cm_zk_aux);
+    let mut claims = Vec::new();
+    let mut sink = VerifierClaims::Zk(&mut claims);
+
+    verify_mem_table_inner(
+        ram_addr_bits,
+        total_segments as u16,
+        0,
+        1,
+        &proof.table,
+        Some(&mut zk),
+        &mut sink,
+        transcript,
+    )?;
+
+    let r_bit_init = transcript.challenge_vec(6);
+    let r_k_init = transcript.challenge_vec(ram_addr_bits);
+    let expected_init = if initial_ram.is_empty() {
+        Gf128::ZERO
+    } else {
+        let eq_bit = eq_table(&r_bit_init);
+        let lut = ByteBitLut::from_weights(&eq_bit);
+        initial_ram.eval_mle(&lut, &r_k_init)
+    };
+    if proof.init_ram_eval != expected_init {
+        return Err(MemContError::Verify("mem_scrub init_ram MLE mismatch"));
+    }
+    verify_table_m_eval_inner(
+        proof.table.log_rows,
+        ram_addr_bits,
+        0,
+        1,
+        &[1],
+        &r_bit_init,
+        &r_k_init,
+        proof.init_ram_eval,
+        None,
+        &proof.init_ram_proof,
+        Some(&mut zk),
+        &mut sink,
+        transcript,
+    )?;
+
+    let init_write_prod = verify_mem_gp_half_inner(
+        proof.table.log_rows,
+        0,
+        1,
+        Some(0),
+        global_ch,
+        &proof.init_write_bus,
+        Some(&mut zk),
+        &mut sink,
+        transcript,
+    )?;
+    let final_read_prod = verify_mem_gp_half_inner(
+        proof.table.log_rows,
+        0,
+        2,
+        None,
+        global_ch,
+        &proof.final_read_bus,
+        Some(&mut zk),
+        &mut sink,
+        transcript,
+    )?;
+
+    verify_mosaic_zk_with_ctx(
+        &layout,
+        &proof.commitment,
+        &claims,
+        &proof.mosaic_zk_proof,
+        &mut zk,
+        transcript,
+    )?;
+    zk.finish(&proof.zk_aux_proof, transcript)
+        .map_err(MemContError::Verify)?;
 
     Ok((init_write_prod, final_read_prod))
 }

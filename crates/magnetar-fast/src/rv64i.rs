@@ -52,8 +52,8 @@ use crate::precompile::sha256::Sha256Event;
 use crate::precompile::PrecompileConfig;
 use crate::sparse_ram::{PagedRam, SparseInitialRam};
 use magnetar_spec::syscall::{
-    SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_HINT_LEN,
-    SYS_KECCAK_PERMUTE, SYS_SHA256_COMPRESS,
+    SYS_CLOCK, SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_HINT_LEN,
+    SYS_KECCAK_PERMUTE, SYS_READ, SYS_SHA256_COMPRESS, SYS_WRITE,
 };
 use magnetar_spec::{decode, MachineConfig, Op, ProgramImage};
 use serde::{Deserialize, Serialize};
@@ -105,12 +105,10 @@ impl HintTape {
     }
 
     #[inline]
-    pub fn pop_u64(&mut self) -> u64 {
-        let v = self.words.get(self.cursor).copied().unwrap_or(0);
-        if self.cursor < self.words.len() {
-            self.cursor += 1;
-        }
-        v
+    pub fn pop_u64(&mut self) -> Option<u64> {
+        let v = self.words.get(self.cursor).copied()?;
+        self.cursor += 1;
+        Some(v)
     }
 
     #[inline]
@@ -505,10 +503,12 @@ fn muldiv_op_for(op: Op) -> Option<MulDivOp> {
 
 #[derive(Debug, Error)]
 pub enum Rv64Error {
-    #[error("decode failed at instruction {0}: {1}")]
+    #[error("decode failed at instruction {0}: {1} (MagnetarVM supports uncompressed RV64IM only; disable RVC/A/F/D)")]
     Decode(usize, String),
-    #[error("unsupported instruction {0:?} at pc {1:#x}")]
+    #[error("unsupported instruction {0:?} at pc {1:#x} (MagnetarVM supports uncompressed RV64IM only; disable RVC/A/F/D)")]
     UnsupportedOp(Op, u64),
+    #[error("hint tape exhausted on SYS_HINT read")]
+    HintTapeExhausted,
     #[error("invalid branch/jump target {0:#x}")]
     InvalidTarget(u64),
     #[error("execution exceeded max_cycles {0}")]
@@ -556,12 +556,12 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
             + cfg.keccak as usize
             + cfg.gf128 as usize
             + cfg.gf128_dot as usize)
-        + if cfg.hint { 6 } else { 0 };
+        + if cfg.hint { 12 } else { 0 };
     let sha = if cfg.sha256 { 22 } else { 0 };
     let kec = if cfg.keccak { 77 } else { 0 };
     let gf = if cfg.gf128 { 10 } else { 0 };
     let gf_dot = if cfg.gf128_dot { 72 } else { 0 };
-    let hint = if cfg.hint { 9 } else { 0 };
+    let hint = if cfg.hint { 15 } else { 0 };
     dispatch + sha + kec + gf + gf_dot + hint
 }
 
@@ -620,7 +620,7 @@ pub fn preprocess_rv64i_with_precompiles(
         };
         mpc_cursor += count;
     }
-    // Fix exact `Op::Ecall` uop counts (`2` when `idx + 1 < n_arch` under precompile_cfg.any()`)!
+    // Fix exact `Op::Ecall` uop counts (`2` under `precompile_cfg.any()`)!
     if precompile_cfg.any() {
         mpc_cursor = 0;
         for (idx, instr) in decoded.iter().enumerate() {
@@ -630,7 +630,7 @@ pub fn preprocess_rv64i_with_precompiles(
                 Op::Sllw => 6,
                 Op::Srlw | Op::Sraw => 8,
                 Op::Jalr if instr.rd != 0 && instr.imm != 0 => 2,
-                Op::Ecall if idx + 1 < n_arch => 2,
+                Op::Ecall => 2,
                 _ => 1,
             };
             mpc_cursor += count;
@@ -1252,7 +1252,7 @@ pub fn preprocess_rv64i_with_precompiles(
                 ));
             }
             Op::Ecall => {
-                if precompile_cfg.any() && idx + 1 < n_arch {
+                if precompile_cfg.any() {
                     // Save `pc + 4` in REG_RET_PC and jump to shared precompile/exit dispatcher!
                     entries.push(make_row(
                         start_mpc,
@@ -1358,7 +1358,7 @@ pub fn preprocess_rv64i_with_precompiles(
                 + precompile_cfg.keccak as usize
                 + precompile_cfg.gf128 as usize
                 + precompile_cfg.gf128_dot as usize)
-            + if precompile_cfg.hint { 6 } else { 0 };
+            + if precompile_cfg.hint { 12 } else { 0 };
         let sha_stub_mpc = dispatch_mpc + dispatch_uops as u16;
         let kec_stub_mpc = sha_stub_mpc + if precompile_cfg.sha256 { 22 } else { 0 };
         let gf_stub_mpc = kec_stub_mpc + if precompile_cfg.keccak { 77 } else { 0 };
@@ -1366,6 +1366,9 @@ pub fn preprocess_rv64i_with_precompiles(
         let hint_read_stub_mpc = gf_dot_stub_mpc + if precompile_cfg.gf128_dot { 72 } else { 0 };
         let hint_len_stub_mpc = hint_read_stub_mpc + 2;
         let commit_stub_mpc = hint_len_stub_mpc + 2;
+        let write_stub_mpc = commit_stub_mpc + 5;
+        let read_stub_mpc = write_stub_mpc + 2;
+        let clock_stub_mpc = read_stub_mpc + 2;
         let mut push_stub = |row: BytecodeEntry, dma: u16| {
             entries.push(row);
             dma_ops.push(dma);
@@ -1463,6 +1466,33 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(m + 1, m + 2, commit_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_WRITE, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, write_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_READ, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, read_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_CLOCK, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, clock_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
             );
             m += 2;
@@ -1641,6 +1671,93 @@ pub fn preprocess_rv64i_with_precompiles(
                 stub_row(
                     commit_stub_mpc + 4,
                     commit_stub_mpc + 5,
+                    0,
+                    REG_RET_PC,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            // write_stub (2 uops): a0 = a2 (len), JALR x0, REG_RET_PC
+            push_stub(
+                stub_row(
+                    write_stub_mpc,
+                    write_stub_mpc + 1,
+                    0,
+                    0,
+                    12,
+                    10,
+                    0,
+                    flag_bit(F_B_RS2) | flag_bit(F_RD_SUM),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    write_stub_mpc + 1,
+                    write_stub_mpc + 2,
+                    0,
+                    REG_RET_PC,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            // read_stub (2 uops): a0 = -38 (-ENOSYS), JALR x0, REG_RET_PC
+            push_stub(
+                stub_row(
+                    read_stub_mpc,
+                    read_stub_mpc + 1,
+                    0,
+                    0,
+                    0,
+                    10,
+                    (-38i64) as u64,
+                    flag_bit(F_RD_IMM),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    read_stub_mpc + 1,
+                    read_stub_mpc + 2,
+                    0,
+                    REG_RET_PC,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            // clock_stub (2 uops): a0 = 0 (deterministic clock), JALR x0, REG_RET_PC
+            push_stub(
+                stub_row(
+                    clock_stub_mpc,
+                    clock_stub_mpc + 1,
+                    0,
+                    0,
+                    0,
+                    10,
+                    0,
+                    flag_bit(F_RD_IMM),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    clock_stub_mpc + 1,
+                    clock_stub_mpc + 2,
                     0,
                     REG_RET_PC,
                     0,
@@ -2096,7 +2213,7 @@ fn execute_window_core(
         let precompile_out_rd = if let Some((tag, is_out, beat)) = dma_op {
             if tag == TAG_HINT {
                 match (is_out, beat) {
-                    (true, 0) => Some(hint_tape.pop_u64()),
+                    (true, 0) => Some(hint_tape.pop_u64().ok_or(Rv64Error::HintTapeExhausted)?),
                     (true, 1) => Some(hint_tape.remaining_words()),
                     _ => Some(0),
                 }
@@ -3961,5 +4078,79 @@ mod tests {
         assert_eq!(trace.final_regs[9], (-4i64) as u64);
         assert_eq!(trace.final_regs[16], u64::MAX);
         assert_eq!(trace.final_regs[17], (-25i64) as u64);
+    }
+
+    #[test]
+    fn guest_abi_last_ecall_io_and_hint_eof_behave_cleanly() {
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let mk_cfg = || MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 16,
+            stack_top: ram_base + (1 << 16),
+            max_cycles: 256,
+        };
+
+        // 1. SYS_WRITE (64), SYS_READ (63), SYS_CLOCK (1001), plus final-word SYS_EXIT (93) ecall
+        let prog_io = vec![
+            enc(Op::Addi, 10, 0, 0, 1, 0),    // fd = 1
+            enc(Op::Lui, 11, 0, 0, 0x1000_0000, 0),
+            enc(Op::Addi, 12, 0, 0, 13, 0),   // len = 13
+            enc(Op::Addi, 17, 0, 0, 64, 0),   // SYS_WRITE
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 1, 10, 0, 0, 0),    // x1 = 13
+            enc(Op::Addi, 17, 0, 0, 63, 0),   // SYS_READ
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 2, 10, 0, 0, 0),    // x2 = -38
+            enc(Op::Addi, 17, 0, 0, 1001, 0), // SYS_CLOCK
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 3, 10, 0, 0, 0),    // x3 = 0
+            enc(Op::Addi, 17, 0, 0, 93, 0),   // SYS_EXIT as VERY LAST word in ROM!
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let image_io = ProgramImage::new(rom_base, prog_io);
+        let rom_io = preprocess_rv64i(&image_io, &mk_cfg(), 12).unwrap();
+        assert!(rom_io.precompile_cfg.hint);
+        let trace_io = execute_compact_sparse(&rom_io, &SparseInitialRam::new(), 128).unwrap();
+        check_dual_r1cs(&rom_io, &trace_io).unwrap();
+        assert_eq!(trace_io.final_regs[1], 13);
+        assert_eq!(trace_io.final_regs[2], (-38i64) as u64);
+        assert_eq!(trace_io.final_regs[3], 0);
+
+        // 2. Final-word ecall with bogus syscall number traps instead of halting!
+        let prog_bad = vec![
+            enc(Op::Addi, 17, 0, 0, 1002, 0), // enable hint dispatcher
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 17, 0, 0, 777, 0), // unknown syscall at last word
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let image_bad = ProgramImage::new(rom_base, prog_bad);
+        let rom_bad = preprocess_rv64i(&image_bad, &mk_cfg(), 12).unwrap();
+        assert!(matches!(
+            execute_compact_sparse(&rom_bad, &SparseInitialRam::new(), 64),
+            Err(Rv64Error::Trap(_))
+        ));
+
+        // 3. HintTape EOF returns Err(Rv64Error::HintTapeExhausted)
+        let prog_hint = vec![
+            enc(Op::Addi, 17, 0, 0, 1000, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+            enc(Op::Addi, 17, 0, 0, 93, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let image_hint = ProgramImage::new(rom_base, prog_hint);
+        let rom_hint = preprocess_rv64i(&image_hint, &mk_cfg(), 12).unwrap();
+        let mut empty_hint = HintTape::default();
+        assert!(matches!(
+            execute_compact_sparse_with_hints(
+                &rom_hint,
+                &SparseInitialRam::new(),
+                &mut empty_hint,
+                64
+            ),
+            Err(Rv64Error::HintTapeExhausted)
+        ));
     }
 }

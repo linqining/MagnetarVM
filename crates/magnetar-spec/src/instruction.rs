@@ -872,6 +872,10 @@ pub fn decode(word: u32) -> Result<Instruction, DecodeError> {
                 _ => return Err(DecodeError::UnsupportedSystem(word)),
             };
         }
+        // RISC-V standard `unimp` (`csrrw x0, cycle, x0`), emitted by LLVM `llvm.trap()`.
+        0x73 if word == 0xc000_1073 => {
+            inst.op = Op::Ebreak;
+        }
         _ => return Err(DecodeError::Illegal(word)),
     }
     Ok(inst)

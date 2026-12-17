@@ -2,7 +2,23 @@
 name = "magnetar-recursion-guest"
 version = "0.1.0"
 edition = "2021"
+autobins = false
 description = "Bare-metal riscv64imac-unknown-none-elf self-referential recursive verifier binary for MagnetarVM"
+
+[features]
+default = ["nonzk"]
+nonzk = ["magnetar-verifier-guest/nonzk"]
+zk = ["magnetar-verifier-guest/zk"]
+
+[[bin]]
+name = "magnetar-recursion-guest"
+path = "src/main.rs"
+required-features = ["nonzk"]
+
+[[bin]]
+name = "magnetar-recursion-zk-guest"
+path = "src/zk_main.rs"
+required-features = ["zk"]
 
 [dependencies]
 magnetar-verifier-guest = { path = "../magnetar-verifier-guest", default-features = false }

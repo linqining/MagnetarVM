@@ -6,23 +6,23 @@ use crate::{GuestGf128, GuestTranscript};
 
 impl GuestTranscript {
     #[inline(never)]
-    pub fn challenge_vec(&mut self, len: usize) -> Vec<GuestGf128> {
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
+    pub fn challenge_fill(&mut self, dst: &mut [GuestGf128]) {
+        let mut i = 0;
+        while i < dst.len() {
             let block = self.squeeze_block();
-            out.push(GuestGf128::from_le_bytes([
-                block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
-                block[8], block[9], block[10], block[11], block[12], block[13], block[14],
-                block[15],
-            ]));
-            if out.len() < len {
-                out.push(GuestGf128::from_le_bytes([
-                    block[16], block[17], block[18], block[19], block[20], block[21], block[22],
-                    block[23], block[24], block[25], block[26], block[27], block[28], block[29],
-                    block[30], block[31],
-                ]));
+            dst[i] = GuestGf128::from_le_bytes(block[0..16].try_into().unwrap());
+            i += 1;
+            if i < dst.len() {
+                dst[i] = GuestGf128::from_le_bytes(block[16..32].try_into().unwrap());
+                i += 1;
             }
         }
+    }
+
+    #[inline(never)]
+    pub fn challenge_vec(&mut self, len: usize) -> Vec<GuestGf128> {
+        let mut out = alloc::vec![GuestGf128::ZERO; len];
+        self.challenge_fill(&mut out);
         out
     }
 

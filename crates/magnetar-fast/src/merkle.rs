@@ -254,12 +254,206 @@ unsafe fn hash_leaves_batch_hw(rows: &[u8], row_bytes: usize, out: &mut [Hash]) 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+#[inline]
+unsafe fn sha256_compress_block_x86(
+    abef: &mut core::arch::x86_64::__m128i,
+    cdgh: &mut core::arch::x86_64::__m128i,
+    block_ptr: *const u8,
+) {
+    use core::arch::x86_64::*;
+    let bswap_mask = _mm_set_epi64x(
+        0x0C0D_0E0F_0809_0A0Bu64 as i64,
+        0x0405_0607_0001_0203u64 as i64,
+    );
+
+    let abef_save = *abef;
+    let cdgh_save = *cdgh;
+
+    let data_ptr = block_ptr as *const __m128i;
+    let mut w0 = _mm_shuffle_epi8(_mm_loadu_si128(data_ptr.add(0)), bswap_mask);
+    let mut w1 = _mm_shuffle_epi8(_mm_loadu_si128(data_ptr.add(1)), bswap_mask);
+    let mut w2 = _mm_shuffle_epi8(_mm_loadu_si128(data_ptr.add(2)), bswap_mask);
+    let mut w3 = _mm_shuffle_epi8(_mm_loadu_si128(data_ptr.add(3)), bswap_mask);
+
+    macro_rules! rounds4 {
+        ($msg:expr, $t:expr) => {{
+            let kv = _mm_set_epi32(
+                SHA256_K[$t + 3] as i32,
+                SHA256_K[$t + 2] as i32,
+                SHA256_K[$t + 1] as i32,
+                SHA256_K[$t] as i32,
+            );
+            let t1 = _mm_add_epi32($msg, kv);
+            *cdgh = _mm_sha256rnds2_epu32(*cdgh, *abef, t1);
+            let t2 = _mm_shuffle_epi32(t1, 0x0E);
+            *abef = _mm_sha256rnds2_epu32(*abef, *cdgh, t2);
+        }};
+    }
+
+    macro_rules! schedule {
+        ($v0:expr, $v1:expr, $v2:expr, $v3:expr) => {{
+            let t1 = _mm_sha256msg1_epu32($v0, $v1);
+            let t2 = _mm_alignr_epi8($v3, $v2, 4);
+            let t3 = _mm_add_epi32(t1, t2);
+            _mm_sha256msg2_epu32(t3, $v3)
+        }};
+    }
+
+    rounds4!(w0, 0);
+    rounds4!(w1, 4);
+    rounds4!(w2, 8);
+    rounds4!(w3, 12);
+
+    let mut w4 = schedule!(w0, w1, w2, w3);
+    rounds4!(w4, 16);
+    w0 = schedule!(w1, w2, w3, w4);
+    rounds4!(w0, 20);
+    w1 = schedule!(w2, w3, w4, w0);
+    rounds4!(w1, 24);
+    w2 = schedule!(w3, w4, w0, w1);
+    rounds4!(w2, 28);
+    w3 = schedule!(w4, w0, w1, w2);
+    rounds4!(w3, 32);
+    w4 = schedule!(w0, w1, w2, w3);
+    rounds4!(w4, 36);
+    w0 = schedule!(w1, w2, w3, w4);
+    rounds4!(w0, 40);
+    w1 = schedule!(w2, w3, w4, w0);
+    rounds4!(w1, 44);
+    w2 = schedule!(w3, w4, w0, w1);
+    rounds4!(w2, 48);
+    w3 = schedule!(w4, w0, w1, w2);
+    rounds4!(w3, 52);
+    w4 = schedule!(w0, w1, w2, w3);
+    rounds4!(w4, 56);
+    w0 = schedule!(w1, w2, w3, w4);
+    rounds4!(w0, 60);
+
+    *abef = _mm_add_epi32(*abef, abef_save);
+    *cdgh = _mm_add_epi32(*cdgh, cdgh_save);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+#[inline]
+unsafe fn sha256_init_state_x86(
+    iv: &[u32; 8],
+) -> (
+    core::arch::x86_64::__m128i,
+    core::arch::x86_64::__m128i,
+) {
+    use core::arch::x86_64::*;
+    let iv_ptr = iv.as_ptr() as *const __m128i;
+    let abcd = _mm_loadu_si128(iv_ptr.add(0));
+    let efgh = _mm_loadu_si128(iv_ptr.add(1));
+    let cdab = _mm_shuffle_epi32(abcd, 0xB1);
+    let hgfe = _mm_shuffle_epi32(efgh, 0x1B);
+    let abef = _mm_alignr_epi8(cdab, hgfe, 8);
+    let cdgh = _mm_blend_epi16(hgfe, cdab, 0xF0);
+    (abef, cdgh)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+#[inline]
+unsafe fn sha256_store_hash_x86(
+    abef: core::arch::x86_64::__m128i,
+    cdgh: core::arch::x86_64::__m128i,
+    out_ptr: *mut u8,
+) {
+    use core::arch::x86_64::*;
+    let bswap_mask = _mm_set_epi64x(
+        0x0C0D_0E0F_0809_0A0Bu64 as i64,
+        0x0405_0607_0001_0203u64 as i64,
+    );
+    let feba = _mm_shuffle_epi32(abef, 0x1B);
+    let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+    let dcba = _mm_blend_epi16(feba, dchg, 0xF0);
+    let hgef = _mm_alignr_epi8(dchg, feba, 8);
+    let out_p = out_ptr as *mut __m128i;
+    _mm_storeu_si128(out_p.add(0), _mm_shuffle_epi8(dcba, bswap_mask));
+    _mm_storeu_si128(out_p.add(1), _mm_shuffle_epi8(hgef, bswap_mask));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn sha256_with_iv_x86(iv: [u32; 8], data: &[u8]) -> Hash {
+    let (mut abef, mut cdgh) = sha256_init_state_x86(&iv);
+    let bit_len = (data.len() as u64) * 8;
+    let mut pos = 0usize;
+    while pos + 64 <= data.len() {
+        sha256_compress_block_x86(&mut abef, &mut cdgh, data.as_ptr().add(pos));
+        pos += 64;
+    }
+    let rem = data.len() - pos;
+    let mut tail = [0u8; 64];
+    tail[..rem].copy_from_slice(&data[pos..]);
+    tail[rem] = 0x80;
+    if rem + 1 <= 56 {
+        tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress_block_x86(&mut abef, &mut cdgh, tail.as_ptr());
+    } else {
+        sha256_compress_block_x86(&mut abef, &mut cdgh, tail.as_ptr());
+        let mut tail2 = [0u8; 64];
+        tail2[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress_block_x86(&mut abef, &mut cdgh, tail2.as_ptr());
+    }
+    let mut out = [0u8; 32];
+    sha256_store_hash_x86(abef, cdgh, out.as_mut_ptr());
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+#[inline]
+unsafe fn hash_node_x86(left: &Hash, right: &Hash) -> Hash {
+    let (mut abef, mut cdgh) = sha256_init_state_x86(&SHA256_NODE_IV);
+    let mut blk = [0u8; 64];
+    blk[0..32].copy_from_slice(left);
+    blk[32..64].copy_from_slice(right);
+    sha256_compress_block_x86(&mut abef, &mut cdgh, blk.as_ptr());
+    let mut out = [0u8; 32];
+    sha256_store_hash_x86(abef, cdgh, out.as_mut_ptr());
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn hash_nodes_slice_x86(parents: &mut [Hash], children: &[Hash]) {
+    let (iv_abef, iv_cdgh) = sha256_init_state_x86(&SHA256_NODE_IV);
+    for (p, pair) in parents.iter_mut().zip(children.chunks_exact(2)) {
+        let mut abef = iv_abef;
+        let mut cdgh = iv_cdgh;
+        sha256_compress_block_x86(&mut abef, &mut cdgh, pair.as_ptr() as *const u8);
+        sha256_store_hash_x86(abef, cdgh, p.as_mut_ptr());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn hash_leaves_batch_x86(rows: &[u8], row_bytes: usize, out: &mut [Hash]) {
+    for (h, row) in out.iter_mut().zip(rows.chunks_exact(row_bytes)) {
+        *h = sha256_with_iv_x86(SHA256_LEAF_IV, row);
+    }
+}
+
 #[inline]
 pub fn hash_leaf_bytes(data: &[u8]) -> Hash {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("sha2") {
             return unsafe { sha256_with_iv_hw(SHA256_LEAF_IV, data) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            return unsafe { sha256_with_iv_x86(SHA256_LEAF_IV, data) };
         }
     }
     sha256_with_iv_sw(SHA256_LEAF_IV, data)
@@ -276,6 +470,16 @@ pub fn hash_leaf_batch(rows_bytes: &[u8], row_bytes: usize, out: &mut [Hash]) {
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            unsafe { hash_leaves_batch_x86(rows_bytes, row_bytes, out) };
+            return;
+        }
+    }
     for (h, row) in out.iter_mut().zip(rows_bytes.chunks_exact(row_bytes)) {
         *h = sha256_with_iv_sw(SHA256_LEAF_IV, row);
     }
@@ -289,6 +493,15 @@ pub fn hash_node(left: &Hash, right: &Hash) -> Hash {
             return unsafe { hash_node_hw(left, right) };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            return unsafe { hash_node_x86(left, right) };
+        }
+    }
     hash_node_sw(left, right)
 }
 
@@ -297,6 +510,16 @@ fn hash_nodes_slice(parents: &mut [Hash], children: &[Hash]) {
     {
         if std::arch::is_aarch64_feature_detected!("sha2") {
             unsafe { hash_nodes_slice_hw(parents, children) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            unsafe { hash_nodes_slice_x86(parents, children) };
             return;
         }
     }

@@ -447,6 +447,7 @@ pub struct GuestDeltaLinkProof {
     pub addr_virt_proof: GuestAddrVirtProof,
 }
 
+#[cfg(feature = "nonzk")]
 #[derive(Clone, Debug)]
 pub struct GuestCommittedProof {
     pub proof: GuestMagnetarProof,
@@ -454,11 +455,32 @@ pub struct GuestCommittedProof {
     pub reg_end_link: GuestDeltaLinkProof,
 }
 
+#[cfg(feature = "nonzk")]
 impl GuestCommittedProof {
     pub fn public_io_digest(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
         for i in 0..4 {
             out[i * 8..(i + 1) * 8].copy_from_slice(&self.end_regs[36 + i].to_le_bytes());
+        }
+        out
+    }
+}
+
+#[cfg(feature = "zk")]
+#[derive(Clone, Debug)]
+pub struct GuestCommittedZkProof {
+    pub proof: crate::zk::GuestMagnetarZkProof,
+    pub pub_out_words: [u64; 4],
+    pub reg_end_link: GuestDeltaLinkProof,
+}
+
+#[cfg(feature = "zk")]
+impl GuestCommittedZkProof {
+    #[inline(never)]
+    pub fn public_io_digest(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, w) in self.pub_out_words.iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
         out
     }
@@ -476,6 +498,17 @@ pub struct RecursionStatement {
 }
 
 impl RecursionStatement {
+    pub const ZERO: Self = Self {
+        verifier_rom_digest: [0u8; 32],
+        verifier_init_ram_digest: [0u8; 32],
+        app_rom_digest: [0u8; 32],
+        app_init_ram_digest: [0u8; 32],
+        folded_io_digest: [0u8; 32],
+        num_verified_proofs: 0,
+        recursion_depth: 0,
+    };
+
+    #[inline(never)]
     pub fn digest(&self) -> [u8; 32] {
         let mut h = GuestSha256::new();
         h.update(b"magnetar-rec-stmt-v1");
@@ -489,6 +522,7 @@ impl RecursionStatement {
         h.finalize()
     }
 
+    #[inline(never)]
     pub fn fold_io_digests(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
         let mut h = GuestSha256::new();
         h.update(b"magnetar-rec-fold-v1");
@@ -500,29 +534,59 @@ impl RecursionStatement {
 
 #[derive(Clone, Debug)]
 pub enum RecursionInput {
+    #[cfg(feature = "nonzk")]
     WrapLeaf {
         verifier_rom_digest: [u8; 32],
         verifier_init_ram_digest: [u8; 32],
-        app_rom: GuestPreprocessedRom,
+        app_rom: alloc::boxed::Box<GuestPreprocessedRom>,
         app_init_ram: GuestSparseInitialRam,
-        leaf_proof: GuestCommittedProof,
+        leaf_proof: alloc::boxed::Box<GuestCommittedProof>,
     },
+    #[cfg(feature = "nonzk")]
     MergeTwo {
         verifier_rom_hdr: GuestCommittedRomHeader,
         verifier_init_ram: GuestSparseInitialRam,
         left_stmt: RecursionStatement,
-        left_proof: GuestCommittedProof,
+        left_proof: alloc::boxed::Box<GuestCommittedProof>,
         right_stmt: RecursionStatement,
-        right_proof: GuestCommittedProof,
+        right_proof: alloc::boxed::Box<GuestCommittedProof>,
     },
+    #[cfg(feature = "nonzk")]
     StepIvc {
         verifier_rom_hdr: GuestCommittedRomHeader,
         verifier_init_ram: GuestSparseInitialRam,
         prev_stmt: RecursionStatement,
-        prev_proof: GuestCommittedProof,
-        app_rom: GuestPreprocessedRom,
+        prev_proof: alloc::boxed::Box<GuestCommittedProof>,
+        app_rom: alloc::boxed::Box<GuestPreprocessedRom>,
         app_init_ram: GuestSparseInitialRam,
-        leaf_proof: GuestCommittedProof,
+        leaf_proof: alloc::boxed::Box<GuestCommittedProof>,
+    },
+    #[cfg(feature = "zk")]
+    WrapLeafZk {
+        verifier_rom_digest: [u8; 32],
+        verifier_init_ram_digest: [u8; 32],
+        app_rom: alloc::boxed::Box<GuestPreprocessedRom>,
+        app_init_ram: GuestSparseInitialRam,
+        leaf_proof: alloc::boxed::Box<GuestCommittedZkProof>,
+    },
+    #[cfg(feature = "zk")]
+    MergeTwoZk {
+        verifier_rom_hdr: GuestCommittedRomHeader,
+        verifier_init_ram: GuestSparseInitialRam,
+        left_stmt: RecursionStatement,
+        left_proof: alloc::boxed::Box<GuestCommittedZkProof>,
+        right_stmt: RecursionStatement,
+        right_proof: alloc::boxed::Box<GuestCommittedZkProof>,
+    },
+    #[cfg(feature = "zk")]
+    StepIvcZk {
+        verifier_rom_hdr: GuestCommittedRomHeader,
+        verifier_init_ram: GuestSparseInitialRam,
+        prev_stmt: RecursionStatement,
+        prev_proof: alloc::boxed::Box<GuestCommittedZkProof>,
+        app_rom: alloc::boxed::Box<GuestPreprocessedRom>,
+        app_init_ram: GuestSparseInitialRam,
+        leaf_proof: alloc::boxed::Box<GuestCommittedZkProof>,
     },
 }
 
@@ -687,12 +751,40 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline(never)]
-    pub fn read_gf128_vec(&mut self) -> Vec<GuestGf128> {
+    pub fn read_usize_vec(&mut self) -> Vec<usize> {
+        let n = self.read_count(MAX_VEC_ELEMS);
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.read_usize());
+        }
+        out
+    }
+
+    #[inline(never)]
+    pub fn read_hash_vec(&mut self) -> Vec<Hash> {
         let n = self.read_count(MAX_VEC_ELEMS);
         self.align_to_8();
         let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.read_hash());
+        }
+        out
+    }
+
+    #[inline(never)]
+    pub fn read_gf128_vec(&mut self) -> Vec<GuestGf128> {
+        let n = self.read_count(MAX_VEC_ELEMS);
+        self.align_to_8();
+        let mut out = alloc::vec![GuestGf128::ZERO; n];
+        self.read_gf128_into(&mut out);
+        out
+    }
+
+    #[inline(never)]
+    pub fn read_gf128_into(&mut self, dst: &mut [GuestGf128]) {
+        let n = dst.len();
         if n == 0 {
-            return out;
+            return;
         }
         if let Some(s) = self.read_span(n * 16) {
             #[cfg(target_endian = "little")]
@@ -700,30 +792,12 @@ impl<'a> WireReader<'a> {
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         s.as_ptr(),
-                        out.as_mut_ptr() as *mut u8,
+                        dst.as_mut_ptr() as *mut u8,
                         n * 16,
                     );
-                    out.set_len(n);
                 }
-                return out;
+                return;
             }
-            let mut ptr = s.as_ptr();
-            for _ in 0..n {
-                unsafe {
-                    let lo = core::ptr::read_unaligned(ptr as *const u64).to_le();
-                    let hi = core::ptr::read_unaligned(ptr.add(8) as *const u64).to_le();
-                    out.push(GuestGf128([lo, hi]));
-                    ptr = ptr.add(16);
-                }
-            }
-        }
-        out
-    }
-
-    #[inline(never)]
-    pub fn read_gf128_into(&mut self, dst: &mut [GuestGf128]) {
-        let n = dst.len();
-        if let Some(s) = self.read_span(n * 16) {
             let mut ptr = s.as_ptr();
             for slot in dst {
                 unsafe {
@@ -736,7 +810,7 @@ impl<'a> WireReader<'a> {
         }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub fn read_gf128_array<const N: usize>(&mut self) -> [GuestGf128; N] {
         let mut out = [GuestGf128::ZERO; N];
         self.read_gf128_into(&mut out);
@@ -778,32 +852,9 @@ fn read_sumcheck(r: &mut WireReader<'_>) -> GuestSumcheckProof {
     for _ in 0..n {
         let m = r.read_count(16);
         r.align_to_8();
-        let mut coeffs = Vec::with_capacity(m);
+        let mut coeffs = alloc::vec![GuestGf128::ZERO; m];
         if m > 0 {
-            if let Some(s) = r.read_span(m * 16) {
-                #[cfg(target_endian = "little")]
-                if ((s.as_ptr() as usize) & 7) == 0 {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            s.as_ptr(),
-                            coeffs.as_mut_ptr() as *mut u8,
-                            m * 16,
-                        );
-                        coeffs.set_len(m);
-                    }
-                    rounds.push(GuestSumcheckRound { coeffs });
-                    continue;
-                }
-                let mut ptr = s.as_ptr();
-                for _ in 0..m {
-                    unsafe {
-                        let lo = core::ptr::read_unaligned(ptr as *const u64).to_le();
-                        let hi = core::ptr::read_unaligned(ptr.add(8) as *const u64).to_le();
-                        coeffs.push(GuestGf128([lo, hi]));
-                        ptr = ptr.add(16);
-                    }
-                }
-            }
+            r.read_gf128_into(&mut coeffs);
         }
         rounds.push(GuestSumcheckRound { coeffs });
     }
@@ -1047,32 +1098,18 @@ fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
     if n_entries > 0 {
         if let Some(span) = r.read_span(n_entries * 24) {
             let mut local_err = None;
-            if cfg!(target_endian = "little") && ((span.as_ptr() as usize) & 7) == 0 {
-                let words = unsafe {
-                    core::slice::from_raw_parts(span.as_ptr() as *const [u64; 3], n_entries)
-                };
-                unsafe {
-                    let mut dst = entries.as_mut_ptr();
-                    for &[w0, w1, w2] in words {
-                        dst.write(unpack_rom_entry(w0, w1, w2, &mut local_err));
-                        dst = dst.add(1);
-                    }
-                    entries.set_len(n_entries);
+            let mut p = span.as_ptr();
+            unsafe {
+                let mut dst = entries.as_mut_ptr();
+                for _ in 0..n_entries {
+                    let w0 = core::ptr::read_unaligned(p as *const u64).to_le();
+                    let w1 = core::ptr::read_unaligned(p.add(8) as *const u64).to_le();
+                    let w2 = core::ptr::read_unaligned(p.add(16) as *const u64).to_le();
+                    dst.write(unpack_rom_entry(w0, w1, w2, &mut local_err));
+                    dst = dst.add(1);
+                    p = p.add(24);
                 }
-            } else {
-                let mut p = span.as_ptr();
-                unsafe {
-                    let mut dst = entries.as_mut_ptr();
-                    for _ in 0..n_entries {
-                        let w0 = core::ptr::read_unaligned(p as *const u64).to_le();
-                        let w1 = core::ptr::read_unaligned(p.add(8) as *const u64).to_le();
-                        let w2 = core::ptr::read_unaligned(p.add(16) as *const u64).to_le();
-                        dst.write(unpack_rom_entry(w0, w1, w2, &mut local_err));
-                        dst = dst.add(1);
-                        p = p.add(24);
-                    }
-                    entries.set_len(n_entries);
-                }
+                entries.set_len(n_entries);
             }
             if let Some(msg) = local_err {
                 r.set_err(msg);
@@ -1236,13 +1273,23 @@ pub fn decode_committed_rom_header(bytes: &[u8]) -> Result<GuestCommittedRomHead
     Ok(hdr)
 }
 
+struct MagnetarCoreFields {
+    virtual_spartan: GuestVirtualSpartanProof,
+    reg_twist: GuestBinaryTwistProof,
+    reg_idx_evals: [GuestGf128; 3],
+    reg_idx_bits_proof: GuestAddrBitsProof,
+    ram_twist: GuestBinaryTwistProof,
+    ram_addr_bits_proof: GuestAddrBitsProof,
+    shift_router: GuestShiftRouterProof,
+    store_router: GuestStoreRouterProof,
+    muldiv: Option<GuestMagnetarMulDivProof>,
+    precompiles: Option<GuestMagnetarPrecompilesProof>,
+    bytecode_shout: GuestBinaryShoutProof,
+    rom_opening: Option<GuestRomOpeningProof>,
+}
+
 #[inline(never)]
-fn read_magnetar_proof_from(r: &mut WireReader<'_>) -> GuestMagnetarProof {
-    let log_cycles = r.read_usize();
-    let commitment = GuestLigeritoCommitment {
-        root: r.read_hash(),
-        log_size: r.read_usize(),
-    };
+fn read_magnetar_core_from(r: &mut WireReader<'_>) -> MagnetarCoreFields {
     let virtual_spartan = GuestVirtualSpartanProof {
         s1_row_proof: read_sumcheck(r),
         s2_row_proof: read_sumcheck(r),
@@ -1303,10 +1350,7 @@ fn read_magnetar_proof_from(r: &mut WireReader<'_>) -> GuestMagnetarProof {
     } else {
         None
     };
-    let mosaic_proof = read_mosaic_proof(r);
-    GuestMagnetarProof {
-        log_cycles,
-        commitment,
+    MagnetarCoreFields {
         virtual_spartan,
         reg_twist,
         reg_idx_evals,
@@ -1319,10 +1363,39 @@ fn read_magnetar_proof_from(r: &mut WireReader<'_>) -> GuestMagnetarProof {
         precompiles,
         bytecode_shout,
         rom_opening,
+    }
+}
+
+#[cfg(feature = "nonzk")]
+#[inline(never)]
+fn read_magnetar_proof_from(r: &mut WireReader<'_>) -> GuestMagnetarProof {
+    let log_cycles = r.read_usize();
+    let commitment = GuestLigeritoCommitment {
+        root: r.read_hash(),
+        log_size: r.read_usize(),
+    };
+    let core = read_magnetar_core_from(r);
+    let mosaic_proof = read_mosaic_proof(r);
+    GuestMagnetarProof {
+        log_cycles,
+        commitment,
+        virtual_spartan: core.virtual_spartan,
+        reg_twist: core.reg_twist,
+        reg_idx_evals: core.reg_idx_evals,
+        reg_idx_bits_proof: core.reg_idx_bits_proof,
+        ram_twist: core.ram_twist,
+        ram_addr_bits_proof: core.ram_addr_bits_proof,
+        shift_router: core.shift_router,
+        store_router: core.store_router,
+        muldiv: core.muldiv,
+        precompiles: core.precompiles,
+        bytecode_shout: core.bytecode_shout,
+        rom_opening: core.rom_opening,
         mosaic_proof,
     }
 }
 
+#[cfg(feature = "nonzk")]
 pub fn decode_magnetar_proof(bytes: &[u8]) -> Result<GuestMagnetarProof, &'static str> {
     let mut r = WireReader::new(bytes);
     let proof = read_magnetar_proof_from(&mut r);
@@ -1341,6 +1414,7 @@ fn read_delta_link_from(r: &mut WireReader<'_>) -> GuestDeltaLinkProof {
     }
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn read_committed_proof_from(r: &mut WireReader<'_>) -> GuestCommittedProof {
     let proof = read_magnetar_proof_from(r);
@@ -1356,9 +1430,201 @@ fn read_committed_proof_from(r: &mut WireReader<'_>) -> GuestCommittedProof {
     }
 }
 
+#[cfg(feature = "nonzk")]
 pub fn decode_committed_proof(bytes: &[u8]) -> Result<GuestCommittedProof, &'static str> {
     let mut r = WireReader::new(bytes);
     let c = read_committed_proof_from(&mut r);
+    r.finish()?;
+    Ok(c)
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_zk_sumcheck_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSumcheckProof {
+    crate::zk::GuestZkSumcheckProof {
+        mask_sum: r.read_gf128(),
+        masked_rounds: read_sumcheck(r),
+        mask_eval: r.read_gf128(),
+    }
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSmallVectorProof {
+    crate::zk::GuestZkSmallVectorProof {
+        cm_u: r.read_hash(),
+        s_u: r.read_gf128(),
+        m_masked: r.read_gf128_vec(),
+        m_openings: r.read_gf128_vec(),
+        m_merkle: read_merkle_proof(r),
+        u_openings: r.read_gf128_vec(),
+        u_merkle: read_merkle_proof(r),
+    }
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_blinded_product_from(r: &mut WireReader<'_>) -> crate::zk::GuestBlindedProductProof {
+    crate::zk::GuestBlindedProductProof {
+        a_blind: r.read_gf128(),
+        b_blind: r.read_gf128(),
+        c_blind: r.read_gf128(),
+        z: r.read_gf128(),
+    }
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_ligerito_config_from(r: &mut WireReader<'_>) -> crate::ligerito::GuestLigeritoConfig {
+    crate::ligerito::GuestLigeritoConfig {
+        log_size: r.read_usize(),
+        initial_log_m: r.read_usize(),
+        initial_k: r.read_usize(),
+        log_dims: r.read_usize_vec(),
+        ks: r.read_usize_vec(),
+        num_queries: r.read_usize(),
+    }
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_ligerito_zk_from(r: &mut WireReader<'_>) -> crate::zk::GuestLigeritoZkProof {
+    let config = read_ligerito_config_from(r);
+    let cm_sc_mask = r.read_hash();
+    let sc_mask_log_m = r.read_usize();
+    let col_eval_sc = read_zk_sumcheck_from(r);
+    let recursive_commitments = r.read_hash_vec();
+    let initial_proof = read_level_proof(r);
+    let initial_s = r.read_gf128();
+    let n_rp = r.read_count(MAX_VEC_ELEMS);
+    let mut recursive_proofs = Vec::with_capacity(n_rp);
+    for _ in 0..n_rp {
+        recursive_proofs.push(read_level_proof(r));
+    }
+    let recursive_s = r.read_gf128_vec();
+    let n_sc = r.read_count(MAX_VEC_ELEMS);
+    let mut step_sumchecks = Vec::with_capacity(n_sc);
+    for _ in 0..n_sc {
+        step_sumchecks.push(read_zk_sumcheck_from(r));
+    }
+    let cm_yr_u = r.read_hash();
+    let yr_s_u = r.read_gf128();
+    let yr_masked = r.read_gf128_vec();
+    let yr_u_openings = r.read_gf128_vec();
+    let yr_u_merkle = read_merkle_proof(r);
+    let final_proof = read_level_proof(r);
+    let sc_mask_proof = read_zk_small_vector_from(r);
+    crate::zk::GuestLigeritoZkProof {
+        config,
+        cm_sc_mask,
+        sc_mask_log_m,
+        col_eval_sc,
+        step_sumchecks,
+        sc_mask_proof,
+        initial_proof,
+        initial_s,
+        recursive_commitments,
+        recursive_proofs,
+        recursive_s,
+        cm_yr_u,
+        yr_s_u,
+        yr_masked,
+        final_proof,
+        yr_u_openings,
+        yr_u_merkle,
+    }
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_mosaic_zk_shared_from(r: &mut WireReader<'_>) -> crate::zk::GuestMosaicZkSharedProof {
+    crate::zk::GuestMosaicZkSharedProof {
+        batch_sumcheck: read_sumcheck(r),
+        v_g: r.read_gf128(),
+        rs_partials: r.read_gf128_vec(),
+        rs_sumcheck: read_sumcheck(r),
+        v_star: r.read_gf128(),
+        ligerito_proof: read_ligerito_zk_from(r),
+    }
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_magnetar_zk_proof_from(r: &mut WireReader<'_>) -> crate::zk::GuestMagnetarZkProof {
+    let log_cycles = r.read_usize();
+    let commitment = GuestLigeritoCommitment {
+        root: r.read_hash(),
+        log_size: r.read_usize(),
+    };
+    let cm_zk_aux = r.read_hash();
+    let zk_aux_log_m = r.read_usize();
+    let zk_num_rand_slots = r.read_usize();
+    let zk_num_prods = r.read_usize();
+    let sc_masked_inits = r.read_gf128_vec();
+    let n_prod = r.read_count(MAX_VEC_ELEMS);
+    let mut zk_products = Vec::with_capacity(n_prod);
+    for _ in 0..n_prod {
+        zk_products.push(read_blinded_product_from(r));
+    }
+    let core = read_magnetar_core_from(r);
+    let mosaic_zk_proof = read_mosaic_zk_shared_from(r);
+    let zk_aux_proof = read_zk_small_vector_from(r);
+    crate::zk::GuestMagnetarZkProof {
+        log_cycles,
+        commitment,
+        cm_zk_aux,
+        zk_aux_log_m,
+        zk_num_rand_slots,
+        zk_num_prods,
+        sc_masked_inits,
+        zk_products,
+        virtual_spartan: core.virtual_spartan,
+        reg_twist: core.reg_twist,
+        reg_idx_evals: core.reg_idx_evals,
+        reg_idx_bits_proof: core.reg_idx_bits_proof,
+        ram_twist: core.ram_twist,
+        ram_addr_bits_proof: core.ram_addr_bits_proof,
+        shift_router: core.shift_router,
+        store_router: core.store_router,
+        muldiv: core.muldiv,
+        precompiles: core.precompiles,
+        bytecode_shout: core.bytecode_shout,
+        rom_opening: core.rom_opening,
+        mosaic_zk_proof,
+        zk_aux_proof,
+    }
+}
+
+#[cfg(feature = "zk")]
+pub fn decode_magnetar_zk_proof(
+    bytes: &[u8],
+) -> Result<crate::zk::GuestMagnetarZkProof, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let proof = read_magnetar_zk_proof_from(&mut r);
+    r.finish()?;
+    Ok(proof)
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_committed_zk_proof_from(r: &mut WireReader<'_>) -> GuestCommittedZkProof {
+    let proof = read_magnetar_zk_proof_from(r);
+    let mut pub_out_words = [0u64; 4];
+    for slot in &mut pub_out_words {
+        *slot = r.read_u64();
+    }
+    let reg_end_link = read_delta_link_from(r);
+    GuestCommittedZkProof {
+        proof,
+        pub_out_words,
+        reg_end_link,
+    }
+}
+
+#[cfg(feature = "zk")]
+pub fn decode_committed_zk_proof(bytes: &[u8]) -> Result<GuestCommittedZkProof, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let c = read_committed_zk_proof_from(&mut r);
     r.finish()?;
     Ok(c)
 }
@@ -1384,6 +1650,16 @@ pub fn decode_recursion_statement(bytes: &[u8]) -> Result<RecursionStatement, &'
 }
 
 #[inline(never)]
+fn read_boxed_rom(r: &mut WireReader<'_>) -> alloc::boxed::Box<GuestPreprocessedRom> {
+    alloc::boxed::Box::new(read_rom_from(r))
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn read_boxed_zk_proof(r: &mut WireReader<'_>) -> alloc::boxed::Box<GuestCommittedZkProof> {
+    alloc::boxed::Box::new(read_committed_zk_proof_from(r))
+}
+
 pub fn decode_recursion_input(bytes: &[u8]) -> Result<RecursionInput, &'static str> {
     let mut r = WireReader::new(bytes);
     let tag = r.read_u8();
@@ -1391,32 +1667,68 @@ pub fn decode_recursion_input(bytes: &[u8]) -> Result<RecursionInput, &'static s
         return Err(e);
     }
     let inp = match tag {
+        #[cfg(feature = "nonzk")]
         0 => RecursionInput::WrapLeaf {
             verifier_rom_digest: r.read_hash(),
             verifier_init_ram_digest: r.read_hash(),
-            app_rom: read_rom_from(&mut r),
+            app_rom: read_boxed_rom(&mut r),
             app_init_ram: read_sparse_ram_from(&mut r),
-            leaf_proof: read_committed_proof_from(&mut r),
+            leaf_proof: alloc::boxed::Box::new(read_committed_proof_from(&mut r)),
         },
+        #[cfg(feature = "nonzk")]
         1 => RecursionInput::MergeTwo {
             verifier_rom_hdr: read_committed_rom_header_from(&mut r),
             verifier_init_ram: read_sparse_ram_from(&mut r),
             left_stmt: read_recursion_stmt_from(&mut r),
-            left_proof: read_committed_proof_from(&mut r),
+            left_proof: alloc::boxed::Box::new(read_committed_proof_from(&mut r)),
             right_stmt: read_recursion_stmt_from(&mut r),
-            right_proof: read_committed_proof_from(&mut r),
+            right_proof: alloc::boxed::Box::new(read_committed_proof_from(&mut r)),
         },
+        #[cfg(feature = "nonzk")]
         2 => RecursionInput::StepIvc {
             verifier_rom_hdr: read_committed_rom_header_from(&mut r),
             verifier_init_ram: read_sparse_ram_from(&mut r),
             prev_stmt: read_recursion_stmt_from(&mut r),
-            prev_proof: read_committed_proof_from(&mut r),
-            app_rom: read_rom_from(&mut r),
+            prev_proof: alloc::boxed::Box::new(read_committed_proof_from(&mut r)),
+            app_rom: read_boxed_rom(&mut r),
             app_init_ram: read_sparse_ram_from(&mut r),
-            leaf_proof: read_committed_proof_from(&mut r),
+            leaf_proof: alloc::boxed::Box::new(read_committed_proof_from(&mut r)),
+        },
+        #[cfg(feature = "zk")]
+        3 => RecursionInput::WrapLeafZk {
+            verifier_rom_digest: r.read_hash(),
+            verifier_init_ram_digest: r.read_hash(),
+            app_rom: read_boxed_rom(&mut r),
+            app_init_ram: read_sparse_ram_from(&mut r),
+            leaf_proof: read_boxed_zk_proof(&mut r),
+        },
+        #[cfg(feature = "zk")]
+        4 => RecursionInput::MergeTwoZk {
+            verifier_rom_hdr: read_committed_rom_header_from(&mut r),
+            verifier_init_ram: read_sparse_ram_from(&mut r),
+            left_stmt: read_recursion_stmt_from(&mut r),
+            left_proof: read_boxed_zk_proof(&mut r),
+            right_stmt: read_recursion_stmt_from(&mut r),
+            right_proof: read_boxed_zk_proof(&mut r),
+        },
+        #[cfg(feature = "zk")]
+        5 => RecursionInput::StepIvcZk {
+            verifier_rom_hdr: read_committed_rom_header_from(&mut r),
+            verifier_init_ram: read_sparse_ram_from(&mut r),
+            prev_stmt: read_recursion_stmt_from(&mut r),
+            prev_proof: read_boxed_zk_proof(&mut r),
+            app_rom: read_boxed_rom(&mut r),
+            app_init_ram: read_sparse_ram_from(&mut r),
+            leaf_proof: read_boxed_zk_proof(&mut r),
         },
         _ => return Err("unknown RecursionInput variant"),
     };
+    #[cfg(target_arch = "riscv64")]
+    if let Err(e) = r.finish() {
+        core::mem::forget(inp);
+        return Err(e);
+    }
+    #[cfg(not(target_arch = "riscv64"))]
     r.finish()?;
     Ok(inp)
 }

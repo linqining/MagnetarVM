@@ -78,25 +78,132 @@ impl PrecompileConfig {
         self.sha256 || self.keccak || self.gf128 || self.gf128_dot
     }
 
-    /// Detect precompile/syscall IDs (`0x0101..0x0104`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`)
-    /// loaded via `ADDI`/`ORI` into `x17 (a7)`.
+    /// Detect precompile/syscall IDs (`0x0101..0x0104`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`,
+    /// `SYS_WRITE`, `SYS_READ`, `SYS_CLOCK`) reaching `ecall` in `x17 (a7)`.
+    ///
+    /// Tracks straight-line register constants (`Lui`, `Addi`/`Addiw`/`Ori`/`Xori`/`Andi`,
+    /// register moves) across decoded instructions. If any `ecall` observes a dynamically
+    /// computed `a7`, falls back to constants loaded into any register across ROM.
     pub fn auto(program: &ProgramImage) -> Self {
-        let mut cfg = Self::none();
-        for &word in &program.rom {
-            if let Ok(instr) = magnetar_spec::decode(word) {
-                if instr.rd == 17
-                    && matches!(instr.op, magnetar_spec::Op::Addi | magnetar_spec::Op::Ori)
-                {
-                    match instr.imm {
-                        0x0101 => cfg.sha256 = true,
-                        0x0102 => cfg.keccak = true,
-                        0x0103 => cfg.gf128 = true,
-                        0x0104 => cfg.gf128_dot = true,
-                        1000 | 1002 | 1003 => cfg.hint = true,
-                        _ => {}
-                    }
+        let mut decoded = Vec::with_capacity(program.rom.len());
+        let mut is_branch_target = vec![false; program.rom.len()];
+        for (idx, &word) in program.rom.iter().enumerate() {
+            let Ok(instr) = magnetar_spec::decode(word) else {
+                continue;
+            };
+            let target_off = match instr.op {
+                magnetar_spec::Op::Jal
+                | magnetar_spec::Op::Beq
+                | magnetar_spec::Op::Bne
+                | magnetar_spec::Op::Blt
+                | magnetar_spec::Op::Bge
+                | magnetar_spec::Op::Bltu
+                | magnetar_spec::Op::Bgeu => Some(instr.imm),
+                _ => None,
+            };
+            if let Some(off) = target_off {
+                let dst = (idx as i64).saturating_add(off / 4);
+                if dst >= 0 && (dst as usize) < is_branch_target.len() {
+                    is_branch_target[dst as usize] = true;
                 }
             }
+            decoded.push((idx, instr));
+        }
+
+        let apply_id = |cfg: &mut Self, id: u64| match id {
+            0x0101 => cfg.sha256 = true,
+            0x0102 => cfg.keccak = true,
+            0x0103 => cfg.gf128 = true,
+            0x0104 => cfg.gf128_dot = true,
+            63 | 64 | 1000 | 1001 | 1002 | 1003 => cfg.hint = true,
+            _ => {}
+        };
+
+        let mut cfg = Self::none();
+        let mut regs = [Some(0u64); 32];
+        let mut seen_any_const_in_any_reg = Self::none();
+        let mut has_dynamic_ecall = false;
+        let mut prev_idx = 0usize;
+
+        for (idx, instr) in decoded {
+            if idx != prev_idx || is_branch_target[idx] {
+                regs = [None; 32];
+                regs[0] = Some(0);
+            }
+            prev_idx = idx + 1;
+
+            let rd = instr.rd as usize;
+            let rs1 = instr.rs1 as usize;
+            match instr.op {
+                magnetar_spec::Op::Lui if rd != 0 && rd < 32 => {
+                    let v = instr.imm as u64;
+                    regs[rd] = Some(v);
+                    apply_id(&mut seen_any_const_in_any_reg, v);
+                    if rd == 17 {
+                        apply_id(&mut cfg, v);
+                    }
+                }
+                magnetar_spec::Op::Addi if rd != 0 && rd < 32 && rs1 < 32 => {
+                    let v = regs[rs1].map(|base| base.wrapping_add(instr.imm as u64));
+                    regs[rd] = v;
+                    if let Some(val) = v {
+                        apply_id(&mut seen_any_const_in_any_reg, val);
+                        if rd == 17 {
+                            apply_id(&mut cfg, val);
+                        }
+                    }
+                }
+                magnetar_spec::Op::Addiw if rd != 0 && rd < 32 && rs1 < 32 => {
+                    let v = regs[rs1]
+                        .map(|base| ((base.wrapping_add(instr.imm as u64)) as i32 as i64) as u64);
+                    regs[rd] = v;
+                    if let Some(val) = v {
+                        apply_id(&mut seen_any_const_in_any_reg, val);
+                        if rd == 17 {
+                            apply_id(&mut cfg, val);
+                        }
+                    }
+                }
+                magnetar_spec::Op::Ori if rd != 0 && rd < 32 && rs1 < 32 => {
+                    let v = regs[rs1].map(|base| base | (instr.imm as u64));
+                    regs[rd] = v;
+                    if let Some(val) = v {
+                        apply_id(&mut seen_any_const_in_any_reg, val);
+                        if rd == 17 {
+                            apply_id(&mut cfg, val);
+                        }
+                    }
+                }
+                magnetar_spec::Op::Xori if rd != 0 && rd < 32 && rs1 < 32 => {
+                    regs[rd] = regs[rs1].map(|base| base ^ (instr.imm as u64));
+                }
+                magnetar_spec::Op::Andi if rd != 0 && rd < 32 && rs1 < 32 => {
+                    regs[rd] = regs[rs1].map(|base| base & (instr.imm as u64));
+                }
+                magnetar_spec::Op::Ecall => {
+                    if let Some(id) = regs[17] {
+                        apply_id(&mut cfg, id);
+                    } else {
+                        has_dynamic_ecall = true;
+                    }
+                }
+                magnetar_spec::Op::Jal | magnetar_spec::Op::Jalr => {
+                    regs = [None; 32];
+                    regs[0] = Some(0);
+                }
+                op if op.writes_rd() && rd != 0 && rd < 32 => {
+                    regs[rd] = None;
+                }
+                _ => {}
+            }
+        }
+
+        if has_dynamic_ecall {
+            cfg.sha256 |= seen_any_const_in_any_reg.sha256;
+            cfg.keccak |= seen_any_const_in_any_reg.keccak;
+            cfg.gf128 |= seen_any_const_in_any_reg.gf128;
+            cfg.gf128_dot |= seen_any_const_in_any_reg.gf128_dot;
+            cfg.hint |= seen_any_const_in_any_reg.hint;
         }
         cfg
     }
@@ -1971,5 +2078,51 @@ mod tests {
 
         run_verify(false).expect("ZK CoprocBus + Mosaic must verify");
         assert!(run_verify(true).is_err(), "tampered row_w_eval must fail");
+    }
+
+    #[test]
+    fn precompile_auto_detects_wrappers_and_avoids_false_positives() {
+        use magnetar_spec::{Instruction, Op, ProgramImage};
+        let enc = |op, rd, rs1, rs2, imm| {
+            Instruction { op, rd, rs1, rs2, imm, shamt: 0 }.encode()
+        };
+
+        // 1. Plain exit `li a7, 93; ecall` -> none
+        let prog_exit = ProgramImage::new(
+            0x1000,
+            vec![enc(Op::Addi, 17, 0, 0, 93), enc(Op::Ecall, 0, 0, 0, 0)],
+        );
+        assert_eq!(PrecompileConfig::auto(&prog_exit), PrecompileConfig::none());
+
+        // 2. False positive check: `addi a7, a0, 1000` (with non-zero rs1, not followed by dynamic ecall)
+        // must NOT trigger hint!
+        let prog_arith = ProgramImage::new(
+            0x1000,
+            vec![
+                enc(Op::Addi, 10, 0, 0, 5),
+                enc(Op::Addi, 17, 10, 0, 1000),
+                enc(Op::Addi, 17, 0, 0, 93),
+                enc(Op::Ecall, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(PrecompileConfig::auto(&prog_arith), PrecompileConfig::none());
+
+        // 3. Syscall wrapper `li a0, 0x0101; jal ra, helper; ... helper: mv a7, a0; ecall`
+        let prog_wrap = ProgramImage::new(
+            0x1000,
+            vec![
+                enc(Op::Addi, 10, 0, 0, 0x0101),
+                enc(Op::Jal, 1, 0, 0, 8),
+                enc(Op::Addi, 17, 0, 0, 93),
+                enc(Op::Ecall, 0, 0, 0, 0),
+                // helper:
+                enc(Op::Addi, 17, 10, 0, 0),
+                enc(Op::Ecall, 0, 0, 0, 0),
+                enc(Op::Jalr, 0, 1, 0, 0),
+            ],
+        );
+        let cfg = PrecompileConfig::auto(&prog_wrap);
+        assert!(cfg.sha256);
+        assert!(!cfg.keccak);
     }
 }

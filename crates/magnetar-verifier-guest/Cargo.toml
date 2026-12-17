@@ -5,7 +5,8 @@ edition = "2021"
 description = "Zero-dependency no_std recursive verifier primitives and 2-to-1 continuation aggregator for MagnetarVM guests"
 
 [features]
-default = ["zk"]
+default = ["nonzk", "zk"]
+nonzk = []
 zk = []
 
 [dependencies]

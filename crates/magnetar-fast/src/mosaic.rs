@@ -26,7 +26,8 @@ use crate::field::{
 use crate::ligerito::{
     commit, commit_zk, open_multilinear, open_multilinear_zk, verify_multilinear,
     verify_multilinear_zk, LigeritoCommitment, LigeritoConfig, LigeritoError, LigeritoProof,
-    LigeritoProverState, LigeritoZkProof, LIGERITO_ZK_BLIND_ROWS, LIGERITO_ZK_MIN_LOG_SIZE,
+    LigeritoProverState, LigeritoZkProof, LIGERITO_MAX_LOG_SIZE, LIGERITO_ZK_BLIND_ROWS,
+    LIGERITO_ZK_MIN_LOG_SIZE,
 };
 use crate::merkle::Hash;
 use crate::rng::ZkRng;
@@ -47,6 +48,11 @@ use thiserror::Error;
 pub enum MosaicError {
     #[error("component {0} log_bits {1} must be >= 7 (128-bit aligned)")]
     TooSmallComponent(usize, usize),
+    #[error("packed Mosaic layout requires log_len {packed_log_len} > maximum {max_log_len}")]
+    LayoutTooLarge {
+        packed_log_len: usize,
+        max_log_len: usize,
+    },
     #[error("claim component id {0} out of range")]
     InvalidComponent(usize),
     #[error("claim point length {actual} does not match component log_bits {expected}")]
@@ -102,9 +108,17 @@ impl MosaicLayout {
             .enumerate()
             .map(|(id, &lb)| (id, lb))
             .collect();
+        let max_packed_log = LIGERITO_MAX_LOG_SIZE.min((usize::BITS as usize) - 2);
+        let max_words = 1usize << max_packed_log;
         for &(id, lb) in &order {
             if lb < 7 {
                 return Err(MosaicError::TooSmallComponent(id, lb));
+            }
+            if lb - 7 > max_packed_log {
+                return Err(MosaicError::LayoutTooLarge {
+                    packed_log_len: lb - 7,
+                    max_log_len: max_packed_log,
+                });
             }
         }
         // Largest first guarantees every placement is already naturally aligned!
@@ -125,18 +139,35 @@ impl MosaicLayout {
             let wlen = 1usize << (lb - 7);
             // Round cursor up to a multiple of `wlen` (already exact when sorted descending!).
             let aligned = (cursor_words + wlen - 1) & !(wlen - 1);
+            let next_cursor = aligned.checked_add(wlen).ok_or(MosaicError::LayoutTooLarge {
+                packed_log_len: max_packed_log + 1,
+                max_log_len: max_packed_log,
+            })?;
+            if next_cursor > max_words {
+                return Err(MosaicError::LayoutTooLarge {
+                    packed_log_len: max_packed_log + 1,
+                    max_log_len: max_packed_log,
+                });
+            }
             specs[id] = MosaicComponentSpec {
                 id,
                 log_bits: lb,
                 word_offset: aligned,
                 suffix: aligned >> (lb - 7),
             };
-            cursor_words = aligned + wlen;
+            cursor_words = next_cursor;
         }
 
         // Ligerito requires `packed_log_len >= 6` (at least 64 `Gf128` words).
         let packed_words = cursor_words.max(64).next_power_of_two();
         let packed_log_len = packed_words.trailing_zeros() as usize;
+        if packed_log_len > max_packed_log || !LigeritoConfig::for_log_size(packed_log_len).is_valid()
+        {
+            return Err(MosaicError::LayoutTooLarge {
+                packed_log_len,
+                max_log_len: max_packed_log,
+            });
+        }
         let total_log_bits = packed_log_len + 7;
 
         Ok(Self {
@@ -149,6 +180,7 @@ impl MosaicLayout {
     /// Zero-knowledge layout reserving `LIGERITO_ZK_BLIND_ROWS * 2^initial_k` unused tail words
     /// for 120-bit ZK query blinding (`packed_log_len >= 10`).
     pub fn from_log_bits_zk(log_bits_list: &[usize]) -> Result<Self, MosaicError> {
+        let max_packed_log = LIGERITO_MAX_LOG_SIZE.min((usize::BITS as usize) - 2);
         let base = Self::from_log_bits(log_bits_list)?;
         let cursor_words: usize = base
             .components
@@ -156,19 +188,27 @@ impl MosaicLayout {
             .map(|c| c.word_offset + c.word_len())
             .max()
             .unwrap_or(0);
-        let mut packed_words = (1usize << base.packed_log_len).max(1usize << LIGERITO_ZK_MIN_LOG_SIZE);
+        let mut packed_log = base.packed_log_len.max(LIGERITO_ZK_MIN_LOG_SIZE);
         loop {
-            let packed_log = packed_words.trailing_zeros() as usize;
-            let cfg = LigeritoConfig::for_log_size_zk(packed_log);
-            let blind_words = LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);
-            if cursor_words + blind_words <= packed_words {
-                return Ok(Self {
-                    components: base.components,
-                    total_log_bits: packed_log + 7,
+            if packed_log > max_packed_log {
+                return Err(MosaicError::LayoutTooLarge {
                     packed_log_len: packed_log,
+                    max_log_len: max_packed_log,
                 });
             }
-            packed_words <<= 1;
+            let cfg = LigeritoConfig::for_log_size_zk(packed_log);
+            if cfg.is_valid() {
+                let packed_words = 1usize << packed_log;
+                let blind_words = LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);
+                if cursor_words.saturating_add(blind_words) <= packed_words {
+                    return Ok(Self {
+                        components: base.components,
+                        total_log_bits: packed_log + 7,
+                        packed_log_len: packed_log,
+                    });
+                }
+            }
+            packed_log += 1;
         }
     }
 
@@ -2470,5 +2510,21 @@ mod tests {
         assert!(verify_once(true, false, false).is_err());
         assert!(verify_once(false, true, false).is_err());
         assert!(verify_once(false, false, true).is_err());
+    }
+
+    #[test]
+    fn layout_bounds_return_errors_instead_of_panicking() {
+        assert!(matches!(
+            MosaicLayout::from_log_bits(&[6]),
+            Err(MosaicError::TooSmallComponent(0, 6))
+        ));
+        assert!(matches!(
+            MosaicLayout::from_log_bits(&[LIGERITO_MAX_LOG_SIZE + 8]),
+            Err(MosaicError::LayoutTooLarge { .. })
+        ));
+        assert!(matches!(
+            MosaicLayout::from_log_bits_zk(&[LIGERITO_MAX_LOG_SIZE + 7]),
+            Err(MosaicError::LayoutTooLarge { .. })
+        ));
     }
 }

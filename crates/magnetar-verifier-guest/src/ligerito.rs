@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::field::{dot, eq_eval, eq_table};
-use crate::merkle::{verify_pruned_owned, GuestPrunedMerkleProof, Hash};
+use crate::merkle::{hash_leaf_bytes, verify_pruned_owned, GuestPrunedMerkleProof, Hash};
 use crate::ntt::GuestBinaryRsCode;
 use crate::transcript::{verify_sumcheck, GuestSumcheckProof, GuestSumcheckRound};
 use crate::{GuestGf128, GuestSha256, GuestTranscript};
@@ -142,17 +142,18 @@ pub struct GuestLigeritoProof {
     pub final_proof: GuestLevelProof,
 }
 
-struct VerifierBasis {
+pub(crate) struct VerifierBasis {
     eq_scale: GuestGf128,
     eq_point: Vec<GuestGf128>,
     eq_off: usize,
     row_c: Vec<GuestGf128>,
     row_a: Vec<Vec<GuestGf128>>,
     row_off: Vec<usize>,
+    row_hi: Vec<bool>,
 }
 
 impl VerifierBasis {
-    fn new(r_row: &[GuestGf128]) -> Self {
+    pub(crate) fn new(r_row: &[GuestGf128]) -> Self {
         Self {
             eq_scale: GuestGf128::ONE,
             eq_point: r_row.to_vec(),
@@ -160,11 +161,12 @@ impl VerifierBasis {
             row_c: Vec::new(),
             row_a: Vec::new(),
             row_off: Vec::new(),
+            row_hi: Vec::new(),
         }
     }
 
     #[inline(never)]
-    fn add_queries(
+    pub(crate) fn add_queries_ex(
         &mut self,
         rs: &GuestBinaryRsCode,
         opened_rows: &[Vec<GuestGf128>],
@@ -172,6 +174,7 @@ impl VerifierBasis {
         rho: &[GuestGf128],
         alphas: &[GuestGf128],
         scale: GuestGf128,
+        hi_only: bool,
     ) -> GuestGf128 {
         let eq_rho = eq_table(rho);
         let mut s = GuestGf128::ZERO;
@@ -185,12 +188,13 @@ impl VerifierBasis {
             self.row_c.push(c);
             self.row_a.push(a);
             self.row_off.push(0);
+            self.row_hi.push(hi_only);
         }
         s
     }
 
     #[inline(never)]
-    fn fold(&mut self, r: GuestGf128) {
+    pub(crate) fn fold(&mut self, r: GuestGf128) {
         let eq_f = GuestGf128::ONE + self.eq_point[self.eq_off] + r;
         crate::sys_gf128_mul(&mut self.eq_scale.0, &eq_f.0);
         self.eq_off += 1;
@@ -209,11 +213,13 @@ impl VerifierBasis {
     }
 
     #[inline(never)]
-    fn eval_inner(&self, yr: &[GuestGf128]) -> GuestGf128 {
+    pub(crate) fn eval_inner_split(&self, yr: &[GuestGf128], split_hi: bool) -> GuestGf128 {
+        let yr_eq = if split_hi { &yr[yr.len() / 2..] } else { yr };
         let eq_rem = eq_table(&self.eq_point[self.eq_off..]);
-        let mut total = self.eq_scale * dot(yr, &eq_rem);
+        let mut total = self.eq_scale * dot(yr_eq, &eq_rem);
         let n = yr.len();
-        if n == 16 {
+        #[cfg(not(target_arch = "riscv64"))]
+        if !split_hi && n == 16 {
             let mut w = [GuestGf128::ZERO; 16];
             let mut acc = [0u64; 2];
             let yr_blk = unsafe { &*(yr.as_ptr() as *const [[u64; 2]; 16]) };
@@ -236,7 +242,8 @@ impl VerifierBasis {
             }
             return total + GuestGf128(acc);
         }
-        if n >= 32 && (n & 15) == 0 {
+        #[cfg(not(target_arch = "riscv64"))]
+        if !split_hi && n >= 32 && (n & 15) == 0 {
             let hi_len = n >> 4;
             let mut lo_w = [GuestGf128::ZERO; 16];
             let mut hi_w = vec![GuestGf128::ZERO; hi_len];
@@ -267,7 +274,14 @@ impl VerifierBasis {
             return total;
         }
         let mut weights = vec![GuestGf128::ZERO; n];
-        for ((&c, a), &off) in self.row_c.iter().zip(&self.row_a).zip(&self.row_off) {
+        for (((&c, a), &off), &hi) in self
+            .row_c
+            .iter()
+            .zip(&self.row_a)
+            .zip(&self.row_off)
+            .zip(&self.row_hi)
+        {
+            let target_yr = if hi { yr_eq } else { yr };
             weights[0] = c;
             let mut len = 1usize;
             for &aj in &a[off..] {
@@ -276,7 +290,7 @@ impl VerifierBasis {
                 }
                 len <<= 1;
             }
-            total += dot(yr, &weights);
+            total += dot(target_yr, &weights[..target_yr.len()]);
         }
         total
     }
@@ -342,6 +356,131 @@ pub(crate) fn verify_level_openings(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_ligerito_queries_step(
+    cm_cur: &Hash,
+    cm_next: Option<&Hash>,
+    log_rows_cur: usize,
+    col_len: usize,
+    rs_cur: &GuestBinaryRsCode,
+    rs_chal: &[GuestGf128],
+    level_proof: &GuestLevelProof,
+    s_val: GuestGf128,
+    basis: &mut VerifierBasis,
+    num_queries: usize,
+    is_initial: bool,
+    hi_only: bool,
+    running_claim: &mut GuestGf128,
+    transcript: &mut GuestTranscript,
+) -> Result<(), &'static str> {
+    if let Some(cm) = cm_next {
+        transcript.absorb_hash(b"ligerito-cm", cm);
+    }
+    let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
+    let alphas = transcript.challenge_vec(queries.len());
+    if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, level_proof) {
+        return Err(if is_initial {
+            "level 0 Merkle check failed"
+        } else {
+            "recursive Merkle check failed"
+        });
+    }
+    transcript.absorb_gf128(
+        if is_initial { b"ligerito-s0" } else { b"ligerito-s" },
+        s_val,
+    );
+    let beta = transcript.challenge_gf128();
+    let s_expected = basis.add_queries_ex(
+        rs_cur,
+        &level_proof.opened_rows,
+        &queries,
+        rs_chal,
+        &alphas,
+        beta,
+        hi_only,
+    );
+    if s_expected != s_val {
+        return Err(if is_initial {
+            "level 0 s0 mismatch"
+        } else {
+            "recursive s mismatch"
+        });
+    }
+    *running_claim += beta * s_val;
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_ligerito_final_openings(
+    cm_cur: &Hash,
+    log_rows_cur: usize,
+    col_len: usize,
+    num_queries: usize,
+    rs_cur: &GuestBinaryRsCode,
+    rs_chal: &[GuestGf128],
+    yr: &[GuestGf128],
+    final_proof: &GuestLevelProof,
+    basis: &VerifierBasis,
+    running_claim: GuestGf128,
+    zk_final: Option<(&Hash, GuestGf128, &[GuestGf128], &GuestPrunedMerkleProof)>,
+    transcript: &mut GuestTranscript,
+) -> Result<(), &'static str> {
+    let (zeta, target_claim, yr_u_openings_opt) = if let Some((cm_yr_u, yr_s_u, u_openings, u_merkle)) = zk_final {
+        transcript.absorb_hash(b"ligerito-zk-yru-cm", cm_yr_u);
+        transcript.absorb_gf128(b"ligerito-zk-yrsu", yr_s_u);
+        let zeta = transcript.challenge_nonzero();
+        transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", yr);
+        let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
+        if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
+            return Err("ZK final Merkle check failed");
+        }
+        if u_openings.len() != queries.len() {
+            return Err("ZK yr_u openings length mismatch");
+        }
+        let u_leaves: Vec<Hash> = u_openings
+            .iter()
+            .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
+            .collect();
+        if !verify_pruned_owned(cm_yr_u, log_rows_cur, &queries, u_leaves, u_merkle) {
+            return Err("ZK yr_u Merkle check failed");
+        }
+        (zeta, running_claim + zeta * yr_s_u, Some((queries, u_openings)))
+    } else {
+        transcript.absorb_gf128_slice(b"ligerito-yr", yr);
+        let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
+        if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
+            return Err("final Merkle check failed");
+        }
+        (GuestGf128::ZERO, running_claim, Some((queries, &[][..])))
+    };
+
+    let (queries, u_openings) = yr_u_openings_opt.unwrap();
+    let expected_claim = basis.eval_inner_split(yr, zk_final.is_some());
+    if expected_claim != target_claim {
+        return Err("final inner product mismatch");
+    }
+
+    let eq_final = eq_table(rs_chal);
+    let mut cw_yr = vec![GuestGf128::ZERO; rs_cur.block_len()];
+    rs_cur.encode_into(yr, &mut cw_yr);
+    if zk_final.is_some() {
+        for ((row, &q), &uq) in final_proof.opened_rows.iter().zip(&queries).zip(u_openings) {
+            if dot(row, &eq_final) + zeta * uq != cw_yr[q] {
+                return Err("ZK final Ligero row check failed");
+            }
+        }
+    } else {
+        for (row, &q) in final_proof.opened_rows.iter().zip(&queries) {
+            if dot(row, &eq_final) != cw_yr[q] {
+                return Err("final Ligero row check failed");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
 pub fn verify_multilinear(
     commitment: &GuestLigeritoCommitment,
     point: &[GuestGf128],
@@ -353,6 +492,277 @@ pub fn verify_multilinear(
     verify_multilinear_with_config(&cfg, commitment, point, value, proof, transcript)
 }
 
+#[cfg(feature = "zk")]
+pub(crate) enum AnyLigeritoProof<'a> {
+    Plain(&'a GuestLigeritoProof),
+    Zk(&'a crate::zk::GuestLigeritoZkProof),
+}
+
+#[cfg(not(feature = "zk"))]
+pub(crate) enum AnyLigeritoProof<'a> {
+    Plain(&'a GuestLigeritoProof),
+}
+
+#[inline(never)]
+pub(crate) fn verify_multilinear_impl(
+    cfg: &GuestLigeritoConfig,
+    commitment: &GuestLigeritoCommitment,
+    point: &[GuestGf128],
+    value: GuestGf128,
+    any_proof: AnyLigeritoProof<'_>,
+    transcript: &mut GuestTranscript,
+) -> Result<(), &'static str> {
+    #[cfg(feature = "zk")]
+    let is_zk = matches!(any_proof, AnyLigeritoProof::Zk(_));
+    #[cfg(not(feature = "zk"))]
+    let is_zk = false;
+
+    if !cfg.is_valid() || commitment.log_size != cfg.log_size || point.len() != cfg.log_size {
+        return Err("Ligerito invalid config or point length");
+    }
+    let steps = cfg.recursive_steps();
+    let (
+        rec_cms,
+        rec_proofs,
+        rec_s,
+        init_proof,
+        init_s,
+        final_proof,
+    ) = match any_proof {
+        AnyLigeritoProof::Plain(proof) => {
+            if cfg.num_queries < LIGERITO_QUERIES_120BIT {
+                return Err("num_queries below 120-bit security minimum");
+            }
+            if proof.recursive_commitments.len() != steps
+                || proof.recursive_proofs.len() != steps - 1
+                || proof.recursive_s.len() != steps - 1
+            {
+                return Err("Ligerito proof level count mismatch");
+            }
+            (
+                &proof.recursive_commitments,
+                &proof.recursive_proofs,
+                &proof.recursive_s,
+                &proof.initial_proof,
+                proof.initial_s,
+                &proof.final_proof,
+            )
+        }
+        #[cfg(feature = "zk")]
+        AnyLigeritoProof::Zk(zp) => {
+            if zp.recursive_commitments.len() != steps
+                || zp.recursive_proofs.len() != steps - 1
+                || zp.recursive_s.len() != steps - 1
+                || zp.step_sumchecks.len() != steps
+            {
+                return Err("ZK-Ligerito proof level count mismatch");
+            }
+            (
+                &zp.recursive_commitments,
+                &zp.recursive_proofs,
+                &zp.recursive_s,
+                &zp.initial_proof,
+                zp.initial_s,
+                &zp.final_proof,
+            )
+        }
+    };
+
+    let (r_col, r_row) = point.split_at(cfg.initial_k);
+    let r_row_eff: Vec<GuestGf128>;
+    let r_row_ref = if is_zk {
+        r_row_eff = r_row.iter().map(|&r| GuestGf128::ONE + r).collect();
+        r_row_eff.as_slice()
+    } else {
+        r_row
+    };
+
+    cfg.absorb_into(transcript);
+    transcript.absorb_hash(b"ligerito-cm0", &commitment.root);
+    transcript.absorb_gf128_slice(b"ligerito-point", point);
+    transcript.absorb_gf128(b"ligerito-value", value);
+
+    #[cfg(feature = "zk")]
+    let mut mask_off = 0usize;
+    #[cfg(feature = "zk")]
+    let mut sc_claims = Vec::with_capacity(if is_zk { 2 * (steps + 1) } else { 0 });
+
+    #[cfg(feature = "zk")]
+    if let AnyLigeritoProof::Zk(zp) = any_proof {
+        transcript.absorb_hash(b"ligerito-zk-sc-cm", &zp.cm_sc_mask);
+        transcript.absorb_u64(b"ligerito-zk-sc-logm", zp.sc_mask_log_m as u64);
+    }
+
+    let (rho_0, col_final) = match any_proof {
+        AnyLigeritoProof::Plain(proof) => {
+            let col_sc = GuestSumcheckProof {
+                rounds: proof.col_eval_rounds.clone(),
+            };
+            verify_sumcheck(&col_sc, value, cfg.initial_k, 2, transcript)
+                .ok_or("Ligerito column sumcheck failed")?
+        }
+        #[cfg(feature = "zk")]
+        AnyLigeritoProof::Zk(zp) => {
+            let (rho, cf, _) = crate::zk::verify_masked_sumcheck(
+                &zp.col_eval_sc,
+                value,
+                cfg.initial_k,
+                2,
+                transcript,
+            )
+            .ok_or("ZK column sumcheck failed")?;
+            crate::zk::push_sc_mask_claims(&mut sc_claims, &mut mask_off, &rho, &zp.col_eval_sc);
+            (rho, cf)
+        }
+    };
+    let inv_eq_col = eq_eval(r_col, &rho_0)
+        .inv()
+        .ok_or("degenerate eq(r_col, rho_0)")?;
+    let mut running_claim = col_final * inv_eq_col;
+
+    let log_rows0 = cfg.initial_log_m + LIGERITO_LOG_INV_RATE;
+    let rs0 = GuestBinaryRsCode::new(cfg.initial_log_m, log_rows0);
+    let mut basis = VerifierBasis::new(r_row_ref);
+    verify_ligerito_queries_step(
+        &commitment.root,
+        Some(&rec_cms[0]),
+        log_rows0,
+        1usize << cfg.initial_k,
+        &rs0,
+        &rho_0,
+        init_proof,
+        init_s,
+        &mut basis,
+        cfg.num_queries,
+        true,
+        is_zk,
+        &mut running_claim,
+        transcript,
+    )?;
+
+    let mut sc_cursor = 0usize;
+
+    for step in 0..steps {
+        let k = cfg.ks[step];
+        let rs_chal = match any_proof {
+            AnyLigeritoProof::Plain(proof) => {
+                if sc_cursor + k > proof.sumcheck_rounds.len() {
+                    return Err("truncated sumcheck rounds");
+                }
+                let mut ch = Vec::with_capacity(k);
+                for round in &proof.sumcheck_rounds[sc_cursor..sc_cursor + k] {
+                    if round.coeffs.len() != 2 {
+                        return Err("bad sumcheck round degree");
+                    }
+                    transcript.absorb_gf128_slice(b"sc-round", &round.coeffs);
+                    let r = transcript.challenge_gf128();
+                    running_claim = round.eval_at(running_claim, r);
+                    basis.fold(r);
+                    ch.push(r);
+                }
+                sc_cursor += k;
+                ch
+            }
+            #[cfg(feature = "zk")]
+            AnyLigeritoProof::Zk(zp) => {
+                let (ch, step_final, _) = crate::zk::verify_masked_sumcheck(
+                    &zp.step_sumchecks[step],
+                    running_claim,
+                    k,
+                    2,
+                    transcript,
+                )
+                .ok_or("ZK recursive sumcheck failed")?;
+                for &r in &ch {
+                    basis.fold(r);
+                }
+                running_claim = step_final;
+                crate::zk::push_sc_mask_claims(
+                    &mut sc_claims,
+                    &mut mask_off,
+                    &ch,
+                    &zp.step_sumchecks[step],
+                );
+                ch
+            }
+        };
+
+        let log_m_cur = cfg.log_dims[step] + usize::from(is_zk);
+        let log_rows_cur = log_m_cur + LIGERITO_LOG_INV_RATE;
+        let rs_cur = GuestBinaryRsCode::new(log_m_cur, log_rows_cur);
+        let cm_cur = &rec_cms[step];
+
+        if step == steps - 1 {
+            let (yr_slice, yr_cm_opt) = match any_proof {
+                AnyLigeritoProof::Plain(proof) => {
+                    if sc_cursor != proof.sumcheck_rounds.len() {
+                        return Err("trailing sumcheck rounds");
+                    }
+                    (proof.yr.as_slice(), None)
+                }
+                #[cfg(feature = "zk")]
+                AnyLigeritoProof::Zk(zp) => (
+                    zp.yr_masked.as_slice(),
+                    Some((
+                        &zp.cm_yr_u,
+                        zp.yr_s_u,
+                        zp.yr_u_openings.as_slice(),
+                        &zp.yr_u_merkle,
+                    )),
+                ),
+            };
+            if yr_slice.len() != (1usize << log_m_cur) {
+                return Err("yr length mismatch");
+            }
+            verify_ligerito_final_openings(
+                cm_cur,
+                log_rows_cur,
+                1usize << k,
+                cfg.num_queries,
+                &rs_cur,
+                &rs_chal,
+                yr_slice,
+                final_proof,
+                &basis,
+                running_claim,
+                yr_cm_opt,
+                transcript,
+            )?;
+            #[cfg(feature = "zk")]
+            if let AnyLigeritoProof::Zk(zp) = any_proof {
+                return crate::zk::verify_small_linear_claims(
+                    &zp.cm_sc_mask,
+                    zp.sc_mask_log_m,
+                    &sc_claims,
+                    &zp.sc_mask_proof,
+                    transcript,
+                );
+            }
+            return Ok(());
+        }
+
+        verify_ligerito_queries_step(
+            cm_cur,
+            Some(&rec_cms[step + 1]),
+            log_rows_cur,
+            1usize << k,
+            &rs_cur,
+            &rs_chal,
+            &rec_proofs[step],
+            rec_s[step],
+            &mut basis,
+            cfg.num_queries,
+            false,
+            false,
+            &mut running_claim,
+            transcript,
+        )?;
+    }
+
+    unreachable!()
+}
+
+#[inline(never)]
 pub fn verify_multilinear_with_config(
     cfg: &GuestLigeritoConfig,
     commitment: &GuestLigeritoCommitment,
@@ -361,158 +771,12 @@ pub fn verify_multilinear_with_config(
     proof: &GuestLigeritoProof,
     transcript: &mut GuestTranscript,
 ) -> Result<(), &'static str> {
-    if !cfg.is_valid() || commitment.log_size != cfg.log_size || point.len() != cfg.log_size {
-        return Err("Ligerito invalid config or point length");
-    }
-    if cfg.num_queries < LIGERITO_QUERIES_120BIT {
-        return Err("num_queries below 120-bit security minimum");
-    }
-    let steps = cfg.recursive_steps();
-    if proof.recursive_commitments.len() != steps
-        || proof.recursive_proofs.len() != steps - 1
-        || proof.recursive_s.len() != steps - 1
-    {
-        return Err("Ligerito proof level count mismatch");
-    }
-
-    let (r_col, r_row) = point.split_at(cfg.initial_k);
-    cfg.absorb_into(transcript);
-    transcript.absorb_hash(b"ligerito-cm0", &commitment.root);
-    transcript.absorb_gf128_slice(b"ligerito-point", point);
-    transcript.absorb_gf128(b"ligerito-value", value);
-
-    let col_sc = GuestSumcheckProof {
-        rounds: proof.col_eval_rounds.clone(),
-    };
-    let (rho_0, col_final) = verify_sumcheck(&col_sc, value, cfg.initial_k, 2, transcript)
-        .ok_or("Ligerito column sumcheck failed")?;
-    let inv_eq_col = eq_eval(r_col, &rho_0)
-        .inv()
-        .ok_or("degenerate eq(r_col, rho_0)")?;
-    let u_at_rho0 = col_final * inv_eq_col;
-
-    transcript.absorb_hash(b"ligerito-cm", &proof.recursive_commitments[0]);
-
-    let log_rows0 = cfg.initial_log_m + LIGERITO_LOG_INV_RATE;
-    let queries0 = transcript.challenge_distinct_queries(1usize << log_rows0, cfg.num_queries);
-    let alphas0 = transcript.challenge_vec(queries0.len());
-    if !verify_level_openings(
-        &commitment.root,
-        log_rows0,
-        1usize << cfg.initial_k,
-        &queries0,
-        &proof.initial_proof,
-    ) {
-        return Err("level 0 Merkle check failed");
-    }
-    transcript.absorb_gf128(b"ligerito-s0", proof.initial_s);
-    let beta0 = transcript.challenge_gf128();
-
-    let rs0 = GuestBinaryRsCode::new(cfg.initial_log_m, log_rows0);
-    let mut basis = VerifierBasis::new(r_row);
-    let s0_expected = basis.add_queries(
-        &rs0,
-        &proof.initial_proof.opened_rows,
-        &queries0,
-        &rho_0,
-        &alphas0,
-        beta0,
-    );
-    if s0_expected != proof.initial_s {
-        return Err("level 0 s0 mismatch");
-    }
-
-    let mut running_claim = u_at_rho0 + beta0 * proof.initial_s;
-    let mut sc_cursor = 0usize;
-
-    for step in 0..steps {
-        let k = cfg.ks[step];
-        if sc_cursor + k > proof.sumcheck_rounds.len() {
-            return Err("truncated sumcheck rounds");
-        }
-        let mut rs_chal = Vec::with_capacity(k);
-        for round in &proof.sumcheck_rounds[sc_cursor..sc_cursor + k] {
-            if round.coeffs.len() != 2 {
-                return Err("bad sumcheck round degree");
-            }
-            transcript.absorb_gf128_slice(b"sc-round", &round.coeffs);
-            let r = transcript.challenge_gf128();
-            running_claim = round.eval_at(running_claim, r);
-            basis.fold(r);
-            rs_chal.push(r);
-        }
-        sc_cursor += k;
-
-        let log_m_cur = cfg.log_dims[step];
-        let log_rows_cur = log_m_cur + LIGERITO_LOG_INV_RATE;
-        let rs_cur = GuestBinaryRsCode::new(log_m_cur, log_rows_cur);
-        let cm_cur = &proof.recursive_commitments[step];
-
-        if step == steps - 1 {
-            if proof.yr.len() != 1usize << log_m_cur {
-                return Err("yr length mismatch");
-            }
-            transcript.absorb_gf128_slice(b"ligerito-yr", &proof.yr);
-            let queries =
-                transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
-            if !verify_level_openings(
-                cm_cur,
-                log_rows_cur,
-                1usize << k,
-                &queries,
-                &proof.final_proof,
-            ) {
-                return Err("final Merkle check failed");
-            }
-            let expected_claim = basis.eval_inner(&proof.yr);
-            if expected_claim != running_claim {
-                return Err("final inner product mismatch");
-            }
-            let eq_final = eq_table(&rs_chal);
-            let mut cw_yr = vec![GuestGf128::ZERO; rs_cur.block_len()];
-            rs_cur.encode_into(&proof.yr, &mut cw_yr);
-            for (row, &q) in proof.final_proof.opened_rows.iter().zip(&queries) {
-                if dot(row, &eq_final) != cw_yr[q] {
-                    return Err("final Ligero row check failed");
-                }
-            }
-            if sc_cursor != proof.sumcheck_rounds.len() {
-                return Err("trailing sumcheck rounds");
-            }
-            return Ok(());
-        }
-
-        let cm_next = &proof.recursive_commitments[step + 1];
-        transcript.absorb_hash(b"ligerito-cm", cm_next);
-
-        let queries =
-            transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
-        let alphas = transcript.challenge_vec(queries.len());
-        if !verify_level_openings(
-            cm_cur,
-            log_rows_cur,
-            1usize << k,
-            &queries,
-            &proof.recursive_proofs[step],
-        ) {
-            return Err("recursive Merkle check failed");
-        }
-        transcript.absorb_gf128(b"ligerito-s", proof.recursive_s[step]);
-        let beta = transcript.challenge_gf128();
-
-        let s_expected = basis.add_queries(
-            &rs_cur,
-            &proof.recursive_proofs[step].opened_rows,
-            &queries,
-            &rs_chal,
-            &alphas,
-            beta,
-        );
-        if s_expected != proof.recursive_s[step] {
-            return Err("recursive s mismatch");
-        }
-        running_claim += beta * proof.recursive_s[step];
-    }
-
-    unreachable!()
+    verify_multilinear_impl(
+        cfg,
+        commitment,
+        point,
+        value,
+        AnyLigeritoProof::Plain(proof),
+        transcript,
+    )
 }

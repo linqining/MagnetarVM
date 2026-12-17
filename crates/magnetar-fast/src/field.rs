@@ -280,6 +280,18 @@ impl Gf128 {
         {
             return unsafe { product2_sum_neon(f, g) };
         }
+        #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
+        {
+            if std::arch::is_aarch64_feature_detected!("aes") {
+                return unsafe { product2_sum_neon(f, g) };
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("pclmulqdq") {
+                return unsafe { product2_sum_x86(f, g) };
+            }
+        }
         #[allow(unreachable_code)]
         {
             let half = f.len() / 2;
@@ -326,6 +338,13 @@ impl Gf128 {
         {
             if std::arch::is_aarch64_feature_detected!("aes") {
                 unsafe { axpy_neon(dst, src, scalar.0) };
+                return;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("pclmulqdq") {
+                unsafe { axpy_x86(dst, src, scalar.0) };
                 return;
             }
         }
@@ -743,11 +762,104 @@ unsafe fn ntt_butterfly_x86(u: &mut [Gf128], w: &mut [Gf128], lambda: u128) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "pclmulqdq,sse2")]
 unsafe fn dot_x86(a: &[Gf128], b: &[Gf128]) -> Gf128 {
-    let mut acc = Gf128::ZERO;
+    use core::arch::x86_64::*;
+    let mut acc_z0 = _mm_setzero_si128();
+    let mut acc_z1 = _mm_setzero_si128();
+    let mut acc_z2 = _mm_setzero_si128();
     for (&x, &y) in a.iter().zip(b.iter()) {
-        acc.0 ^= mul_x86(x.0, y.0).0;
+        let av = _mm_set_epi64x((x.0 >> 64) as i64, x.0 as i64);
+        let bv = _mm_set_epi64x((y.0 >> 64) as i64, y.0 as i64);
+        acc_z0 = _mm_xor_si128(acc_z0, _mm_clmulepi64_si128(av, bv, 0x00));
+        acc_z2 = _mm_xor_si128(acc_z2, _mm_clmulepi64_si128(av, bv, 0x11));
+        let z1 = _mm_xor_si128(
+            _mm_clmulepi64_si128(av, bv, 0x01),
+            _mm_clmulepi64_si128(av, bv, 0x10),
+        );
+        acc_z1 = _mm_xor_si128(acc_z1, z1);
     }
-    acc
+    let lo: u128 = core::mem::transmute(_mm_xor_si128(acc_z0, _mm_slli_si128(acc_z1, 8)));
+    let hi: u128 = core::mem::transmute(_mm_xor_si128(acc_z2, _mm_srli_si128(acc_z1, 8)));
+    Gf128(reduce_gf128(lo, hi))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2")]
+unsafe fn product2_sum_x86(f: &[Gf128], g: &[Gf128]) -> (Gf128, Gf128) {
+    use core::arch::x86_64::*;
+    let half = f.len() / 2;
+    let mut s0_z0 = _mm_setzero_si128();
+    let mut s0_z1 = _mm_setzero_si128();
+    let mut s0_z2 = _mm_setzero_si128();
+    let mut s2_z0 = _mm_setzero_si128();
+    let mut s2_z1 = _mm_setzero_si128();
+    let mut s2_z2 = _mm_setzero_si128();
+
+    for i in 0..half {
+        let f0 = f[2 * i].0;
+        let f1 = f[2 * i + 1].0;
+        let g0 = g[2 * i].0;
+        let g1 = g[2 * i + 1].0;
+        let f01 = f0 ^ f1;
+        let g01 = g0 ^ g1;
+
+        let f0v = _mm_set_epi64x((f0 >> 64) as i64, f0 as i64);
+        let g0v = _mm_set_epi64x((g0 >> 64) as i64, g0 as i64);
+        s0_z0 = _mm_xor_si128(s0_z0, _mm_clmulepi64_si128(f0v, g0v, 0x00));
+        s0_z2 = _mm_xor_si128(s0_z2, _mm_clmulepi64_si128(f0v, g0v, 0x11));
+        s0_z1 = _mm_xor_si128(
+            s0_z1,
+            _mm_xor_si128(
+                _mm_clmulepi64_si128(f0v, g0v, 0x01),
+                _mm_clmulepi64_si128(f0v, g0v, 0x10),
+            ),
+        );
+
+        let f01v = _mm_set_epi64x((f01 >> 64) as i64, f01 as i64);
+        let g01v = _mm_set_epi64x((g01 >> 64) as i64, g01 as i64);
+        s2_z0 = _mm_xor_si128(s2_z0, _mm_clmulepi64_si128(f01v, g01v, 0x00));
+        s2_z2 = _mm_xor_si128(s2_z2, _mm_clmulepi64_si128(f01v, g01v, 0x11));
+        s2_z1 = _mm_xor_si128(
+            s2_z1,
+            _mm_xor_si128(
+                _mm_clmulepi64_si128(f01v, g01v, 0x01),
+                _mm_clmulepi64_si128(f01v, g01v, 0x10),
+            ),
+        );
+    }
+
+    let lo0: u128 = core::mem::transmute(_mm_xor_si128(s0_z0, _mm_slli_si128(s0_z1, 8)));
+    let hi0: u128 = core::mem::transmute(_mm_xor_si128(s0_z2, _mm_srli_si128(s0_z1, 8)));
+    let lo2: u128 = core::mem::transmute(_mm_xor_si128(s2_z0, _mm_slli_si128(s2_z1, 8)));
+    let hi2: u128 = core::mem::transmute(_mm_xor_si128(s2_z2, _mm_srli_si128(s2_z1, 8)));
+    (Gf128(reduce_gf128(lo0, hi0)), Gf128(reduce_gf128(lo2, hi2)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2")]
+unsafe fn axpy_x86(dst: &mut [Gf128], src: &[Gf128], scalar: u128) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        d.0 ^= mul_x86(scalar, s.0).0;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2")]
+unsafe fn fold_lsb_slice_x86(src: &[Gf128], dst: &mut [Gf128], r: u128) {
+    for (j, out) in dst.iter_mut().enumerate() {
+        let v0 = src[j * 2].0;
+        let v1 = src[j * 2 + 1].0;
+        *out = Gf128(v0 ^ mul_x86(r, v1 ^ v0).0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2")]
+unsafe fn fold_lsb_inplace_x86(values: &mut [Gf128], base: usize, r: u128) {
+    for i in 0..base {
+        let v0 = values[2 * i].0;
+        let v1 = values[2 * i + 1].0;
+        values[i] = Gf128(v0 ^ mul_x86(r, v1 ^ v0).0);
+    }
 }
 
 /// Portable software fallback for 128x128 carryless multiply.
@@ -1096,6 +1208,20 @@ pub fn fold_lsb_from_slice(src: &[Gf128], dst: &mut [Gf128], r: Gf128) {
                     unsafe { fold_lsb_slice_neon(s, chunk, r.0) };
                     return;
                 }
+                #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
+                {
+                    if std::arch::is_aarch64_feature_detected!("aes") {
+                        unsafe { fold_lsb_slice_neon(s, chunk, r.0) };
+                        return;
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::is_x86_feature_detected!("pclmulqdq") {
+                        unsafe { fold_lsb_slice_x86(s, chunk, r.0) };
+                        return;
+                    }
+                }
                 #[allow(unreachable_code)]
                 for (j, out) in chunk.iter_mut().enumerate() {
                     let v0 = s[j * 2];
@@ -1108,6 +1234,20 @@ pub fn fold_lsb_from_slice(src: &[Gf128], dst: &mut [Gf128], r: Gf128) {
         {
             unsafe { fold_lsb_slice_neon(src, dst, r.0) };
             return;
+        }
+        #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
+        {
+            if std::arch::is_aarch64_feature_detected!("aes") {
+                unsafe { fold_lsb_slice_neon(src, dst, r.0) };
+                return;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("pclmulqdq") {
+                unsafe { fold_lsb_slice_x86(src, dst, r.0) };
+                return;
+            }
         }
         #[allow(unreachable_code)]
         for (j, out) in dst.iter_mut().enumerate() {
@@ -1135,7 +1275,31 @@ pub fn fold_lsb_in_place(values: &mut Vec<Gf128>, r: Gf128) {
     unsafe {
         fold_lsb_inplace_neon(values, base, r.0);
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
+    {
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            unsafe { fold_lsb_inplace_neon(values, base, r.0) };
+        } else {
+            for i in 0..base {
+                let v0 = values[2 * i];
+                let v1 = values[2 * i + 1];
+                values[i] = v0 + r * (v1 + v0);
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("pclmulqdq") {
+            unsafe { fold_lsb_inplace_x86(values, base, r.0) };
+        } else {
+            for i in 0..base {
+                let v0 = values[2 * i];
+                let v1 = values[2 * i + 1];
+                values[i] = v0 + r * (v1 + v0);
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         for i in 0..base {
             let v0 = values[2 * i];

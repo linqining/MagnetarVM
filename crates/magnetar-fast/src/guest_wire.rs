@@ -3,16 +3,24 @@
 use crate::bus::{BusLeafProof, GrandProductProof};
 use crate::continuation::DeltaLinkProof;
 use crate::field::Gf128;
-use crate::ligerito::{LevelProof, LigeritoProof};
-use crate::magnetar::{CommittedRomHeader, MagnetarProof, RomOpeningProof};
+use crate::ligerito::{LevelProof, LigeritoConfig, LigeritoProof, LigeritoZkProof};
+use crate::magnetar::{
+    CommittedRomHeader, MagnetarMulDivProof, MagnetarPrecompilesProof, MagnetarProof,
+    MagnetarZkProof, RomOpeningProof,
+};
 use crate::merkle::PrunedMerkleProof;
-use crate::mosaic::MosaicProof;
+use crate::mosaic::{MosaicProof, MosaicZkSharedProof};
 use crate::precompile::{CoprocBusHalfProof, CoprocProof};
+use crate::router::{ShiftRouterProof, StoreRouterProof};
 use crate::rv64i::{HintTape, PreprocessedRom, ShiftOp, StoreKind, NUM_VIRTUAL_REGS};
 use crate::sparse_ram::SparseInitialRam;
 use crate::sumcheck::SumcheckProof;
-use crate::tree_recursion::{CommittedProof, RecursionStatement};
-use crate::twist_shout::{AddrVirtProof, BinaryTwistProof, OneHotProof};
+use crate::tree_recursion::{CommittedProof, CommittedZkProof, RecursionStatement};
+use crate::twist_shout::{
+    AddrBitsProof, AddrVirtProof, BinaryShoutProof, BinaryTwistProof, OneHotProof,
+};
+use crate::virtual_spartan::VirtualSpartanProof;
+use crate::zk_sumcheck::{BlindedProductProof, ZkSmallVectorProof, ZkSumcheckProof};
 
 struct WireWriter {
     buf: Vec<u8>,
@@ -301,12 +309,23 @@ pub fn encode_sparse_initial_ram(ram: &SparseInitialRam) -> Vec<u8> {
     w.buf
 }
 
-fn write_magnetar_proof(w: &mut WireWriter, proof: &MagnetarProof) {
-    w.write_usize(proof.log_cycles);
-    w.write_hash(&proof.commitment.root);
-    w.write_usize(proof.commitment.log_size);
-
-    let vs = &proof.virtual_spartan;
+#[allow(clippy::too_many_arguments)]
+fn write_magnetar_core(
+    w: &mut WireWriter,
+    virtual_spartan: &VirtualSpartanProof,
+    reg_twist: &BinaryTwistProof,
+    reg_idx_evals: &[Gf128; 3],
+    reg_idx_bits_proof: &AddrBitsProof,
+    ram_twist: &BinaryTwistProof,
+    ram_addr_bits_proof: &AddrBitsProof,
+    shift_router: &ShiftRouterProof,
+    store_router: &StoreRouterProof,
+    muldiv: &Option<MagnetarMulDivProof>,
+    precompiles: &Option<MagnetarPrecompilesProof>,
+    bytecode_shout: &BinaryShoutProof,
+    rom_opening: &Option<RomOpeningProof>,
+) {
+    let vs = virtual_spartan;
     write_sumcheck(w, &vs.s1_row_proof);
     write_sumcheck(w, &vs.s2_row_proof);
     write_sumcheck(w, &vs.cyc_proof);
@@ -321,27 +340,27 @@ fn write_magnetar_proof(w: &mut WireWriter, proof: &MagnetarProof) {
     write_sumcheck(w, &vs.pc_shift_proof);
     w.write_gf128_raw(&vs.pc_shift_evals);
 
-    write_binary_twist(w, &proof.reg_twist);
-    w.write_gf128_raw(&proof.reg_idx_evals);
-    write_sumcheck(w, &proof.reg_idx_bits_proof.sumcheck);
-    w.write_gf128_slice(&proof.reg_idx_bits_proof.comp_evals);
+    write_binary_twist(w, reg_twist);
+    w.write_gf128_raw(reg_idx_evals);
+    write_sumcheck(w, &reg_idx_bits_proof.sumcheck);
+    w.write_gf128_slice(&reg_idx_bits_proof.comp_evals);
 
-    write_binary_twist(w, &proof.ram_twist);
-    write_sumcheck(w, &proof.ram_addr_bits_proof.sumcheck);
-    w.write_gf128_slice(&proof.ram_addr_bits_proof.comp_evals);
+    write_binary_twist(w, ram_twist);
+    write_sumcheck(w, &ram_addr_bits_proof.sumcheck);
+    w.write_gf128_slice(&ram_addr_bits_proof.comp_evals);
 
-    write_sumcheck(w, &proof.shift_router.stage1_proof);
-    w.write_gf128(proof.shift_router.stage1_a_eval);
-    write_sumcheck(w, &proof.shift_router.stage2_proof);
-    w.write_gf128_raw(&proof.shift_router.stage2_evals);
+    write_sumcheck(w, &shift_router.stage1_proof);
+    w.write_gf128(shift_router.stage1_a_eval);
+    write_sumcheck(w, &shift_router.stage2_proof);
+    w.write_gf128_raw(&shift_router.stage2_evals);
 
-    w.write_gf128(proof.store_router.inc_ram_eval);
-    write_sumcheck(w, &proof.store_router.stage1_proof);
-    w.write_gf128(proof.store_router.stage1_a_eval);
-    write_sumcheck(w, &proof.store_router.stage2_proof);
-    w.write_gf128_raw(&proof.store_router.stage2_evals);
+    w.write_gf128(store_router.inc_ram_eval);
+    write_sumcheck(w, &store_router.stage1_proof);
+    w.write_gf128(store_router.stage1_a_eval);
+    write_sumcheck(w, &store_router.stage2_proof);
+    w.write_gf128_raw(&store_router.stage2_evals);
 
-    w.write_option(&proof.muldiv, |w, md| {
+    w.write_option(muldiv, |w, md| {
         write_grand_product(w, &md.cpu_gp_proof);
         write_bus_leaf(w, &md.cpu_leaf_proof);
         w.write_gf128_raw(&md.cpu_words);
@@ -360,7 +379,7 @@ fn write_magnetar_proof(w: &mut WireWriter, proof: &MagnetarProof) {
         w.write_gf128(mp.bus_col_eval);
     });
 
-    w.write_option(&proof.precompiles, |w, pre| {
+    w.write_option(precompiles, |w, pre| {
         write_grand_product(w, &pre.cpu_in_gp);
         write_bus_leaf(w, &pre.cpu_in_leaf);
         w.write_gf128_raw(&pre.cpu_in_words);
@@ -377,11 +396,32 @@ fn write_magnetar_proof(w: &mut WireWriter, proof: &MagnetarProof) {
         w.write_option(&pre.gf128_dot_proof, write_coproc);
     });
 
-    write_sumcheck(w, &proof.bytecode_shout.read_proof);
-    w.write_gf128_slice(&proof.bytecode_shout.group_fetch_evals);
-    write_addr_virt(w, &proof.bytecode_shout.addr_virt_proof);
-    write_onehot(w, &proof.bytecode_shout.onehot_proof);
-    w.write_option(&proof.rom_opening, write_rom_opening);
+    write_sumcheck(w, &bytecode_shout.read_proof);
+    w.write_gf128_slice(&bytecode_shout.group_fetch_evals);
+    write_addr_virt(w, &bytecode_shout.addr_virt_proof);
+    write_onehot(w, &bytecode_shout.onehot_proof);
+    w.write_option(rom_opening, write_rom_opening);
+}
+
+fn write_magnetar_proof(w: &mut WireWriter, proof: &MagnetarProof) {
+    w.write_usize(proof.log_cycles);
+    w.write_hash(&proof.commitment.root);
+    w.write_usize(proof.commitment.log_size);
+    write_magnetar_core(
+        w,
+        &proof.virtual_spartan,
+        &proof.reg_twist,
+        &proof.reg_idx_evals,
+        &proof.reg_idx_bits_proof,
+        &proof.ram_twist,
+        &proof.ram_addr_bits_proof,
+        &proof.shift_router,
+        &proof.store_router,
+        &proof.muldiv,
+        &proof.precompiles,
+        &proof.bytecode_shout,
+        &proof.rom_opening,
+    );
     write_mosaic_proof(w, &proof.mosaic_proof);
 }
 
@@ -533,5 +573,197 @@ pub fn encode_step_ivc_hint(
     write_rom(&mut w, app_rom);
     write_sparse_ram(&mut w, app_init_ram);
     write_committed_proof(&mut w, leaf_proof);
+    payload_to_hint_tape(&w.buf)
+}
+
+fn write_usize_slice(w: &mut WireWriter, xs: &[usize]) {
+    w.write_usize(xs.len());
+    for &x in xs {
+        w.write_usize(x);
+    }
+}
+
+fn write_zk_sumcheck(w: &mut WireWriter, sc: &ZkSumcheckProof) {
+    w.write_gf128(sc.mask_sum);
+    write_sumcheck(w, &sc.masked_rounds);
+    w.write_gf128(sc.mask_eval);
+}
+
+fn write_zk_small_vector(w: &mut WireWriter, p: &ZkSmallVectorProof) {
+    w.write_hash(&p.cm_u);
+    w.write_gf128(p.s_u);
+    w.write_gf128_slice(&p.m_masked);
+    w.write_gf128_slice(&p.m_openings);
+    write_merkle_proof(w, &p.m_merkle);
+    w.write_gf128_slice(&p.u_openings);
+    write_merkle_proof(w, &p.u_merkle);
+}
+
+fn write_blinded_product(w: &mut WireWriter, p: &BlindedProductProof) {
+    w.write_gf128(p.a_blind);
+    w.write_gf128(p.b_blind);
+    w.write_gf128(p.c_blind);
+    w.write_gf128(p.z);
+}
+
+fn write_ligerito_config(w: &mut WireWriter, cfg: &LigeritoConfig) {
+    w.write_usize(cfg.log_size);
+    w.write_usize(cfg.initial_log_m);
+    w.write_usize(cfg.initial_k);
+    write_usize_slice(w, &cfg.log_dims);
+    write_usize_slice(w, &cfg.ks);
+    w.write_usize(cfg.num_queries);
+}
+
+fn write_ligerito_zk_proof(w: &mut WireWriter, p: &LigeritoZkProof) {
+    write_ligerito_config(w, &p.config);
+    w.write_hash(&p.cm_sc_mask);
+    w.write_usize(p.sc_mask_log_m);
+    write_zk_sumcheck(w, &p.col_eval_sc);
+    w.write_usize(p.recursive_commitments.len());
+    w.align_to_8();
+    for h in &p.recursive_commitments {
+        w.write_hash(h);
+    }
+    write_level_proof(w, &p.initial_proof);
+    w.write_gf128(p.initial_s);
+    w.write_usize(p.recursive_proofs.len());
+    for rp in &p.recursive_proofs {
+        write_level_proof(w, rp);
+    }
+    w.write_gf128_slice(&p.recursive_s);
+    w.write_usize(p.step_sumchecks.len());
+    for sc in &p.step_sumchecks {
+        write_zk_sumcheck(w, sc);
+    }
+    w.write_hash(&p.cm_yr_u);
+    w.write_gf128(p.yr_s_u);
+    w.write_gf128_slice(&p.yr_masked);
+    w.write_gf128_slice(&p.yr_u_openings);
+    write_merkle_proof(w, &p.yr_u_merkle);
+    write_level_proof(w, &p.final_proof);
+    write_zk_small_vector(w, &p.sc_mask_proof);
+}
+
+fn write_mosaic_zk_shared(w: &mut WireWriter, mp: &MosaicZkSharedProof) {
+    write_sumcheck(w, &mp.batch_sumcheck);
+    w.write_gf128(mp.v_g);
+    w.write_gf128_slice(&mp.rs_partials);
+    write_sumcheck(w, &mp.rs_sumcheck);
+    w.write_gf128(mp.v_star);
+    write_ligerito_zk_proof(w, &mp.ligerito_proof);
+}
+
+fn write_magnetar_zk_proof(w: &mut WireWriter, proof: &MagnetarZkProof) {
+    w.write_usize(proof.log_cycles);
+    w.write_hash(&proof.commitment.root);
+    w.write_usize(proof.commitment.log_size);
+    w.write_hash(&proof.cm_zk_aux);
+    w.write_usize(proof.zk_aux_log_m);
+    w.write_usize(proof.zk_num_rand_slots);
+    w.write_usize(proof.zk_num_prods);
+    w.write_gf128_slice(&proof.sc_masked_inits);
+    w.write_usize(proof.zk_products.len());
+    for bp in &proof.zk_products {
+        write_blinded_product(w, bp);
+    }
+    write_magnetar_core(
+        w,
+        &proof.virtual_spartan,
+        &proof.reg_twist,
+        &proof.reg_idx_evals,
+        &proof.reg_idx_bits_proof,
+        &proof.ram_twist,
+        &proof.ram_addr_bits_proof,
+        &proof.shift_router,
+        &proof.store_router,
+        &proof.muldiv,
+        &proof.precompiles,
+        &proof.bytecode_shout,
+        &proof.rom_opening,
+    );
+    write_mosaic_zk_shared(w, &proof.mosaic_zk_proof);
+    write_zk_small_vector(w, &proof.zk_aux_proof);
+}
+
+/// Canonical wire encoder for a 120-bit ZK Magnetar proof.
+pub fn encode_magnetar_zk_proof(proof: &MagnetarZkProof) -> Vec<u8> {
+    let mut w = WireWriter::new(128 * 1024);
+    write_magnetar_zk_proof(&mut w, proof);
+    w.buf
+}
+
+fn write_committed_zk_proof(w: &mut WireWriter, c: &CommittedZkProof) {
+    write_magnetar_zk_proof(w, &c.proof);
+    for &word in &c.pub_out_words {
+        w.write_u64(word);
+    }
+    write_delta_link(w, &c.reg_end_link);
+}
+
+/// Canonical wire encoder for a committed 120-bit ZK Magnetar proof.
+pub fn encode_committed_zk_proof(c: &CommittedZkProof) -> Vec<u8> {
+    let mut w = WireWriter::new(128 * 1024);
+    write_committed_zk_proof(&mut w, c);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `WrapLeafZk` (`tag = 3`).
+pub fn encode_wrap_leaf_zk_hint(
+    verifier_rom_digest: &[u8; 32],
+    verifier_init_ram_digest: &[u8; 32],
+    app_rom: &PreprocessedRom,
+    app_init_ram: &SparseInitialRam,
+    leaf_proof: &CommittedZkProof,
+) -> HintTape {
+    let mut w = WireWriter::new(256 * 1024);
+    w.write_u8(3);
+    w.write_hash(verifier_rom_digest);
+    w.write_hash(verifier_init_ram_digest);
+    write_rom(&mut w, app_rom);
+    write_sparse_ram(&mut w, app_init_ram);
+    write_committed_zk_proof(&mut w, leaf_proof);
+    payload_to_hint_tape(&w.buf)
+}
+
+/// Hint encoder for bare-metal `MergeTwoZk` (`tag = 4`).
+pub fn encode_merge_two_zk_hint(
+    verifier_rom_hdr: &CommittedRomHeader,
+    verifier_init_ram: &SparseInitialRam,
+    left_stmt: &RecursionStatement,
+    left_proof: &CommittedZkProof,
+    right_stmt: &RecursionStatement,
+    right_proof: &CommittedZkProof,
+) -> HintTape {
+    let mut w = WireWriter::new(1024 * 1024);
+    w.write_u8(4);
+    write_committed_rom_header(&mut w, verifier_rom_hdr);
+    write_sparse_ram(&mut w, verifier_init_ram);
+    write_recursion_statement(&mut w, left_stmt);
+    write_committed_zk_proof(&mut w, left_proof);
+    write_recursion_statement(&mut w, right_stmt);
+    write_committed_zk_proof(&mut w, right_proof);
+    payload_to_hint_tape(&w.buf)
+}
+
+/// Hint encoder for bare-metal `StepIvcZk` (`tag = 5`).
+pub fn encode_step_ivc_zk_hint(
+    verifier_rom_hdr: &CommittedRomHeader,
+    verifier_init_ram: &SparseInitialRam,
+    prev_stmt: &RecursionStatement,
+    prev_proof: &CommittedZkProof,
+    app_rom: &PreprocessedRom,
+    app_init_ram: &SparseInitialRam,
+    leaf_proof: &CommittedZkProof,
+) -> HintTape {
+    let mut w = WireWriter::new(1024 * 1024);
+    w.write_u8(5);
+    write_committed_rom_header(&mut w, verifier_rom_hdr);
+    write_sparse_ram(&mut w, verifier_init_ram);
+    write_recursion_statement(&mut w, prev_stmt);
+    write_committed_zk_proof(&mut w, prev_proof);
+    write_rom(&mut w, app_rom);
+    write_sparse_ram(&mut w, app_init_ram);
+    write_committed_zk_proof(&mut w, leaf_proof);
     payload_to_hint_tape(&w.buf)
 }

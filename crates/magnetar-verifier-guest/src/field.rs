@@ -132,13 +132,13 @@ pub fn eq_eval_bool(r: &[GuestGf128], idx: usize) -> GuestGf128 {
     acc
 }
 
-/// Build the LSB-first `eq(r, x)` table of size `2^r.len()`.
+/// Write the LSB-first `eq(r, x)` table of size `2^r.len()` into `out`.
 #[inline(never)]
-pub fn eq_table(r: &[GuestGf128]) -> Vec<GuestGf128> {
+pub fn eq_table_into(r: &[GuestGf128], out: &mut [GuestGf128]) {
     let total = 1usize << r.len();
-    let mut table: Vec<GuestGf128> = Vec::with_capacity(total);
+    debug_assert_eq!(out.len(), total);
     unsafe {
-        let ptr = table.as_mut_ptr();
+        let ptr = out.as_mut_ptr();
         ptr.write(GuestGf128::ONE);
         let mut cur_len = 1usize;
         for &ri in r {
@@ -156,8 +156,14 @@ pub fn eq_table(r: &[GuestGf128]) -> Vec<GuestGf128> {
             }
             cur_len <<= 1;
         }
-        table.set_len(total);
     }
+}
+
+/// Build the LSB-first `eq(r, x)` table of size `2^r.len()`.
+#[inline(never)]
+pub fn eq_table(r: &[GuestGf128]) -> Vec<GuestGf128> {
+    let mut table = alloc::vec![GuestGf128::ZERO; 1usize << r.len()];
+    eq_table_into(r, &mut table);
     table
 }
 

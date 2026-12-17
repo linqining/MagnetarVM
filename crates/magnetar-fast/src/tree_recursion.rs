@@ -7,7 +7,10 @@ use crate::continuation::{
 };
 use crate::elf::{load_elf64_riscv, ElfError};
 use crate::field::{eq_table, ByteBitLut, Gf128};
-use crate::guest_wire::{encode_merge_two_hint, encode_step_ivc_hint, encode_wrap_leaf_hint};
+use crate::guest_wire::{
+    encode_merge_two_hint, encode_merge_two_zk_hint, encode_step_ivc_hint, encode_step_ivc_zk_hint,
+    encode_wrap_leaf_hint, encode_wrap_leaf_zk_hint,
+};
 use crate::magnetar::{
     commit_magnetar_segment, commit_magnetar_segment_zk, committed_rom_digest,
     finish_magnetar_open, finish_magnetar_open_zk, prove_magnetar_committed_with_rom_commitment,
@@ -19,8 +22,8 @@ use crate::magnetar::{
 use crate::mosaic::{verify_mosaic, verify_mosaic_zk_with_ctx};
 use crate::rng::ZkRng;
 use crate::rv64i::{
-    build_dual_cpu_r1cs, execute_to_halt_auto_pad, DualCpuR1cs, PreprocessedRom, Rv64Error,
-    SegmentExecution, NUM_VIRTUAL_REGS, REG_ADDR_BITS, REG_PUB_IO_0,
+    build_dual_cpu_r1cs, execute_to_halt_auto_pad, DualCpuR1cs, HintTape, PreprocessedRom,
+    Rv64Error, SegmentExecution, NUM_VIRTUAL_REGS, REG_ADDR_BITS, REG_PUB_IO_0,
 };
 use crate::sparse_ram::SparseInitialRam;
 use crate::virtual_spartan::VirtualSpartanBoundaries;
@@ -872,6 +875,44 @@ impl RecursiveProver {
         Ok(())
     }
 
+    fn execute_and_prove_zk(
+        &self,
+        hint: &mut HintTape,
+        expected_stmt: RecursionStatement,
+        step_name: &'static str,
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof, usize), RecursionError> {
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.verifier_rom,
+            &self.verifier_init_ram,
+            hint,
+            self.max_cycles,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(match step_name {
+                "wrap_leaf_zk" => {
+                    RecursionError::Verify("guest SYS_COMMIT digest mismatch in wrap_leaf_zk")
+                }
+                "wrap_leaf_zk_committed" => RecursionError::Verify(
+                    "guest SYS_COMMIT digest mismatch in wrap_leaf_zk_committed",
+                ),
+                "merge_two_zk" => {
+                    RecursionError::Verify("guest SYS_COMMIT digest mismatch in merge_two_zk")
+                }
+                _ => RecursionError::Verify("guest SYS_COMMIT digest mismatch in step_ivc_zk"),
+            });
+        }
+        let (proof, _) = prove_committed_magnetar_zk_with_rom_commitment(
+            &self.verifier_rom,
+            Some(&self.verifier_committed_rom),
+            seg_exec,
+            Some(&self.verifier_r1cs),
+            rng,
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
     /// Wrap one base-layer `CommittedProof` inside the RISC-V verifier ELF and prove
     /// the outer step with 120-bit zero-knowledge (`CommittedZkProof`), hiding the
     /// inner proof, execution witness, and all non-committed registers.
@@ -889,13 +930,6 @@ impl RecursiveProver {
             app_init_ram,
             leaf_proof,
         );
-        let seg_exec = execute_to_halt_auto_pad(
-            &self.verifier_rom,
-            &self.verifier_init_ram,
-            &mut hint,
-            self.max_cycles,
-        )?;
-        let executed_cycles = seg_exec.trace.executed_cycles;
         let expected_stmt = RecursionStatement {
             verifier_rom_digest: self.verifier_rom_digest,
             verifier_init_ram_digest: self.verifier_init_ram_digest,
@@ -905,19 +939,138 @@ impl RecursiveProver {
             num_verified_proofs: 1,
             recursion_depth: 1,
         };
-        if seg_exec.public_io_digest != expected_stmt.digest() {
-            return Err(RecursionError::Verify(
-                "guest SYS_COMMIT digest mismatch in wrap_leaf_zk",
-            ));
+        self.execute_and_prove_zk(&mut hint, expected_stmt, "wrap_leaf_zk", rng)
+    }
+
+    /// Wrap one base-layer 120-bit ZK [`CommittedZkProof`] inside the ZK RISC-V verifier ELF
+    /// (`magnetar-recursion-zk-guest`) and prove the outer step with 120-bit zero-knowledge.
+    pub fn wrap_leaf_zk_committed(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof, usize), RecursionError> {
+        let mut hint = encode_wrap_leaf_zk_hint(
+            &self.verifier_rom_digest,
+            &self.verifier_init_ram_digest,
+            app_rom,
+            app_init_ram,
+            leaf_proof,
+        );
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: rom_digest(app_rom),
+            app_init_ram_digest: app_init_ram.digest(app_rom.ram_addr_bits),
+            folded_io_digest: leaf_proof.public_io_digest(),
+            num_verified_proofs: 1,
+            recursion_depth: 1,
+        };
+        self.execute_and_prove_zk(&mut hint, expected_stmt, "wrap_leaf_zk_committed", rng)
+    }
+
+    /// Merge two recursive `(RecursionStatement, CommittedZkProof)` nodes into one
+    /// via the self-referential ZK RISC-V verifier ELF (`MergeTwoZk`).
+    pub fn merge_two_zk(
+        &self,
+        left_stmt: &RecursionStatement,
+        left_proof: &CommittedZkProof,
+        right_stmt: &RecursionStatement,
+        right_proof: &CommittedZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof, usize), RecursionError> {
+        let mut hint = encode_merge_two_zk_hint(
+            &self.verifier_committed_rom.header,
+            &self.verifier_init_ram,
+            left_stmt,
+            left_proof,
+            right_stmt,
+            right_proof,
+        );
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: left_stmt.app_rom_digest,
+            app_init_ram_digest: left_stmt.app_init_ram_digest,
+            folded_io_digest: RecursionStatement::fold_io_digests(
+                &left_stmt.folded_io_digest,
+                &right_stmt.folded_io_digest,
+            ),
+            num_verified_proofs: left_stmt.num_verified_proofs + right_stmt.num_verified_proofs,
+            recursion_depth: left_stmt.recursion_depth.max(right_stmt.recursion_depth) + 1,
+        };
+        self.execute_and_prove_zk(&mut hint, expected_stmt, "merge_two_zk", rng)
+    }
+
+    /// Fold one new base-layer [`CommittedZkProof`] into a running 120-bit ZK IVC
+    /// accumulator `(prev_stmt, prev_proof)` via the self-referential ZK RISC-V verifier ELF (`StepIvcZk`).
+    pub fn step_ivc_zk(
+        &self,
+        prev_stmt: &RecursionStatement,
+        prev_proof: &CommittedZkProof,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof, usize), RecursionError> {
+        let mut hint = encode_step_ivc_zk_hint(
+            &self.verifier_committed_rom.header,
+            &self.verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            app_rom,
+            app_init_ram,
+            leaf_proof,
+        );
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: rom_digest(app_rom),
+            app_init_ram_digest: app_init_ram.digest(app_rom.ram_addr_bits),
+            folded_io_digest: RecursionStatement::fold_io_digests(
+                &prev_stmt.folded_io_digest,
+                &leaf_proof.public_io_digest(),
+            ),
+            num_verified_proofs: prev_stmt.num_verified_proofs + 1,
+            recursion_depth: prev_stmt.recursion_depth + 1,
+        };
+        self.execute_and_prove_zk(&mut hint, expected_stmt, "step_ivc_zk", rng)
+    }
+
+    /// Reduce a non-empty slice of base-layer [`CommittedZkProof`]s via a balanced binary tree
+    /// of 120-bit ZK proofs (`WrapLeafZk` + `MergeTwoZk`).
+    pub fn prove_tree_zk(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[CommittedZkProof],
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof), RecursionError> {
+        if leaves.is_empty() {
+            return Err(RecursionError::Verify("empty leaf list for prove_tree_zk"));
         }
-        let (proof, _) = prove_committed_magnetar_zk_with_rom_commitment(
-            &self.verifier_rom,
-            Some(&self.verifier_committed_rom),
-            seg_exec,
-            Some(&self.verifier_r1cs),
-            rng,
-        )?;
-        Ok((expected_stmt, proof, executed_cycles))
+        let mut layer: Vec<(RecursionStatement, CommittedZkProof)> =
+            Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            let (st, pr, _) = self.wrap_leaf_zk_committed(app_rom, app_init_ram, leaf, rng)?;
+            layer.push((st, pr));
+        }
+        while layer.len() > 1 {
+            let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+            let mut it = layer.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    let (st, pr, _) =
+                        self.merge_two_zk(&left.0, &left.1, &right.0, &right.1, rng)?;
+                    next.push((st, pr));
+                } else {
+                    next.push(left);
+                }
+            }
+            layer = next;
+        }
+        Ok(layer.into_iter().next().unwrap())
     }
 
     /// Verify a root zero-knowledge recursive proof against `stmt`.

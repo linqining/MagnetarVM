@@ -20,10 +20,16 @@ const ET_DYN: u16 = 3;
 const EM_RISCV: u16 = 243;
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
 const SHT_SYMTAB: u32 = 2;
+const SHT_RELA: u32 = 4;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_REL: u32 = 9;
 const STT_FUNC: u8 = 2;
 
 /// ELF64 parsing error.
@@ -47,6 +53,12 @@ pub enum ElfError {
     InvalidSectionHeaders,
     #[error("no executable PT_LOAD segment found")]
     NoCodeSegment,
+    #[error("PT_TLS thread-local storage segments are unsupported")]
+    TlsUnsupported,
+    #[error("dynamic linking / unrelocated ET_DYN ELF binaries are unsupported (build a static RV64IM executable)")]
+    DynamicRelocationsUnsupported,
+    #[error("executable PT_LOAD segment at {vaddr:#x} has uninitialized tail (memsz={memsz} > filesz={filesz}); move .bss to a writable data segment")]
+    ExecutableBssUnsupported { vaddr: u64, filesz: u64, memsz: u64 },
     #[error("executable segment at {vaddr:#x} (filesz={filesz}) is not 4-byte aligned")]
     UnalignedCodeSegment { vaddr: u64, filesz: u64 },
     #[error("segment overflow or invalid address range at {vaddr:#x} (memsz={memsz})")]
@@ -254,8 +266,13 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
         let p_type = read_u32(bytes, off).ok_or(ElfError::InvalidProgramHeaders)?;
-        if p_type != PT_LOAD {
-            continue;
+        match p_type {
+            PT_TLS => return Err(ElfError::TlsUnsupported),
+            PT_DYNAMIC | PT_INTERP if e_type == ET_DYN => {
+                return Err(ElfError::DynamicRelocationsUnsupported);
+            }
+            PT_LOAD => {}
+            _ => continue,
         }
         let p_flags = read_u32(bytes, off + 4).ok_or(ElfError::InvalidProgramHeaders)?;
         let p_offset = read_u64(bytes, off + 8).ok_or(ElfError::InvalidProgramHeaders)?;
@@ -287,6 +304,13 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
         let seg_bytes = &bytes[foff..fend];
 
         if (p_flags & PF_X) != 0 {
+            if p_memsz > p_filesz {
+                return Err(ElfError::ExecutableBssUnsupported {
+                    vaddr: p_vaddr,
+                    filesz: p_filesz,
+                    memsz: p_memsz,
+                });
+            }
             if p_filesz == 0 {
                 continue;
             }
@@ -395,6 +419,12 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
         for i in 0..e_shnum {
             let sh_off = e_shoff + i * e_shentsize;
             let sh_type = read_u32(bytes, sh_off + 4).ok_or(ElfError::InvalidSectionHeaders)?;
+            if e_type == ET_DYN && matches!(sh_type, SHT_RELA | SHT_REL | SHT_DYNAMIC) {
+                let sh_size = read_u64(bytes, sh_off + 32).ok_or(ElfError::InvalidSectionHeaders)?;
+                if sh_size > 0 {
+                    return Err(ElfError::DynamicRelocationsUnsupported);
+                }
+            }
             if sh_type != SHT_SYMTAB {
                 continue;
             }
@@ -659,6 +689,40 @@ pub(crate) mod tests {
         assert!(matches!(
             load_elf64_riscv(&bad, 16),
             Err(ElfError::UnsupportedMachine(62))
+        ));
+    }
+
+    #[test]
+    fn elf64_rejects_tls_dynamic_and_executable_bss() {
+        let text_base = 0x1000u64;
+        let text = vec![enc(Op::Ecall, 0, 0, 0, 0, 0)];
+        let base_elf = build_test_elf64(text_base, text_base, &text, None, &[]);
+
+        // 1. PT_TLS rejected
+        let mut tls_elf = base_elf.clone();
+        let e_phoff = read_u64(&tls_elf, 32).unwrap() as usize;
+        tls_elf[e_phoff..e_phoff + 4].copy_from_slice(&PT_TLS.to_le_bytes());
+        assert!(matches!(
+            load_elf64_riscv(&tls_elf, 16),
+            Err(ElfError::TlsUnsupported)
+        ));
+
+        // 2. ET_DYN with PT_DYNAMIC rejected
+        let mut dyn_elf = base_elf.clone();
+        dyn_elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        dyn_elf[e_phoff..e_phoff + 4].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+        assert!(matches!(
+            load_elf64_riscv(&dyn_elf, 16),
+            Err(ElfError::DynamicRelocationsUnsupported)
+        ));
+
+        // 3. PF_X segment with memsz > filesz rejected
+        let mut xbss_elf = base_elf;
+        let memsz = 16u64;
+        xbss_elf[e_phoff + 40..e_phoff + 48].copy_from_slice(&memsz.to_le_bytes());
+        assert!(matches!(
+            load_elf64_riscv(&xbss_elf, 16),
+            Err(ElfError::ExecutableBssUnsupported { .. })
         ));
     }
 }

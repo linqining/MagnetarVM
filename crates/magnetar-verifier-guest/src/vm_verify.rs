@@ -3,30 +3,45 @@
 //! Mirrors `magnetar_fast::magnetar::{verify_magnetar, verify_magnetar_before_open}`
 //! statement-by-statement with ZERO witness access and zero external crate dependencies.
 
+#[cfg(feature = "nonzk")]
 use alloc::vec;
+#[cfg(feature = "nonzk")]
 use alloc::vec::Vec;
 
-use crate::bus::{verify_bus_leaf, verify_grand_product, TAG_HINT, TAG_MULDIV};
+use crate::bus::TAG_HINT;
+#[cfg(feature = "nonzk")]
+use crate::bus::{verify_bus_leaf, verify_grand_product, TAG_MULDIV};
+use crate::field::{eq_table, eval_u64_with_eq6};
+#[cfg(feature = "nonzk")]
 use crate::field::{
-    eq_eval, eq_eval_bool, eq_table, eval_u64_with_eq6, fold_lsb_in_place,
-    frobenius_r_prime_and_c, inc_eval, lt_eval, mle_eval, mle_u16_bits, pack16_point_and_scale,
+    eq_eval, eq_eval_bool, fold_lsb_in_place, frobenius_r_prime_and_c, inc_eval, lt_eval,
+    mle_eval, mle_u16_bits, pack16_point_and_scale,
 };
+#[cfg(feature = "nonzk")]
 use crate::ligerito::LIGERITO_MIN_LOG_SIZE;
+#[cfg(feature = "nonzk")]
 use crate::mosaic::{verify_mosaic, GuestBitClaim, GuestMosaicLayout};
 use crate::proof_types::{
+    GuestBytecodeEntry, GuestCommittedRomHeader, GuestPrecompileConfig, GuestPreprocessedRom,
+    GuestSparseInitialRam, RecursionInput, RecursionStatement,
+};
+#[cfg(feature = "nonzk")]
+use crate::proof_types::{
     GuestAddrBitsProof, GuestAddrVirtProof, GuestBinaryShoutProof, GuestBinaryTwistProof,
-    GuestBytecodeEntry, GuestCommittedProof, GuestCommittedRomHeader, GuestCoprocBusHalfProof,
-    GuestCoprocProof, GuestDeltaLinkProof, GuestMagnetarMulDivProof, GuestMagnetarPrecompilesProof,
-    GuestMagnetarProof, GuestMulDivProof, GuestOneHotProof, GuestPrecompileConfig,
-    GuestPreprocessedRom, GuestRomOpeningProof, GuestShiftRouterProof, GuestSparseInitialRam,
-    GuestStoreRouterProof, GuestVirtualSpartanProof, RecursionInput, RecursionStatement,
+    GuestCommittedProof, GuestCoprocBusHalfProof, GuestCoprocProof, GuestDeltaLinkProof,
+    GuestMagnetarMulDivProof, GuestMagnetarPrecompilesProof, GuestMagnetarProof, GuestMulDivProof,
+    GuestOneHotProof, GuestRomOpeningProof, GuestShiftRouterProof, GuestStoreRouterProof,
+    GuestVirtualSpartanProof,
 };
+#[cfg(feature = "nonzk")]
 use crate::r1cs::{
-    build_muldiv_bus_col_weights, decode_dma_op, eval_dual_cpu_matrices, eval_muldiv_matrices_comb,
-    eval_sha256_at, eval_shift_table_at, eval_store_table_at, CoprocMatrixEval, GuestCoprocKind,
-    F_IS_JALR, F_RD_MULDIV, MULDIV_BIT_EN, MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS,
-    MULDIV_S2_LOG_ROWS, REG_ADDR_BITS, S1_LOG_ROWS, S2_LOG_ROWS, W_COPROC_CID,
+    build_muldiv_bus_col_weights, eval_dual_cpu_matrices, eval_muldiv_matrices_comb, eval_sha256_at,
+    eval_shift_table_at, eval_store_table_at, CoprocMatrixEval, GuestCoprocKind, MULDIV_BIT_EN,
+    MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS, MULDIV_S2_LOG_ROWS, REG_ADDR_BITS, S1_LOG_ROWS,
+    S2_LOG_ROWS, W_COPROC_CID,
 };
+use crate::r1cs::{decode_dma_op, F_IS_JALR, F_RD_MULDIV};
+#[cfg(feature = "nonzk")]
 use crate::transcript::verify_sumcheck;
 use crate::{GuestGf128, GuestSha256, GuestTranscript};
 
@@ -58,6 +73,7 @@ pub struct GuestVirtualSpartanBoundaries {
     pub next_after_end: Option<(u16, u16)>,
 }
 
+#[cfg(feature = "nonzk")]
 pub struct GuestPreparedVerification {
     pub layout: GuestMosaicLayout,
     pub mosaic_claims: Vec<GuestBitClaim>,
@@ -279,6 +295,7 @@ pub fn eval_sparse_initial_ram_mle(
     acc
 }
 
+#[cfg(feature = "nonzk")]
 pub fn magnetar_mosaic_layout(
     log_cycles: usize,
     ram_addr_bits: usize,
@@ -359,6 +376,7 @@ pub fn magnetar_mosaic_layout(
     Ok(layout)
 }
 
+#[cfg_attr(not(feature = "nonzk"), allow(dead_code))]
 pub(crate) struct CompIds {
     pub(crate) bus_aux: usize,
     pub(crate) muldiv: Option<usize>,
@@ -444,6 +462,7 @@ pub(crate) fn init_magnetar_transcript(
     t
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn push_word_claim(
     claims: &mut Vec<GuestBitClaim>,
@@ -462,6 +481,7 @@ fn push_word_claim(
     });
 }
 
+#[cfg(feature = "nonzk")]
 #[derive(Clone, Debug)]
 struct OneHotClaim {
     comp_idx: usize,
@@ -470,6 +490,7 @@ struct OneHotClaim {
     value: GuestGf128,
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn push_onehot_claims(
     claims: &mut Vec<GuestBitClaim>,
@@ -492,6 +513,7 @@ fn push_onehot_claims(
 // Step 2: Virtual Spartan + Cross-Step PC Continuity
 // ============================================================================
 
+#[cfg(feature = "nonzk")]
 struct VirtualSpartanClaims {
     r_bit: Vec<GuestGf128>,
     r_cyc: Vec<GuestGf128>,
@@ -518,6 +540,7 @@ struct VirtualSpartanClaims {
     final_mpc_claim: GuestGf128,
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_virtual_spartan_with_boundaries(
     rom_base: u64,
@@ -696,6 +719,7 @@ fn verify_virtual_spartan_with_boundaries(
 // Steps 3, 4, 6: BinaryTwist, BinaryShout, Address Virtualization, OneHot
 // ============================================================================
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_onehot_batch(
     num_components: usize,
@@ -778,6 +802,7 @@ fn verify_onehot_batch(
     Ok(claims)
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_multi_port_virt(
     p_cnt: usize,
@@ -834,6 +859,7 @@ fn verify_multi_port_virt(
         .collect())
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_addr_virtualization(
     d: usize,
@@ -899,6 +925,7 @@ fn verify_addr_virtualization(
         .collect())
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_addr_bits_consistency(
     num_ports: usize,
@@ -978,17 +1005,20 @@ pub(crate) struct TwistConfig {
     pub(crate) has_write_val_claim: bool,
 }
 
+#[cfg(feature = "nonzk")]
 struct WordClaim {
     r_bit: Vec<GuestGf128>,
     r_j: Vec<GuestGf128>,
     value: GuestGf128,
 }
 
+#[cfg(feature = "nonzk")]
 struct BinaryTwistClaims {
     onehot_claims: Vec<OneHotClaim>,
     inc_claims: Vec<WordClaim>,
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_binary_twist_with_m0_eval(
     cfg: TwistConfig,
@@ -1148,6 +1178,7 @@ fn verify_binary_twist_with_m0_eval(
 // Step 5: Shift & Store BinaryRouters + MulDiv + Split Coproc Bus
 // ============================================================================
 
+#[cfg(feature = "nonzk")]
 struct ShiftRouterClaims {
     r_u: Vec<GuestGf128>,
     r_hlo: Vec<GuestGf128>,
@@ -1158,6 +1189,7 @@ struct ShiftRouterClaims {
     q_hi_claim: GuestGf128,
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_shift_router(
     r_bit: &[GuestGf128],
@@ -1202,6 +1234,7 @@ fn verify_shift_router(
     })
 }
 
+#[cfg(feature = "nonzk")]
 struct StoreRouterClaims {
     r_st_bit: Vec<GuestGf128>,
     r_st_cyc: Vec<GuestGf128>,
@@ -1215,6 +1248,7 @@ struct StoreRouterClaims {
     q_st_claim: GuestGf128,
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_store_router(
     log_cycles: usize,
@@ -1267,6 +1301,7 @@ fn verify_store_router(
     })
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_muldiv(
     comp_id: usize,
@@ -1377,6 +1412,7 @@ fn verify_muldiv(
     Ok((proof.gp_proof.root_prod, claims))
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_coproc_half_bus(
     kind: GuestCoprocKind,
@@ -1474,6 +1510,7 @@ fn verify_coproc_half_bus(
     ))
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_coproc_bus(
     kind: GuestCoprocKind,
@@ -1630,6 +1667,79 @@ pub(crate) fn pack_rom_row_bits(e: &GuestBytecodeEntry, raw_dma: u16) -> [u64; 4
 }
 
 #[inline(never)]
+fn acc_scaled_slice(dst: &mut [GuestGf128], src: &[GuestGf128], scale: GuestGf128) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += scale * s;
+    }
+}
+
+#[inline(never)]
+fn acc_pow2_slice(dst: &mut [GuestGf128], scale: GuestGf128) {
+    for (j, d) in dst.iter_mut().enumerate() {
+        *d += scale.mul_u64(1u64 << j);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn build_rom_col_weights_into(
+    w: &mut [GuestGf128],
+    c: &[GuestGf128],
+    g0: GuestGf128,
+    g2: GuestGf128,
+    g5: GuestGf128,
+    g6: GuestGf128,
+    g8_opt: Option<GuestGf128>,
+    pc_g_opt: Option<(GuestGf128, GuestGf128)>,
+    eq6: &[GuestGf128],
+    eq5: &[GuestGf128],
+    eq3: &[GuestGf128],
+    eq_p16: &[GuestGf128],
+    eq_bnd: &[GuestGf128],
+    eq_hlo: &[GuestGf128],
+    eq_hhi: &[GuestGf128],
+    eq_hst: &[GuestGf128],
+) {
+    w.fill(GuestGf128::ZERO);
+    let c0 = c[0];
+    acc_scaled_slice(&mut w[0..64], eq6, c0);
+    acc_scaled_slice(&mut w[64..128], eq6, c0 * g0);
+    acc_scaled_slice(&mut w[128..160], eq5, c0 * g0.square());
+
+    w[128 + F_IS_JALR] += c[1];
+
+    acc_scaled_slice(&mut w[64..80], eq_p16, c[2]);
+    acc_scaled_slice(&mut w[112..128], eq_p16, c[2] * g2);
+    acc_scaled_slice(&mut w[64..80], eq_bnd, c[3] + c[4]);
+
+    let c5 = c[5];
+    acc_scaled_slice(&mut w[160..166], eq3, c5);
+    acc_scaled_slice(&mut w[166..172], eq3, c5 * g5);
+    acc_scaled_slice(&mut w[172..178], eq3, c5 * g5.square());
+
+    acc_scaled_slice(&mut w[178..194], eq_hlo, c[6]);
+    acc_scaled_slice(&mut w[194..226], eq_hhi, c[6] * g6);
+    acc_scaled_slice(&mut w[226..230], eq_hst, c[7]);
+
+    let mut next_g = 8usize;
+    if let Some(g8) = g8_opt {
+        let c8 = c[next_g];
+        next_g += 1;
+        w[230] += c8;
+        acc_pow2_slice(&mut w[96..100], c8 * g8);
+    }
+    if let Some((g_in, g_out)) = pc_g_opt {
+        for (base, cp, g) in [
+            (231usize, c[next_g], g_in),
+            (242usize, c[next_g + 1], g_out),
+        ] {
+            w[base] += cp;
+            acc_pow2_slice(&mut w[base + 1..base + 4], cp * g);
+            acc_pow2_slice(&mut w[base + 4..base + 11], cp * g.square());
+        }
+    }
+}
+
+#[cfg(feature = "nonzk")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_rom_col_weights(
     c: &[GuestGf128],
@@ -1649,92 +1759,14 @@ pub(crate) fn build_rom_col_weights(
     eq_hst: &[GuestGf128],
 ) -> Vec<GuestGf128> {
     let mut w = vec![GuestGf128::ZERO; 256];
-    let g0_2 = g0.square();
-    let g5_2 = g5.square();
-
-    let c0 = c[0];
-    let c0_g0 = c0 * g0;
-    let c0_g0_2 = c0 * g0_2;
-    for b in 0..64 {
-        w[b] += c0 * eq6[b];
-        w[64 + b] += c0_g0 * eq6[b];
-    }
-    for b in 0..32 {
-        w[128 + b] += c0_g0_2 * eq5[b];
-    }
-
-    w[128 + F_IS_JALR] += c[1];
-
-    let c2 = c[2];
-    let c2_g2 = c2 * g2;
-    for b in 0..16 {
-        w[64 + b] += c2 * eq_p16[b];
-        w[112 + b] += c2_g2 * eq_p16[b];
-    }
-
-    let c34 = c[3] + c[4];
-    for b in 0..16 {
-        w[64 + b] += c34 * eq_bnd[b];
-    }
-
-    let c5 = c[5];
-    let c5_g5 = c5 * g5;
-    let c5_g5_2 = c5 * g5_2;
-    for b in 0..6 {
-        w[160 + b] += c5 * eq3[b];
-        w[166 + b] += c5_g5 * eq3[b];
-        w[172 + b] += c5_g5_2 * eq3[b];
-    }
-
-    let c6 = c[6];
-    let c6_g6 = c6 * g6;
-    for b in 0..16 {
-        w[178 + b] += c6 * eq_hlo[b];
-    }
-    for b in 0..32 {
-        w[194 + b] += c6_g6 * eq_hhi[b];
-    }
-
-    let c7 = c[7];
-    for b in 0..4 {
-        w[226 + b] += c7 * eq_hst[b];
-    }
-
-    let mut next_g = 8usize;
-    if let Some(g8) = g8_opt {
-        let c8 = c[next_g];
-        next_g += 1;
-        let c8_g8 = c8 * g8;
-        w[230] += c8;
-        for j in 0..4 {
-            w[64 + 32 + j] += c8_g8.mul_u64(1u64 << j);
-        }
-    }
-    if let Some((g_in, g_out)) = pc_g_opt {
-        let cin = c[next_g];
-        let cout = c[next_g + 1];
-        let cin_g1 = cin * g_in;
-        let cin_g2 = cin * g_in.square();
-        w[231] += cin;
-        for j in 0..3 {
-            w[232 + j] += cin_g1.mul_u64(1u64 << j);
-        }
-        for j in 0..7 {
-            w[235 + j] += cin_g2.mul_u64(1u64 << j);
-        }
-        let cout_g1 = cout * g_out;
-        let cout_g2 = cout * g_out.square();
-        w[242] += cout;
-        for j in 0..3 {
-            w[243 + j] += cout_g1.mul_u64(1u64 << j);
-        }
-        for j in 0..7 {
-            w[246 + j] += cout_g2.mul_u64(1u64 << j);
-        }
-    }
+    build_rom_col_weights_into(
+        &mut w, c, g0, g2, g5, g6, g8_opt, pc_g_opt, eq6, eq5, eq3, eq_p16, eq_bnd, eq_hlo,
+        eq_hhi, eq_hst,
+    );
     w
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn verify_binary_shout(
@@ -1959,6 +1991,7 @@ fn verify_binary_shout(
 // Top-Level Magnetar Verifiers
 // ============================================================================
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_cpu_muldiv_step(
     n: usize,
@@ -2012,6 +2045,7 @@ fn verify_cpu_muldiv_step(
     Ok((r_cpu_leaf_prime, md.cpu_leaf_proof.en_eval, md.cpu_op_eval))
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_cpu_precompile_step(
     n: usize,
@@ -2124,6 +2158,7 @@ fn verify_cpu_precompile_step(
     ))
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 pub fn verify_magnetar_guest_before_open(
     rom: &GuestPreprocessedRom,
@@ -2152,6 +2187,7 @@ pub fn verify_magnetar_guest_before_open(
     )
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_magnetar_guest_before_open_with_rom_digest(
     rom: GuestRomOracle<'_>,
@@ -2489,6 +2525,7 @@ fn verify_magnetar_guest_before_open_with_rom_digest(
     })
 }
 
+#[cfg(feature = "nonzk")]
 pub fn verify_magnetar_guest(
     rom: &GuestPreprocessedRom,
     initial_ram: &GuestSparseInitialRam,
@@ -2522,6 +2559,7 @@ pub fn verify_magnetar_guest(
     )
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 pub fn verify_magnetar_guest_committed_rom(
     rom_hdr: &GuestCommittedRomHeader,
@@ -2559,6 +2597,7 @@ pub fn verify_magnetar_guest_committed_rom(
     )
 }
 
+#[cfg(feature = "nonzk")]
 pub fn hash_end_regs(end_regs: &[u64; 64]) -> [u8; 32] {
     let mut h = GuestSha256::new();
     h.update(b"magnetar-end-regs-v1");
@@ -2568,6 +2607,7 @@ pub fn hash_end_regs(end_regs: &[u64; 64]) -> [u8; 32] {
     h.finalize()
 }
 
+#[cfg(feature = "nonzk")]
 fn eval_reg_array_mle(
     regs: &[u64; 64],
     r_bit: &[GuestGf128],
@@ -2584,6 +2624,7 @@ fn eval_reg_array_mle(
     acc
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_delta_link(
     d: usize,
@@ -2622,6 +2663,7 @@ fn verify_delta_link(
     Ok(proof.delta_eval)
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 fn verify_committed_magnetar_guest_with_digests(
     rom: GuestRomOracle<'_>,
@@ -2681,6 +2723,7 @@ fn verify_committed_magnetar_guest_with_digests(
     )
 }
 
+#[cfg(feature = "nonzk")]
 #[inline(never)]
 pub fn verify_committed_magnetar_guest(
     rom: &GuestPreprocessedRom,
@@ -2701,8 +2744,244 @@ pub fn verify_committed_magnetar_guest(
 }
 
 #[inline(never)]
+fn validate_verifier_hdr(
+    verifier_rom_hdr: &GuestCommittedRomHeader,
+    verifier_init_ram: &GuestSparseInitialRam,
+    out_rom_d: &mut [u8; 32],
+    out_ram_d: &mut [u8; 32],
+) -> Result<(), &'static str> {
+    verifier_rom_hdr.validate()?;
+    verifier_init_ram.validate(verifier_rom_hdr.ram_addr_bits)?;
+    *out_rom_d = committed_rom_digest(verifier_rom_hdr);
+    *out_ram_d = sparse_initial_ram_digest(verifier_init_ram, verifier_rom_hdr.ram_addr_bits);
+    Ok(())
+}
+
+#[inline(never)]
+fn validate_merge_identities(
+    verifier_rom_hdr: &GuestCommittedRomHeader,
+    verifier_init_ram: &GuestSparseInitialRam,
+    left_stmt: &RecursionStatement,
+    right_stmt: &RecursionStatement,
+    out: &mut RecursionStatement,
+) -> Result<(), &'static str> {
+    validate_verifier_hdr(
+        verifier_rom_hdr,
+        verifier_init_ram,
+        &mut out.verifier_rom_digest,
+        &mut out.verifier_init_ram_digest,
+    )?;
+    let v_rom_d = &out.verifier_rom_digest;
+    let v_ram_d = &out.verifier_init_ram_digest;
+    if left_stmt.verifier_rom_digest != *v_rom_d
+        || left_stmt.verifier_init_ram_digest != *v_ram_d
+        || right_stmt.verifier_rom_digest != *v_rom_d
+        || right_stmt.verifier_init_ram_digest != *v_ram_d
+    {
+        return Err("child verifier identity mismatch");
+    }
+    if left_stmt.app_rom_digest != right_stmt.app_rom_digest
+        || left_stmt.app_init_ram_digest != right_stmt.app_init_ram_digest
+    {
+        return Err("child app identity mismatch");
+    }
+    if left_stmt.num_verified_proofs == 0 || right_stmt.num_verified_proofs == 0 {
+        return Err("zero child proof count");
+    }
+    out.app_rom_digest = left_stmt.app_rom_digest;
+    out.app_init_ram_digest = left_stmt.app_init_ram_digest;
+    Ok(())
+}
+
+#[inline(never)]
+fn validate_step_ivc_identities(
+    verifier_rom_hdr: &GuestCommittedRomHeader,
+    verifier_init_ram: &GuestSparseInitialRam,
+    prev_stmt: &RecursionStatement,
+    app_rom: &GuestPreprocessedRom,
+    app_init_ram: &GuestSparseInitialRam,
+    out: &mut RecursionStatement,
+) -> Result<(), &'static str> {
+    validate_verifier_hdr(
+        verifier_rom_hdr,
+        verifier_init_ram,
+        &mut out.verifier_rom_digest,
+        &mut out.verifier_init_ram_digest,
+    )?;
+    app_rom.validate()?;
+    app_init_ram.validate(app_rom.ram_addr_bits)?;
+    out.app_rom_digest = rom_digest(app_rom);
+    out.app_init_ram_digest = sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits);
+    if prev_stmt.verifier_rom_digest != out.verifier_rom_digest
+        || prev_stmt.verifier_init_ram_digest != out.verifier_init_ram_digest
+        || prev_stmt.app_rom_digest != out.app_rom_digest
+        || prev_stmt.app_init_ram_digest != out.app_init_ram_digest
+        || prev_stmt.num_verified_proofs == 0
+    {
+        return Err("prev_stmt identity mismatch");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn verify_zk_child_stmt(
+    verifier_rom_hdr: &GuestCommittedRomHeader,
+    verifier_init_ram: &GuestSparseInitialRam,
+    ids: &RecursionStatement,
+    stmt: &RecursionStatement,
+    proof: &crate::proof_types::GuestCommittedZkProof,
+) -> Result<(), &'static str> {
+    crate::zk::verify_committed_magnetar_zk_guest_with_digests(
+        GuestRomOracle::Committed(verifier_rom_hdr),
+        &ids.verifier_rom_digest,
+        verifier_init_ram,
+        &ids.verifier_init_ram_digest,
+        proof,
+    )?;
+    if proof.public_io_digest() != stmt.digest() {
+        return Err("child proof committed digest != stmt.digest()");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn set_stmt_fold(
+    out: &mut RecursionStatement,
+    io_a: &[u8; 32],
+    io_b: &[u8; 32],
+    num_verified_proofs: u64,
+    recursion_depth: u64,
+) {
+    out.folded_io_digest = RecursionStatement::fold_io_digests(io_a, io_b);
+    out.num_verified_proofs = num_verified_proofs;
+    out.recursion_depth = recursion_depth;
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn verify_inline_app_leaf_zk(
+    app_rom: &GuestPreprocessedRom,
+    app_rom_d: &[u8; 32],
+    app_init_ram: &GuestSparseInitialRam,
+    app_ram_d: &[u8; 32],
+    leaf_proof: &crate::proof_types::GuestCommittedZkProof,
+) -> Result<(), &'static str> {
+    crate::zk::verify_committed_magnetar_zk_guest_with_digests(
+        GuestRomOracle::Inline(app_rom),
+        app_rom_d,
+        app_init_ram,
+        app_ram_d,
+        leaf_proof,
+    )
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn exec_wrap_leaf_zk(
+    verifier_rom_digest: &[u8; 32],
+    verifier_init_ram_digest: &[u8; 32],
+    app_rom: &GuestPreprocessedRom,
+    app_init_ram: &GuestSparseInitialRam,
+    leaf_proof: &crate::proof_types::GuestCommittedZkProof,
+    out: &mut RecursionStatement,
+) -> Result<(), &'static str> {
+    app_rom.validate()?;
+    app_init_ram.validate(app_rom.ram_addr_bits)?;
+    let app_rom_digest = rom_digest(app_rom);
+    let app_init_ram_digest = sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits);
+    verify_inline_app_leaf_zk(
+        app_rom,
+        &app_rom_digest,
+        app_init_ram,
+        &app_init_ram_digest,
+        leaf_proof,
+    )?;
+    out.verifier_rom_digest = *verifier_rom_digest;
+    out.verifier_init_ram_digest = *verifier_init_ram_digest;
+    out.app_rom_digest = app_rom_digest;
+    out.app_init_ram_digest = app_init_ram_digest;
+    out.folded_io_digest = leaf_proof.public_io_digest();
+    out.num_verified_proofs = 1;
+    out.recursion_depth = 1;
+    Ok(())
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn exec_merge_two_zk(
+    verifier_rom_hdr: &GuestCommittedRomHeader,
+    verifier_init_ram: &GuestSparseInitialRam,
+    left_stmt: &RecursionStatement,
+    left_proof: &crate::proof_types::GuestCommittedZkProof,
+    right_stmt: &RecursionStatement,
+    right_proof: &crate::proof_types::GuestCommittedZkProof,
+    out: &mut RecursionStatement,
+) -> Result<(), &'static str> {
+    validate_merge_identities(
+        verifier_rom_hdr,
+        verifier_init_ram,
+        left_stmt,
+        right_stmt,
+        out,
+    )?;
+    verify_zk_child_stmt(verifier_rom_hdr, verifier_init_ram, out, left_stmt, left_proof)?;
+    verify_zk_child_stmt(verifier_rom_hdr, verifier_init_ram, out, right_stmt, right_proof)?;
+    let num_verified_proofs = left_stmt
+        .num_verified_proofs
+        .checked_add(right_stmt.num_verified_proofs)
+        .ok_or("proof count overflow")?;
+    set_stmt_fold(
+        out,
+        &left_stmt.folded_io_digest,
+        &right_stmt.folded_io_digest,
+        num_verified_proofs,
+        left_stmt.recursion_depth.max(right_stmt.recursion_depth) + 1,
+    );
+    Ok(())
+}
+
+#[cfg(feature = "zk")]
+#[inline(never)]
+fn exec_step_ivc_zk(
+    verifier_rom_hdr: &GuestCommittedRomHeader,
+    verifier_init_ram: &GuestSparseInitialRam,
+    prev_stmt: &RecursionStatement,
+    prev_proof: &crate::proof_types::GuestCommittedZkProof,
+    app_rom: &GuestPreprocessedRom,
+    app_init_ram: &GuestSparseInitialRam,
+    leaf_proof: &crate::proof_types::GuestCommittedZkProof,
+    out: &mut RecursionStatement,
+) -> Result<(), &'static str> {
+    validate_step_ivc_identities(
+        verifier_rom_hdr,
+        verifier_init_ram,
+        prev_stmt,
+        app_rom,
+        app_init_ram,
+        out,
+    )?;
+    verify_zk_child_stmt(verifier_rom_hdr, verifier_init_ram, out, prev_stmt, prev_proof)?;
+    verify_inline_app_leaf_zk(app_rom, &out.app_rom_digest, app_init_ram, &out.app_init_ram_digest, leaf_proof)?;
+    let num_verified_proofs = prev_stmt
+        .num_verified_proofs
+        .checked_add(1)
+        .ok_or("proof count overflow")?;
+    set_stmt_fold(
+        out,
+        &prev_stmt.folded_io_digest,
+        &leaf_proof.public_io_digest(),
+        num_verified_proofs,
+        prev_stmt.recursion_depth + 1,
+    );
+    Ok(())
+}
+
+#[inline(never)]
 pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStatement, &'static str> {
     match input {
+        #[cfg(feature = "nonzk")]
         RecursionInput::WrapLeaf {
             verifier_rom_digest,
             verifier_init_ram_digest,
@@ -2732,6 +3011,7 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
                 recursion_depth: 1,
             })
         }
+        #[cfg(feature = "nonzk")]
         RecursionInput::MergeTwo {
             verifier_rom_hdr,
             verifier_init_ram,
@@ -2740,31 +3020,19 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
             right_stmt,
             right_proof,
         } => {
-            verifier_rom_hdr.validate()?;
-            verifier_init_ram.validate(verifier_rom_hdr.ram_addr_bits)?;
-            let v_rom_d = committed_rom_digest(verifier_rom_hdr);
-            let v_ram_d =
-                sparse_initial_ram_digest(verifier_init_ram, verifier_rom_hdr.ram_addr_bits);
-            if left_stmt.verifier_rom_digest != v_rom_d
-                || left_stmt.verifier_init_ram_digest != v_ram_d
-                || right_stmt.verifier_rom_digest != v_rom_d
-                || right_stmt.verifier_init_ram_digest != v_ram_d
-            {
-                return Err("child verifier identity mismatch");
-            }
-            if left_stmt.app_rom_digest != right_stmt.app_rom_digest
-                || left_stmt.app_init_ram_digest != right_stmt.app_init_ram_digest
-            {
-                return Err("child app identity mismatch");
-            }
-            if left_stmt.num_verified_proofs == 0 || right_stmt.num_verified_proofs == 0 {
-                return Err("zero child proof count");
-            }
+            let mut out = RecursionStatement::ZERO;
+            validate_merge_identities(
+                verifier_rom_hdr,
+                verifier_init_ram,
+                left_stmt,
+                right_stmt,
+                &mut out,
+            )?;
             verify_committed_magnetar_guest_with_digests(
                 GuestRomOracle::Committed(verifier_rom_hdr),
-                &v_rom_d,
+                &out.verifier_rom_digest,
                 verifier_init_ram,
-                &v_ram_d,
+                &out.verifier_init_ram_digest,
                 left_proof,
             )?;
             if left_proof.public_io_digest() != left_stmt.digest() {
@@ -2772,32 +3040,26 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
             }
             verify_committed_magnetar_guest_with_digests(
                 GuestRomOracle::Committed(verifier_rom_hdr),
-                &v_rom_d,
+                &out.verifier_rom_digest,
                 verifier_init_ram,
-                &v_ram_d,
+                &out.verifier_init_ram_digest,
                 right_proof,
             )?;
             if right_proof.public_io_digest() != right_stmt.digest() {
                 return Err("right proof committed digest != right_stmt.digest()");
             }
-            let num_verified_proofs = left_stmt
+            out.num_verified_proofs = left_stmt
                 .num_verified_proofs
                 .checked_add(right_stmt.num_verified_proofs)
                 .ok_or("proof count overflow")?;
-            let recursion_depth = left_stmt.recursion_depth.max(right_stmt.recursion_depth) + 1;
-            Ok(RecursionStatement {
-                verifier_rom_digest: v_rom_d,
-                verifier_init_ram_digest: v_ram_d,
-                app_rom_digest: left_stmt.app_rom_digest,
-                app_init_ram_digest: left_stmt.app_init_ram_digest,
-                folded_io_digest: RecursionStatement::fold_io_digests(
-                    &left_stmt.folded_io_digest,
-                    &right_stmt.folded_io_digest,
-                ),
-                num_verified_proofs,
-                recursion_depth,
-            })
+            out.recursion_depth = left_stmt.recursion_depth.max(right_stmt.recursion_depth) + 1;
+            out.folded_io_digest = RecursionStatement::fold_io_digests(
+                &left_stmt.folded_io_digest,
+                &right_stmt.folded_io_digest,
+            );
+            Ok(out)
         }
+        #[cfg(feature = "nonzk")]
         RecursionInput::StepIvc {
             verifier_rom_hdr,
             verifier_init_ram,
@@ -2807,28 +3069,20 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
             app_init_ram,
             leaf_proof,
         } => {
-            verifier_rom_hdr.validate()?;
-            verifier_init_ram.validate(verifier_rom_hdr.ram_addr_bits)?;
-            app_rom.validate()?;
-            app_init_ram.validate(app_rom.ram_addr_bits)?;
-            let v_rom_d = committed_rom_digest(verifier_rom_hdr);
-            let v_ram_d =
-                sparse_initial_ram_digest(verifier_init_ram, verifier_rom_hdr.ram_addr_bits);
-            let app_rom_d = rom_digest(app_rom);
-            let app_ram_d = sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits);
-            if prev_stmt.verifier_rom_digest != v_rom_d
-                || prev_stmt.verifier_init_ram_digest != v_ram_d
-                || prev_stmt.app_rom_digest != app_rom_d
-                || prev_stmt.app_init_ram_digest != app_ram_d
-                || prev_stmt.num_verified_proofs == 0
-            {
-                return Err("prev_stmt identity mismatch");
-            }
+            let mut out = RecursionStatement::ZERO;
+            validate_step_ivc_identities(
+                verifier_rom_hdr,
+                verifier_init_ram,
+                prev_stmt,
+                app_rom,
+                app_init_ram,
+                &mut out,
+            )?;
             verify_committed_magnetar_guest_with_digests(
                 GuestRomOracle::Committed(verifier_rom_hdr),
-                &v_rom_d,
+                &out.verifier_rom_digest,
                 verifier_init_ram,
-                &v_ram_d,
+                &out.verifier_init_ram_digest,
                 prev_proof,
             )?;
             if prev_proof.public_io_digest() != prev_stmt.digest() {
@@ -2836,27 +3090,92 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
             }
             verify_committed_magnetar_guest_with_digests(
                 GuestRomOracle::Inline(app_rom),
-                &app_rom_d,
+                &out.app_rom_digest,
                 app_init_ram,
-                &app_ram_d,
+                &out.app_init_ram_digest,
                 leaf_proof,
             )?;
-            let num_verified_proofs = prev_stmt
+            out.num_verified_proofs = prev_stmt
                 .num_verified_proofs
                 .checked_add(1)
                 .ok_or("proof count overflow")?;
-            Ok(RecursionStatement {
-                verifier_rom_digest: v_rom_d,
-                verifier_init_ram_digest: v_ram_d,
-                app_rom_digest: app_rom_d,
-                app_init_ram_digest: app_ram_d,
-                folded_io_digest: RecursionStatement::fold_io_digests(
-                    &prev_stmt.folded_io_digest,
-                    &leaf_proof.public_io_digest(),
-                ),
-                num_verified_proofs,
-                recursion_depth: prev_stmt.recursion_depth + 1,
-            })
+            out.recursion_depth = prev_stmt.recursion_depth + 1;
+            out.folded_io_digest = RecursionStatement::fold_io_digests(
+                &prev_stmt.folded_io_digest,
+                &leaf_proof.public_io_digest(),
+            );
+            Ok(out)
+        }
+        #[cfg(feature = "zk")]
+        RecursionInput::WrapLeafZk {
+            verifier_rom_digest,
+            verifier_init_ram_digest,
+            app_rom,
+            app_init_ram,
+            leaf_proof,
+        } => {
+            let mut out = RecursionStatement {
+                verifier_rom_digest: [0; 32],
+                verifier_init_ram_digest: [0; 32],
+                app_rom_digest: [0; 32],
+                app_init_ram_digest: [0; 32],
+                folded_io_digest: [0; 32],
+                num_verified_proofs: 0,
+                recursion_depth: 0,
+            };
+            exec_wrap_leaf_zk(
+                verifier_rom_digest,
+                verifier_init_ram_digest,
+                app_rom,
+                app_init_ram,
+                leaf_proof,
+                &mut out,
+            )?;
+            Ok(out)
+        }
+        #[cfg(feature = "zk")]
+        RecursionInput::MergeTwoZk {
+            verifier_rom_hdr,
+            verifier_init_ram,
+            left_stmt,
+            left_proof,
+            right_stmt,
+            right_proof,
+        } => {
+            let mut out = *left_stmt;
+            exec_merge_two_zk(
+                verifier_rom_hdr,
+                verifier_init_ram,
+                left_stmt,
+                left_proof,
+                right_stmt,
+                right_proof,
+                &mut out,
+            )?;
+            Ok(out)
+        }
+        #[cfg(feature = "zk")]
+        RecursionInput::StepIvcZk {
+            verifier_rom_hdr,
+            verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            app_rom,
+            app_init_ram,
+            leaf_proof,
+        } => {
+            let mut out = *prev_stmt;
+            exec_step_ivc_zk(
+                verifier_rom_hdr,
+                verifier_init_ram,
+                prev_stmt,
+                prev_proof,
+                app_rom,
+                app_init_ram,
+                leaf_proof,
+                &mut out,
+            )?;
+            Ok(out)
         }
     }
 }
