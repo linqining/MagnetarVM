@@ -9,6 +9,8 @@ pub const SYS_SHA256_COMPRESS: usize = 0x0101;
 pub const SYS_KECCAK_PERMUTE: usize = 0x0102;
 pub const SYS_GF128_MUL: usize = 0x0103;
 pub const SYS_GF128_DOT16: usize = 0x0104;
+pub const SYS_MUL32_8: usize = 0x0105;
+pub const SYS_NTT_BFLY8: usize = 0x0106;
 
 #[cfg(target_arch = "riscv64")]
 #[repr(C, align(8))]
@@ -206,6 +208,107 @@ pub fn sys_gf128_dot16(acc: &mut [u64; 2], a: &[[u64; 2]; 16], b: &[[u64; 2]; 16
         }
         acc[0] = sum as u64;
         acc[1] = (sum >> 64) as u64;
+    }
+}
+
+/// Hardware-accelerated 8-lane unsigned `32 x 32 -> 64`-bit multiply (`SYS_MUL32_8`).
+/// Computes `out[i] = (a[i] as u64) * (b[i] as u64)` for `i in 0..8`.
+#[inline]
+pub fn sys_mul32_8(out: &mut [u64; 8], a: &[u32; 8], b: &[u32; 8]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        #[repr(C, align(8))]
+        struct Aligned8U32([u32; 8]);
+        if ((a.as_ptr() as usize) & 7) == 0 && ((b.as_ptr() as usize) & 7) == 0 {
+            core::arch::asm!(
+                "ecall",
+                in("a0") out.as_mut_ptr(),
+                in("a1") a.as_ptr(),
+                in("a2") b.as_ptr(),
+                in("a7") SYS_MUL32_8,
+                options(nostack),
+            );
+        } else {
+            let aa = Aligned8U32(*a);
+            let bb = Aligned8U32(*b);
+            core::arch::asm!(
+                "ecall",
+                in("a0") out.as_mut_ptr(),
+                in("a1") aa.0.as_ptr(),
+                in("a2") bb.0.as_ptr(),
+                in("a7") SYS_MUL32_8,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        for i in 0..8 {
+            out[i] = (a[i] as u64) * (b[i] as u64);
+        }
+    }
+}
+
+/// Hardware-accelerated 8-lane fused 28-bit Solinas NTT butterfly (`SYS_NTT_BFLY8`).
+///
+/// `out` holds `[u_out[0..8], v_out[0..8]]` (16 `u32`s = 8 `u64` words, 8-byte aligned).
+/// `z_and_limb` holds `zeta[0..8]` (4 `u64` words) followed by `limb` (`0` = Q0, `1` = Q1) at word 4.
+#[inline]
+pub fn sys_ntt_bfly8(
+    out: &mut [u64; 8],
+    u: &[u32; 8],
+    b: &[u32; 8],
+    z_and_limb: &[u64; 5],
+) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        #[repr(C, align(8))]
+        struct Aligned8U32([u32; 8]);
+        if ((u.as_ptr() as usize) & 7) == 0 && ((b.as_ptr() as usize) & 7) == 0 {
+            core::arch::asm!(
+                "ecall",
+                in("a0") out.as_mut_ptr(),
+                in("a1") u.as_ptr(),
+                in("a2") b.as_ptr(),
+                in("a3") z_and_limb.as_ptr(),
+                in("a7") SYS_NTT_BFLY8,
+                options(nostack),
+            );
+        } else {
+            let uu = Aligned8U32(*u);
+            let bb = Aligned8U32(*b);
+            core::arch::asm!(
+                "ecall",
+                in("a0") out.as_mut_ptr(),
+                in("a1") uu.0.as_ptr(),
+                in("a2") bb.0.as_ptr(),
+                in("a3") z_and_limb.as_ptr(),
+                in("a7") SYS_NTT_BFLY8,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let q: u64 = if (z_and_limb[4] & 1) == 0 {
+            268_369_921
+        } else {
+            268_361_729
+        };
+        let mut uo = [0u64; 8];
+        let mut vo = [0u64; 8];
+        for i in 0..8 {
+            let z = ((z_and_limb[i >> 1] >> ((i & 1) * 32)) & 0xffff_ffff) as u64;
+            let v = ((b[i] as u64) * z) % q;
+            let uv = u[i] as u64;
+            let s = uv + v;
+            uo[i] = if s >= q { s - q } else { s };
+            vo[i] = if uv >= v { uv - v } else { uv + q - v };
+        }
+        for k in 0..4 {
+            out[k] = (uo[2 * k] & 0xffff_ffff) | ((uo[2 * k + 1] & 0xffff_ffff) << 32);
+            out[4 + k] = (vo[2 * k] & 0xffff_ffff) | ((vo[2 * k + 1] & 0xffff_ffff) << 32);
+        }
     }
 }
 

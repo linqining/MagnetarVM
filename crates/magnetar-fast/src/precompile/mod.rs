@@ -7,6 +7,8 @@
 
 pub mod gf128;
 pub mod keccak;
+pub mod mul32;
+pub mod ntt_bfly;
 pub mod sha256;
 
 use crate::bus::{
@@ -42,6 +44,10 @@ pub struct PrecompileConfig {
     #[serde(default)]
     pub gf128_dot: bool,
     #[serde(default)]
+    pub mul32_8: bool,
+    #[serde(default)]
+    pub ntt_bfly8: bool,
+    #[serde(default)]
     pub hint: bool,
 }
 
@@ -53,6 +59,8 @@ impl PrecompileConfig {
             keccak: false,
             gf128: false,
             gf128_dot: false,
+            mul32_8: false,
+            ntt_bfly8: false,
             hint: false,
         }
     }
@@ -64,18 +72,26 @@ impl PrecompileConfig {
             keccak: true,
             gf128: true,
             gf128_dot: true,
+            mul32_8: true,
+            ntt_bfly8: true,
             hint: true,
         }
     }
 
     #[inline]
     pub const fn any(self) -> bool {
-        self.sha256 || self.keccak || self.gf128 || self.gf128_dot || self.hint
+        self.sha256
+            || self.keccak
+            || self.gf128
+            || self.gf128_dot
+            || self.mul32_8
+            || self.ntt_bfly8
+            || self.hint
     }
 
     #[inline]
     pub const fn any_crypto(self) -> bool {
-        self.sha256 || self.keccak || self.gf128 || self.gf128_dot
+        self.sha256 || self.keccak || self.gf128 || self.gf128_dot || self.mul32_8 || self.ntt_bfly8
     }
 
     /// Detect precompile/syscall IDs (`0x0101..0x0104`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`,
@@ -115,6 +131,8 @@ impl PrecompileConfig {
             0x0102 => cfg.keccak = true,
             0x0103 => cfg.gf128 = true,
             0x0104 => cfg.gf128_dot = true,
+            0x0105 => cfg.mul32_8 = true,
+            0x0106 => cfg.ntt_bfly8 = true,
             63 | 64 | 1000 | 1001 | 1002 | 1003 => cfg.hint = true,
             _ => {}
         };
@@ -203,6 +221,8 @@ impl PrecompileConfig {
             cfg.keccak |= seen_any_const_in_any_reg.keccak;
             cfg.gf128 |= seen_any_const_in_any_reg.gf128;
             cfg.gf128_dot |= seen_any_const_in_any_reg.gf128_dot;
+            cfg.mul32_8 |= seen_any_const_in_any_reg.mul32_8;
+            cfg.ntt_bfly8 |= seen_any_const_in_any_reg.ntt_bfly8;
             cfg.hint |= seen_any_const_in_any_reg.hint;
         }
         cfg
@@ -216,6 +236,8 @@ pub enum PrecompileKind {
     Keccak = 1,
     Gf128 = 2,
     Gf128Dot = 3,
+    Mul32x8 = 4,
+    NttBfly8 = 5,
 }
 
 #[derive(Debug, Error)]

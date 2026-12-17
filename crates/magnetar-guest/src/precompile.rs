@@ -1,7 +1,8 @@
 //! Safe wrappers around MagnetarVM hardware-accelerated cryptographic precompiles.
 
 use crate::syscall::{
-    sys_gf128_dot16, sys_gf128_mul, sys_keccak_permute, sys_sha256_compress,
+    sys_gf128_dot16, sys_gf128_mul, sys_keccak_permute, sys_mul32_8, sys_ntt_bfly8,
+    sys_sha256_compress,
 };
 
 const SHA256_IV: [u32; 8] = [
@@ -104,6 +105,19 @@ pub fn gf128_mul(mut a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
 #[inline]
 pub fn gf128_dot16(acc: &mut [u64; 2], a: &[[u64; 2]; 16], b: &[[u64; 2]; 16]) {
     sys_gf128_dot16(acc, a, b);
+}
+
+/// Compute 8 unsigned `32 x 32 -> 64`-bit products (`out[i] = (a[i] as u64) * (b[i] as u64)`)
+/// using `SYS_MUL32_8`.
+#[inline]
+pub fn mul32_8(out: &mut [u64; 8], a: &[u32; 8], b: &[u32; 8]) {
+    sys_mul32_8(out, a, b);
+}
+
+/// Compute 8 fused 28-bit Solinas NTT butterflies via `SYS_NTT_BFLY8`.
+#[inline]
+pub fn ntt_bfly8(out: &mut [u64; 8], u: &[u32; 8], b: &[u32; 8], z_and_limb: &[u64; 5]) {
+    sys_ntt_bfly8(out, u, b, z_and_limb);
 }
 
 #[cfg(test)]

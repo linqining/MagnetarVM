@@ -581,6 +581,58 @@ fn derive_mem_cont_challenges(
     derive_mem_cont_challenges_digests(rom, public_ram_digest, &digests, seg_roots, scrub_root)
 }
 
+/// Execute one segment starting at `(cur_mpc, cur_regs)` with target `window_log_cycles`.
+///
+/// If the fixed power-of-two boundary lands inside a multi-uop precompile DMA stub,
+/// rollback the segment's RAM writes and hint-tape cursor and retry with halved window
+/// `seg_log - 1` (down to `4`) so a single precompile call is never split across segments.
+#[allow(clippy::too_many_arguments)]
+fn execute_segment_aligned(
+    rom: &PreprocessedRom,
+    ram: &mut PagedRam,
+    hint_tape: &mut HintTape,
+    cur_mpc: u16,
+    cur_regs: [u64; NUM_VIRTUAL_REGS],
+    window_log_cycles: usize,
+    seg_idx: usize,
+) -> Result<(crate::rv64i::SegmentExecution, usize), ContinuationError> {
+    let saved_cursor = hint_tape.cursor();
+    let mut seg_log = window_log_cycles;
+    loop {
+        let seg_cycles = 1usize << seg_log;
+        let exec = execute_segment_in_place_with_hints(
+            rom,
+            ram,
+            SparseInitialRam::new(),
+            hint_tape,
+            cur_mpc,
+            cur_regs,
+            seg_cycles,
+            false,
+        )
+        .map_err(|e| ContinuationError::Exec(seg_idx, e))?;
+
+        if exec.halted || !rom.is_in_precompile_stub(exec.next_mpc) {
+            return Ok((exec, seg_log));
+        }
+
+        // Roll back RAM writes and hint cursor before shrinking the window.
+        let mut first_old: HashMap<u32, u64> = HashMap::with_capacity(exec.touched_addrs.len() * 2);
+        for (&addr, &old) in exec.trace.ram_addr.iter().zip(exec.trace.ram_old.iter()) {
+            first_old.entry(addr).or_insert(old);
+        }
+        for (addr, old) in first_old {
+            ram.write_word(addr, old);
+        }
+        hint_tape.set_cursor(saved_cursor);
+
+        if seg_log <= 4 {
+            return Err(ContinuationError::CrossSegmentPrecompileStub(seg_idx));
+        }
+        seg_log -= 1;
+    }
+}
+
 /// Execute `rom` across fixed windows of `2^window_log_cycles` virtual cycles, commit &
 /// prove all segments in parallel via 2-Pass `TAG_MEM_CONT` O(1) memory checking.
 pub fn prove_segmented(
@@ -611,7 +663,6 @@ pub fn prove_segmented_with_hints(
             "max_segments must be in 1..=65535",
         ));
     }
-    let window_cycles = 1usize << window_log_cycles;
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
 
     // 1. Sequential trace generation & per-segment touched-address boundary extraction
@@ -630,25 +681,20 @@ pub fn prove_segmented_with_hints(
 
     for seg_idx in 0..max_segments {
         let start_regs_sparse = regs_to_sparse(&cur_regs);
-        let exec = execute_segment_in_place_with_hints(
+        let (exec, seg_log) = execute_segment_aligned(
             rom,
             &mut ram,
-            SparseInitialRam::new(),
             hint_tape,
             cur_mpc,
             cur_regs,
-            window_cycles,
-            false,
-        )
-        .map_err(|e| ContinuationError::Exec(seg_idx, e))?;
+            window_log_cycles,
+            seg_idx,
+        )?;
 
-        let final_mpc = exec.trace.mpc[window_cycles - 1];
-        if !exec.halted && rom.is_in_precompile_stub(exec.next_mpc) {
-            return Err(ContinuationError::CrossSegmentPrecompileStub(seg_idx));
-        }
+        let final_mpc = exec.trace.mpc[(1usize << seg_log) - 1];
         let boundary = SegmentBoundary {
             seg_idx,
-            log_cycles: window_log_cycles,
+            log_cycles: seg_log,
             start_mpc: cur_mpc,
             final_mpc,
             next_mpc: exec.next_mpc,
@@ -882,7 +928,11 @@ pub fn verify_segmented(
     // 1. Validate contiguous control-flow & register boundaries across all segments
     for (s, seg) in proof.segments.iter().enumerate() {
         let b = &seg.boundary;
-        if b.seg_idx != s || b.log_cycles != proof.window_log_cycles || seg.proof.log_cycles != b.log_cycles {
+        if b.seg_idx != s
+            || b.log_cycles < 4
+            || b.log_cycles > proof.window_log_cycles
+            || seg.proof.log_cycles != b.log_cycles
+        {
             return Err(ContinuationError::Verify("segment index or log_cycles mismatch"));
         }
         if b.start_regs[0] != 0 || b.end_regs[0] != 0 {
@@ -1099,7 +1149,6 @@ pub fn prove_segmented_with_hints_zk(
             "max_segments must be in 1..=65535",
         ));
     }
-    let window_cycles = 1usize << window_log_cycles;
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
 
     // 1. Sequential trace generation & per-segment touched-address boundary extraction
@@ -1120,25 +1169,20 @@ pub fn prove_segmented_with_hints_zk(
 
     for seg_idx in 0..max_segments {
         let start_regs_sparse = regs_to_sparse(&cur_regs);
-        let exec = execute_segment_in_place_with_hints(
+        let (exec, seg_log) = execute_segment_aligned(
             rom,
             &mut ram,
-            SparseInitialRam::new(),
             hint_tape,
             cur_mpc,
             cur_regs,
-            window_cycles,
-            false,
-        )
-        .map_err(|e| ContinuationError::Exec(seg_idx, e))?;
+            window_log_cycles,
+            seg_idx,
+        )?;
 
-        let final_mpc = exec.trace.mpc[window_cycles - 1];
-        if !exec.halted && rom.is_in_precompile_stub(exec.next_mpc) {
-            return Err(ContinuationError::CrossSegmentPrecompileStub(seg_idx));
-        }
+        let final_mpc = exec.trace.mpc[(1usize << seg_log) - 1];
         let boundary = SegmentBoundary {
             seg_idx,
-            log_cycles: window_log_cycles,
+            log_cycles: seg_log,
             start_mpc: cur_mpc,
             final_mpc,
             next_mpc: exec.next_mpc,
@@ -1420,7 +1464,8 @@ pub fn verify_segmented_zk(
             return Err(ContinuationError::Verify("salted boundary commitment mismatch"));
         }
         if b.seg_idx != s
-            || b.log_cycles != proof.window_log_cycles
+            || b.log_cycles < 4
+            || b.log_cycles > proof.window_log_cycles
             || seg.proof.log_cycles != b.log_cycles
         {
             return Err(ContinuationError::Verify("segment index or log_cycles mismatch"));

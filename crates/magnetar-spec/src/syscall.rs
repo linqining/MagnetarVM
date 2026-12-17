@@ -13,3 +13,5 @@ pub const SYS_SHA256_COMPRESS: u64 = 0x0101;
 pub const SYS_KECCAK_PERMUTE: u64 = 0x0102;
 pub const SYS_GF128_MUL: u64 = 0x0103;
 pub const SYS_GF128_DOT16: u64 = 0x0104;
+pub const SYS_MUL32_8: u64 = 0x0105;
+pub const SYS_NTT_BFLY8: u64 = 0x0106;

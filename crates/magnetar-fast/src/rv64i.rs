@@ -43,17 +43,21 @@
 //!   - packed word selections, linear copies, load lane muxes, sign extension,
 //!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`, and load/store alignment!
 
-use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_HINT, TAG_KECCAK, TAG_SHA256};
+use crate::bus::{
+    TAG_GF128, TAG_GF128_DOT, TAG_HINT, TAG_KECCAK, TAG_MUL32_8, TAG_NTT_BFLY8, TAG_SHA256,
+};
 use crate::field::Gf128;
 use crate::muldiv::{MulDivEvent, MulDivOp};
 use crate::precompile::gf128::{Gf128DotEvent, Gf128Event};
 use crate::precompile::keccak::KeccakEvent;
+use crate::precompile::mul32::Mul32x8Event;
+use crate::precompile::ntt_bfly::NttBfly8Event;
 use crate::precompile::sha256::Sha256Event;
 use crate::precompile::PrecompileConfig;
 use crate::sparse_ram::{PagedRam, SparseInitialRam};
 use magnetar_spec::syscall::{
     SYS_CLOCK, SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_HINT_LEN,
-    SYS_KECCAK_PERMUTE, SYS_READ, SYS_SHA256_COMPRESS, SYS_WRITE,
+    SYS_KECCAK_PERMUTE, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_READ, SYS_SHA256_COMPRESS, SYS_WRITE,
 };
 use magnetar_spec::{decode, MachineConfig, Op, ProgramImage};
 use serde::{Deserialize, Serialize};
@@ -114,6 +118,16 @@ impl HintTape {
     #[inline]
     pub fn remaining_words(&self) -> u64 {
         self.words.len().saturating_sub(self.cursor) as u64
+    }
+
+    #[inline]
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    #[inline]
+    pub fn set_cursor(&mut self, pos: usize) {
+        self.cursor = pos.min(self.words.len());
     }
 }
 
@@ -555,14 +569,18 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
         + 2 * (cfg.sha256 as usize
             + cfg.keccak as usize
             + cfg.gf128 as usize
-            + cfg.gf128_dot as usize)
+            + cfg.gf128_dot as usize
+            + cfg.mul32_8 as usize
+            + cfg.ntt_bfly8 as usize)
         + if cfg.hint { 12 } else { 0 };
     let sha = if cfg.sha256 { 22 } else { 0 };
     let kec = if cfg.keccak { 77 } else { 0 };
     let gf = if cfg.gf128 { 10 } else { 0 };
     let gf_dot = if cfg.gf128_dot { 72 } else { 0 };
+    let mul32 = if cfg.mul32_8 { 26 } else { 0 };
+    let bfly8 = if cfg.ntt_bfly8 { 31 } else { 0 };
     let hint = if cfg.hint { 15 } else { 0 };
-    dispatch + sha + kec + gf + gf_dot + hint
+    dispatch + sha + kec + gf + gf_dot + mul32 + bfly8 + hint
 }
 
 /// Deterministically preprocess an RV64IM `ProgramImage` with explicit [`PrecompileConfig`].
@@ -1357,13 +1375,17 @@ pub fn preprocess_rv64i_with_precompiles(
             + 2 * (precompile_cfg.sha256 as usize
                 + precompile_cfg.keccak as usize
                 + precompile_cfg.gf128 as usize
-                + precompile_cfg.gf128_dot as usize)
+                + precompile_cfg.gf128_dot as usize
+                + precompile_cfg.mul32_8 as usize
+                + precompile_cfg.ntt_bfly8 as usize)
             + if precompile_cfg.hint { 12 } else { 0 };
         let sha_stub_mpc = dispatch_mpc + dispatch_uops as u16;
         let kec_stub_mpc = sha_stub_mpc + if precompile_cfg.sha256 { 22 } else { 0 };
         let gf_stub_mpc = kec_stub_mpc + if precompile_cfg.keccak { 77 } else { 0 };
         let gf_dot_stub_mpc = gf_stub_mpc + if precompile_cfg.gf128 { 10 } else { 0 };
-        let hint_read_stub_mpc = gf_dot_stub_mpc + if precompile_cfg.gf128_dot { 72 } else { 0 };
+        let mul32_8_stub_mpc = gf_dot_stub_mpc + if precompile_cfg.gf128_dot { 72 } else { 0 };
+        let ntt_bfly8_stub_mpc = mul32_8_stub_mpc + if precompile_cfg.mul32_8 { 26 } else { 0 };
+        let hint_read_stub_mpc = ntt_bfly8_stub_mpc + if precompile_cfg.ntt_bfly8 { 31 } else { 0 };
         let hint_len_stub_mpc = hint_read_stub_mpc + 2;
         let commit_stub_mpc = hint_len_stub_mpc + 2;
         let write_stub_mpc = commit_stub_mpc + 5;
@@ -1437,6 +1459,28 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(m + 1, m + 2, gf_dot_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        if precompile_cfg.mul32_8 {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_MUL32_8, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, mul32_8_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        if precompile_cfg.ntt_bfly8 {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_NTT_BFLY8, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, ntt_bfly8_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
             );
             m += 2;
@@ -1589,6 +1633,24 @@ pub fn preprocess_rv64i_with_precompiles(
                 TAG_GF128_DOT,
                 &[(10, 2), (11, 32), (12, 32)],
                 2,
+            );
+        }
+        if precompile_cfg.mul32_8 {
+            emit_dma_block(
+                &mut push_stub,
+                mul32_8_stub_mpc,
+                TAG_MUL32_8,
+                &[(11, 4), (12, 4)],
+                8,
+            );
+        }
+        if precompile_cfg.ntt_bfly8 {
+            emit_dma_block(
+                &mut push_stub,
+                ntt_bfly8_stub_mpc,
+                TAG_NTT_BFLY8,
+                &[(11, 4), (12, 4), (13, 5)],
+                8,
             );
         }
         if precompile_cfg.hint {
@@ -1897,6 +1959,10 @@ pub struct CompactTrace {
     pub gf128_events: Vec<Gf128Event>,
     /// Ordered active `SYS_GF128_DOT16` coprocessor events.
     pub gf128_dot_events: Vec<Gf128DotEvent>,
+    /// Ordered active `SYS_MUL32_8` coprocessor events.
+    pub mul32_8_events: Vec<Mul32x8Event>,
+    /// Ordered active `SYS_NTT_BFLY8` coprocessor events.
+    pub ntt_bfly8_events: Vec<NttBfly8Event>,
 }
 
 /// Compute 64-bit ripple-carry adder carries `c_1..c_64` (`c_64` at bit 63) and `sum`.
@@ -2079,6 +2145,8 @@ fn execute_window_core(
     let mut keccak_events = Vec::new();
     let mut gf128_events = Vec::new();
     let mut gf128_dot_events = Vec::new();
+    let mut mul32_8_events = Vec::new();
+    let mut ntt_bfly8_events = Vec::new();
     let mut dma_in_buf = [0u64; 66];
     let mut dma_out_buf = [0u64; 25];
 
@@ -2252,6 +2320,17 @@ fn execute_window_core(
                         dma_out_buf[1] = ev.acc_out[1];
                         gf128_dot_events.push(ev);
                     }
+                    (TAG_MUL32_8, 7) => {
+                        let ev = Mul32x8Event::from_dma_words(r2, &dma_in_buf);
+                        dma_out_buf[..8].copy_from_slice(&ev.c_words);
+                        mul32_8_events.push(ev);
+                    }
+                    (TAG_NTT_BFLY8, 12) => {
+                        let ev = NttBfly8Event::from_dma_words(r2, &dma_in_buf);
+                        dma_out_buf[0..4].copy_from_slice(&ev.u_out_words);
+                        dma_out_buf[4..8].copy_from_slice(&ev.v_out_words);
+                        ntt_bfly8_events.push(ev);
+                    }
                     _ => {}
                 }
                 None
@@ -2415,6 +2494,8 @@ fn execute_window_core(
             keccak_events,
             gf128_events,
             gf128_dot_events,
+            mul32_8_events,
+            ntt_bfly8_events,
         },
         halted,
         next_mpc: cur_mpc,

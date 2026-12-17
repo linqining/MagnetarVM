@@ -20,6 +20,8 @@ pub const TAG_GF128: u64 = 4;
 pub const TAG_MEM_CONT: u64 = 5;
 pub const TAG_HINT: u64 = 6;
 pub const TAG_GF128_DOT: u64 = 7;
+pub const TAG_MUL32_8: u64 = 8;
+pub const TAG_NTT_BFLY8: u64 = 9;
 
 #[derive(Debug, Error)]
 pub enum BusError {
