@@ -2,6 +2,17 @@
 
 MagnetarVM is an **RV64IM** binary-field zkVM designed for high single-node CPU throughput and low memory footprint, grounded in the Magnetar design (ePrint 2026/2423) and extended with 120-bit Zero-Knowledge, fixed-window continuations, and self-referential recursion / IVC.
 
+```mermaid
+flowchart LR
+    Guest["Rust #![no_std] Guest<br/>(RV64IM ELF64 + Precompiles)"] --> Exec["56 B/cyc SoA Executor<br/>+ Sparse Paged RAM (up to 2 GiB)"]
+    Exec --> Trace["Twist & Shout + Virtual Spartan<br/>+ Char-2 GKR Bus (SHA256 / Keccak / GF128)"]
+    Trace --> PCS["MosaicPCS + Ligerito RS PCS<br/>(<= 1024 bits/cyc, 120-bit Libra ZK)"]
+    PCS --> Fold["Continuations (O(1) RAM)<br/>& Self-Referential IVC / Tree"]
+    Fold --> Ver["Browser WASM (275 KiB)<br/>or EVM BN254 Settlement"]
+```
+
+For full mathematical & implementation details, see [Cryptography Deep-Dive](cryptography.md) and [Continuations, Recursion & IVC](continuations-and-recursion.md).
+
 ## 1. Execution Model (Harvard RV64IM + Virtual Instructions)
 
 - **ISA**: Full 64-bit little-endian `RV64IM` (`I` base integer + `M` multiply/divide/remainder), statically linked ELF64 binaries without compressed (`C`) or dynamic relocation sections.

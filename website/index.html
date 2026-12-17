@@ -3,82 +3,291 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MagnetarVM — Post-Quantum Binary-Field RV64IM zkVM</title>
+  <title>MagnetarVM — Edge-First, Post-Quantum Binary-Field RV64IM zkVM</title>
+  <meta name="description" content="Post-quantum GF(2^128) RV64IM zkVM proving 120-bit ZK in ~100 MiB RAM and verifying in 275 KiB browser WASM." />
+  <meta property="og:title" content="MagnetarVM — Edge-First, Post-Quantum RV64IM zkVM" />
+  <meta property="og:description" content="Client-side 120-bit ZK proofs 13x–677x faster in ~100 MiB RAM with live browser WASM and EVM settlement." />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header>
     <div class="container nav">
-      <div class="brand"><span class="brand-dot"></span> MagnetarVM</div>
+      <a class="brand" href="index.html"><span class="brand-dot"></span> MagnetarVM</a>
       <nav class="nav-links">
-        <a href="#benchmarks">Benchmarks</a>
-        <a href="#wasm-demo">Browser WASM Verifier</a>
-        <a href="#quickstart">Quickstart</a>
-        <a href="#showcase">Showcase</a>
-        <a href="../docs/README.md">Docs</a>
+        <a href="#commercial-value" data-i18n="nav_value">Why Magnetar</a>
+        <a href="#architecture" data-i18n="nav_arch">Architecture</a>
+        <a href="#benchmarks" data-i18n="nav_bench">Benchmarks</a>
+        <a href="#wasm-demo" data-i18n="nav_wasm">WASM Verifier</a>
+        <a href="#roadmap" data-i18n="nav_roadmap">Roadmap</a>
+        <a href="#quickstart" data-i18n="nav_start">Quickstart</a>
+        <a href="docs.html" data-i18n="nav_docs">Docs</a>
       </nav>
+      <div class="nav-actions">
+        <button id="lang-toggle" class="lang-btn" type="button" aria-label="Switch language">中文 / EN</button>
+      </div>
     </div>
   </header>
 
   <main>
+    <!-- Hero -->
     <section class="hero" style="border-top: none;">
       <div class="container">
-        <span class="pill">GF(2^128) · RV64IM · 120-bit ZK · Post-Quantum · Zero Trusted Setup</span>
-        <h1>Client-Side <span class="grad">120-bit ZK Proofs</span> in ~100 MiB RAM</h1>
-        <p class="hero-sub">
-          MagnetarVM is a high-throughput binary-field RV64IM zkVM powered by MosaicPCS, Ligerito Reed-Solomon PCS, Twist &amp; Shout memory checking, and GKR precompiles — engineered to prove on consumer CPUs and verify in milliseconds in the browser.
+        <span class="pill" data-i18n="hero_pill">GF(2^128) · RV64IM · 120-bit ZK · Post-Quantum · Zero Trusted Setup</span>
+        <h1 data-i18n-html="hero_title">Client-Side <span class="grad">120-bit ZK Proofs</span> in ~100 MiB RAM</h1>
+        <p class="hero-sub" data-i18n="hero_sub">
+          MagnetarVM replaces datacenter GPU clusters with consumer-grade CPU execution — proving full RV64IM Rust programs 13x–677x faster in ~100 MiB peak RAM, while verifying in milliseconds inside a 275 KiB browser WebAssembly module or on Ethereum via BN254.
         </p>
         <div class="cta-row">
-          <a class="btn btn-primary" href="#wasm-demo">Try Live Browser WASM Verifier</a>
-          <a class="btn btn-ghost" href="#benchmarks">Explore Benchmarks</a>
-          <a class="btn btn-ghost" href="#quickstart">5-Min Quickstart</a>
+          <a class="btn btn-primary" href="#wasm-demo" data-i18n="cta_wasm">Try Live Browser WASM Verifier</a>
+          <a class="btn btn-ghost" href="#commercial-value" data-i18n="cta_value">Commercial Value &amp; TCO</a>
+          <a class="btn btn-ghost" href="docs.html" data-i18n="cta_docs">Read Full Docs</a>
         </div>
 
         <div class="kpi-grid">
           <div class="kpi">
-            <div class="kpi-val">13×–677×</div>
-            <div class="kpi-label">Faster CPU 120-bit ZK proving vs SP1 v5 (44×–343× vs RISC Zero)</div>
+            <div class="kpi-val">13x–677x</div>
+            <div class="kpi-label" data-i18n="kpi_1">Faster 120-bit ZK CPU proving vs SP1 v5 (44x–343x vs RISC Zero)</div>
           </div>
           <div class="kpi">
             <div class="kpi-val">93–104 MiB</div>
-            <div class="kpi-label">Peak RSS at 65K cycles (vs 4.7–6.2 GiB SP1, 2.4 GiB RISC Zero)</div>
+            <div class="kpi-label" data-i18n="kpi_2">Peak RSS at 65K cycles (vs 4.7–6.2 GiB SP1, 2.4 GiB RISC Zero)</div>
           </div>
           <div class="kpi">
-            <div class="kpi-val">1–4 ms</div>
-            <div class="kpi-label">Native verification latency &amp; 275 KiB zero-dep WASM verifier</div>
+            <div class="kpi-val">1–4 ms / 275 KiB</div>
+            <div class="kpi-label" data-i18n="kpi_3">Native verification latency &amp; zero-dep browser WASM verifier</div>
           </div>
           <div class="kpi">
-            <div class="kpi-val">120-bit ZK</div>
-            <div class="kpi-label">Libra + Ligerito masking with self-referential tree recursion &amp; IVC</div>
+            <div class="kpi-val">120-bit PQ ZK</div>
+            <div class="kpi-label" data-i18n="kpi_4">Libra + Ligerito over GF(2^128) &amp; SHA-256 with self-referential IVC</div>
           </div>
         </div>
       </div>
     </section>
 
+    <!-- Commercial Value & Economics -->
+    <section id="commercial-value">
+      <div class="container">
+        <div class="eyebrow" data-i18n="val_eyebrow">Commercial Value &amp; Unit Economics</div>
+        <h2 data-i18n="val_title">Why ~100 MiB Client-Side Proving Changes ZK Economics</h2>
+        <p class="section-sub" data-i18n="val_sub">
+          When general-purpose zkVMs demand 4–6 GiB of RAM and 8–200s per proof, teams are forced to subsidize cloud GPU provers and custody sensitive user PII. MagnetarVM turns proving into a lightweight local capability.
+        </p>
+
+        <div class="grid-3">
+          <div class="card">
+            <span class="tag tag-emerald" data-i18n="pillar1_tag">Unit Economics</span>
+            <div class="card-title" data-i18n="pillar1_title">$0 Server Prover COGS</div>
+            <p class="card-muted" data-i18n="pillar1_body">
+              65K-cycle 120-bit ZK proofs finish in ~97 ms inside ~104 MiB RAM on standard laptops or low-cost CPU microservices. Consumer privacy apps offload 100% of compute to the edge instead of paying per-proof cloud GPU bills.
+            </p>
+          </div>
+          <div class="card">
+            <span class="tag tag-cyan" data-i18n="pillar2_tag">Privacy &amp; Compliance</span>
+            <div class="card-title" data-i18n="pillar2_title">Zero-Upload Data Sovereignty</div>
+            <p class="card-muted" data-i18n="pillar2_body">
+              Passports, JWTs, tax transcripts, and account balances enter via <code>SYS_HINT</code> strictly inside the user's local device. Only the 32-byte <code>SYS_COMMIT</code> digest ever leaves the client — cutting GDPR/CCPA data-custody scope.
+            </p>
+          </div>
+          <div class="card">
+            <span class="tag tag-violet" data-i18n="pillar3_tag">Dual Settlement</span>
+            <div class="card-title" data-i18n="pillar3_title">Browser WASM + EVM L1/L2</div>
+            <p class="card-muted" data-i18n="pillar3_body">
+              Verify natively in 1–4 ms or in any browser via the 275 KiB zero-dep WASM verifier for Web2 APIs &amp; light clients — or bridge to Ethereum via <code>MagnetarVerifier.sol</code> using domain-separated BN254 Groth16 settlement.
+            </p>
+          </div>
+        </div>
+
+        <!-- Interactive Proving TCO & Node Footprint Estimator -->
+        <div class="card mt-28">
+          <div class="tco-grid">
+            <div>
+              <span class="tag tag-cyan" data-i18n="tco_tag">Interactive TCO &amp; Capacity Estimator</span>
+              <div class="card-title" data-i18n="tco_title">Edge CPU vs. Datacenter Prover Footprint</div>
+              <p class="card-muted" data-i18n="tco_desc">
+                Select a workload from <code>stage_b.csv</code> and monthly proof volume to estimate required server compute-hours (priced at $1.50/node-hr for 12-thread CPU nodes) versus client-side Edge execution.
+              </p>
+              <div class="controls mt-20">
+                <button class="tab active" data-tco-workload="erc20_65k" type="button">65K cyc (ZK-Credential / ERC-20)</button>
+                <button class="tab" data-tco-workload="fib_1m" type="button">1M cyc (Batch Rollup)</button>
+              </div>
+              <div class="slider-row">
+                <div class="slider-head">
+                  <span data-i18n="tco_vol_lbl">Monthly Proof Volume</span>
+                  <strong id="tco-volume-val" style="font-family:var(--mono);color:var(--cyan);">1,000,000 proofs/mo</strong>
+                </div>
+                <input id="tco-volume" type="range" min="1" max="4" step="0.1" value="3" aria-label="Monthly proof volume log10(10^x)" />
+              </div>
+            </div>
+            <div>
+              <div class="tco-metrics">
+                <div class="tco-box best">
+                  <div class="tco-sys">MagnetarVM (Edge Client)</div>
+                  <div id="tco-mag-edge" class="tco-cost">$0 / mo</div>
+                  <div id="tco-mag-edge-sub" class="tco-sub">97 ms/proof · 104 MiB RAM on user CPU</div>
+                </div>
+                <div class="tco-box">
+                  <div class="tco-sys">MagnetarVM (Cloud CPU)</div>
+                  <div id="tco-mag-cloud" class="tco-cost">$40 / mo</div>
+                  <div id="tco-mag-cloud-sub" class="tco-sub">26.9 node-hrs @ $1.50/hr</div>
+                </div>
+                <div class="tco-box">
+                  <div class="tco-sys">SP1 / R0 (Cloud CPU Baseline)</div>
+                  <div id="tco-comp-cloud" class="tco-cost">$3,631 / mo</div>
+                  <div id="tco-comp-cloud-sub" class="tco-sub">89.9x–224.8x higher compute · 2.4–6.2 GiB RAM</div>
+                </div>
+              </div>
+              <p class="card-muted mt-20" style="font-size:0.8rem;" data-i18n="tco_footnote">
+                Methodology: Compute-hours = volume × measured Stage B CPU prove latency on M3 Pro (12T) ÷ 3,600s × $1.50/hr. Edge Client mode assumes proofs execute directly on users' own devices.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Honest Positioning Matrix -->
+        <div class="card mt-20">
+          <div class="card-title" data-i18n="pos_title">Honest Architectural Positioning</div>
+          <p class="card-muted" data-i18n="pos_sub">Transparent strengths and trade-offs across leading zero-knowledge systems.</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="pos_col_dim">Dimension</th>
+                  <th data-i18n="pos_col_mag">MagnetarVM (120b ZK)</th>
+                  <th data-i18n="pos_col_sp1">SP1 v5 / RISC Zero v3 (CPU)</th>
+                  <th data-i18n="pos_col_stwo">Stwo Circle STARK</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="highlight">
+                  <td data-i18n="pos_r1">Target Workload Sweet Spot</td>
+                  <td data-i18n="pos_r1_m">Edge/Client ZK, Rollup Batches, Precompile-heavy RV64IM</td>
+                  <td data-i18n="pos_r1_s">GPU-clustered SNARK-wrapped L1 proofs</td>
+                  <td data-i18n="pos_r1_w">Custom hand-written AIR circuits</td>
+                </tr>
+                <tr>
+                  <td data-i18n="pos_r2">65K Cycle Proving &amp; RAM</td>
+                  <td data-i18n="pos_r2_m"><strong>92–97 ms</strong> · <strong>94–104 MiB</strong> RSS</td>
+                  <td data-i18n="pos_r2_s">7.6–24.1 s · 2.4–6.2 GiB RSS</td>
+                  <td data-i18n="pos_r2_w">~115 ms (dedicated AIR, no general ISA)</td>
+                </tr>
+                <tr>
+                  <td data-i18n="pos_r3">Post-Quantum Security</td>
+                  <td data-i18n="pos_r3_m">Yes — Pure GF(2^128) + SHA-256 (120-bit UDR)</td>
+                  <td data-i18n="pos_r3_s">Native STARK yes; Groth16 L1 wrapper classical</td>
+                  <td data-i18n="pos_r3_w">Yes — Mersenne31 + Blake2s</td>
+                </tr>
+                <tr>
+                  <td data-i18n="pos_r4">Native Proof Size (Trade-off)</td>
+                  <td data-i18n="pos_r4_m">476–601 KiB (Web2/DA/WASM fast; needs Groth16 for L1)</td>
+                  <td data-i18n="pos_r4_s">250 KiB–6.1 MiB core; ~260 B Groth16 wrapper</td>
+                  <td data-i18n="pos_r4_w">61–254 KiB (small dedicated AIRs)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Architecture Pipeline -->
+    <section id="architecture">
+      <div class="container">
+        <div class="eyebrow" data-i18n="arch_eyebrow">Interactive System Architecture</div>
+        <h2 data-i18n="arch_title">From Standard Rust to 120-bit ZK &amp; Instant Verification</h2>
+        <p class="section-sub" data-i18n="arch_sub">
+          Click any stage in the MagnetarVM pipeline to inspect its cryptographic primitives, memory footprint bounds, and backing workspace crates.
+        </p>
+
+        <div class="card">
+          <div class="arch-svg-wrap">
+            <svg viewBox="0 0 1060 170" width="100%" height="170" role="img" aria-label="MagnetarVM architecture pipeline">
+              <defs>
+                <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+                  <path d="M0,0 L8,4 L0,8 Z" fill="#38bdf8" />
+                </marker>
+              </defs>
+              <!-- Connectors -->
+              <line x1="192" y1="85" x2="218" y2="85" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+              <line x1="406" y1="85" x2="432" y2="85" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+              <line x1="620" y1="85" x2="646" y2="85" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+              <line x1="834" y1="85" x2="860" y2="85" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+
+              <g class="arch-node active" data-arch-step="0" tabindex="0">
+                <rect x="8" y="24" width="184" height="122" rx="12" fill="#0d1526" stroke="#334155" stroke-width="1.5" />
+                <text x="24" y="52" fill="#38bdf8" font-family="monospace" font-size="11" font-weight="700">01 · GUEST ELF</text>
+                <text x="24" y="78" fill="#f8fafc" font-size="15" font-weight="700">Rust #![no_std]</text>
+                <text x="24" y="102" fill="#94a3b8" font-size="12">RV64IM + SYS_HINT</text>
+                <text x="24" y="124" fill="#94a3b8" font-family="monospace" font-size="11">magnetar-guest</text>
+              </g>
+
+              <g class="arch-node" data-arch-step="1" tabindex="0">
+                <rect x="222" y="24" width="184" height="122" rx="12" fill="#0d1526" stroke="#334155" stroke-width="1.5" />
+                <text x="238" y="52" fill="#38bdf8" font-family="monospace" font-size="11" font-weight="700">02 · TRACE &amp; BUS</text>
+                <text x="238" y="78" fill="#f8fafc" font-size="15" font-weight="700">56 B/cyc + GKR</text>
+                <text x="238" y="102" fill="#94a3b8" font-size="12">Twist/Shout + SHA/Keccak</text>
+                <text x="238" y="124" fill="#94a3b8" font-family="monospace" font-size="11">rv64i + precompile/</text>
+              </g>
+
+              <g class="arch-node" data-arch-step="2" tabindex="0">
+                <rect x="436" y="24" width="184" height="122" rx="12" fill="#0d1526" stroke="#334155" stroke-width="1.5" />
+                <text x="452" y="52" fill="#a78bfa" font-family="monospace" font-size="11" font-weight="700">03 · BINARY PCS</text>
+                <text x="452" y="78" fill="#f8fafc" font-size="15" font-weight="700">Mosaic + Ligerito</text>
+                <text x="452" y="102" fill="#94a3b8" font-size="12">GF(2^128) · Q=182</text>
+                <text x="452" y="124" fill="#94a3b8" font-family="monospace" font-size="11">&lt;= 1,024 bits/cyc</text>
+              </g>
+
+              <g class="arch-node" data-arch-step="3" tabindex="0">
+                <rect x="650" y="24" width="184" height="122" rx="12" fill="#0d1526" stroke="#334155" stroke-width="1.5" />
+                <text x="666" y="52" fill="#34d399" font-family="monospace" font-size="11" font-weight="700">04 · 120b ZK &amp; IVC</text>
+                <text x="666" y="78" fill="#f8fafc" font-size="15" font-weight="700">Libra + Recursion</text>
+                <text x="666" y="102" fill="#94a3b8" font-size="12">O(1) RAM Cont + Tree</text>
+                <text x="666" y="124" fill="#94a3b8" font-family="monospace" font-size="11">zk_sumcheck + ivc</text>
+              </g>
+
+              <g class="arch-node" data-arch-step="4" tabindex="0">
+                <rect x="864" y="24" width="188" height="122" rx="12" fill="#0d1526" stroke="#334155" stroke-width="1.5" />
+                <text x="880" y="52" fill="#fbbf24" font-family="monospace" font-size="11" font-weight="700">05 · SETTLEMENT</text>
+                <text x="880" y="78" fill="#f8fafc" font-size="15" font-weight="700">WASM &amp; EVM L1</text>
+                <text x="880" y="102" fill="#94a3b8" font-size="12">275 KiB Browser + BN254</text>
+                <text x="880" y="124" fill="#94a3b8" font-family="monospace" font-size="11">MagnetarVerifier.sol</text>
+              </g>
+            </svg>
+          </div>
+
+          <div id="arch-detail" class="arch-detail"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Benchmark Explorer -->
     <section id="benchmarks">
       <div class="container">
-        <h2>Interactive Benchmark Explorer</h2>
-        <p class="section-sub">
-          All numbers are real Apple M3 Pro (12-core) measurements from <code>benchmarks/stark_comparison/results/stage_a.csv</code> and <code>stage_b.csv</code>.
+        <div class="eyebrow" data-i18n="bench_eyebrow">Reproducible Benchmarks</div>
+        <h2 data-i18n="bench_title">Interactive Stage A &amp; Stage B Performance Explorer</h2>
+        <p class="section-sub" data-i18n="bench_sub">
+          Exact Apple M3 Pro (12-core, 150 GB/s) isolated-subprocess measurements from <code>benchmarks/stark_comparison/results/stage_a.csv</code> and <code>stage_b.csv</code>.
         </p>
 
         <div class="card">
           <div class="controls">
-            <button class="tab active" data-suite="stage_b">Stage B: zkVM vs SP1 &amp; RISC Zero</button>
-            <button class="tab" data-suite="stage_a">Stage A: PCS vs Stwo</button>
+            <button class="tab active" data-suite="stage_b" type="button">Stage B: zkVM vs SP1 &amp; RISC Zero</button>
+            <button class="tab" data-suite="stage_a" type="button">Stage A: PCS vs Stwo</button>
             <select id="workload-select" class="tab" aria-label="Workload"></select>
           </div>
           <div class="controls">
-            <button class="tab active" data-metric="prove_ms">Prove Time (ms)</button>
-            <button class="tab" data-metric="rss_mib">Peak RSS (MiB)</button>
-            <button class="tab" data-metric="verify_ms">Verify Time (ms)</button>
-            <button class="tab" data-metric="proof_kib">Proof Size (KiB)</button>
+            <button class="tab active" data-metric="prove_ms" type="button" data-i18n="m_prove">Prove Time (ms)</button>
+            <button class="tab" data-metric="rss_mib" type="button" data-i18n="m_rss">Peak RSS (MiB)</button>
+            <button class="tab" data-metric="verify_ms" type="button" data-i18n="m_verify">Verify Time (ms)</button>
+            <button class="tab" data-metric="proof_kib" type="button" data-i18n="m_size">Proof Size (KiB)</button>
           </div>
 
+          <div id="bench-highlights" class="bench-highlights"></div>
           <div id="bench-chart" class="chart"></div>
 
           <div class="table-wrap">
-            <table>
+            <table class="mono-table">
               <thead>
                 <tr>
                   <th>System</th>
@@ -95,71 +304,103 @@
       </div>
     </section>
 
+    <!-- Live Browser WASM Verifier -->
     <section id="wasm-demo">
       <div class="container">
-        <h2>Live Browser WASM Verifier</h2>
-        <p class="section-sub">
-          Verify a real <strong>120-bit Zero-Knowledge</strong> MagnetarVM proof (16-account, 32-transfer <code>rollup-batch</code> state transition) directly inside your browser using the 275 KiB zero-dependency <code>magnetar_verifier.wasm</code> binary.
+        <div class="eyebrow" data-i18n="wasm_eyebrow">Client-Side Verification</div>
+        <h2 data-i18n="wasm_title">Live 275 KiB Browser WASM 120-bit ZK Verifier</h2>
+        <p class="section-sub" data-i18n="wasm_sub">
+          Verify a real <strong>120-bit Zero-Knowledge</strong> MagnetarVM proof (16-account, 32-transfer <code>rollup-batch</code> state transition) directly in your browser using <code>assets/magnetar_verifier.wasm</code>.
         </p>
 
         <div class="card">
           <div class="controls">
-            <button id="btn-verify-ok" class="btn btn-primary">Verify Real 120-bit ZK Proof</button>
-            <button id="btn-verify-tamper" class="btn btn-danger">Flip 1 Bit &amp; Verify (Must Reject)</button>
+            <button id="btn-verify-ok" class="btn btn-primary" type="button" data-i18n="wasm_btn_ok">Verify Real 120-bit ZK Proof</button>
+            <button id="btn-verify-tamper" class="btn btn-danger" type="button" data-i18n="wasm_btn_bad">Flip 1 Bit &amp; Verify (Must Reject)</button>
           </div>
-          <div id="wasm-output" class="wasm-box">
+          <div id="wasm-output" class="wasm-box" data-i18n="wasm_placeholder">
             Click <strong>Verify Real 120-bit ZK Proof</strong> to run full Ligerito + MosaicPCS + Twist/Shout + Virtual Spartan + Libra ZK verification in WebAssembly.
           </div>
         </div>
       </div>
     </section>
 
+    <!-- Product & Engineering Roadmap -->
+    <section id="roadmap">
+      <div class="container">
+        <div class="eyebrow" data-i18n="rm_eyebrow">Execution &amp; Delivery</div>
+        <h2 data-i18n="rm_title">Product &amp; Engineering Roadmap</h2>
+        <p class="section-sub" data-i18n="rm_sub">
+          All core Phases 0–9 plus SDK, CLI, Browser WASM, and EVM bridge contracts are shipped in mainline. Next milestones focus on on-chain outer-SNARK proving, cloud x86_64 AVX-512, and GPU acceleration.
+        </p>
+
+        <div class="controls">
+          <button class="tab active" data-rm-filter="all" type="button" data-i18n="rm_all">All Phases</button>
+          <button class="tab" data-rm-filter="shipped" type="button" data-i18n="rm_shipped">Shipped (v0.1)</button>
+          <button class="tab" data-rm-filter="q1q2" type="button" data-i18n="rm_q1q2">Near-Term (Q1–Q2)</button>
+          <button class="tab" data-rm-filter="q3q4" type="button" data-i18n="rm_q3q4">Long-Term (Q3–Q4)</button>
+        </div>
+
+        <div id="roadmap-grid" class="roadmap-grid"></div>
+      </div>
+    </section>
+
+    <!-- 5-Min Quickstart -->
     <section id="quickstart">
       <div class="container">
-        <h2>5-Minute Quickstart</h2>
-        <p class="section-sub">
+        <div class="eyebrow" data-i18n="qs_eyebrow">Developer Experience</div>
+        <h2 data-i18n="qs_title">5-Minute Quickstart</h2>
+        <p class="section-sub" data-i18n="qs_sub">
           Write standard <code>#![no_std]</code> Rust guests with <code>magnetar-guest</code>, prove in 120-bit ZK with <code>magnetar-sdk</code>, and scaffold/profile via <code>cargo-magnetar</code>.
         </p>
 
         <div class="card">
-          <div class="controls">
-            <button class="tab active" data-code="guest">guest/src/main.rs</button>
-            <button class="tab" data-code="host">host/src/main.rs</button>
-            <button class="tab" data-code="cli">CLI (cargo-magnetar)</button>
+          <div class="code-head">
+            <div class="controls" style="margin-bottom:0;">
+              <button class="tab active" data-code="guest" type="button">guest/src/main.rs</button>
+              <button class="tab" data-code="host" type="button">host/src/main.rs</button>
+              <button class="tab" data-code="cli" type="button">CLI (cargo-magnetar)</button>
+            </div>
+            <button id="btn-copy-code" class="btn btn-ghost btn-sm" type="button">Copy Snippet</button>
           </div>
           <pre id="quickstart-code"></pre>
         </div>
       </div>
     </section>
 
+    <!-- Showcase Applications -->
     <section id="showcase">
       <div class="container">
-        <h2>Real-World Showcase Applications</h2>
-        <p class="section-sub">
-          End-to-end RV64IM guest + host applications included in the repository under <code>examples/apps/</code>.
+        <div class="eyebrow" data-i18n="sc_eyebrow">Reference Applications</div>
+        <h2 data-i18n="sc_title">Real-World Showcase Applications</h2>
+        <p class="section-sub" data-i18n="sc_sub">
+          Production-structured RV64IM guest + host demos checked into the repository under <code>examples/apps/</code> and <code>templates/starter/</code>.
         </p>
 
         <div class="grid-3">
           <div class="card">
-            <h3 style="color:#fff;margin-bottom:8px;">ZK-Credential</h3>
-            <p style="color:var(--muted);font-size:0.92rem;margin-bottom:12px;">
+            <span class="tag tag-cyan">4,080 cyc · 86.3 ms 120b ZK</span>
+            <div class="card-title">ZK-Credential</div>
+            <p class="card-muted" style="margin-bottom:14px;" data-i18n="sc_1">
               Client-side private Merkle membership + age-threshold (&ge; 18) + deterministic nullifier proof. Keeps identity &amp; birth year 100% hidden in ~100 MiB RAM.
             </p>
             <code>examples/apps/zk-credential/</code>
           </div>
           <div class="card">
-            <h3 style="color:#fff;margin-bottom:8px;">Rollup-Batch</h3>
-            <p style="color:var(--muted);font-size:0.92rem;margin-bottom:12px;">
+            <span class="tag tag-violet">6,360 cyc · 103.2 ms 120b ZK</span>
+            <div class="card-title">Rollup-Batch</div>
+            <p class="card-muted" style="margin-bottom:14px;" data-i18n="sc_2">
               Validates a private batch of 32 token transfers across 16 accounts, enforces balance conservation, commits pre/post state roots, and exports the live WASM fixture above.
             </p>
             <code>examples/apps/rollup-batch/</code>
           </div>
           <div class="card">
-            <h3 style="color:#fff;margin-bottom:8px;">Starter Template</h3>
-            <p style="color:var(--muted);font-size:0.92rem;margin-bottom:12px;">
-              Minimal SHA-256 precompile guest + 120-bit ZK host ready to clone or scaffold via <code>cargo magnetar new</code>.
+            <span class="tag tag-emerald">572 cyc · 5-Min Starter</span>
+            <div class="card-title">Starter &amp; Docs Hub</div>
+            <p class="card-muted" style="margin-bottom:14px;" data-i18n="sc_3">
+              Minimal SHA-256 precompile guest + 120-bit ZK host scaffoldable via <code>cargo magnetar new</code>, paired with full architecture &amp; SDK docs.
             </p>
-            <code>templates/starter/</code>
+            <a href="docs.html" style="font-family:var(--mono);font-size:0.86rem;" data-i18n="sc_docs_link">Open MagnetarVM Docs →</a>
           </div>
         </div>
       </div>
@@ -167,8 +408,8 @@
   </main>
 
   <footer>
-    <div class="container">
-      MagnetarVM · Dual-licensed under MIT OR Apache-2.0 · Built on GF(2^128), MosaicPCS, Ligerito, Twist &amp; Shout, and GKR.
+    <div class="container" data-i18n="footer_text">
+      MagnetarVM · Dual-licensed under MIT OR Apache-2.0 · GF(2^128) · MosaicPCS · Ligerito · Twist &amp; Shout · GKR · 120-bit Zero-Knowledge
     </div>
   </footer>
 

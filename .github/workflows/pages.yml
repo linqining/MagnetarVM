@@ -1,0 +1,54 @@
+name: Deploy Website to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "website/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Verify website links & assets
+        run: |
+          python3 -c '
+          import os, re
+          for root_file in ["website/index.html", "website/docs.html"]:
+              html = open(root_file).read()
+              for attr in re.findall(r"(?:src|href)=\"([^\"]+)\"", html):
+                  if attr.startswith(("http", "#", "mailto:")): continue
+                  assert not attr.startswith("/"), f"Non-relative subpath-unsafe URL {attr} in {root_file}"
+                  target = os.path.join("website", attr.split("#")[0])
+                  assert os.path.exists(target), f"Missing target {target} in {root_file}"
+          print("GitHub Pages link & subpath verification passed")
+          '
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "website"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

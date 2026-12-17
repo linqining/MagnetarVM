@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MagnetarVM Docs — Architecture, SDK, Cryptography &amp; Settlement</title>
+  <meta name="description" content="Complete technical, cryptographic, SDK, CLI, WASM, and EVM settlement documentation for MagnetarVM." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="index.html"><span class="brand-dot"></span> MagnetarVM</a>
+      <nav class="nav-links">
+        <a href="index.html#commercial-value" data-doc-i18n="nav_value">Why Magnetar</a>
+        <a href="index.html#architecture" data-doc-i18n="nav_arch">Architecture</a>
+        <a href="index.html#benchmarks" data-doc-i18n="nav_bench">Benchmarks</a>
+        <a href="index.html#wasm-demo" data-doc-i18n="nav_wasm">WASM Verifier</a>
+        <a href="index.html#roadmap" data-doc-i18n="nav_roadmap">Roadmap</a>
+        <a href="docs.html" class="active-nav" data-doc-i18n="nav_docs">Docs</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="docs-lang-toggle" class="lang-btn" type="button">中文</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="docs-shell">
+      <aside class="docs-sidebar" aria-label="Documentation Navigation">
+        <input id="docs-search" class="docs-search" type="search" placeholder="Search docs..." aria-label="Search documentation" />
+        <div id="docs-nav"></div>
+      </aside>
+
+      <article class="docs-article">
+        <div id="docs-breadcrumb" style="font-family:var(--mono);font-size:0.78rem;color:var(--muted);margin-bottom:10px;"></div>
+        <div id="docs-body"></div>
+        <div id="docs-pager" style="display:flex;justify-content:space-between;gap:12px;margin-top:32px;padding-top:20px;border-top:1px solid var(--border);flex-wrap:wrap;"></div>
+      </article>
+    </div>
+  </main>
+
+  <footer>
+    <div class="container">
+      MagnetarVM Documentation · Dual-licensed under MIT OR Apache-2.0 · <a href="index.html">Back to Home</a>
+    </div>
+  </footer>
+
+  <script src="docs-data.js"></script>
+  <script>
+    let docLang = localStorage.getItem("magnetar_lang") || "en";
+    let allPages = DOCS_GROUPS.flatMap((g) => g.pages.map((p) => ({ ...p, group: g.title })));
+    let currentPageId = (location.hash && location.hash.slice(1)) || allPages[0].id;
+    if (!allPages.some((p) => p.id === currentPageId)) currentPageId = allPages[0].id;
+
+    const NAV_I18N = {
+      en: {
+        nav_value: "Why Magnetar",
+        nav_arch: "Architecture",
+        nav_bench: "Benchmarks",
+        nav_wasm: "WASM Verifier",
+        nav_roadmap: "Roadmap",
+        nav_docs: "Docs",
+        search: "Search docs...",
+        source: "Markdown source:",
+        empty: "No matching guides.",
+        footer: 'MagnetarVM Documentation · Dual-licensed under MIT OR Apache-2.0 · <a href="index.html">Back to Home</a>',
+      },
+      zh: {
+        nav_value: "商业价值",
+        nav_arch: "系统架构",
+        nav_bench: "性能评测",
+        nav_wasm: "WASM 验证",
+        nav_roadmap: "路线图",
+        nav_docs: "文档中心",
+        search: "搜索文档（支持中英文）...",
+        source: "Markdown 源文件:",
+        empty: "未找到匹配的文档。",
+        footer: 'MagnetarVM 文档中心 · MIT OR Apache-2.0 双重开源协议 · <a href="index.html">返回首页</a>',
+      },
+    };
+
+    function renderSidebar(filterText = "") {
+      const q = filterText.trim().toLowerCase();
+      const navEl = document.getElementById("docs-nav");
+      navEl.innerHTML = DOCS_GROUPS.map((group) => {
+        const matches = group.pages.filter(
+          (p) =>
+            !q ||
+            p.title.en.toLowerCase().includes(q) ||
+            p.title.zh.toLowerCase().includes(q) ||
+            p.html.en.toLowerCase().includes(q) ||
+            p.html.zh.toLowerCase().includes(q)
+        );
+        if (!matches.length) return "";
+        return `
+          <div class="docs-group-title">${group.title[docLang]}</div>
+          ${matches
+            .map(
+              (p) => `<button type="button" class="docs-nav-item ${p.id === currentPageId ? "active" : ""}" data-page="${p.id}">${p.title[docLang]}</button>`
+            )
+            .join("")}
+        `;
+      }).join("") || `<p class="card-muted" style="font-size:0.84rem;">${NAV_I18N[docLang].empty}</p>`;
+
+      navEl.querySelectorAll("[data-page]").forEach((btn) => {
+        btn.addEventListener("click", () => selectPage(btn.dataset.page));
+      });
+    }
+
+    function selectPage(id) {
+      const idx = allPages.findIndex((p) => p.id === id);
+      const page = idx >= 0 ? allPages[idx] : allPages[0];
+      currentPageId = page.id;
+      history.replaceState(null, "", "#" + page.id);
+
+      document.getElementById("docs-breadcrumb").innerHTML = `${page.group[docLang]} · ${NAV_I18N[docLang].source} <code>${page.source}</code>`;
+      document.getElementById("docs-body").innerHTML = page.html[docLang];
+
+      const prev = idx > 0 ? allPages[idx - 1] : null;
+      const next = idx < allPages.length - 1 ? allPages[idx + 1] : null;
+      document.getElementById("docs-pager").innerHTML = `
+        <div>${prev ? `<button class="btn btn-ghost btn-sm" type="button" onclick="selectPage('${prev.id}')">← ${prev.title[docLang]}</button>` : ""}</div>
+        <div>${next ? `<button class="btn btn-ghost btn-sm" type="button" onclick="selectPage('${next.id}')">${next.title[docLang]} →</button>` : ""}</div>
+      `;
+      renderSidebar(document.getElementById("docs-search").value);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function applyDocsLang() {
+      const dict = NAV_I18N[docLang];
+      document.documentElement.lang = docLang === "zh" ? "zh-CN" : "en";
+      document.querySelectorAll("[data-doc-i18n]").forEach((el) => {
+        const k = el.dataset.docI18n;
+        if (dict[k]) el.textContent = dict[k];
+      });
+      document.getElementById("docs-search").placeholder = dict.search;
+      document.getElementById("docs-lang-toggle").textContent = docLang === "en" ? "中文" : "EN";
+      const footerEl = document.querySelector("footer .container");
+      if (footerEl) footerEl.innerHTML = dict.footer;
+      selectPage(currentPageId);
+    }
+
+    document.getElementById("docs-lang-toggle").addEventListener("click", () => {
+      docLang = docLang === "en" ? "zh" : "en";
+      localStorage.setItem("magnetar_lang", docLang);
+      applyDocsLang();
+    });
+    document.getElementById("docs-search").addEventListener("input", (e) => {
+      renderSidebar(e.target.value);
+    });
+    window.addEventListener("hashchange", () => {
+      const h = location.hash.slice(1);
+      if (allPages.some((p) => p.id === h)) selectPage(h);
+    });
+
+    applyDocsLang();
+  </script>
+</body>
+</html>
