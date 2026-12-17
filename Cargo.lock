@@ -242,6 +242,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "magnetar-verifier-wasm"
+version = "0.1.0"
+dependencies = [
+ "magnetar-fast",
+ "magnetar-spec",
+ "magnetar-verifier-guest",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -7,11 +7,16 @@ members = [
     "crates/magnetar-guest",
     "crates/magnetar-sdk",
     "crates/cargo-magnetar",
+    "crates/magnetar-verifier-wasm",
 ]
 exclude = [
     "crates/magnetar-recursion-guest",
     "templates/starter/guest",
     "templates/starter/host",
+    "examples/apps/zk-credential/guest",
+    "examples/apps/zk-credential/host",
+    "examples/apps/rollup-batch/guest",
+    "examples/apps/rollup-batch/host",
 ]
 
 [workspace.package]

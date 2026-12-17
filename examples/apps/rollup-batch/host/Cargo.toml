@@ -1,0 +1,9 @@
+[package]
+name = "rollup-batch-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+magnetar-fast = { path = "../../../../crates/magnetar-fast" }
+magnetar-sdk = { path = "../../../../crates/magnetar-sdk" }
+sha2 = "0.10"

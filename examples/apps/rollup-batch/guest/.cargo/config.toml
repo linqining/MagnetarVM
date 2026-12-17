@@ -1,0 +1,9 @@
+[build]
+target = "riscv64im-unknown-none-elf.json"
+
+[target.'cfg(target_arch = "riscv64")']
+rustflags = [
+    "-C", "code-model=medium",
+    "-C", "relocation-model=static",
+    "-C", "link-arg=-Tmemory.x",
+]

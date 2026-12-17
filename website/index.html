@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MagnetarVM — Post-Quantum Binary-Field RV64IM zkVM</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <div class="brand"><span class="brand-dot"></span> MagnetarVM</div>
+      <nav class="nav-links">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#wasm-demo">Browser WASM Verifier</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#showcase">Showcase</a>
+        <a href="../docs/README.md">Docs</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" style="border-top: none;">
+      <div class="container">
+        <span class="pill">GF(2^128) · RV64IM · 120-bit ZK · Post-Quantum · Zero Trusted Setup</span>
+        <h1>Client-Side <span class="grad">120-bit ZK Proofs</span> in ~100 MiB RAM</h1>
+        <p class="hero-sub">
+          MagnetarVM is a high-throughput binary-field RV64IM zkVM powered by MosaicPCS, Ligerito Reed-Solomon PCS, Twist &amp; Shout memory checking, and GKR precompiles — engineered to prove on consumer CPUs and verify in milliseconds in the browser.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#wasm-demo">Try Live Browser WASM Verifier</a>
+          <a class="btn btn-ghost" href="#benchmarks">Explore Benchmarks</a>
+          <a class="btn btn-ghost" href="#quickstart">5-Min Quickstart</a>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-val">13×–677×</div>
+            <div class="kpi-label">Faster CPU 120-bit ZK proving vs SP1 v5 (44×–343× vs RISC Zero)</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">93–104 MiB</div>
+            <div class="kpi-label">Peak RSS at 65K cycles (vs 4.7–6.2 GiB SP1, 2.4 GiB RISC Zero)</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">1–4 ms</div>
+            <div class="kpi-label">Native verification latency &amp; 275 KiB zero-dep WASM verifier</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">120-bit ZK</div>
+            <div class="kpi-label">Libra + Ligerito masking with self-referential tree recursion &amp; IVC</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks">
+      <div class="container">
+        <h2>Interactive Benchmark Explorer</h2>
+        <p class="section-sub">
+          All numbers are real Apple M3 Pro (12-core) measurements from <code>benchmarks/stark_comparison/results/stage_a.csv</code> and <code>stage_b.csv</code>.
+        </p>
+
+        <div class="card">
+          <div class="controls">
+            <button class="tab active" data-suite="stage_b">Stage B: zkVM vs SP1 &amp; RISC Zero</button>
+            <button class="tab" data-suite="stage_a">Stage A: PCS vs Stwo</button>
+            <select id="workload-select" class="tab" aria-label="Workload"></select>
+          </div>
+          <div class="controls">
+            <button class="tab active" data-metric="prove_ms">Prove Time (ms)</button>
+            <button class="tab" data-metric="rss_mib">Peak RSS (MiB)</button>
+            <button class="tab" data-metric="verify_ms">Verify Time (ms)</button>
+            <button class="tab" data-metric="proof_kib">Proof Size (KiB)</button>
+          </div>
+
+          <div id="bench-chart" class="chart"></div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>System</th>
+                  <th>Prove Time</th>
+                  <th>Verify Time</th>
+                  <th>Peak RSS</th>
+                  <th>Proof Size</th>
+                </tr>
+              </thead>
+              <tbody id="bench-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="wasm-demo">
+      <div class="container">
+        <h2>Live Browser WASM Verifier</h2>
+        <p class="section-sub">
+          Verify a real <strong>120-bit Zero-Knowledge</strong> MagnetarVM proof (16-account, 32-transfer <code>rollup-batch</code> state transition) directly inside your browser using the 275 KiB zero-dependency <code>magnetar_verifier.wasm</code> binary.
+        </p>
+
+        <div class="card">
+          <div class="controls">
+            <button id="btn-verify-ok" class="btn btn-primary">Verify Real 120-bit ZK Proof</button>
+            <button id="btn-verify-tamper" class="btn btn-danger">Flip 1 Bit &amp; Verify (Must Reject)</button>
+          </div>
+          <div id="wasm-output" class="wasm-box">
+            Click <strong>Verify Real 120-bit ZK Proof</strong> to run full Ligerito + MosaicPCS + Twist/Shout + Virtual Spartan + Libra ZK verification in WebAssembly.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="container">
+        <h2>5-Minute Quickstart</h2>
+        <p class="section-sub">
+          Write standard <code>#![no_std]</code> Rust guests with <code>magnetar-guest</code>, prove in 120-bit ZK with <code>magnetar-sdk</code>, and scaffold/profile via <code>cargo-magnetar</code>.
+        </p>
+
+        <div class="card">
+          <div class="controls">
+            <button class="tab active" data-code="guest">guest/src/main.rs</button>
+            <button class="tab" data-code="host">host/src/main.rs</button>
+            <button class="tab" data-code="cli">CLI (cargo-magnetar)</button>
+          </div>
+          <pre id="quickstart-code"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="showcase">
+      <div class="container">
+        <h2>Real-World Showcase Applications</h2>
+        <p class="section-sub">
+          End-to-end RV64IM guest + host applications included in the repository under <code>examples/apps/</code>.
+        </p>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3 style="color:#fff;margin-bottom:8px;">ZK-Credential</h3>
+            <p style="color:var(--muted);font-size:0.92rem;margin-bottom:12px;">
+              Client-side private Merkle membership + age-threshold (&ge; 18) + deterministic nullifier proof. Keeps identity &amp; birth year 100% hidden in ~100 MiB RAM.
+            </p>
+            <code>examples/apps/zk-credential/</code>
+          </div>
+          <div class="card">
+            <h3 style="color:#fff;margin-bottom:8px;">Rollup-Batch</h3>
+            <p style="color:var(--muted);font-size:0.92rem;margin-bottom:12px;">
+              Validates a private batch of 32 token transfers across 16 accounts, enforces balance conservation, commits pre/post state roots, and exports the live WASM fixture above.
+            </p>
+            <code>examples/apps/rollup-batch/</code>
+          </div>
+          <div class="card">
+            <h3 style="color:#fff;margin-bottom:8px;">Starter Template</h3>
+            <p style="color:var(--muted);font-size:0.92rem;margin-bottom:12px;">
+              Minimal SHA-256 precompile guest + 120-bit ZK host ready to clone or scaffold via <code>cargo magnetar new</code>.
+            </p>
+            <code>templates/starter/</code>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      MagnetarVM · Dual-licensed under MIT OR Apache-2.0 · Built on GF(2^128), MosaicPCS, Ligerito, Twist &amp; Shout, and GKR.
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

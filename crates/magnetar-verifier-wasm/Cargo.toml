@@ -1,0 +1,16 @@
+[package]
+name = "magnetar-verifier-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency WebAssembly 120-bit ZK verifier for MagnetarVM proofs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+magnetar-verifier-guest = { path = "../magnetar-verifier-guest" }
+
+[dev-dependencies]
+magnetar-fast = { path = "../magnetar-fast" }
+magnetar-spec = { path = "../magnetar-spec" }
