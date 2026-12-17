@@ -1,0 +1,9 @@
+[workspace]
+
+[package]
+name = "sp1_bench_guest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sp1-zkvm = "5.2.4"

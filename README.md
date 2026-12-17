@@ -10,7 +10,8 @@ High-speed, post-quantum RV64IM zkVM implementing **Magnetar** ([papers/magnetar
   - **GKR Bus & Coprocessors**: `bus.rs` (characteristic-2 `GF(2^128)` GKR grand-product accumulator bus), `muldiv.rs` (native 13-op RV64M coprocessor), `precompile/{mod,sha256,keccak,gf128}.rs` (bit-level R1CS coprocessors for `SYS_SHA256_COMPRESS`, `SYS_KECCAK_PERMUTE`, `SYS_GF128_MUL`, and batched `SYS_GF128_DOT16`).
   - **Continuations & Recursion**: `mem_cont.rs` ($O(1)$-boundary cross-segment offline memory checking via `TAG_MEM_CONT`), `continuation.rs` (parallel fixed-window `prove_segmented` / `verify_segmented` + `SaltedBoundaryCommitment`), `guest_wire.rs` (compact wire encoder for guest verifier hints), `tree_recursion.rs` (`CommittedProof`, `CommittedZkProof`, and self-referential `RecursiveProver::{wrap_leaf, wrap_leaf_zk, merge_two, step_ivc, prove_tree}`).
   - **120-bit Zero-Knowledge Layer**: `rng.rs` (`ZkMode`, SHA-256 CTR DRBG `ZkRng`), `zk_sumcheck.rs` (`ZkSmallVectorPcs`, Libra-style masked sumchecks, Beaver `BlindedProductProof`, shared `ZkProverCtx` / `ZkVerifierCtx`), end-to-end `prove_magnetar_zk*` / `verify_magnetar_zk*` in `magnetar.rs`, and `tests/zk_e2e.rs`.
-  - **Benchmarks & Examples**: `workloads.rs`, `examples/bench_magnetar.rs`, `examples/bench_pcs.rs`, `examples/bench_recursion.rs`, `examples/profile_guest.rs`.
+  - **Benchmarks & Examples**: `workloads.rs`, `examples/bench_magnetar.rs`, `examples/bench_pcs.rs`, `examples/bench_recursion.rs`, `examples/bench_stark_suite.rs`, `examples/profile_guest.rs`.
+- `benchmarks/stark_comparison`: Cross-system STARK & zkVM benchmark suite comparing **MagnetarVM** vs **Stwo v2.3.0**, **SP1 v5.2.4**, and **RISC Zero v3.2.0** (`run_stage_a.sh`, `run_stage_b.sh`, `render_report.py`, [REPORT.md](benchmarks/stark_comparison/REPORT.md)).
 - `crates/magnetar-spec`: RV64I/M/A/C/F/D instruction codec, syscall ABI (`SYS_SHA256_COMPRESS`, `SYS_KECCAK_PERMUTE`, `SYS_GF128_MUL`, `SYS_GF128_DOT16`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`, `SYS_EXIT`), `ProgramImage`, and `MachineConfig`.
 - `crates/magnetar-verifier-guest`: Zero-dependency `#![no_std]` recursive verifier crate (`verify_magnetar_guest`, `verify_magnetar_guest_committed_rom`, `execute_recursion_step`) plus feature-gated ZK verifier parity (`zk.rs`, enabled by default feature `zk`).
 - `crates/magnetar-recursion-guest`: Bare-metal pure-RV64I (`riscv64i-unknown-none-elf`) self-referential recursive verifier binary (`build-elf.sh`, built with `default-features = false` to stay `<= 131,072` B `.text`).
@@ -96,6 +97,34 @@ All core protocol, engineering, recursion, zero-knowledge, and benchmark phases 
 | `step_ivc` (depth 2, self-referential) | 31,725,250 ($2^{25}$, 94.5%) | `30,056` / `268,121` / `13,737` | 153.76 s | 29.96 ms | 953.7 KiB | 7.13 GiB |
 | `merge_two` (guest exec profile) | 54,191,553 ($2^{26}$, 80.8%) | `55,016` / `449,236` / `24,344` | — | — | — | — |
 
+### Cross-System STARK & zkVM Comparison (Apple M3 Pro, CPU-Only 12 Threads)
+
+All systems were compiled as native `arm64` binaries (`RUSTFLAGS="-C target-cpu=native"`) and executed in isolated subprocesses wrapped with `/usr/bin/time -l` to measure exact per-run `maximum resident set size`. Full 95-row CSV datasets and analysis live in [`benchmarks/stark_comparison/REPORT.md`](benchmarks/stark_comparison/REPORT.md) ([`stage_a.csv`](benchmarks/stark_comparison/results/stage_a.csv), [`stage_b.csv`](benchmarks/stark_comparison/results/stage_b.csv)).
+
+#### 1. PCS & Dedicated AIR Comparison (MagnetarVM vs Stwo v2.3.0 Circle STARK)
+
+- **Tier 1 PCS (`64 MiB` raw witness, rate 1/4 aligned at `120-bit` security)**:
+  - **Magnetar Ligerito (`none` / `zk`)**: Commit `115.30` / `108.90 ms`, Total Prove **`133.76` / `135.76 ms`** (`478.47` / `471.43 MiB/s`), Verify `0.83` / `1.02 ms`, Proof `334.8` / `401.3 KiB`, Peak RSS `441.72` / `463.84 MiB`.
+  - **Stwo Circle PCS (`aligned_120b`, blowup=4, `pow_bits=20`)**: Commit `270.21 ms`, Total Prove `1,306.74 ms` (`48.98 MiB/s`, **9.6×–9.8× slower**), Verify `2.61 ms`, Proof **`218.3 KiB`**, Peak RSS `1,619.17 MiB` (**3.5×–3.7× higher**). Under `default_96b` (blowup=2, `pow_bits=26`), Stwo proves `64 MiB` in `958.58 ms` (`891.81 MiB` RSS, `254.3 KiB` proof).
+- **Tier 2 Dedicated AIR vs General RV64IM zkVM (`120-bit`, `aligned_120b`)**:
+  - **Bitwise Hash**: Stwo's dedicated `blake2s` AIR proves `4,096` instances in `2,450.62 ms` (`1,671.41 inst/s`, `738.5 KiB` proof, `1,489.66 MiB` RSS); Magnetar's RV64IM zkVM with GKR precompiles proves `1,024` SHA-256 blocks in `671.38 ms` (`none`, `1,525.21 blocks/s`, `307.95 MiB` RSS) / `780.78 ms` (`zk`, `1,311.51 blocks/s`, `324.44 MiB` RSS) and `256` Keccak-f[1600] permutations in `1,003.80 ms` (`none`) / `823.01 ms` (`zk`). *(Note: Stwo v2.3.0 `poseidon` is marked `#[ignore = "AIRs with constraint degree >= 2 are not supported yet in the lifted protocol."]`, so only `blake2s` and `wide_fibonacci` are benchmarked.)*
+  - **Arithmetic (`1,048,576` steps/cycles)**: Stwo's dedicated `wide_fibonacci` AIR proves in `111.67 ms` (`9.39 Mstep/s`, `110.8 KiB` proof, `37.66 MiB` RSS, without general ISA decode or Twist RAM), while MagnetarVM proves a full RV64IM `fibonacci` trace in `1,068.21 ms` (`none`) / `1,054.59 ms` (`zk`).
+
+#### 2. General-Purpose zkVM Head-to-Head (MagnetarVM vs SP1 v5.2.4 vs RISC Zero v3.2.0)
+
+Identical Rust guest iteration counts and native SHA-256/Keccak precompiles on Apple M3 Pro (12 CPU threads; SP1 `ProverClient::builder().cpu().build()`, RISC Zero `LocalProver` CPU-only without Metal GPU):
+
+| Workload | MagnetarVM `none` / `zk` (120b) | SP1 v5.2.4 `core` (100b) | RISC Zero v3.2.0 `composite` (100b) | Verify (Mag-ZK / SP1 / R0) | Proof Size (Mag-ZK / SP1 / R0) |
+|---|---:|---:|---:|---:|---:|
+| `sha256_precompile` (1,024 blocks) | 671.4 / **780.8 ms** (324 MiB) | 21,501.9 ms (**27.5×**, 4,533 MiB) | 34,065.7 ms (**43.6×**, 1,822 MiB) | 14.9 / 391.0 / 13.0 ms | 587 / 5,541 / 250 KiB |
+| `keccak_precompile` (256 perms) | 1,003.8 / **823.0 ms** (490 MiB) | 10,732.2 ms (**13.0×**, 3,735 MiB) | 91,018.7 ms (**110.6×**, 4,022 MiB) | 17.7 / 559.3 / 23.1 ms | 589 / 5,650 / 480 KiB |
+| `fibonacci` (209,708 iters / 1M Mag cyc) | 1,068.2 / **1,054.6 ms** (1,427 MiB) | 36,978.6 ms (**35.1×**, 5,848 MiB) | 202,993.7 ms (**192.5×**, 6,509 MiB) | 3.9 / 404.2 / 36.5 ms | 601 / 6,080 / 788 KiB |
+| `erc20-mixed-block` (2,336 tx / 65K Mag cyc) | 96.9 / **96.9 ms** (104 MiB) | 8,713.6 ms (**89.9×**, 6,165 MiB) | 21,788.1 ms (**224.8×**, 2,376 MiB) | 3.2 / 133.7 / 11.6 ms | 476 / 1,757 / 250 KiB |
+| `stream-copy` (7,274 words / 65K Mag cyc) | 85.9 / **97.4 ms** (101 MiB) | 7,590.6 ms (**78.0×**, 6,241 MiB) | 23,360.4 ms (**240.0×**, 2,377 MiB) | 4.0 / 138.6 / 13.2 ms | 480 / 1,757 / 250 KiB |
+| `hot-cell-inc` (13,094 ops / 65K Mag cyc) | 78.5 / **92.2 ms** (94 MiB) | 7,907.7 ms (**85.8×**, 4,717 MiB) | 24,068.2 ms (**261.2×**, 2,374 MiB) | 3.2 / 141.7 / 12.5 ms | 482 / 1,757 / 250 KiB |
+| `hint_commit_zk` (1 hint + commit) | **8.9 ms** (12.3 MiB) | 6,040.3 ms (**676.7×**, 5,136 MiB) | 3,064.7 ms (**343.3×**, 320 MiB) | 2.4 / 141.2 / 10.1 ms | 226 / 1,757 / 205 KiB |
+| `erc20-mixed-block` *(recursion compressed/succinct)* | — | 16,127.8 ms (5,907 MiB) | 34,605.7 ms (2,438 MiB) | 66.4 / 11.3 ms | 1,285 / 218 KiB |
+
 ## Build, Test & Benchmark
 
 ```bash
@@ -119,4 +148,9 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example 
 
 # Benchmark 2^22 cycles with memory footprint measurement
 /usr/bin/time -l env RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 22 erc20
+
+# Run Stage A (MagnetarVM vs Stwo Circle STARK) and Stage B (SP1 v5.2.4 + RISC Zero v3.2.0) comparisons and render REPORT.md
+bash benchmarks/stark_comparison/run_stage_a.sh
+bash benchmarks/stark_comparison/run_stage_b.sh
+python3 benchmarks/stark_comparison/render_report.py
 ```

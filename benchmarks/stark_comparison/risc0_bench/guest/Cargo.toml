@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "risc0_bench_guest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+risc0-circuit-keccak = { version = "4.2.0", default-features = false }
+risc0-zkp = { version = "3.0.6", default-features = false }
+risc0-zkvm = { version = "3.2.0", default-features = false }
+risc0-zkvm-platform = "2.2.3"

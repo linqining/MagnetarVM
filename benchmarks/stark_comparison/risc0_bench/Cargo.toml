@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["host"]
+exclude = ["guest"]
+
+[patch.crates-io]
+risc0-sys = { path = "patches/risc0-sys" }
