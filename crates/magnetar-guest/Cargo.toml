@@ -1,0 +1,13 @@
+[package]
+name = "magnetar-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bare-metal #![no_std] guest runtime, I/O, and hardware precompile wrappers for MagnetarVM"
+
+[features]
+default = ["rt"]
+# Enables the bare-metal riscv64 `_start`, bump/segregated `#[global_allocator]`, and `#[panic_handler]`.
+rt = []
+
+[dependencies]

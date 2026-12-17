@@ -1,0 +1,7 @@
+[package]
+name = "starter-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+magnetar-sdk = { path = "../../../crates/magnetar-sdk" }

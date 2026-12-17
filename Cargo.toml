@@ -4,9 +4,14 @@ members = [
     "crates/magnetar-spec",
     "crates/magnetar-fast",
     "crates/magnetar-verifier-guest",
+    "crates/magnetar-guest",
+    "crates/magnetar-sdk",
+    "crates/cargo-magnetar",
 ]
 exclude = [
     "crates/magnetar-recursion-guest",
+    "templates/starter/guest",
+    "templates/starter/host",
 ]
 
 [workspace.package]
@@ -23,6 +28,7 @@ thiserror = "2"
 
 magnetar-spec = { path = "crates/magnetar-spec" }
 magnetar-fast = { path = "crates/magnetar-fast" }
+magnetar-sdk = { path = "crates/magnetar-sdk" }
 
 [profile.release]
 lto = "thin"

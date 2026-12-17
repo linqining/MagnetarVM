@@ -54,6 +54,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
+name = "cargo-magnetar"
+version = "0.1.0"
+dependencies = [
+ "magnetar-fast",
+ "magnetar-sdk",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -195,6 +203,22 @@ dependencies = [
  "libc",
  "magnetar-spec",
  "rayon",
+ "serde",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "magnetar-guest"
+version = "0.1.0"
+
+[[package]]
+name = "magnetar-sdk"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "magnetar-fast",
+ "magnetar-spec",
  "serde",
  "sha2",
  "thiserror",

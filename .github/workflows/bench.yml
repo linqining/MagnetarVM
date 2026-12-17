@@ -1,0 +1,39 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      log_cycles:
+        description: "Log2 cycle count for bench_magnetar (e.g. 16 or 18)"
+        required: false
+        default: "16"
+      mode:
+        description: "ZK mode: none, zk, or compare"
+        required: false
+        default: "compare"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Benchmark (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run bench_magnetar
+        env:
+          RUSTFLAGS: "-C target-cpu=native"
+        run: |
+          cargo run --release -p magnetar-fast --example bench_magnetar -- \
+            ${{ github.event.inputs.log_cycles || '16' }} all ${{ github.event.inputs.mode || 'compare' }} \
+            | tee bench_magnetar.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench_magnetar.txt
