@@ -10,7 +10,8 @@ use crate::transcript::{verify_sumcheck, GuestSumcheckProof, GuestSumcheckRound}
 use crate::{GuestGf128, GuestSha256, GuestTranscript};
 
 pub const LIGERITO_LOG_INV_RATE: usize = 2;
-pub const LIGERITO_QUERIES_120BIT: usize = 182;
+pub const LIGERITO_QUERIES_120BIT: usize = 195;
+pub const LIGERITO_QUERIES_128BIT: usize = 195;
 pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
 pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 

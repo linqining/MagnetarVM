@@ -52,7 +52,7 @@ pub const LIGERITO_ZK_BLIND_ROWS: usize = 256;
 pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 10;
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
 pub const ZK_SMALL_LOG_INV_RATE: usize = 2;
-pub const ZK_SMALL_QUERIES_120BIT: usize = 182;
+pub const ZK_SMALL_QUERIES_120BIT: usize = 195;
 
 // ============================================================================
 // Proof Types

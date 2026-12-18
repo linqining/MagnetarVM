@@ -33,17 +33,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Rate `1/4` (`log_inv_rate = 2`) => unique-decoding radius `delta/2 = 3/8`.
-/// `Q = 182` queries gives `(5/8)^182 = 2^(-123.41)` per level, so even union-bounded
-/// across 4 recursive levels, query soundness error is `< 2^(-121.4) < 2^(-120)`.
+/// `Q = 195` queries gives `(5/8)^195 = 2^(-132.23)` per level, so even union-bounded
+/// across 4 recursive levels, query soundness error is `< 2^(-130.2) < 2^(-128)` (strict NIST Level 1).
 /// Note on BCIKS20 proven UDR proximity gap over `GF(2^128)`: the additive field-size
 /// term `k_0 * (3/8) * N_0 / 2^128` yields ~104–110 bits of *strictly provable* UDR
-/// soundness at `log_size = 20..25` alongside >121-bit query soundness.
+/// soundness at `log_size = 20..25` alongside >130-bit query soundness.
 pub const LIGERITO_LOG_INV_RATE: usize = 2;
-pub const LIGERITO_QUERIES_120BIT: usize = 182;
+pub const LIGERITO_QUERIES_120BIT: usize = 195;
+pub const LIGERITO_QUERIES_128BIT: usize = 195;
 pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
 pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 /// Number of independent uniform random rows prepended in low-degree basis positions
-/// (`0..256 > Q = 182`) in ZK-Ligerito for 120-bit information-theoretic query blinding.
+/// (`0..256 > Q = 195`) in ZK-Ligerito for information-theoretic query blinding.
 pub const LIGERITO_ZK_BLIND_ROWS: usize = 256;
 pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 10;
 

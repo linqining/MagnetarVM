@@ -11,10 +11,10 @@ use crate::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B > Q = 182`).
+/// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B = 256 > Q = 195`).
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
 pub const ZK_SMALL_LOG_INV_RATE: usize = 2;
-pub const ZK_SMALL_QUERIES_120BIT: usize = 182;
+pub const ZK_SMALL_QUERIES_120BIT: usize = 195;
 
 // ============================================================================
 // 1. Characteristic-2 Libra Mask Polynomial & Masked Sumcheck
