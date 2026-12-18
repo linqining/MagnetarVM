@@ -318,6 +318,21 @@ pub fn prove_coproc_r1cs(
     (proof, claim)
 }
 
+/// Prove ONLY the Dual-R1CS `s1 + s2` relations in 120-bit ZK mode (standalone custom-gate mode,
+/// no RV64I CPU / RAM Twist / Bytecode Shout overhead).
+pub fn prove_coproc_r1cs_zk(
+    spec: &CoprocSpec,
+    comp_id: usize,
+    flat_rows: &[u64],
+    log_rows: usize,
+    zk: &mut ZkProverCtx,
+    transcript: &mut Transcript,
+) -> (CoprocR1csProof, ZkBitClaim) {
+    let (proof, _, zk_claim) =
+        prove_coproc_r1cs_inner(spec, comp_id, flat_rows, log_rows, Some(zk), transcript);
+    (proof, zk_claim.expect("zk mode emits ZkBitClaim"))
+}
+
 /// Inner coprocessor R1CS prover with optional shared ZK prover context.
 pub(crate) fn prove_coproc_r1cs_inner(
     spec: &CoprocSpec,
@@ -901,6 +916,18 @@ pub fn verify_coproc_r1cs(
 ) -> Result<BitClaim, PrecompileError> {
     let (claim, _) = verify_coproc_r1cs_inner(spec, comp_id, proof, None, transcript)?;
     Ok(claim)
+}
+
+/// Statement-only 120-bit ZK verifier for `CoprocR1csProof` -> `MosaicPCS` `ZkVerifyBitClaim`.
+pub fn verify_coproc_r1cs_zk(
+    spec: &CoprocSpec,
+    comp_id: usize,
+    proof: &CoprocR1csProof,
+    zk: &mut ZkVerifierCtx<'_>,
+    transcript: &mut Transcript,
+) -> Result<ZkVerifyBitClaim, PrecompileError> {
+    let (_, zk_claim) = verify_coproc_r1cs_inner(spec, comp_id, proof, Some(zk), transcript)?;
+    Ok(zk_claim.expect("zk mode emits ZkVerifyBitClaim"))
 }
 
 /// Inner coprocessor R1CS verifier with optional shared ZK verifier context.
