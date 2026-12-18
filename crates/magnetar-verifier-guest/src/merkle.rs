@@ -27,21 +27,18 @@ pub(crate) fn sha256_state_to_hash_into(state: &[u32; 8], out: &mut Hash) {
     if ((state.as_ptr() as usize) & 7) == 0 && ((out.as_ptr() as usize) & 7) == 0 {
         const M1: u64 = 0x00ff_00ff_00ff_00ff;
         const M2: u64 = 0x0000_ffff_0000_ffff;
+        #[inline(always)]
+        fn bswap32x2(x: u64) -> u64 {
+            let t = ((x >> 8) & M1) | ((x & M1) << 8);
+            ((t >> 16) & M2) | ((t & M2) << 16)
+        }
         let src = state.as_ptr() as *const u64;
         let dst = out.as_mut_ptr() as *mut u64;
         unsafe {
-            let x0 = *src;
-            let t0 = ((x0 >> 8) & M1) | ((x0 & M1) << 8);
-            *dst = ((t0 >> 16) & M2) | ((t0 & M2) << 16);
-            let x1 = *src.add(1);
-            let t1 = ((x1 >> 8) & M1) | ((x1 & M1) << 8);
-            *dst.add(1) = ((t1 >> 16) & M2) | ((t1 & M2) << 16);
-            let x2 = *src.add(2);
-            let t2 = ((x2 >> 8) & M1) | ((x2 & M1) << 8);
-            *dst.add(2) = ((t2 >> 16) & M2) | ((t2 & M2) << 16);
-            let x3 = *src.add(3);
-            let t3 = ((x3 >> 8) & M1) | ((x3 & M1) << 8);
-            *dst.add(3) = ((t3 >> 16) & M2) | ((t3 & M2) << 16);
+            *dst = bswap32x2(*src);
+            *dst.add(1) = bswap32x2(*src.add(1));
+            *dst.add(2) = bswap32x2(*src.add(2));
+            *dst.add(3) = bswap32x2(*src.add(3));
         }
         return;
     }

@@ -1,13 +1,12 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
 
-use magnetar_verifier_guest::proof_types::decode_recursion_input;
-use magnetar_verifier_guest::vm_verify::execute_recursion_step;
+use magnetar_verifier_guest::proof_types::WireReader;
+use magnetar_verifier_guest::vm_verify::execute_recursion_from_reader;
 use magnetar_verifier_guest::{sys_commit, sys_exit, sys_hint_read};
 
 // ============================================================================
@@ -365,29 +364,11 @@ pub extern "C" fn rust_main() {
     if byte_len == 0 || byte_len > (32 << 20) {
         trap();
     }
-    let word_count = (byte_len + 7) / 8;
-    let mut words: Vec<u64> = Vec::with_capacity(word_count);
-    unsafe {
-        let mut ptr = words.as_mut_ptr();
-        for _ in 0..word_count {
-            ptr.write(sys_hint_read());
-            ptr = ptr.add(1);
-        }
-        words.set_len(word_count);
-    }
-    let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, byte_len) };
-
-    let input = match decode_recursion_input(buf) {
-        Ok(v) => v,
-        Err(_) => trap(),
-    };
-    drop(words);
-
-    let stmt = match execute_recursion_step(&input) {
+    let mut reader = WireReader::from_hint(byte_len);
+    let stmt = match execute_recursion_from_reader(&mut reader) {
         Ok(s) => s,
         Err(_) => trap(),
     };
-    core::mem::forget(input);
     let digest = stmt.digest();
     sys_commit(&digest);
     sys_exit(0);

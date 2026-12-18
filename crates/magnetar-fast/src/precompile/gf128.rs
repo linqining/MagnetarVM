@@ -5,7 +5,7 @@
 //!   Row 0: `A_pack * B_pack = C_pack` in `F_2[X] / (X^128 + X^7 + X^2 + X + 1)`
 //!   Rows 1..3: `(1 + en) * A_pack = 0`, `(1 + en) * B_pack = 0`, `(1 + en) * C_pack = 0`.
 
-use crate::bus::{TAG_GF128, TAG_GF128_DOT};
+use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16};
 use crate::field::Gf128;
 use crate::precompile::{
     check_coproc_r1cs, CoprocSpec, PrecompileKind, BIT_COPROC_EN, W_COPROC_CID, W_COPROC_CTRL,
@@ -289,6 +289,119 @@ pub fn pack_gf128_dot_rows(events: &[Gf128DotEvent], log_rows: usize) -> Vec<u64
     flat
 }
 
+// =============================================================================
+// 16-Lane Elementwise GF(2^128) Multiply Precompile (`SYS_GF128_MUL16 = 0x0107`)
+// =============================================================================
+
+pub const GF128_MUL16_ROW_LOG_BITS: usize = 13; // 8,192 bits = 128 x u64
+pub const GF128_MUL16_ROW_WORDS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gf128Mul16Event {
+    pub call_id: u64,
+    pub a: [[u64; 2]; 16],
+    pub b: [[u64; 2]; 16],
+    pub c: [[u64; 2]; 16],
+}
+
+impl Gf128Mul16Event {
+    #[inline]
+    fn from_raw_128(limbs: [u64; 2]) -> Gf128 {
+        Gf128((limbs[0] as u128) | ((limbs[1] as u128) << 64))
+    }
+
+    #[inline]
+    fn to_raw_128(v: Gf128) -> [u64; 2] {
+        [v.0 as u64, (v.0 >> 64) as u64]
+    }
+
+    pub fn eval(call_id: u64, a: [[u64; 2]; 16], b: [[u64; 2]; 16]) -> Self {
+        let mut c = [[0u64; 2]; 16];
+        for i in 0..16 {
+            let p = Self::from_raw_128(a[i]) * Self::from_raw_128(b[i]);
+            c[i] = Self::to_raw_128(p);
+        }
+        Self { call_id, a, b, c }
+    }
+
+    /// Evaluate directly from 64 raw 64-bit DMA input words: `[a[0..16] (32), b[0..16] (32)]`.
+    pub fn from_dma_words(call_id: u64, words: &[u64; 66]) -> Self {
+        let mut a = [[0u64; 2]; 16];
+        let mut b = [[0u64; 2]; 16];
+        for i in 0..16 {
+            a[i] = [words[2 * i], words[2 * i + 1]];
+            b[i] = [words[32 + 2 * i], words[32 + 2 * i + 1]];
+        }
+        Self::eval(call_id, a, b)
+    }
+}
+
+/// Build static `CoprocSpec` for `SYS_GF128_MUL16`:
+/// - `16` `s2` rows (`s2_log_rows = 4`, `0` `s1` rows): `A_i * B_i = C_i` for `i = 0..16`.
+/// - `in`: 64 beats (`a` words `2..34`, `b` words `34..66`, `in_log_beats = 6`).
+/// - `out`: 32 beats (`c` words `66..98`, `out_log_beats = 5`).
+pub fn gf128_mul16_coproc_spec() -> CoprocSpec {
+    let pack_128 = |start_word: usize| -> Vec<(u16, Gf128)> {
+        let mut terms = Vec::with_capacity(128);
+        let base = start_word * 64;
+        for i in 0..128 {
+            terms.push(((base + i) as u16, Gf128(1u128 << i)));
+        }
+        terms
+    };
+
+    let mut s2_rows = Vec::with_capacity(16);
+    for i in 0..16 {
+        s2_rows.push(SparseRow {
+            a: pack_128(2 + 2 * i),
+            b: pack_128(34 + 2 * i),
+            c: pack_128(66 + 2 * i),
+        });
+    }
+
+    let in_beat_valid = vec![1u8; 64];
+    let in_beat_word_cols = (0..64).map(|b| Some(2 + b)).collect();
+    let out_beat_valid = vec![1u8; 32];
+    let out_beat_word_cols = (0..32).map(|b| Some(66 + b)).collect();
+
+    CoprocSpec {
+        kind: PrecompileKind::Gf128Mul16,
+        tag: TAG_GF128_MUL16,
+        row_log_bits: GF128_MUL16_ROW_LOG_BITS,
+        bus_col_log_bits: GF128_MUL16_ROW_LOG_BITS,
+        s1_log_rows: 0,
+        s2_log_rows: 4,
+        s1_rows: Vec::new(),
+        s2_rows,
+        in_log_beats: 6,
+        in_beat_valid,
+        in_beat_word_cols,
+        out_log_beats: 5,
+        out_beat_valid,
+        out_beat_word_cols,
+    }
+}
+
+pub fn pack_gf128_mul16_rows(events: &[Gf128Mul16Event], log_rows: usize) -> Vec<u64> {
+    let t_m = 1usize << log_rows;
+    assert!(events.len() <= t_m);
+    let mut flat = vec![0u64; t_m * GF128_MUL16_ROW_WORDS];
+    flat.par_chunks_exact_mut(GF128_MUL16_ROW_WORDS)
+        .enumerate()
+        .for_each(|(i, row)| {
+            if let Some(ev) = events.get(i) {
+                row[W_COPROC_CTRL] = 1u64 << BIT_COPROC_EN;
+                row[W_COPROC_CID] = ev.call_id;
+                for k in 0..16 {
+                    row[2 + 2 * k..4 + 2 * k].copy_from_slice(&ev.a[k]);
+                    row[34 + 2 * k..36 + 2 * k].copy_from_slice(&ev.b[k]);
+                    row[66 + 2 * k..68 + 2 * k].copy_from_slice(&ev.c[k]);
+                }
+            }
+        });
+    flat
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +557,64 @@ mod tests {
         // Tamper `acc_out` MUST fail R1CS!
         let mut bad_flat = flat.clone();
         bad_flat[100] ^= 1;
+        assert!(check_coproc_r1cs(&spec, &bad_flat).is_err());
+    }
+
+    #[test]
+    fn gf128_mul16_r1cs_and_mosaic_end_to_end() {
+        let spec = gf128_mul16_coproc_spec();
+        let mut events = Vec::new();
+        for c in 0..5u64 {
+            let mut a = [[0u64; 2]; 16];
+            let mut b = [[0u64; 2]; 16];
+            for i in 0..16 {
+                a[i] = [(i as u64 + 1) * 0x0102_0304 + c, 0x8000_0000_0000_0000u64 ^ (i as u64)];
+                b[i] = [0xdead_beef_0000_0000u64 + (i as u64) * 19, 0x0011_2233_4455_6677 ^ c];
+            }
+            events.push(Gf128Mul16Event::eval(c + 1, a, b));
+        }
+
+        let log_rows = 4;
+        let flat = pack_gf128_mul16_rows(&events, log_rows);
+        check_coproc_r1cs(&spec, &flat).unwrap();
+
+        let layout = MosaicLayout::from_log_bits(&[log_rows + spec.row_log_bits]).unwrap();
+        let mut packed = vec![Gf128::ZERO; layout.packed_len()];
+        pack_coproc_component(&spec, &flat, log_rows, &mut packed);
+        let committed = commit_mosaic(layout.clone(), packed).unwrap();
+
+        let mut tp = Transcript::new(b"gf128-mul16-test");
+        tp.absorb_bytes(b"root", &committed.commitment().root);
+        let r_in_bit = tp.challenge_vec(6);
+        let beta_in: [Gf128; 4] = tp.challenge_vec(4).try_into().unwrap();
+        let gamma_in = tp.challenge_gf128();
+        let r_out_bit = tp.challenge_vec(6);
+        let beta_out: [Gf128; 4] = tp.challenge_vec(4).try_into().unwrap();
+        let gamma_out = tp.challenge_gf128();
+        let (proof, p_claims) = prove_coproc_bus(
+            &spec, 0, &flat, log_rows, &r_in_bit, &beta_in, gamma_in, &r_out_bit, &beta_out, gamma_out, &mut tp,
+        );
+        let mosaic_proof = open_mosaic(committed, &p_claims, &mut tp).unwrap();
+
+        let mut packed2 = vec![Gf128::ZERO; layout.packed_len()];
+        pack_coproc_component(&spec, &flat, log_rows, &mut packed2);
+        let cm2 = commit_mosaic(layout.clone(), packed2).unwrap().commitment().clone();
+        let mut tv = Transcript::new(b"gf128-mul16-test");
+        tv.absorb_bytes(b"root", &cm2.root);
+        let rv_in = tv.challenge_vec(6);
+        let bv_in: [Gf128; 4] = tv.challenge_vec(4).try_into().unwrap();
+        let gv_in = tv.challenge_gf128();
+        let rv_out = tv.challenge_vec(6);
+        let bv_out: [Gf128; 4] = tv.challenge_vec(4).try_into().unwrap();
+        let gv_out = tv.challenge_gf128();
+        let (_, _, v_claims) = verify_coproc_bus(
+            &spec, 0, &rv_in, &bv_in, gv_in, &rv_out, &bv_out, gv_out, &proof, &mut tv,
+        )
+        .unwrap();
+        verify_mosaic(&layout, &cm2, &v_claims, &mosaic_proof, &mut tv).unwrap();
+
+        let mut bad_flat = flat.clone();
+        bad_flat[66] ^= 1;
         assert!(check_coproc_r1cs(&spec, &bad_flat).is_err());
     }
 }

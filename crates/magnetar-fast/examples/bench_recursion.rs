@@ -16,7 +16,8 @@ use std::time::Instant;
 
 use magnetar_fast::elf::{load_elf64_riscv, ElfSymbol};
 use magnetar_fast::guest_wire::{
-    encode_merge_two_hint, encode_step_ivc_hint, encode_wrap_leaf_hint,
+    encode_merge_two_hint, encode_merge_two_zk_hint, encode_step_ivc_hint, encode_step_ivc_zk_hint,
+    encode_wrap_leaf_hint, encode_wrap_leaf_zk_hint,
 };
 use magnetar_fast::magnetar::{prove_magnetar, verify_magnetar};
 use magnetar_fast::mosaic::warm_up_ring_switch;
@@ -29,7 +30,8 @@ use magnetar_fast::rv64i::{
 };
 use magnetar_fast::sparse_ram::SparseInitialRam;
 use magnetar_fast::tree_recursion::{
-    prove_committed_magnetar, verify_committed_magnetar, CommittedProof, RecursiveProver,
+    prove_committed_magnetar, prove_committed_magnetar_zk, verify_committed_magnetar,
+    verify_committed_magnetar_zk, CommittedProof, CommittedZkProof, RecursiveProver,
 };
 use magnetar_spec::syscall::{
     SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT,
@@ -63,6 +65,38 @@ fn recursion_elf_bytes() -> Vec<u8> {
             elf_path.display()
         )
     })
+}
+
+fn recursion_zk_elf_bytes() -> Vec<u8> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let elf_path = manifest_dir.join(
+        "../magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-zk-guest",
+    );
+    std::fs::read(&elf_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read ZK recursive verifier ELF at {}: {e}\nRun `bash crates/magnetar-recursion-guest/build-elf.sh` first.",
+            elf_path.display()
+        )
+    })
+}
+
+fn prove_base_zk_leaf(
+    rom: &PreprocessedRom,
+    init_ram: &SparseInitialRam,
+    r1cs: &DualCpuR1cs,
+    hint_word: u64,
+    rng: &mut ZkRng,
+) -> (CommittedZkProof, f64, f64) {
+    let mut hint = HintTape::new(vec![hint_word]);
+    let seg_exec = execute_to_halt_auto_pad(rom, init_ram, &mut hint, 256).unwrap();
+    assert_eq!(seg_exec.end_regs[REG_PUB_IO_0 as usize], hint_word);
+    let t_p = Instant::now();
+    let (committed, _) = prove_committed_magnetar_zk(rom, seg_exec, Some(r1cs), rng).unwrap();
+    let p_ms = t_p.elapsed().as_secs_f64() * 1e3;
+    let t_v = Instant::now();
+    verify_committed_magnetar_zk(rom, init_ram, &committed, Some(r1cs)).unwrap();
+    let v_ms = t_v.elapsed().as_secs_f64() * 1e3;
+    (committed, p_ms, v_ms)
 }
 
 fn build_hint_commit_app() -> (PreprocessedRom, SparseInitialRam, DualCpuR1cs) {
@@ -286,19 +320,20 @@ fn summarize_trace_hotspots(
     top.sort_by(|a, b| b.1.cmp(&a.1));
 
     println!(
-        "  [{label}] executed={:>10} cyc (pad 2^{:<2}, util {:.1}%) | syscalls: sha256={} gf128_mul={} gf128_dot16={} muldiv={}",
+        "  [{label}] executed={:>10} cyc (pad 2^{:<2}, util {:.1}%) | syscalls: sha256={} gf128_mul={} gf128_dot16={} gf128_mul16={} muldiv={}",
         trace.executed_cycles,
         trace.log_cycles,
         100.0 * trace.executed_cycles as f64 / (1usize << trace.log_cycles) as f64,
         trace.sha256_events.len(),
         trace.gf128_events.len(),
         trace.gf128_dot_events.len(),
+        trace.gf128_mul16_events.len(),
         trace.muldiv_events.len(),
     );
     println!("    top ELF symbol hotspots:");
-    for (name, cyc) in top.into_iter().take(8) {
+    for (name, cyc) in top.into_iter().take(15) {
         let pct = 100.0 * cyc as f64 / trace.executed_cycles as f64;
-        let short = if name.len() > 64 { &name[..64] } else { name };
+        let short = if name.len() > 72 { &name[..72] } else { name };
         println!("      {:>9} cyc ({:>5.1}%)  {}", cyc, pct, short);
     }
 }
@@ -333,6 +368,117 @@ fn main() {
 
     println!("=== MagnetarVM Phase 9 Recursion, Precompile & ZK Wrapping Benchmark ===");
 
+    if mode == "profile-all" {
+        let (app_rom, app_init_ram, app_r1cs) = build_hint_commit_app();
+
+        // 1. Non-ZK ELF: wrap_leaf, step_ivc, merge_two
+        println!("\n=== Non-ZK Verifier ELF Hotspots ===");
+        let elf_bytes = recursion_elf_bytes();
+        let loaded = load_elf64_riscv(&elf_bytes, 20).expect("ELF load failed");
+        let prover = RecursiveProver::from_elf_bytes(&elf_bytes, 1 << 26).unwrap();
+        let (leaf0, _, _) = prove_base_leaf(&app_rom, &app_init_ram, &app_r1cs, 0xdead_0001);
+        let (leaf1, _, _) = prove_base_leaf(&app_rom, &app_init_ram, &app_r1cs, 0xdead_0002);
+
+        let mut h_wl = encode_wrap_leaf_hint(
+            &prover.verifier_rom_digest,
+            &prover.verifier_init_ram_digest,
+            &app_rom,
+            &app_init_ram,
+            &leaf0,
+        );
+        let h_wl_words = h_wl.remaining_words();
+        let ex_wl = execute_to_halt_auto_pad(&prover.verifier_rom, &prover.verifier_init_ram, &mut h_wl, 1 << 25).unwrap();
+        println!("  [wrap_leaf] hint_words={h_wl_words}");
+        summarize_trace_hotspots("wrap_leaf", &prover.verifier_rom, &loaded.symbols, &ex_wl.trace);
+
+        let (stmt0, proof0, _) = prover.wrap_leaf(&app_rom, &app_init_ram, &leaf0).unwrap();
+        let mut h_ivc = encode_step_ivc_hint(
+            &prover.verifier_committed_rom.header,
+            &prover.verifier_init_ram,
+            &stmt0,
+            &proof0,
+            &app_rom,
+            &app_init_ram,
+            &leaf1,
+        );
+        let h_ivc_words = h_ivc.remaining_words();
+        let ex_ivc = execute_to_halt_auto_pad(&prover.verifier_rom, &prover.verifier_init_ram, &mut h_ivc, 1 << 26).unwrap();
+        println!("  [step_ivc] hint_words={h_ivc_words}");
+        summarize_trace_hotspots("step_ivc", &prover.verifier_rom, &loaded.symbols, &ex_ivc.trace);
+
+        let mut h_m2 = encode_merge_two_hint(
+            &prover.verifier_committed_rom.header,
+            &prover.verifier_init_ram,
+            &stmt0,
+            &proof0,
+            &stmt0,
+            &proof0,
+        );
+        let h_m2_words = h_m2.remaining_words();
+        let ex_m2 = execute_to_halt_auto_pad(&prover.verifier_rom, &prover.verifier_init_ram, &mut h_m2, 1 << 26).unwrap();
+        println!("  [merge_two] hint_words={h_m2_words}");
+        summarize_trace_hotspots("merge_two", &prover.verifier_rom, &loaded.symbols, &ex_m2.trace);
+
+        // 2. ZK ELF: wrap_leaf_zk_committed, step_ivc_zk, merge_two_zk
+        println!("\n=== 120-bit ZK Verifier ELF Hotspots ===");
+        let zk_elf_bytes = recursion_zk_elf_bytes();
+        let zk_loaded = load_elf64_riscv(&zk_elf_bytes, 20).expect("ZK ELF load failed");
+        let zk_prover = RecursiveProver::from_elf_bytes(&zk_elf_bytes, 1 << 27).unwrap();
+        let mut rng = ZkRng::from_seed([0xB7u8; 32]);
+        let (zk_leaf0, _, _) = prove_base_zk_leaf(&app_rom, &app_init_ram, &app_r1cs, 0x1111_0001, &mut rng);
+        let (zk_leaf1, _, _) = prove_base_zk_leaf(&app_rom, &app_init_ram, &app_r1cs, 0x2222_0002, &mut rng);
+
+        let mut h_zwl = encode_wrap_leaf_zk_hint(
+            &zk_prover.verifier_rom_digest,
+            &zk_prover.verifier_init_ram_digest,
+            &app_rom,
+            &app_init_ram,
+            &zk_leaf0,
+        );
+        let h_zwl_words = h_zwl.remaining_words();
+        let ex_zwl = execute_to_halt_auto_pad(&zk_prover.verifier_rom, &zk_prover.verifier_init_ram, &mut h_zwl, 1 << 26).unwrap();
+        println!("  [wrap_leaf_zk_committed] hint_words={h_zwl_words}");
+        summarize_trace_hotspots("wrap_leaf_zk_committed", &zk_prover.verifier_rom, &zk_loaded.symbols, &ex_zwl.trace);
+
+        let t_zwl_p = Instant::now();
+        let (zstmt0, zproof0, _) = zk_prover.wrap_leaf_zk_committed(&app_rom, &app_init_ram, &zk_leaf0, &mut rng).unwrap();
+        println!(
+            "  [wrap_leaf_zk_committed] prove={:.2}s | log_cycles={} | zk_aux_log_m={} | proof={:.1} KiB",
+            t_zwl_p.elapsed().as_secs_f64(),
+            zproof0.proof.log_cycles,
+            zproof0.proof.zk_aux_log_m,
+            bincode::serialized_size(&zproof0).unwrap() as f64 / 1024.0,
+        );
+
+        let mut h_zivc = encode_step_ivc_zk_hint(
+            &zk_prover.verifier_committed_rom.header,
+            &zk_prover.verifier_init_ram,
+            &zstmt0,
+            &zproof0,
+            &app_rom,
+            &app_init_ram,
+            &zk_leaf1,
+        );
+        let h_zivc_words = h_zivc.remaining_words();
+        let ex_zivc = execute_to_halt_auto_pad(&zk_prover.verifier_rom, &zk_prover.verifier_init_ram, &mut h_zivc, 1 << 27).unwrap();
+        println!("  [step_ivc_zk] hint_words={h_zivc_words}");
+        summarize_trace_hotspots("step_ivc_zk", &zk_prover.verifier_rom, &zk_loaded.symbols, &ex_zivc.trace);
+
+        let mut h_zm2 = encode_merge_two_zk_hint(
+            &zk_prover.verifier_committed_rom.header,
+            &zk_prover.verifier_init_ram,
+            &zstmt0,
+            &zproof0,
+            &zstmt0,
+            &zproof0,
+        );
+        let h_zm2_words = h_zm2.remaining_words();
+        let ex_zm2 = execute_to_halt_auto_pad(&zk_prover.verifier_rom, &zk_prover.verifier_init_ram, &mut h_zm2, 1 << 27).unwrap();
+        println!("  [merge_two_zk] hint_words={h_zm2_words}");
+        summarize_trace_hotspots("merge_two_zk", &zk_prover.verifier_rom, &zk_loaded.symbols, &ex_zm2.trace);
+        return;
+    }
+
     // Part 1: SYS_GF128_DOT16 speedup
     bench_gf128_dot16_speedup(128);
     if mode == "dot16" {
@@ -342,7 +488,7 @@ fn main() {
     // Part 2: Load & profile real bare-metal recursion verifier ELF
     println!("\n=== Part 2: Bare-Metal RV64I Verifier ELF Profile (magnetar-recursion-guest) ===");
     let elf_bytes = recursion_elf_bytes();
-    let loaded = load_elf64_riscv(&elf_bytes, 24).expect("ELF load failed");
+    let loaded = load_elf64_riscv(&elf_bytes, 20).expect("ELF load failed");
     let prover = RecursiveProver::from_elf_bytes(&elf_bytes, 1 << 25).expect("RecursiveProver init");
     println!(
         "  ELF size={} B | ROM entries={} (2^{}) | init_ram_words={} | symbols={}",

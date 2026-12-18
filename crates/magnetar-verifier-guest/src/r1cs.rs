@@ -8,7 +8,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_KECCAK, TAG_SHA256};
+use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_KECCAK, TAG_SHA256};
 use crate::field::{eq_table, mle_eval, mle_eval_with_eq};
 use crate::GuestGf128;
 
@@ -130,6 +130,15 @@ struct R1csCombAccum {
     c1_const: GuestGf128,
 }
 
+#[inline(always)]
+fn gf128_mul_x(v: GuestGf128) -> GuestGf128 {
+    let carry = ((v.0[1] as i64) >> 63) as u64;
+    GuestGf128([
+        (v.0[0] << 1) ^ (carry & 0x87),
+        (v.0[1] << 1) | (v.0[0] >> 63),
+    ])
+}
+
 impl R1csCombAccum {
     fn new(
         out_len: usize,
@@ -216,18 +225,41 @@ impl R1csCombAccum {
     }
 
     #[inline(never)]
+    fn acc_packed_word(&mut self, base_col: usize, bits: usize, scale: GuestGf128) {
+        if scale.is_zero() || bits == 0 {
+            return;
+        }
+        let mut v = scale;
+        let end = (base_col + bits).min(self.out_len);
+        for col in base_col..end {
+            self.m_comb[col] += v;
+            v = gf128_mul_x(v);
+        }
+    }
+
+    #[inline(never)]
     fn acc_gf_slice(&mut self, terms: &[(u16, GuestGf128)], scale: GuestGf128) {
         if scale.is_zero() {
             return;
         }
+        let mut prev_coeff = GuestGf128::ZERO;
+        let mut prev_val = GuestGf128::ZERO;
         for &(c, coeff) in terms {
             let v = if coeff == GuestGf128::ONE {
                 scale
+            } else if (prev_coeff.0[1] >> 63) == 0
+                && coeff.0[0] == (prev_coeff.0[0] << 1)
+                && coeff.0[1] == ((prev_coeff.0[1] << 1) | (prev_coeff.0[0] >> 63))
+                && !prev_coeff.is_zero()
+            {
+                gf128_mul_x(prev_val)
             } else {
                 let mut prod = scale;
                 crate::sys_gf128_mul(&mut prod.0, &coeff.0);
                 prod
             };
+            prev_coeff = coeff;
+            prev_val = v;
             self.acc_col(c as usize, v);
         }
     }
@@ -287,24 +319,34 @@ impl R1csCombAccum {
         w2: Option<(usize, usize)>,
         extra: &[(u16, GuestGf128)],
     ) {
-        let mut b = Vec::with_capacity(bits1 + w2.map_or(0, |(_, k)| k) + extra.len());
-        b.extend_from_slice(extra);
-        push_packed_word(&mut b, w1, bits1, 0);
-        if let Some((col2, bits2)) = w2 {
-            push_packed_word(&mut b, col2, bits2, 0);
+        let er = self.eq_r2[self.s2_idx];
+        self.s2_idx += 1;
+        if er.is_zero() {
+            return;
         }
-        self.push_s2_u(a, &b, &[]);
+        self.acc_f2_slice(a, self.alpha[2] * er);
+        let sb = self.alpha[3] * er;
+        self.acc_gf_slice(extra, sb);
+        self.acc_packed_word(w1, bits1, sb);
+        if let Some((col2, bits2)) = w2 {
+            self.acc_packed_word(col2, bits2, sb);
+        }
     }
 
     #[inline(never)]
     fn push_s2_mux(&mut self, sel_col: usize, lo: usize, hi: usize, out: usize, bits: usize) {
-        let mut b = Vec::with_capacity(bits * 2);
-        push_packed_word(&mut b, lo, bits, 0);
-        push_packed_word(&mut b, hi, bits, 0);
-        let mut c = Vec::with_capacity(bits * 2);
-        push_packed_word(&mut c, out, bits, 0);
-        push_packed_word(&mut c, lo, bits, 0);
-        self.push_s2(&[(sel_col as u16, GuestGf128::ONE)], &b, &c);
+        let er = self.eq_r2[self.s2_idx];
+        self.s2_idx += 1;
+        if er.is_zero() {
+            return;
+        }
+        self.acc_col(sel_col, self.alpha[2] * er);
+        let sb = self.alpha[3] * er;
+        self.acc_packed_word(lo, bits, sb);
+        self.acc_packed_word(hi, bits, sb);
+        let sc = self.a4_gamma * er;
+        self.acc_packed_word(out, bits, sc);
+        self.acc_packed_word(lo, bits, sc);
     }
 
     fn finish_comb(self) -> R1csCombResult {
@@ -1554,6 +1596,7 @@ pub const SHA256_ROW_LOG_BITS: usize = 15;
 pub const KECCAK_ROW_LOG_BITS: usize = 16;
 pub const GF128_ROW_LOG_BITS: usize = 9;
 pub const GF128_DOT_ROW_LOG_BITS: usize = 13;
+pub const GF128_MUL16_ROW_LOG_BITS: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestCoprocKind {
@@ -1561,6 +1604,7 @@ pub enum GuestCoprocKind {
     Keccak,
     Gf128,
     Gf128Dot,
+    Gf128Mul16,
 }
 
 pub enum CoprocMatrixEval {
@@ -1575,6 +1619,7 @@ impl GuestCoprocKind {
             Self::Keccak => TAG_KECCAK,
             Self::Gf128 => TAG_GF128,
             Self::Gf128Dot => TAG_GF128_DOT,
+            Self::Gf128Mul16 => TAG_GF128_MUL16,
         }
     }
 
@@ -1584,6 +1629,7 @@ impl GuestCoprocKind {
             Self::Keccak => KECCAK_ROW_LOG_BITS,
             Self::Gf128 => GF128_ROW_LOG_BITS,
             Self::Gf128Dot => GF128_DOT_ROW_LOG_BITS,
+            Self::Gf128Mul16 => GF128_MUL16_ROW_LOG_BITS,
         }
     }
 
@@ -1593,6 +1639,7 @@ impl GuestCoprocKind {
             Self::Keccak => 12,
             Self::Gf128 => GF128_ROW_LOG_BITS,
             Self::Gf128Dot => GF128_DOT_ROW_LOG_BITS,
+            Self::Gf128Mul16 => GF128_MUL16_ROW_LOG_BITS,
         }
     }
 
@@ -1600,7 +1647,7 @@ impl GuestCoprocKind {
         match self {
             Self::Sha256 => 15,
             Self::Keccak => 16,
-            Self::Gf128 | Self::Gf128Dot => 0,
+            Self::Gf128 | Self::Gf128Dot | Self::Gf128Mul16 => 0,
         }
     }
 
@@ -1610,6 +1657,7 @@ impl GuestCoprocKind {
             Self::Keccak => 0,
             Self::Gf128 => 2,
             Self::Gf128Dot => 5,
+            Self::Gf128Mul16 => 4,
         }
     }
 
@@ -1618,7 +1666,10 @@ impl GuestCoprocKind {
     }
 
     pub const fn has_s2(self) -> bool {
-        matches!(self, Self::Sha256 | Self::Gf128 | Self::Gf128Dot)
+        matches!(
+            self,
+            Self::Sha256 | Self::Gf128 | Self::Gf128Dot | Self::Gf128Mul16
+        )
     }
 
     pub const fn in_log_beats(self) -> usize {
@@ -1627,6 +1678,7 @@ impl GuestCoprocKind {
             Self::Keccak => 5,
             Self::Gf128 => 2,
             Self::Gf128Dot => 7,
+            Self::Gf128Mul16 => 6,
         }
     }
 
@@ -1635,6 +1687,7 @@ impl GuestCoprocKind {
             Self::Sha256 => 2,
             Self::Keccak => 5,
             Self::Gf128 | Self::Gf128Dot => 1,
+            Self::Gf128Mul16 => 5,
         }
     }
 
@@ -1697,6 +1750,20 @@ impl GuestCoprocKind {
                     None
                 }
             }
+            (Self::Gf128Mul16, false) => {
+                if beat < 64 {
+                    Some(2 + beat)
+                } else {
+                    None
+                }
+            }
+            (Self::Gf128Mul16, true) => {
+                if beat < 32 {
+                    Some(66 + beat)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1722,6 +1789,10 @@ impl GuestCoprocKind {
             )),
             Self::Gf128Dot => CoprocMatrixEval::Comb(R1csCombResult::from_dense(
                 eval_gf128_dot_matrices(r_row_1, r_row_2, alpha, gamma),
+                *alpha,
+            )),
+            Self::Gf128Mul16 => CoprocMatrixEval::Comb(R1csCombResult::from_dense(
+                eval_gf128_mul16_matrices(r_row_1, r_row_2, alpha, gamma),
                 *alpha,
             )),
         }
@@ -2257,5 +2328,26 @@ pub fn eval_gf128_dot_matrices(
     fill_128_terms(&mut b_t, 2);
     acc.push_s2(&inactive, &b_t, &[]);
     acc.push_s2(&inactive, &a_t, &[]);
+    acc.finish()
+}
+
+#[inline(never)]
+pub fn eval_gf128_mul16_matrices(
+    r_row_1: &[GuestGf128],
+    r_row_2: &[GuestGf128],
+    alpha: &[GuestGf128; 5],
+    gamma: GuestGf128,
+) -> (Vec<GuestGf128>, GuestGf128) {
+    let row_bits = 1usize << GF128_MUL16_ROW_LOG_BITS;
+    let mut acc = R1csCombAccum::new(row_bits, row_bits, r_row_1, r_row_2, *alpha, gamma);
+    let mut a_t = Vec::with_capacity(128);
+    let mut b_t = Vec::with_capacity(128);
+    let mut c_t = Vec::with_capacity(128);
+    for i in 0..16 {
+        fill_128_terms(&mut a_t, 2 + 2 * i);
+        fill_128_terms(&mut b_t, 34 + 2 * i);
+        fill_128_terms(&mut c_t, 66 + 2 * i);
+        acc.push_s2(&a_t, &b_t, &c_t);
+    }
     acc.finish()
 }

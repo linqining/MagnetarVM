@@ -63,6 +63,7 @@ pub struct GuestCoprocLayout {
     pub keccak_log_rows: Option<usize>,
     pub gf128_log_rows: Option<usize>,
     pub gf128_dot_log_rows: Option<usize>,
+    pub gf128_mul16_log_rows: Option<usize>,
     pub mem_cont_log_rows: Option<usize>,
 }
 
@@ -127,6 +128,9 @@ pub fn rom_digest(rom: &GuestPreprocessedRom) -> [u8; 32] {
         rom.precompile_cfg.hint as u8,
     ];
     h.update(&cfg_bytes);
+    if rom.precompile_cfg.gf128_mul16 {
+        h.update(b"ext-gf128-mul16");
+    }
     h.finalize()
 }
 
@@ -246,6 +250,9 @@ pub fn committed_rom_digest(hdr: &GuestCommittedRomHeader) -> [u8; 32] {
         hdr.precompile_cfg.gf128_dot as u8,
         hdr.precompile_cfg.hint as u8,
     ]);
+    if hdr.precompile_cfg.gf128_mul16 {
+        h.update(b"ext-gf128-mul16");
+    }
     h.update(&[hdr.uses_muldiv as u8]);
     h.update(&(hdr.rom_commitment.log_size as u64).to_le_bytes());
     h.update(&hdr.rom_commitment.root);
@@ -317,6 +324,7 @@ pub fn magnetar_mosaic_layout(
         coproc.keccak_log_rows,
         coproc.gf128_log_rows,
         coproc.gf128_dot_log_rows,
+        coproc.gf128_mul16_log_rows,
     ] {
         if let Some(l) = opt {
             if l < 4 || l > MAX_LOG_CYCLES {
@@ -363,6 +371,9 @@ pub fn magnetar_mosaic_layout(
     if let Some(l) = coproc.gf128_dot_log_rows {
         log_bits.push(l + GuestCoprocKind::Gf128Dot.row_log_bits());
     }
+    if let Some(l) = coproc.gf128_mul16_log_rows {
+        log_bits.push(l + GuestCoprocKind::Gf128Mul16.row_log_bits());
+    }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
         for _ in 0..ram_d {
@@ -384,6 +395,7 @@ pub(crate) struct CompIds {
     pub(crate) keccak: Option<usize>,
     pub(crate) gf128: Option<usize>,
     pub(crate) gf128_dot: Option<usize>,
+    pub(crate) gf128_mul16: Option<usize>,
     pub(crate) mem_words: Option<usize>,
     pub(crate) mem_oh_base: Option<usize>,
 }
@@ -401,6 +413,7 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
     let keccak = coproc.keccak_log_rows.map(|_| alloc());
     let gf128 = coproc.gf128_log_rows.map(|_| alloc());
     let gf128_dot = coproc.gf128_dot_log_rows.map(|_| alloc());
+    let gf128_mul16 = coproc.gf128_mul16_log_rows.map(|_| alloc());
     let mem_words = coproc.mem_cont_log_rows.map(|_| alloc());
     let mem_oh_base = coproc.mem_cont_log_rows.map(|_| {
         let base = next;
@@ -414,6 +427,7 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
         keccak,
         gf128,
         gf128_dot,
+        gf128_mul16,
         mem_words,
         mem_oh_base,
     }
@@ -452,6 +466,9 @@ pub(crate) fn init_magnetar_transcript(
         b"gf128-dot-log-rows",
         coproc.gf128_dot_log_rows.map_or(u64::MAX, |v| v as u64),
     );
+    if let Some(gl) = coproc.gf128_mul16_log_rows {
+        t.absorb_u64(b"gf128-mul16-log-rows", gl as u64);
+    }
     t.absorb_u64(
         b"mem-cont-log-rows",
         coproc.mem_cont_log_rows.map_or(u64::MAX, |v| v as u64),
@@ -1656,11 +1673,11 @@ pub(crate) fn pack_rom_row_bits(e: &GuestBytecodeEntry, raw_dma: u16) -> [u64; 4
         hi |= 1u128 << 102;
     }
     if let Some((tag, is_out, beat)) = decode_dma_op(raw_dma) {
-        if tag != TAG_HINT && tag < 8 {
-            let base = if !is_out { 103usize } else { 114usize };
+        if tag != TAG_HINT && tag < 16 {
+            let base = if !is_out { 103usize } else { 115usize };
             hi |= 1u128 << base;
             hi |= (tag as u128) << (base + 1);
-            hi |= ((beat & 0x7f) as u128) << (base + 4);
+            hi |= ((beat & 0x7f) as u128) << (base + 5);
         }
     }
     [lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64]
@@ -1730,11 +1747,11 @@ pub(crate) fn build_rom_col_weights_into(
     if let Some((g_in, g_out)) = pc_g_opt {
         for (base, cp, g) in [
             (231usize, c[next_g], g_in),
-            (242usize, c[next_g + 1], g_out),
+            (243usize, c[next_g + 1], g_out),
         ] {
             w[base] += cp;
-            acc_pow2_slice(&mut w[base + 1..base + 4], cp * g);
-            acc_pow2_slice(&mut w[base + 4..base + 11], cp * g.square());
+            acc_pow2_slice(&mut w[base + 1..base + 5], cp * g);
+            acc_pow2_slice(&mut w[base + 5..base + 12], cp * g.square());
         }
     }
 }
@@ -1764,6 +1781,47 @@ pub(crate) fn build_rom_col_weights(
         eq_hhi, eq_hst,
     );
     w
+}
+
+#[inline(never)]
+pub(crate) fn acc_inline_rom_bits(
+    inline_rom: &GuestPreprocessedRom,
+    k_rom: usize,
+    eq_k: &[GuestGf128],
+) -> [GuestGf128; 256] {
+    let mut bit_acc = [GuestGf128::ZERO; 256];
+    for k in 0..k_rom {
+        let ek = eq_k[k];
+        if ek.is_zero() {
+            continue;
+        }
+        let e = inline_rom.rom_entry_padded(k);
+        let words = pack_rom_row_bits(&e, inline_rom.dma_op(k as u16));
+        for (chunk, &bits) in words.iter().enumerate() {
+            let mut m = bits;
+            let mut base = chunk << 6;
+            while m != 0 {
+                let nib = (m & 0xf) as usize;
+                if nib != 0 {
+                    if (nib & 1) != 0 {
+                        bit_acc[base] += ek;
+                    }
+                    if (nib & 2) != 0 {
+                        bit_acc[base + 1] += ek;
+                    }
+                    if (nib & 4) != 0 {
+                        bit_acc[base + 2] += ek;
+                    }
+                    if (nib & 8) != 0 {
+                        bit_acc[base + 3] += ek;
+                    }
+                }
+                m >>= 4;
+                base += 4;
+            }
+        }
+    }
+    bit_acc
 }
 
 #[cfg(feature = "nonzk")]
@@ -1906,26 +1964,8 @@ fn verify_binary_shout(
             return Err("unexpected rom_opening for inline ROM");
         }
         let eq_k = eq_table(&r_k);
-        let mut rhs = GuestGf128::ZERO;
-        for k in 0..k_rom {
-            let ek = eq_k[k];
-            if ek.is_zero() {
-                continue;
-            }
-            let e = inline_rom.rom_entry_padded(k);
-            let words = pack_rom_row_bits(&e, inline_rom.dma_op(k as u16));
-            let mut row_eval = GuestGf128::ZERO;
-            for (chunk, &bits) in words.iter().enumerate() {
-                let base = chunk * 64;
-                let mut m = bits;
-                while m != 0 {
-                    let b = m.trailing_zeros() as usize;
-                    row_eval += w[base + b];
-                    m &= m - 1;
-                }
-            }
-            rhs += ek * row_eval;
-        }
+        let bit_acc = acc_inline_rom_bits(inline_rom, k_rom, &eq_k);
+        let rhs = crate::field::dot(&bit_acc, &w);
         if read_final != rhs {
             return Err("shout read final check failed");
         }
@@ -2120,6 +2160,7 @@ fn verify_cpu_precompile_step(
         (GuestCoprocKind::Keccak, &pre.keccak_proof, ids.keccak),
         (GuestCoprocKind::Gf128, &pre.gf128_proof, ids.gf128),
         (GuestCoprocKind::Gf128Dot, &pre.gf128_dot_proof, ids.gf128_dot),
+        (GuestCoprocKind::Gf128Mul16, &pre.gf128_mul16_proof, ids.gf128_mul16),
     ] {
         if let (Some(ref cp), Some(cid)) = (cp_opt.as_ref(), cid_opt) {
             let (in_r, out_r, cls) = verify_coproc_bus(
@@ -2239,6 +2280,7 @@ fn verify_magnetar_guest_before_open_with_rom_digest(
             || pre.keccak_proof.is_some() != p_cfg.keccak
             || pre.gf128_proof.is_some() != p_cfg.gf128
             || pre.gf128_dot_proof.is_some() != p_cfg.gf128_dot
+            || pre.gf128_mul16_proof.is_some() != p_cfg.gf128_mul16
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
@@ -2263,6 +2305,10 @@ fn verify_magnetar_guest_before_open_with_rom_digest(
             .precompiles
             .as_ref()
             .and_then(|p| p.gf128_dot_proof.as_ref().map(|c| c.log_rows)),
+        gf128_mul16_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.gf128_mul16_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -3177,5 +3223,355 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
             )?;
             Ok(out)
         }
+    }
+}
+
+/// Stream-decode and verify one recursion step directly from a [`WireReader`],
+/// dropping the first child proof before decoding the second to cut peak guest RAM by ~3x.
+#[inline(never)]
+pub fn execute_recursion_from_reader(
+    r: &mut crate::proof_types::WireReader<'_>,
+) -> Result<RecursionStatement, &'static str> {
+    use crate::proof_types::{
+        read_boxed_rom, read_committed_rom_header_from, read_recursion_stmt_from,
+        read_sparse_ram_from,
+    };
+    let tag = r.read_u8();
+    if let Some(e) = r.err {
+        return Err(e);
+    }
+    match tag {
+        #[cfg(feature = "nonzk")]
+        0 => {
+            let verifier_rom_digest = r.read_hash();
+            let verifier_init_ram_digest = r.read_hash();
+            let app_rom = read_boxed_rom(r);
+            let app_init_ram = read_sparse_ram_from(r);
+            let leaf_proof = crate::proof_types::read_committed_proof_from(r);
+            r.finish()?;
+            app_rom.validate()?;
+            app_init_ram.validate(app_rom.ram_addr_bits)?;
+            let app_rom_digest = rom_digest(&app_rom);
+            let app_init_ram_digest =
+                sparse_initial_ram_digest(&app_init_ram, app_rom.ram_addr_bits);
+            verify_committed_magnetar_guest_with_digests(
+                GuestRomOracle::Inline(&app_rom),
+                &app_rom_digest,
+                &app_init_ram,
+                &app_init_ram_digest,
+                &leaf_proof,
+            )?;
+            let out = RecursionStatement {
+                verifier_rom_digest,
+                verifier_init_ram_digest,
+                app_rom_digest,
+                app_init_ram_digest,
+                folded_io_digest: leaf_proof.public_io_digest(),
+                num_verified_proofs: 1,
+                recursion_depth: 1,
+            };
+            #[cfg(target_arch = "riscv64")]
+            core::mem::forget((app_rom, app_init_ram, leaf_proof));
+            Ok(out)
+        }
+        #[cfg(feature = "nonzk")]
+        1 => {
+            let verifier_rom_hdr = read_committed_rom_header_from(r);
+            let verifier_init_ram = read_sparse_ram_from(r);
+            let left_stmt = read_recursion_stmt_from(r);
+            let left_proof = crate::proof_types::read_committed_proof_from(r);
+            if let Some(e) = r.err {
+                return Err(e);
+            }
+            let mut out = RecursionStatement::ZERO;
+            validate_verifier_hdr(
+                &verifier_rom_hdr,
+                &verifier_init_ram,
+                &mut out.verifier_rom_digest,
+                &mut out.verifier_init_ram_digest,
+            )?;
+            if left_stmt.verifier_rom_digest != out.verifier_rom_digest
+                || left_stmt.verifier_init_ram_digest != out.verifier_init_ram_digest
+                || left_stmt.num_verified_proofs == 0
+            {
+                return Err("child verifier identity mismatch");
+            }
+            verify_committed_magnetar_guest_with_digests(
+                GuestRomOracle::Committed(&verifier_rom_hdr),
+                &out.verifier_rom_digest,
+                &verifier_init_ram,
+                &out.verifier_init_ram_digest,
+                &left_proof,
+            )?;
+            if left_proof.public_io_digest() != left_stmt.digest() {
+                return Err("left proof committed digest != left_stmt.digest()");
+            }
+            drop(left_proof);
+
+            let right_stmt = read_recursion_stmt_from(r);
+            let right_proof = crate::proof_types::read_committed_proof_from(r);
+            r.finish()?;
+            if right_stmt.verifier_rom_digest != out.verifier_rom_digest
+                || right_stmt.verifier_init_ram_digest != out.verifier_init_ram_digest
+                || right_stmt.num_verified_proofs == 0
+            {
+                return Err("child verifier identity mismatch");
+            }
+            if left_stmt.app_rom_digest != right_stmt.app_rom_digest
+                || left_stmt.app_init_ram_digest != right_stmt.app_init_ram_digest
+            {
+                return Err("child app identity mismatch");
+            }
+            verify_committed_magnetar_guest_with_digests(
+                GuestRomOracle::Committed(&verifier_rom_hdr),
+                &out.verifier_rom_digest,
+                &verifier_init_ram,
+                &out.verifier_init_ram_digest,
+                &right_proof,
+            )?;
+            if right_proof.public_io_digest() != right_stmt.digest() {
+                return Err("right proof committed digest != right_stmt.digest()");
+            }
+            out.app_rom_digest = left_stmt.app_rom_digest;
+            out.app_init_ram_digest = left_stmt.app_init_ram_digest;
+            out.num_verified_proofs = left_stmt
+                .num_verified_proofs
+                .checked_add(right_stmt.num_verified_proofs)
+                .ok_or("proof count overflow")?;
+            out.recursion_depth = left_stmt.recursion_depth.max(right_stmt.recursion_depth) + 1;
+            out.folded_io_digest = RecursionStatement::fold_io_digests(
+                &left_stmt.folded_io_digest,
+                &right_stmt.folded_io_digest,
+            );
+            #[cfg(target_arch = "riscv64")]
+            core::mem::forget((verifier_rom_hdr, verifier_init_ram, right_proof));
+            Ok(out)
+        }
+        #[cfg(feature = "nonzk")]
+        2 => {
+            let verifier_rom_hdr = read_committed_rom_header_from(r);
+            let verifier_init_ram = read_sparse_ram_from(r);
+            let prev_stmt = read_recursion_stmt_from(r);
+            let prev_proof = crate::proof_types::read_committed_proof_from(r);
+            if let Some(e) = r.err {
+                return Err(e);
+            }
+            let mut out = RecursionStatement::ZERO;
+            validate_verifier_hdr(
+                &verifier_rom_hdr,
+                &verifier_init_ram,
+                &mut out.verifier_rom_digest,
+                &mut out.verifier_init_ram_digest,
+            )?;
+            if prev_stmt.verifier_rom_digest != out.verifier_rom_digest
+                || prev_stmt.verifier_init_ram_digest != out.verifier_init_ram_digest
+                || prev_stmt.num_verified_proofs == 0
+            {
+                return Err("prev_stmt identity mismatch");
+            }
+            verify_committed_magnetar_guest_with_digests(
+                GuestRomOracle::Committed(&verifier_rom_hdr),
+                &out.verifier_rom_digest,
+                &verifier_init_ram,
+                &out.verifier_init_ram_digest,
+                &prev_proof,
+            )?;
+            if prev_proof.public_io_digest() != prev_stmt.digest() {
+                return Err("prev_proof committed digest != prev_stmt.digest()");
+            }
+            drop(prev_proof);
+
+            let app_rom = read_boxed_rom(r);
+            let app_init_ram = read_sparse_ram_from(r);
+            let leaf_proof = crate::proof_types::read_committed_proof_from(r);
+            r.finish()?;
+            app_rom.validate()?;
+            app_init_ram.validate(app_rom.ram_addr_bits)?;
+            out.app_rom_digest = rom_digest(&app_rom);
+            out.app_init_ram_digest =
+                sparse_initial_ram_digest(&app_init_ram, app_rom.ram_addr_bits);
+            if prev_stmt.app_rom_digest != out.app_rom_digest
+                || prev_stmt.app_init_ram_digest != out.app_init_ram_digest
+            {
+                return Err("prev_stmt identity mismatch");
+            }
+            verify_committed_magnetar_guest_with_digests(
+                GuestRomOracle::Inline(&app_rom),
+                &out.app_rom_digest,
+                &app_init_ram,
+                &out.app_init_ram_digest,
+                &leaf_proof,
+            )?;
+            out.num_verified_proofs = prev_stmt
+                .num_verified_proofs
+                .checked_add(1)
+                .ok_or("proof count overflow")?;
+            out.recursion_depth = prev_stmt.recursion_depth + 1;
+            out.folded_io_digest = RecursionStatement::fold_io_digests(
+                &prev_stmt.folded_io_digest,
+                &leaf_proof.public_io_digest(),
+            );
+            #[cfg(target_arch = "riscv64")]
+            core::mem::forget((verifier_rom_hdr, verifier_init_ram, app_rom, app_init_ram, leaf_proof));
+            Ok(out)
+        }
+        #[cfg(feature = "zk")]
+        3 => {
+            let verifier_rom_digest = r.read_hash();
+            let verifier_init_ram_digest = r.read_hash();
+            let app_rom = read_boxed_rom(r);
+            let app_init_ram = read_sparse_ram_from(r);
+            let leaf_proof = crate::proof_types::read_boxed_zk_proof(r);
+            r.finish()?;
+            let mut out = RecursionStatement::ZERO;
+            exec_wrap_leaf_zk(
+                &verifier_rom_digest,
+                &verifier_init_ram_digest,
+                &app_rom,
+                &app_init_ram,
+                &leaf_proof,
+                &mut out,
+            )?;
+            #[cfg(target_arch = "riscv64")]
+            core::mem::forget((app_rom, app_init_ram, leaf_proof));
+            Ok(out)
+        }
+        #[cfg(feature = "zk")]
+        4 => {
+            let verifier_rom_hdr = read_committed_rom_header_from(r);
+            let verifier_init_ram = read_sparse_ram_from(r);
+            let left_stmt = read_recursion_stmt_from(r);
+            let left_proof = crate::proof_types::read_boxed_zk_proof(r);
+            if let Some(e) = r.err {
+                return Err(e);
+            }
+            let mut out = RecursionStatement::ZERO;
+            validate_verifier_hdr(
+                &verifier_rom_hdr,
+                &verifier_init_ram,
+                &mut out.verifier_rom_digest,
+                &mut out.verifier_init_ram_digest,
+            )?;
+            if left_stmt.verifier_rom_digest != out.verifier_rom_digest
+                || left_stmt.verifier_init_ram_digest != out.verifier_init_ram_digest
+                || left_stmt.num_verified_proofs == 0
+            {
+                return Err("child verifier identity mismatch");
+            }
+            verify_zk_child_stmt(
+                &verifier_rom_hdr,
+                &verifier_init_ram,
+                &out,
+                &left_stmt,
+                &left_proof,
+            )?;
+            drop(left_proof);
+
+            let right_stmt = read_recursion_stmt_from(r);
+            let right_proof = crate::proof_types::read_boxed_zk_proof(r);
+            r.finish()?;
+            if right_stmt.verifier_rom_digest != out.verifier_rom_digest
+                || right_stmt.verifier_init_ram_digest != out.verifier_init_ram_digest
+                || right_stmt.num_verified_proofs == 0
+            {
+                return Err("child verifier identity mismatch");
+            }
+            if left_stmt.app_rom_digest != right_stmt.app_rom_digest
+                || left_stmt.app_init_ram_digest != right_stmt.app_init_ram_digest
+            {
+                return Err("child app identity mismatch");
+            }
+            verify_zk_child_stmt(
+                &verifier_rom_hdr,
+                &verifier_init_ram,
+                &out,
+                &right_stmt,
+                &right_proof,
+            )?;
+            out.app_rom_digest = left_stmt.app_rom_digest;
+            out.app_init_ram_digest = left_stmt.app_init_ram_digest;
+            let num_verified_proofs = left_stmt
+                .num_verified_proofs
+                .checked_add(right_stmt.num_verified_proofs)
+                .ok_or("proof count overflow")?;
+            set_stmt_fold(
+                &mut out,
+                &left_stmt.folded_io_digest,
+                &right_stmt.folded_io_digest,
+                num_verified_proofs,
+                left_stmt.recursion_depth.max(right_stmt.recursion_depth) + 1,
+            );
+            #[cfg(target_arch = "riscv64")]
+            core::mem::forget((verifier_rom_hdr, verifier_init_ram, right_proof));
+            Ok(out)
+        }
+        #[cfg(feature = "zk")]
+        5 => {
+            let verifier_rom_hdr = read_committed_rom_header_from(r);
+            let verifier_init_ram = read_sparse_ram_from(r);
+            let prev_stmt = read_recursion_stmt_from(r);
+            let prev_proof = crate::proof_types::read_boxed_zk_proof(r);
+            if let Some(e) = r.err {
+                return Err(e);
+            }
+            let mut out = RecursionStatement::ZERO;
+            validate_verifier_hdr(
+                &verifier_rom_hdr,
+                &verifier_init_ram,
+                &mut out.verifier_rom_digest,
+                &mut out.verifier_init_ram_digest,
+            )?;
+            if prev_stmt.verifier_rom_digest != out.verifier_rom_digest
+                || prev_stmt.verifier_init_ram_digest != out.verifier_init_ram_digest
+                || prev_stmt.num_verified_proofs == 0
+            {
+                return Err("prev_stmt identity mismatch");
+            }
+            verify_zk_child_stmt(
+                &verifier_rom_hdr,
+                &verifier_init_ram,
+                &out,
+                &prev_stmt,
+                &prev_proof,
+            )?;
+            drop(prev_proof);
+
+            let app_rom = read_boxed_rom(r);
+            let app_init_ram = read_sparse_ram_from(r);
+            let leaf_proof = crate::proof_types::read_boxed_zk_proof(r);
+            r.finish()?;
+            app_rom.validate()?;
+            app_init_ram.validate(app_rom.ram_addr_bits)?;
+            out.app_rom_digest = rom_digest(&app_rom);
+            out.app_init_ram_digest =
+                sparse_initial_ram_digest(&app_init_ram, app_rom.ram_addr_bits);
+            if prev_stmt.app_rom_digest != out.app_rom_digest
+                || prev_stmt.app_init_ram_digest != out.app_init_ram_digest
+            {
+                return Err("prev_stmt identity mismatch");
+            }
+            verify_inline_app_leaf_zk(
+                &app_rom,
+                &out.app_rom_digest,
+                &app_init_ram,
+                &out.app_init_ram_digest,
+                &leaf_proof,
+            )?;
+            let num_verified_proofs = prev_stmt
+                .num_verified_proofs
+                .checked_add(1)
+                .ok_or("proof count overflow")?;
+            set_stmt_fold(
+                &mut out,
+                &prev_stmt.folded_io_digest,
+                &leaf_proof.public_io_digest(),
+                num_verified_proofs,
+                prev_stmt.recursion_depth + 1,
+            );
+            #[cfg(target_arch = "riscv64")]
+            core::mem::forget((verifier_rom_hdr, verifier_init_ram, app_rom, app_init_ram, leaf_proof));
+            Ok(out)
+        }
+        _ => Err("unknown RecursionInput variant"),
     }
 }

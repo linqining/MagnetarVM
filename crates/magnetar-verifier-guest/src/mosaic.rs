@@ -219,9 +219,19 @@ pub fn inv_moore_matrix() -> Vec<[GuestGf128; 128]> {
 
 #[inline(always)]
 fn square_slice_in_place(xs: &mut [GuestGf128]) {
-    for x in xs {
-        let v = x.0;
-        crate::sys_gf128_mul(&mut x.0, &v);
+    let mut i = 0usize;
+    #[cfg(feature = "zk")]
+    while i + 16 <= xs.len() {
+        unsafe {
+            let p = xs.as_mut_ptr().add(i) as *mut [u64; 2];
+            crate::sys_gf128_mul16_ptr(p, p, p);
+        }
+        i += 16;
+    }
+    while i < xs.len() {
+        let v = xs[i].0;
+        crate::sys_gf128_mul(&mut xs[i].0, &v);
+        i += 1;
     }
 }
 
@@ -253,6 +263,39 @@ pub(crate) fn eval_ring_switch_eq_indicator(
     total
 }
 
+static TRANSPOSE_MASKS: [u64; 6] = [
+    0x0000_0000_ffff_ffff,
+    0x0000_ffff_0000_ffff,
+    0x00ff_00ff_00ff_00ff,
+    0x0f0f_0f0f_0f0f_0f0f,
+    0x3333_3333_3333_3333,
+    0x5555_5555_5555_5555,
+];
+
+#[inline(never)]
+fn transpose_64x64(a: &mut [u64; 64]) {
+    let mut j = 32usize;
+    let mut step = 0usize;
+    while j != 0 {
+        let m = TRANSPOSE_MASKS[step];
+        let mut k = 0usize;
+        while k < 64 {
+            let mut i = 0usize;
+            while i < j {
+                let x = a[k + i];
+                let y = a[k + i + j];
+                let t = ((x >> j) ^ y) & m;
+                a[k + i + j] = y ^ t;
+                a[k + i] = x ^ (t << j);
+                i += 1;
+            }
+            k += j << 1;
+        }
+        j >>= 1;
+        step += 1;
+    }
+}
+
 #[inline(never)]
 pub(crate) fn eval_ring_switch_partials_target(
     rs_partials: &[GuestGf128],
@@ -271,17 +314,22 @@ pub(crate) fn eval_ring_switch_partials_target(
     transcript.absorb_gf128_slice(b"rs-partials", rs_partials);
     let r_pp = transcript.challenge_vec(7);
 
-    let mut t_raw = [0u128; 128];
-    for (u, &su) in rs_partials.iter().enumerate() {
-        let bit_u = 1u128 << u;
-        let mut raw = su.to_u128();
-        while raw != 0 {
-            let j = raw.trailing_zeros() as usize;
-            t_raw[j] |= bit_u;
-            raw &= raw - 1;
+    // 128x128 bit-matrix transpose via four 64x64 SWAR quadrants (zero trailing_zeros / __muldi3).
+    let mut t_vec = [GuestGf128::ZERO; 128];
+    let mut q = [0u64; 64];
+    for u_hi in 0..2usize {
+        for j_hi in 0..2usize {
+            let u_base = u_hi << 6;
+            let j_base = j_hi << 6;
+            for i in 0..64 {
+                q[i] = rs_partials[u_base + i].0[j_hi];
+            }
+            transpose_64x64(&mut q);
+            for j in 0..64 {
+                t_vec[j_base + j].0[u_hi] = q[j];
+            }
         }
     }
-    let t_vec: [GuestGf128; 128] = core::array::from_fn(|j| GuestGf128::from_u128(t_raw[j]));
     let eq_r_pp = eq_table(&r_pp);
     let rs_target = dot(&t_vec, &eq_r_pp);
     Ok((r_pp, rs_target))

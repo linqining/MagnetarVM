@@ -2,13 +2,14 @@
 //! 1-level standalone ZK linear-opening PCS (`ZkSmallVectorPcs`),
 //! and blinded scalar product proof (`BlindedProductProof`).
 
-use crate::field::{fold_lsb_in_place, Gf128};
+use crate::field::{eq_table, fold_lsb_in_place, Gf128};
 use crate::merkle::{hash_leaf_batch, hash_leaf_bytes, verify_pruned, Hash, MerkleTree, PrunedMerkleProof};
 use crate::ntt::BinaryRsCode;
 use crate::rng::ZkRng;
-use crate::sumcheck::{RoundPoly, SumcheckProof};
+use crate::sumcheck::{verify_sumcheck, RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B > Q = 182`).
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
@@ -427,21 +428,54 @@ pub struct ZkSparseLinearClaim {
     pub value: Gf128,
 }
 
-/// Prover commitment state for a small vector of secret mask elements (blended with
-/// `ZK_SMALL_BLIND_LEN = 256` independent random prefix elements for 120-bit ZK).
+/// Deterministic 2D matrix dimensions `(log_r, log_data, log_k)` for `ZkSmallVectorPcs`
+/// from `log_m in 9..=22`:
+/// - `R = 1 << log_r` (`512` for `log_m <= 12`, `1024` for `log_m >= 13`)
+/// - `D = 1 << log_data` payload slots per column (`256` or `512`, placed at rows `256..256+D`)
+/// - `K = 1 << log_k` interleaved columns (`1` when `log_m == 9`, `D * K >= (1 << log_m) - 256`)
+///
+/// Every column starts with `ZK_SMALL_BLIND_LEN = 256 > Q = 182` independent uniform random
+/// low-degree basis elements, preserving exact 120-bit HVZK while keeping the verifier NTT
+/// fixed at `R <= 1024` and Merkle height at `<= 12` regardless of total vector length.
+#[inline]
+pub const fn zk_small_dims(log_m: usize) -> (usize, usize, usize) {
+    if log_m <= 9 {
+        (9, 8, 0)
+    } else if log_m <= 12 {
+        (9, 8, log_m - 8)
+    } else {
+        (10, 9, log_m - 9)
+    }
+}
+
+/// Optional `log_k`-round masked column-folding sumcheck payload (present iff `log_k > 0`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkSmallColSumcheck {
+    pub g_sum: Gf128,
+    pub masked_rounds: SumcheckProof,
+    pub g_eval: Gf128,
+    pub s_ug: Gf128,
+    pub z_g: Vec<Gf128>,
+}
+
+/// Prover commitment state for a vector of secret mask elements packed as a `K`-column × `R`-row
+/// matrix with `ZK_SMALL_BLIND_LEN = 256` uniform random low-degree blinding rows per column.
 #[derive(Clone)]
 pub struct ZkSmallVectorPcs {
     pub vals_len: usize,
     pub log_m: usize,
     pub rs: BinaryRsCode,
-    ext: Vec<Gf128>,
-    codeword: Vec<Gf128>,
+    /// Column-major matrix `cols[c][0..R]` (`K` columns of length `R`).
+    cols: Vec<Vec<Gf128>>,
+    /// Row-major encoded matrix `cw_rows[q * K .. (q + 1) * K]` (`N * K` elements).
+    cw_rows: Vec<Gf128>,
     tree: MerkleTree,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZkSmallVectorProof {
     pub cm_u: Hash,
+    pub col_sc: Option<ZkSmallColSumcheck>,
     pub s_u: Gf128,
     pub m_masked: Vec<Gf128>,
     pub m_openings: Vec<Gf128>,
@@ -450,41 +484,77 @@ pub struct ZkSmallVectorProof {
     pub u_merkle: PrunedMerkleProof,
 }
 
-fn commit_scalar_rs_vec(msg: &[Gf128], rs: &BinaryRsCode) -> (Vec<Gf128>, MerkleTree) {
-    let block = rs.block_len();
-    let mut cw = vec![Gf128::ZERO; block];
-    rs.encode_into(msg, &mut cw);
-    let tree = MerkleTree::build_with(block, |start, out_hashes| {
+fn commit_cols_rs(cols: &[Vec<Gf128>], rs: &BinaryRsCode) -> (Vec<Gf128>, MerkleTree) {
+    let k = cols.len();
+    let n = rs.block_len();
+    let mut cw_rows = vec![Gf128::ZERO; n * k];
+    let mut cw_col = vec![Gf128::ZERO; n];
+    for (c, col) in cols.iter().enumerate() {
+        rs.encode_into(col, &mut cw_col);
+        for q in 0..n {
+            cw_rows[q * k + c] = cw_col[q];
+        }
+    }
+    let leaf_bytes = k * 16;
+    let tree = MerkleTree::build_with(n, |start, out_hashes| {
         hash_leaf_batch(
-            bytemuck::cast_slice(&cw[start..start + out_hashes.len()]),
-            16,
+            bytemuck::cast_slice(&cw_rows[start * k..(start + out_hashes.len()) * k]),
+            leaf_bytes,
             out_hashes,
         );
     });
-    (cw, tree)
+    (cw_rows, tree)
+}
+
+fn hash_gf128_row_leaf(row: &[Gf128]) -> Hash {
+    #[cfg(target_endian = "little")]
+    {
+        hash_leaf_bytes(bytemuck::cast_slice(row))
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = Vec::with_capacity(row.len() * 16);
+        for v in row {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        hash_leaf_bytes(&buf)
+    }
 }
 
 impl ZkSmallVectorPcs {
-    /// Commit to `vals` with `ZK_SMALL_BLIND_LEN` uniform random low-degree blinding elements.
+    /// Commit to `vals` with `ZK_SMALL_BLIND_LEN` uniform random low-degree blinding elements per column.
     pub fn commit(vals: &[Gf128], rng: &mut ZkRng) -> Self {
         let m = (ZK_SMALL_BLIND_LEN + vals.len())
             .max(512)
             .next_power_of_two();
         let log_m = m.trailing_zeros() as usize;
-        let rs = BinaryRsCode::new(log_m, log_m + ZK_SMALL_LOG_INV_RATE);
+        let (log_r, log_data, log_k) = zk_small_dims(log_m);
+        let r = 1usize << log_r;
+        let d = 1usize << log_data;
+        let k = 1usize << log_k;
+        let rs = BinaryRsCode::new(log_r, log_r + ZK_SMALL_LOG_INV_RATE);
 
-        let mut ext = vec![Gf128::ZERO; m];
-        let blind = rng.next_gf128_vec(ZK_SMALL_BLIND_LEN);
-        ext[..ZK_SMALL_BLIND_LEN].copy_from_slice(&blind);
-        ext[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + vals.len()].copy_from_slice(vals);
+        let mut cols = Vec::with_capacity(k);
+        for c in 0..k {
+            let mut col = vec![Gf128::ZERO; r];
+            let blind = rng.next_gf128_vec(ZK_SMALL_BLIND_LEN);
+            col[..ZK_SMALL_BLIND_LEN].copy_from_slice(&blind);
+            let start = c * d;
+            if start < vals.len() {
+                let take = (vals.len() - start).min(d);
+                col[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + take]
+                    .copy_from_slice(&vals[start..start + take]);
+            }
+            cols.push(col);
+        }
 
-        let (codeword, tree) = commit_scalar_rs_vec(&ext, &rs);
+        let (cw_rows, tree) = commit_cols_rs(&cols, &rs);
         Self {
             vals_len: vals.len(),
             log_m,
             rs,
-            ext,
-            codeword,
+            cols,
+            cw_rows,
             tree,
         }
     }
@@ -501,7 +571,8 @@ impl ZkSmallVectorPcs {
         rng: &mut ZkRng,
         transcript: &mut Transcript,
     ) -> ZkSmallVectorProof {
-        let m = 1usize << self.log_m;
+        let (_, log_data, log_k) = zk_small_dims(self.log_m);
+        let cap = 1usize << (log_data + log_k);
         let cm_m = self.commitment();
 
         transcript.absorb_hash(b"zk-small-cm", &cm_m);
@@ -518,14 +589,16 @@ impl ZkSmallVectorPcs {
         }
         let lambdas = transcript.challenge_vec(claims.len());
 
-        let mut w_ext = vec![Gf128::ZERO; m];
+        let mut w_data = vec![Gf128::ZERO; cap];
         for (c, &lam) in claims.iter().zip(&lambdas) {
-            let base = ZK_SMALL_BLIND_LEN + c.offset;
+            if lam.is_zero() {
+                continue;
+            }
             for (j, &wj) in c.weights.iter().enumerate() {
-                w_ext[base + j] += lam * wj;
+                w_data[c.offset + j] += lam * wj;
             }
         }
-        self.open_weighted_ext(&w_ext, rng, transcript)
+        self.open_weighted_data(&w_data, rng, transcript)
     }
 
     /// Batch-open arbitrary sparse public linear claims `sum (w_j * vals[slot_j]) == value` in zero-knowledge.
@@ -535,14 +608,17 @@ impl ZkSmallVectorPcs {
         rng: &mut ZkRng,
         transcript: &mut Transcript,
     ) -> ZkSmallVectorProof {
-        let m = 1usize << self.log_m;
+        let (_, log_data, log_k) = zk_small_dims(self.log_m);
+        let cap = 1usize << (log_data + log_k);
         let cm_m = self.commitment();
 
         transcript.absorb_hash(b"zk-small-cm", &cm_m);
         transcript.absorb_u64(b"zk-small-log-m", self.log_m as u64);
         transcript.absorb_u64(b"zk-small-nclaims", claims.len() as u64);
+        let mut h = Sha256::new();
+        h.update(b"zk-small-sparse-claims-v1");
         for c in claims {
-            transcript.absorb_u64(b"zk-small-nterms", c.terms.len() as u64);
+            h.update((c.terms.len() as u64).to_le_bytes());
             for &(slot, w) in &c.terms {
                 assert!(
                     slot < self.vals_len,
@@ -550,53 +626,207 @@ impl ZkSmallVectorPcs {
                     slot,
                     self.vals_len
                 );
-                transcript.absorb_u64(b"zk-small-slot", slot as u64);
-                transcript.absorb_gf128(b"zk-small-w", w);
+                h.update((slot as u32).to_le_bytes());
+                h.update(w.to_le_bytes());
             }
-            transcript.absorb_gf128(b"zk-small-val", c.value);
+            h.update(c.value.to_le_bytes());
         }
+        let claims_h: Hash = h.finalize().into();
+        transcript.absorb_hash(b"zk-small-claims-h", &claims_h);
         let lambdas = transcript.challenge_vec(claims.len());
 
-        let mut w_ext = vec![Gf128::ZERO; m];
+        let mut w_data = vec![Gf128::ZERO; cap];
         for (c, &lam) in claims.iter().zip(&lambdas) {
             if lam.is_zero() {
                 continue;
             }
             for &(slot, w) in &c.terms {
-                w_ext[ZK_SMALL_BLIND_LEN + slot] += lam * w;
+                w_data[slot] += lam * w;
             }
         }
-        self.open_weighted_ext(&w_ext, rng, transcript)
+        self.open_weighted_data(&w_data, rng, transcript)
     }
 
-    fn open_weighted_ext(
+    fn open_weighted_data(
         &self,
-        w_ext: &[Gf128],
+        w_data: &[Gf128],
         rng: &mut ZkRng,
         transcript: &mut Transcript,
     ) -> ZkSmallVectorProof {
-        let m = 1usize << self.log_m;
-        let u = rng.next_gf128_vec(m);
-        let (cw_u, tree_u) = commit_scalar_rs_vec(&u, &self.rs);
+        let (log_r, log_data, log_k) = zk_small_dims(self.log_m);
+        let r = 1usize << log_r;
+        let d = 1usize << log_data;
+        let k = 1usize << log_k;
+
+        if log_k == 0 {
+            let u_m = rng.next_gf128_vec(r);
+            let (cw_u, tree_u) = commit_cols_rs(&[u_m.clone()], &self.rs);
+            let cm_u = tree_u.root();
+            let s_u = Gf128::dot(&u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], &w_data[..d]);
+
+            transcript.absorb_hash(b"zk-small-cmu", &cm_u);
+            transcript.absorb_gf128(b"zk-small-su", s_u);
+            let zeta = transcript.challenge_nonzero();
+
+            let mut m_masked = self.cols[0].clone();
+            Gf128::axpy_slice(&mut m_masked, &u_m, zeta);
+            transcript.absorb_gf128_slice(b"zk-small-zm", &m_masked);
+
+            let queries = transcript
+                .challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
+
+            let m_openings: Vec<Gf128> = queries.iter().map(|&q| self.cw_rows[q]).collect();
+            let m_merkle = self.tree.prove(&queries);
+            let u_openings: Vec<Gf128> = queries.iter().map(|&q| cw_u[q]).collect();
+            let u_merkle = tree_u.prove(&queries);
+
+            return ZkSmallVectorProof {
+                cm_u,
+                col_sc: None,
+                s_u,
+                m_masked,
+                m_openings,
+                m_merkle,
+                u_openings,
+                u_merkle,
+            };
+        }
+
+        // 2D matrix mode (log_k > 0): pack (u_m, col_g, u_g) into one 3-column Merkle tree `cm_u`.
+        let g_sc = Char2MaskPoly::random(log_k, 2, rng);
+        let u_m = rng.next_gf128_vec(r);
+        let mut col_g = vec![Gf128::ZERO; r];
+        let g_blind = rng.next_gf128_vec(ZK_SMALL_BLIND_LEN);
+        col_g[..ZK_SMALL_BLIND_LEN].copy_from_slice(&g_blind);
+        col_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + g_sc.coeffs.len()]
+            .copy_from_slice(&g_sc.coeffs);
+        let u_g = rng.next_gf128_vec(r);
+
+        let (cw_u, tree_u) = commit_cols_rs(&[u_m.clone(), col_g.clone(), u_g.clone()], &self.rs);
         let cm_u = tree_u.root();
-        let s_u = Gf128::dot(&u, w_ext);
+        let g_sum = g_sc.total_sum();
 
         transcript.absorb_hash(b"zk-small-cmu", &cm_u);
+        transcript.absorb_gf128(b"zk-small-gsum", g_sum);
+        let rho = transcript.challenge_nonzero();
+
+        // Run `log_k`-round degree-2 masked sumcheck over columns `c in {0,1}^{log_k}`.
+        let mut cur_m: Vec<Vec<Gf128>> = self
+            .cols
+            .iter()
+            .map(|col| col[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d].to_vec())
+            .collect();
+        let mut cur_w: Vec<Vec<Gf128>> = (0..k)
+            .map(|c| w_data[c * d..(c + 1) * d].to_vec())
+            .collect();
+
+        let mut masked_rounds = Vec::with_capacity(log_k);
+        let mut r_c = Vec::with_capacity(log_k);
+        let mut acc_mask = Gf128::ZERO;
+        for round in 0..log_k {
+            let half = cur_m.len() >> 1;
+            let mut c0 = Gf128::ZERO;
+            let mut c2 = Gf128::ZERO;
+            for p in 0..half {
+                let m0 = &cur_m[2 * p];
+                let m1 = &cur_m[2 * p + 1];
+                let w0 = &cur_w[2 * p];
+                let w1 = &cur_w[2 * p + 1];
+                for j in 0..d {
+                    let a = m0[j];
+                    let b = m1[j];
+                    let u = w0[j];
+                    let v = w1[j];
+                    c0 += a * u;
+                    c2 += (a + b) * (u + v);
+                }
+            }
+            let rj = push_masked_product2_round(
+                c0,
+                c2,
+                round,
+                &g_sc,
+                rho,
+                &mut acc_mask,
+                &mut masked_rounds,
+                &mut r_c,
+                transcript,
+            );
+
+            let mut next_m = Vec::with_capacity(half);
+            let mut next_w = Vec::with_capacity(half);
+            for p in 0..half {
+                let mut nm = vec![Gf128::ZERO; d];
+                let mut nw = vec![Gf128::ZERO; d];
+                for j in 0..d {
+                    nm[j] = cur_m[2 * p][j] + rj * (cur_m[2 * p][j] + cur_m[2 * p + 1][j]);
+                    nw[j] = cur_w[2 * p][j] + rj * (cur_w[2 * p][j] + cur_w[2 * p + 1][j]);
+                }
+                next_m.push(nm);
+                next_w.push(nw);
+            }
+            cur_m = next_m;
+            cur_w = next_w;
+        }
+        let g_eval = g_sc.eval_at(&r_c);
+        transcript.absorb_gf128(b"zk-small-geval", g_eval);
+
+        let lambda_g = transcript.challenge_gf128();
+        let w_fold = &cur_w[0];
+        let s_u = Gf128::dot(&u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], w_fold);
+
+        let w_gsum = Char2MaskPoly::linear_weights_for_sum(log_k, 2);
+        let w_geval = Char2MaskPoly::linear_weights_for_eval(&r_c, 2);
+        let w_g: Vec<Gf128> = w_gsum
+            .iter()
+            .zip(&w_geval)
+            .map(|(&a, &b)| a + lambda_g * b)
+            .collect();
+        let s_ug = Gf128::dot(
+            &u_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()],
+            &w_g,
+        );
+
         transcript.absorb_gf128(b"zk-small-su", s_u);
+        transcript.absorb_gf128(b"zk-small-sug", s_ug);
         let zeta = transcript.challenge_nonzero();
+
+        let eq_rc = eq_table(&r_c);
+        let mut m_masked = vec![Gf128::ZERO; r];
+        for (c, &ec) in eq_rc.iter().enumerate() {
+            Gf128::axpy_slice(&mut m_masked, &self.cols[c], ec);
+        }
+        Gf128::axpy_slice(&mut m_masked, &u_m, zeta);
+
+        let mut z_g = col_g;
+        Gf128::axpy_slice(&mut z_g, &u_g, zeta);
+
+        transcript.absorb_gf128_slice(b"zk-small-zm", &m_masked);
+        transcript.absorb_gf128_slice(b"zk-small-zg", &z_g);
+        let _eta = transcript.challenge_gf128();
         let queries = transcript
             .challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
-        let mut m_masked = self.ext.clone();
-        Gf128::axpy_slice(&mut m_masked, &u, zeta);
-
-        let m_openings: Vec<Gf128> = queries.iter().map(|&q| self.codeword[q]).collect();
+        let mut m_openings = Vec::with_capacity(queries.len() * k);
+        let mut u_openings = Vec::with_capacity(queries.len() * 3);
+        for &q in &queries {
+            m_openings.extend_from_slice(&self.cw_rows[q * k..(q + 1) * k]);
+            u_openings.extend_from_slice(&cw_u[q * 3..(q + 1) * 3]);
+        }
         let m_merkle = self.tree.prove(&queries);
-        let u_openings: Vec<Gf128> = queries.iter().map(|&q| cw_u[q]).collect();
         let u_merkle = tree_u.prove(&queries);
 
         ZkSmallVectorProof {
             cm_u,
+            col_sc: Some(ZkSmallColSumcheck {
+                g_sum,
+                masked_rounds: SumcheckProof {
+                    rounds: masked_rounds,
+                },
+                g_eval,
+                s_ug,
+                z_g,
+            }),
             s_u,
             m_masked,
             m_openings,
@@ -619,7 +849,8 @@ pub fn verify_small_linear_claims(
         return Err("ZkSmallVectorPcs log_m out of valid range");
     }
     let m = 1usize << log_m;
-    if proof.m_masked.len() != m {
+    let (log_r, log_data, log_k) = zk_small_dims(log_m);
+    if proof.m_masked.len() != (1usize << log_r) {
         return Err("ZkSmallVectorPcs m_masked length mismatch");
     }
 
@@ -640,16 +871,37 @@ pub fn verify_small_linear_claims(
     }
     let lambdas = transcript.challenge_vec(claims.len());
 
-    let mut w_ext = vec![Gf128::ZERO; m];
+    let d = 1usize << log_data;
+    let d_mask = d - 1;
     let mut v_comb = Gf128::ZERO;
     for (c, &lam) in claims.iter().zip(&lambdas) {
         v_comb += lam * c.value;
-        let base = ZK_SMALL_BLIND_LEN + c.offset;
-        for (j, &wj) in c.weights.iter().enumerate() {
-            w_ext[base + j] += lam * wj;
-        }
     }
-    verify_weighted_ext(cm_m, log_m, &w_ext, v_comb, proof, transcript)
+
+    verify_weighted_2d(
+        cm_m,
+        log_r,
+        log_data,
+        log_k,
+        v_comb,
+        proof,
+        transcript,
+        |eq_rc| {
+            let mut w_fold = vec![Gf128::ZERO; d];
+            for (c, &lam) in claims.iter().zip(&lambdas) {
+                if lam.is_zero() {
+                    continue;
+                }
+                for (j, &wj) in c.weights.iter().enumerate() {
+                    let slot = c.offset + j;
+                    let col = slot >> log_data;
+                    let row = slot & d_mask;
+                    w_fold[row] += lam * eq_rc[col] * wj;
+                }
+            }
+            w_fold
+        },
+    )
 }
 
 /// Verify a batch of public sparse linear claims against `(cm_m, log_m)` committed in `ZkSmallVectorPcs`.
@@ -664,73 +916,187 @@ pub fn verify_sparse_linear_claims(
         return Err("ZkSmallVectorPcs log_m out of valid range");
     }
     let m = 1usize << log_m;
-    if proof.m_masked.len() != m {
+    let (log_r, log_data, log_k) = zk_small_dims(log_m);
+    if proof.m_masked.len() != (1usize << log_r) {
         return Err("ZkSmallVectorPcs m_masked length mismatch");
     }
 
     transcript.absorb_hash(b"zk-small-cm", cm_m);
     transcript.absorb_u64(b"zk-small-log-m", log_m as u64);
     transcript.absorb_u64(b"zk-small-nclaims", claims.len() as u64);
+    let mut h = Sha256::new();
+    h.update(b"zk-small-sparse-claims-v1");
     for c in claims {
-        transcript.absorb_u64(b"zk-small-nterms", c.terms.len() as u64);
+        h.update((c.terms.len() as u64).to_le_bytes());
         for &(slot, w) in &c.terms {
             if slot.checked_add(ZK_SMALL_BLIND_LEN).map_or(true, |idx| idx >= m) {
                 return Err("ZkSmallVectorPcs sparse claim slot exceeds m");
             }
-            transcript.absorb_u64(b"zk-small-slot", slot as u64);
-            transcript.absorb_gf128(b"zk-small-w", w);
+            h.update((slot as u32).to_le_bytes());
+            h.update(w.to_le_bytes());
         }
-        transcript.absorb_gf128(b"zk-small-val", c.value);
+        h.update(c.value.to_le_bytes());
     }
+    let claims_h: Hash = h.finalize().into();
+    transcript.absorb_hash(b"zk-small-claims-h", &claims_h);
     let lambdas = transcript.challenge_vec(claims.len());
 
-    let mut w_ext = vec![Gf128::ZERO; m];
+    let d = 1usize << log_data;
+    let d_mask = d - 1;
     let mut v_comb = Gf128::ZERO;
     for (c, &lam) in claims.iter().zip(&lambdas) {
         v_comb += lam * c.value;
-        if lam.is_zero() {
-            continue;
-        }
-        for &(slot, w) in &c.terms {
-            w_ext[ZK_SMALL_BLIND_LEN + slot] += lam * w;
-        }
     }
-    verify_weighted_ext(cm_m, log_m, &w_ext, v_comb, proof, transcript)
+
+    verify_weighted_2d(
+        cm_m,
+        log_r,
+        log_data,
+        log_k,
+        v_comb,
+        proof,
+        transcript,
+        |eq_rc| {
+            let mut w_fold = vec![Gf128::ZERO; d];
+            for (c, &lam) in claims.iter().zip(&lambdas) {
+                if lam.is_zero() {
+                    continue;
+                }
+                for &(slot, w) in &c.terms {
+                    let col = slot >> log_data;
+                    let row = slot & d_mask;
+                    w_fold[row] += lam * eq_rc[col] * w;
+                }
+            }
+            w_fold
+        },
+    )
 }
 
-fn verify_weighted_ext(
+#[allow(clippy::too_many_arguments)]
+fn verify_weighted_2d<F>(
     cm_m: &Hash,
-    log_m: usize,
-    w_ext: &[Gf128],
+    log_r: usize,
+    log_data: usize,
+    log_k: usize,
     v_comb: Gf128,
     proof: &ZkSmallVectorProof,
     transcript: &mut Transcript,
-) -> Result<(), &'static str> {
-    transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
-    transcript.absorb_gf128(b"zk-small-su", proof.s_u);
-    let zeta = transcript.challenge_nonzero();
+    build_w_fold: F,
+) -> Result<(), &'static str>
+where
+    F: FnOnce(&[Gf128]) -> Vec<Gf128>,
+{
+    let r = 1usize << log_r;
+    let d = 1usize << log_data;
+    let k = 1usize << log_k;
+    let log_block = log_r + ZK_SMALL_LOG_INV_RATE;
+    let rs = BinaryRsCode::new(log_r, log_block);
 
-    let log_block = log_m + ZK_SMALL_LOG_INV_RATE;
-    let rs = BinaryRsCode::new(log_m, log_block);
+    if log_k == 0 {
+        if proof.col_sc.is_some() {
+            return Err("ZkSmallVectorPcs unexpected col_sc for log_k == 0");
+        }
+        transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
+        transcript.absorb_gf128(b"zk-small-su", proof.s_u);
+        let zeta = transcript.challenge_nonzero();
+        transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
+
+        let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
+        if proof.m_openings.len() != queries.len() || proof.u_openings.len() != queries.len() {
+            return Err("ZkSmallVectorPcs query opening count mismatch");
+        }
+        let m_leaf_hashes: Vec<Hash> = proof
+            .m_openings
+            .iter()
+            .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
+            .collect();
+        if !verify_pruned(cm_m, log_block, &queries, &m_leaf_hashes, &proof.m_merkle) {
+            return Err("ZkSmallVectorPcs m Merkle verification failed");
+        }
+        let u_leaf_hashes: Vec<Hash> = proof
+            .u_openings
+            .iter()
+            .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
+            .collect();
+        if !verify_pruned(
+            &proof.cm_u,
+            log_block,
+            &queries,
+            &u_leaf_hashes,
+            &proof.u_merkle,
+        ) {
+            return Err("ZkSmallVectorPcs u Merkle verification failed");
+        }
+        let w_fold = build_w_fold(&[Gf128::ONE]);
+        let got_inner = Gf128::dot(
+            &proof.m_masked[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d],
+            &w_fold,
+        );
+        if got_inner != v_comb + zeta * proof.s_u {
+            return Err("ZkSmallVectorPcs inner product mismatch");
+        }
+        let mut cw_masked = vec![Gf128::ZERO; rs.block_len()];
+        rs.encode_into(&proof.m_masked, &mut cw_masked);
+        for ((&q, &mq), &uq) in queries
+            .iter()
+            .zip(&proof.m_openings)
+            .zip(&proof.u_openings)
+        {
+            if cw_masked[q] != mq + zeta * uq {
+                return Err("ZkSmallVectorPcs RS consistency check failed");
+            }
+        }
+        return Ok(());
+    }
+
+    let sc = proof
+        .col_sc
+        .as_ref()
+        .ok_or("ZkSmallVectorPcs missing col_sc for log_k > 0")?;
+    if sc.z_g.len() != r {
+        return Err("ZkSmallVectorPcs z_g length mismatch");
+    }
+
+    transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
+    transcript.absorb_gf128(b"zk-small-gsum", sc.g_sum);
+    let rho = transcript.challenge_nonzero();
+    let (r_c, masked_final) = verify_sumcheck(
+        &sc.masked_rounds,
+        v_comb + rho * sc.g_sum,
+        log_k,
+        2,
+        transcript,
+    )
+    .ok_or("ZkSmallVectorPcs col sumcheck failed")?;
+    transcript.absorb_gf128(b"zk-small-geval", sc.g_eval);
+    let v_fold = masked_final + rho * sc.g_eval;
+
+    let lambda_g = transcript.challenge_gf128();
+    transcript.absorb_gf128(b"zk-small-su", proof.s_u);
+    transcript.absorb_gf128(b"zk-small-sug", sc.s_ug);
+    let zeta = transcript.challenge_nonzero();
+    transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
+    transcript.absorb_gf128_slice(b"zk-small-zg", &sc.z_g);
+    let eta = transcript.challenge_gf128();
     let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
-    if proof.m_openings.len() != queries.len() || proof.u_openings.len() != queries.len() {
+    if proof.m_openings.len() != queries.len() * k || proof.u_openings.len() != queries.len() * 3 {
         return Err("ZkSmallVectorPcs query opening count mismatch");
     }
 
     let m_leaf_hashes: Vec<Hash> = proof
         .m_openings
-        .iter()
-        .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
+        .chunks_exact(k)
+        .map(hash_gf128_row_leaf)
         .collect();
     if !verify_pruned(cm_m, log_block, &queries, &m_leaf_hashes, &proof.m_merkle) {
         return Err("ZkSmallVectorPcs m Merkle verification failed");
     }
-
     let u_leaf_hashes: Vec<Hash> = proof
         .u_openings
-        .iter()
-        .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
+        .chunks_exact(3)
+        .map(hash_gf128_row_leaf)
         .collect();
     if !verify_pruned(
         &proof.cm_u,
@@ -742,19 +1108,43 @@ fn verify_weighted_ext(
         return Err("ZkSmallVectorPcs u Merkle verification failed");
     }
 
-    let got_inner = Gf128::dot(&proof.m_masked, w_ext);
-    if got_inner != v_comb + zeta * proof.s_u {
+    let eq_rc = eq_table(&r_c);
+    let w_fold = build_w_fold(&eq_rc);
+    let got_inner = Gf128::dot(
+        &proof.m_masked[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d],
+        &w_fold,
+    );
+    if got_inner != v_fold + zeta * proof.s_u {
         return Err("ZkSmallVectorPcs inner product mismatch");
     }
 
-    let mut cw_masked = vec![Gf128::ZERO; rs.block_len()];
-    rs.encode_into(&proof.m_masked, &mut cw_masked);
-    for ((&q, &mq), &uq) in queries
+    let w_gsum = Char2MaskPoly::linear_weights_for_sum(log_k, 2);
+    let w_geval = Char2MaskPoly::linear_weights_for_eval(&r_c, 2);
+    let w_g: Vec<Gf128> = w_gsum
         .iter()
-        .zip(&proof.m_openings)
-        .zip(&proof.u_openings)
-    {
-        if cw_masked[q] != mq + zeta * uq {
+        .zip(&w_geval)
+        .map(|(&a, &b)| a + lambda_g * b)
+        .collect();
+    let v_g = sc.g_sum + lambda_g * sc.g_eval;
+    let got_g = Gf128::dot(
+        &sc.z_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()],
+        &w_g,
+    );
+    if got_g != v_g + zeta * sc.s_ug {
+        return Err("ZkSmallVectorPcs mask inner product mismatch");
+    }
+
+    let mut z_comb = proof.m_masked.clone();
+    Gf128::axpy_slice(&mut z_comb, &sc.z_g, eta);
+    let mut cw_comb = vec![Gf128::ZERO; rs.block_len()];
+    rs.encode_into(&z_comb, &mut cw_comb);
+
+    for (i, &q) in queries.iter().enumerate() {
+        let m_row = &proof.m_openings[i * k..(i + 1) * k];
+        let u_row = &proof.u_openings[i * 3..(i + 1) * 3];
+        let m_fold_q = Gf128::dot(m_row, &eq_rc);
+        let expected = (m_fold_q + zeta * u_row[0]) + eta * (u_row[1] + zeta * u_row[2]);
+        if cw_comb[q] != expected {
             return Err("ZkSmallVectorPcs RS consistency check failed");
         }
     }
@@ -805,9 +1195,7 @@ pub fn prove_blinded_product(
     let b_blind = b + m_b;
     let c_blind = c + m_c;
 
-    transcript.absorb_gf128(b"zk-prod-ab", a_blind);
-    transcript.absorb_gf128(b"zk-prod-bb", b_blind);
-    transcript.absorb_gf128(b"zk-prod-cb", c_blind);
+    transcript.absorb_gf128_slice(b"zk-prod", &[a_blind, b_blind, c_blind]);
     let e = transcript.challenge_nonzero();
 
     let z = s_a + e * m_a;
@@ -830,9 +1218,7 @@ pub fn verify_blinded_product_claims(
     transcript: &mut Transcript,
     claims_out: &mut Vec<ZkSmallLinearClaim>,
 ) {
-    transcript.absorb_gf128(b"zk-prod-ab", proof.a_blind);
-    transcript.absorb_gf128(b"zk-prod-bb", proof.b_blind);
-    transcript.absorb_gf128(b"zk-prod-cb", proof.c_blind);
+    transcript.absorb_gf128_slice(b"zk-prod", &[proof.a_blind, proof.b_blind, proof.c_blind]);
     let e = transcript.challenge_nonzero();
     append_blinded_product_claims(proof, target, offset, e, claims_out);
 }
@@ -1334,9 +1720,7 @@ impl ZkProverCtx {
         let b_blind = b.val + m_b;
         let c_blind = p_val + m_c;
 
-        transcript.absorb_gf128(b"zk-prod-ab", a_blind);
-        transcript.absorb_gf128(b"zk-prod-bb", b_blind);
-        transcript.absorb_gf128(b"zk-prod-cb", c_blind);
+        transcript.absorb_gf128_slice(b"zk-prod", &[a_blind, b_blind, c_blind]);
         let e = transcript.challenge_nonzero();
         let z = s_a + e * m_a;
 
@@ -1512,9 +1896,7 @@ impl<'a> ZkVerifierCtx<'a> {
         let off = self.num_rand_slots + 6 * pidx;
         let p = &self.products[pidx];
 
-        transcript.absorb_gf128(b"zk-prod-ab", p.a_blind);
-        transcript.absorb_gf128(b"zk-prod-bb", p.b_blind);
-        transcript.absorb_gf128(b"zk-prod-cb", p.c_blind);
+        transcript.absorb_gf128_slice(b"zk-prod", &[p.a_blind, p.b_blind, p.c_blind]);
         let e = transcript.challenge_nonzero();
 
         self.assert_eq(a_lin, &ZkLinear::blinded(p.a_blind, off));
@@ -1758,9 +2140,7 @@ mod tests {
         let a_bl = f_r + m_a_b;
         let b_bl = g_r + m_b_b;
         let c_bl = m_c_b;
-        pt_f.absorb_gf128(b"zk-prod-ab", a_bl);
-        pt_f.absorb_gf128(b"zk-prod-bb", b_bl);
-        pt_f.absorb_gf128(b"zk-prod-cb", c_bl);
+        pt_f.absorb_gf128_slice(b"zk-prod", &[a_bl, b_bl, c_bl]);
         let e_f = pt_f.challenge_nonzero();
         let p_f = BlindedProductProof {
             a_blind: a_bl,
@@ -1888,5 +2268,55 @@ mod tests {
         let mut bad_prods = prods.clone();
         bad_prods[0].z += Gf128::ONE;
         assert!(verify_once(target_blind, fr_blind, gr_blind, &sc_inits, &bad_prods).is_err());
+    }
+
+    #[test]
+    fn zk_small_vector_2d_matrix_roundtrip_and_tamper() {
+        let mut rng = ZkRng::from_seed([0x9Du8; 32]);
+        // Exercises 2D matrix mode (log_m = 13 -> log_r = 10, log_data = 9, log_k = 4, K = 16).
+        let vals: Vec<Gf128> = (0..5000).map(|i| Gf128((i as u128 + 1) * 0x10001 + 7)).collect();
+        let pcs = ZkSmallVectorPcs::commit(&vals, &mut rng);
+        assert_eq!(pcs.log_m, 13);
+        let cm = pcs.commitment();
+
+        let claims: Vec<ZkSparseLinearClaim> = (0..12)
+            .map(|c| {
+                let terms: Vec<(usize, Gf128)> = (0..10)
+                    .map(|j| {
+                        let slot = (c * 389 + j * 53) % vals.len();
+                        let w = Gf128(((c * 13 + j + 1) as u128) * 37);
+                        (slot, w)
+                    })
+                    .collect();
+                let value = terms.iter().fold(Gf128::ZERO, |acc, &(s, w)| acc + w * vals[s]);
+                ZkSparseLinearClaim { terms, value }
+            })
+            .collect();
+
+        let mut pt = Transcript::new(b"test-2d-small-pcs");
+        let proof = pcs.open_sparse_linear_claims(&claims, &mut rng, &mut pt);
+        assert!(proof.col_sc.is_some());
+
+        let mut vt = Transcript::new(b"test-2d-small-pcs");
+        verify_sparse_linear_claims(&cm, pcs.log_m, &claims, &proof, &mut vt).unwrap();
+
+        // Tamper every 2D column-sumcheck field and ensure rejection.
+        let cases: Vec<Box<dyn Fn(&mut ZkSmallVectorProof)>> = vec![
+            Box::new(|p| p.col_sc.as_mut().unwrap().g_sum += Gf128::ONE),
+            Box::new(|p| p.col_sc.as_mut().unwrap().g_eval += Gf128::ONE),
+            Box::new(|p| p.col_sc.as_mut().unwrap().s_ug += Gf128::ONE),
+            Box::new(|p| p.col_sc.as_mut().unwrap().z_g[0] += Gf128::ONE),
+            Box::new(|p| p.col_sc.as_mut().unwrap().masked_rounds.rounds[0].coeffs[0] += Gf128::ONE),
+            Box::new(|p| p.s_u += Gf128::ONE),
+            Box::new(|p| p.m_masked[0] += Gf128::ONE),
+            Box::new(|p| p.m_openings[0] += Gf128::ONE),
+            Box::new(|p| p.u_openings[0] += Gf128::ONE),
+        ];
+        for mutate in cases {
+            let mut bad = proof.clone();
+            mutate(&mut bad);
+            let mut tv = Transcript::new(b"test-2d-small-pcs");
+            assert!(verify_sparse_linear_claims(&cm, pcs.log_m, &claims, &bad, &mut tv).is_err());
+        }
     }
 }

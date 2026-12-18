@@ -44,11 +44,12 @@
 //!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`, and load/store alignment!
 
 use crate::bus::{
-    TAG_GF128, TAG_GF128_DOT, TAG_HINT, TAG_KECCAK, TAG_MUL32_8, TAG_NTT_BFLY8, TAG_SHA256,
+    TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_HINT, TAG_KECCAK, TAG_MUL32_8, TAG_NTT_BFLY8,
+    TAG_SHA256,
 };
 use crate::field::Gf128;
 use crate::muldiv::{MulDivEvent, MulDivOp};
-use crate::precompile::gf128::{Gf128DotEvent, Gf128Event};
+use crate::precompile::gf128::{Gf128DotEvent, Gf128Event, Gf128Mul16Event};
 use crate::precompile::keccak::KeccakEvent;
 use crate::precompile::mul32::Mul32x8Event;
 use crate::precompile::ntt_bfly::NttBfly8Event;
@@ -56,8 +57,9 @@ use crate::precompile::sha256::Sha256Event;
 use crate::precompile::PrecompileConfig;
 use crate::sparse_ram::{PagedRam, SparseInitialRam};
 use magnetar_spec::syscall::{
-    SYS_CLOCK, SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_HINT_LEN,
-    SYS_KECCAK_PERMUTE, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_READ, SYS_SHA256_COMPRESS, SYS_WRITE,
+    SYS_CLOCK, SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_GF128_MUL16, SYS_HINT,
+    SYS_HINT_LEN, SYS_HINT_READ16, SYS_KECCAK_PERMUTE, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_READ,
+    SYS_SHA256_COMPRESS, SYS_WRITE,
 };
 use magnetar_spec::{decode, MachineConfig, Op, ProgramImage};
 use serde::{Deserialize, Serialize};
@@ -570,17 +572,19 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
             + cfg.keccak as usize
             + cfg.gf128 as usize
             + cfg.gf128_dot as usize
+            + cfg.gf128_mul16 as usize
             + cfg.mul32_8 as usize
             + cfg.ntt_bfly8 as usize)
-        + if cfg.hint { 12 } else { 0 };
+        + if cfg.hint { 14 } else { 0 };
     let sha = if cfg.sha256 { 22 } else { 0 };
     let kec = if cfg.keccak { 77 } else { 0 };
     let gf = if cfg.gf128 { 10 } else { 0 };
     let gf_dot = if cfg.gf128_dot { 72 } else { 0 };
+    let gf_mul16 = if cfg.gf128_mul16 { 130 } else { 0 };
     let mul32 = if cfg.mul32_8 { 26 } else { 0 };
     let bfly8 = if cfg.ntt_bfly8 { 31 } else { 0 };
-    let hint = if cfg.hint { 15 } else { 0 };
-    dispatch + sha + kec + gf + gf_dot + mul32 + bfly8 + hint
+    let hint = if cfg.hint { 48 } else { 0 };
+    dispatch + sha + kec + gf + gf_dot + gf_mul16 + mul32 + bfly8 + hint
 }
 
 /// Deterministically preprocess an RV64IM `ProgramImage` with explicit [`PrecompileConfig`].
@@ -1376,16 +1380,21 @@ pub fn preprocess_rv64i_with_precompiles(
                 + precompile_cfg.keccak as usize
                 + precompile_cfg.gf128 as usize
                 + precompile_cfg.gf128_dot as usize
+                + precompile_cfg.gf128_mul16 as usize
                 + precompile_cfg.mul32_8 as usize
                 + precompile_cfg.ntt_bfly8 as usize)
-            + if precompile_cfg.hint { 12 } else { 0 };
+            + if precompile_cfg.hint { 14 } else { 0 };
         let sha_stub_mpc = dispatch_mpc + dispatch_uops as u16;
         let kec_stub_mpc = sha_stub_mpc + if precompile_cfg.sha256 { 22 } else { 0 };
         let gf_stub_mpc = kec_stub_mpc + if precompile_cfg.keccak { 77 } else { 0 };
         let gf_dot_stub_mpc = gf_stub_mpc + if precompile_cfg.gf128 { 10 } else { 0 };
-        let mul32_8_stub_mpc = gf_dot_stub_mpc + if precompile_cfg.gf128_dot { 72 } else { 0 };
+        let gf_mul16_stub_mpc = gf_dot_stub_mpc + if precompile_cfg.gf128_dot { 72 } else { 0 };
+        let mul32_8_stub_mpc =
+            gf_mul16_stub_mpc + if precompile_cfg.gf128_mul16 { 130 } else { 0 };
         let ntt_bfly8_stub_mpc = mul32_8_stub_mpc + if precompile_cfg.mul32_8 { 26 } else { 0 };
-        let hint_read_stub_mpc = ntt_bfly8_stub_mpc + if precompile_cfg.ntt_bfly8 { 31 } else { 0 };
+        let hint_read16_stub_mpc =
+            ntt_bfly8_stub_mpc + if precompile_cfg.ntt_bfly8 { 31 } else { 0 };
+        let hint_read_stub_mpc = hint_read16_stub_mpc + 33;
         let hint_len_stub_mpc = hint_read_stub_mpc + 2;
         let commit_stub_mpc = hint_len_stub_mpc + 2;
         let write_stub_mpc = commit_stub_mpc + 5;
@@ -1419,6 +1428,17 @@ pub fn preprocess_rv64i_with_precompiles(
             store_kind: sk,
         };
         let mut m = dispatch_mpc;
+        if precompile_cfg.gf128 {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_GF128_MUL, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, gf_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
         if precompile_cfg.sha256 {
             push_stub(
                 stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_SHA256_COMPRESS, flag_bit(F_RD_IMM), StoreKind::None),
@@ -1441,17 +1461,6 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             m += 2;
         }
-        if precompile_cfg.gf128 {
-            push_stub(
-                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_GF128_MUL, flag_bit(F_RD_IMM), StoreKind::None),
-                0,
-            );
-            push_stub(
-                stub_row(m + 1, m + 2, gf_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
-                0,
-            );
-            m += 2;
-        }
         if precompile_cfg.gf128_dot {
             push_stub(
                 stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_GF128_DOT16, flag_bit(F_RD_IMM), StoreKind::None),
@@ -1459,6 +1468,17 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(m + 1, m + 2, gf_dot_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        if precompile_cfg.gf128_mul16 {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_GF128_MUL16, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, gf_mul16_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
             );
             m += 2;
@@ -1496,11 +1516,11 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             m += 2;
             push_stub(
-                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_HINT_LEN, flag_bit(F_RD_IMM), StoreKind::None),
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_HINT_READ16, flag_bit(F_RD_IMM), StoreKind::None),
                 0,
             );
             push_stub(
-                stub_row(m + 1, m + 2, hint_len_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                stub_row(m + 1, m + 2, hint_read16_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
             );
             m += 2;
@@ -1510,6 +1530,30 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(m + 1, m + 2, commit_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+            // Check a7 == 0 / a7 == SYS_EXIT (93) before infrequent SYS_HINT_LEN/SYS_WRITE/SYS_READ/SYS_CLOCK
+            // so SYS_HINT (6), SYS_COMMIT (13), SYS_EXIT (11), and SYS_HINT_LEN (15) all fit in <= 2^4 cycles.
+            push_stub(
+                stub_row(m, m + 1, halt_mpc, 17, 0, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, 0, 0, 0, REG_DMA_TMP, SYS_EXIT, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 2, m + 3, halt_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 3;
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_HINT_LEN, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, hint_len_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
             );
             m += 2;
@@ -1536,24 +1580,24 @@ pub fn preprocess_rv64i_with_precompiles(
                 0,
             );
             push_stub(
-                stub_row(m + 1, m + 2, clock_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                stub_row(m + 1, trap_mpc, clock_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
             );
-            m += 2;
+        } else {
+            // Check a7 == 0 -> halt_mpc; a7 == SYS_EXIT (93) -> halt_mpc; else -> trap_mpc
+            push_stub(
+                stub_row(m, m + 1, halt_mpc, 17, 0, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, 0, 0, 0, REG_DMA_TMP, SYS_EXIT, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 2, trap_mpc, halt_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
         }
-        // Check a7 == 0 -> halt_mpc; a7 == SYS_EXIT (93) -> halt_mpc; else -> trap_mpc
-        push_stub(
-            stub_row(m, m + 1, halt_mpc, 17, 0, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
-            0,
-        );
-        push_stub(
-            stub_row(m + 1, m + 2, 0, 0, 0, REG_DMA_TMP, SYS_EXIT, flag_bit(F_RD_IMM), StoreKind::None),
-            0,
-        );
-        push_stub(
-            stub_row(m + 2, trap_mpc, halt_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
-            0,
-        );
 
         let emit_dma_block = |push_stub: &mut dyn FnMut(BytecodeEntry, u16),
                               start_m: u16,
@@ -1635,6 +1679,15 @@ pub fn preprocess_rv64i_with_precompiles(
                 2,
             );
         }
+        if precompile_cfg.gf128_mul16 {
+            emit_dma_block(
+                &mut push_stub,
+                gf_mul16_stub_mpc,
+                TAG_GF128_MUL16,
+                &[(11, 32), (12, 32)],
+                32,
+            );
+        }
         if precompile_cfg.mul32_8 {
             emit_dma_block(
                 &mut push_stub,
@@ -1654,6 +1707,52 @@ pub fn preprocess_rv64i_with_precompiles(
             );
         }
         if precompile_cfg.hint {
+            // hint_read16_stub (33 uops): 16x (non-deterministic u64 -> REG_DMA_TMP, Sd [a0 + 8*i]), JALR x0, REG_RET_PC
+            for i in 0..16usize {
+                let cur = hint_read16_stub_mpc + (2 * i) as u16;
+                push_stub(
+                    stub_row(
+                        cur,
+                        cur + 1,
+                        0,
+                        0,
+                        0,
+                        REG_DMA_TMP,
+                        0,
+                        flag_bit(F_RD_MULDIV),
+                        StoreKind::None,
+                    ),
+                    DMA_OP_HINT_READ,
+                );
+                push_stub(
+                    stub_row(
+                        cur + 1,
+                        cur + 2,
+                        0b111,
+                        10,
+                        REG_DMA_TMP,
+                        0,
+                        (i * 8) as u64,
+                        flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_MEM),
+                        StoreKind::Sd,
+                    ),
+                    0,
+                );
+            }
+            push_stub(
+                stub_row(
+                    hint_read16_stub_mpc + 32,
+                    hint_read16_stub_mpc + 33,
+                    0,
+                    REG_RET_PC,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR),
+                    StoreKind::None,
+                ),
+                0,
+            );
             // hint_read_stub (2 uops): non-deterministic u64 -> a0 (x10), JALR x0, REG_RET_PC
             push_stub(
                 stub_row(
@@ -1959,6 +2058,8 @@ pub struct CompactTrace {
     pub gf128_events: Vec<Gf128Event>,
     /// Ordered active `SYS_GF128_DOT16` coprocessor events.
     pub gf128_dot_events: Vec<Gf128DotEvent>,
+    /// Ordered active `SYS_GF128_MUL16` coprocessor events.
+    pub gf128_mul16_events: Vec<Gf128Mul16Event>,
     /// Ordered active `SYS_MUL32_8` coprocessor events.
     pub mul32_8_events: Vec<Mul32x8Event>,
     /// Ordered active `SYS_NTT_BFLY8` coprocessor events.
@@ -2145,10 +2246,11 @@ fn execute_window_core(
     let mut keccak_events = Vec::new();
     let mut gf128_events = Vec::new();
     let mut gf128_dot_events = Vec::new();
+    let mut gf128_mul16_events = Vec::new();
     let mut mul32_8_events = Vec::new();
     let mut ntt_bfly8_events = Vec::new();
     let mut dma_in_buf = [0u64; 66];
-    let mut dma_out_buf = [0u64; 25];
+    let mut dma_out_buf = [0u64; 32];
 
     loop {
         let cyc = mpc.len();
@@ -2299,7 +2401,7 @@ fn execute_window_core(
                     }
                     (TAG_KECCAK, 24) => {
                         let ev = KeccakEvent::eval(r2, dma_in_buf[..25].try_into().unwrap());
-                        dma_out_buf.copy_from_slice(&ev.state_out);
+                        dma_out_buf[..25].copy_from_slice(&ev.state_out);
                         keccak_events.push(ev);
                     }
                     (TAG_GF128, 3) => {
@@ -2319,6 +2421,14 @@ fn execute_window_core(
                         dma_out_buf[0] = ev.acc_out[0];
                         dma_out_buf[1] = ev.acc_out[1];
                         gf128_dot_events.push(ev);
+                    }
+                    (TAG_GF128_MUL16, 63) => {
+                        let ev = Gf128Mul16Event::from_dma_words(r2, &dma_in_buf);
+                        for k in 0..16 {
+                            dma_out_buf[2 * k] = ev.c[k][0];
+                            dma_out_buf[2 * k + 1] = ev.c[k][1];
+                        }
+                        gf128_mul16_events.push(ev);
                     }
                     (TAG_MUL32_8, 7) => {
                         let ev = Mul32x8Event::from_dma_words(r2, &dma_in_buf);
@@ -2494,6 +2604,7 @@ fn execute_window_core(
             keccak_events,
             gf128_events,
             gf128_dot_events,
+            gf128_mul16_events,
             mul32_8_events,
             ntt_bfly8_events,
         },

@@ -5,10 +5,10 @@
 //! by instruction category and ELF `.symtab` function symbol, and estimates
 //! single-shot and segmented proving latency & peak memory.
 
-use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_KECCAK, TAG_SHA256};
+use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_KECCAK, TAG_SHA256};
 use crate::elf::ElfSymbol;
 use crate::muldiv::MulDivOp;
-use crate::precompile::gf128::{Gf128DotEvent, Gf128Event};
+use crate::precompile::gf128::{Gf128DotEvent, Gf128Event, Gf128Mul16Event};
 use crate::precompile::keccak::KeccakEvent;
 use crate::precompile::sha256::Sha256Event;
 use crate::rv64i::{
@@ -303,7 +303,7 @@ pub fn profile_execution_sparse(
     let mut ram_reads = 0usize;
     let mut ram_writes = 0usize;
     let mut dma_in_buf = [0u64; 66];
-    let mut dma_out_buf = [0u64; 25];
+    let mut dma_out_buf = [0u64; 32];
 
     // Function accounting: key = symbol index or usize::MAX for `<unattributed>`
     let mut fn_counts: HashMap<usize, (usize, usize)> = HashMap::new(); // (arch_instrs, virtual_cycles)
@@ -460,7 +460,7 @@ pub fn profile_execution_sparse(
                     }
                     (TAG_KECCAK, 24) => {
                         let ev = KeccakEvent::eval(r2, dma_in_buf[..25].try_into().unwrap());
-                        dma_out_buf.copy_from_slice(&ev.state_out);
+                        dma_out_buf[..25].copy_from_slice(&ev.state_out);
                     }
                     (TAG_GF128, 3) => {
                         let ev = Gf128Event::eval(
@@ -477,6 +477,13 @@ pub fn profile_execution_sparse(
                         let ev = Gf128DotEvent::from_dma_words(r2, &dma_in_buf);
                         dma_out_buf[0] = ev.acc_out[0];
                         dma_out_buf[1] = ev.acc_out[1];
+                    }
+                    (TAG_GF128_MUL16, 63) => {
+                        let ev = Gf128Mul16Event::from_dma_words(r2, &dma_in_buf);
+                        for k in 0..16 {
+                            dma_out_buf[2 * k] = ev.c[k][0];
+                            dma_out_buf[2 * k + 1] = ev.c[k][1];
+                        }
                     }
                     _ => {}
                 }

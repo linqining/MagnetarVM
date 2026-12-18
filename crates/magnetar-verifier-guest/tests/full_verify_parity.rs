@@ -21,7 +21,7 @@ use magnetar_fast::sumcheck::SumcheckProof;
 use magnetar_fast::virtual_spartan::eval_combined_base_matrices;
 use magnetar_fast::zk_sumcheck::{ZkSmallVectorProof, ZkSumcheckProof};
 use magnetar_spec::syscall::{
-    SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_HINT_LEN,
+    SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_GF128_MUL16, SYS_HINT, SYS_HINT_LEN,
     SYS_KECCAK_PERMUTE, SYS_SHA256_COMPRESS,
 };
 use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
@@ -332,6 +332,12 @@ fn full_rv64im_and_all_precompiles_parity_and_tamper() {
         enc(Op::Addi, 12, 5, 0, 608, 0),
         enc(Op::Addi, 17, 0, 0, SYS_GF128_DOT16 as i64, 0),
         enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // GF128_MUL16 (dst=864, a=352, b=608)
+        enc(Op::Addi, 10, 5, 0, 864, 0),
+        enc(Op::Addi, 11, 5, 0, 352, 0),
+        enc(Op::Addi, 12, 5, 0, 608, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GF128_MUL16 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
         // Exit
         enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
         enc(Op::Ecall, 0, 0, 0, 0, 0),
@@ -350,9 +356,10 @@ fn full_rv64im_and_all_precompiles_parity_and_tamper() {
     assert!(rom.precompile_cfg.keccak);
     assert!(rom.precompile_cfg.gf128);
     assert!(rom.precompile_cfg.gf128_dot);
+    assert!(rom.precompile_cfg.gf128_mul16);
     assert!(rom.precompile_cfg.hint);
 
-    let trace = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape, 512).unwrap();
+    let trace = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape, 1024).unwrap();
     let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
     let (proof, _) = prove_magnetar(&rom, trace, Some(&r1cs)).unwrap();
     verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
@@ -404,6 +411,16 @@ fn full_rv64im_and_all_precompiles_parity_and_tamper() {
         .as_mut()
         .unwrap()
         .gf128_dot_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.precompiles
+        .as_mut()
+        .unwrap()
+        .gf128_mul16_proof
         .as_mut()
         .unwrap()
         .row_w_eval += Gf128::ONE;
@@ -608,6 +625,15 @@ fn to_guest_level(l: &LevelProof) -> GuestLevelProof {
 fn to_guest_small_vec(p: &ZkSmallVectorProof) -> GuestZkSmallVectorProof {
     GuestZkSmallVectorProof {
         cm_u: p.cm_u,
+        col_sc: p.col_sc.as_ref().map(|sc| {
+            magnetar_verifier_guest::zk::GuestZkSmallColSumcheck {
+                g_sum: GuestGf128::from_u128(sc.g_sum.0),
+                masked_rounds: to_guest_sc(&sc.masked_rounds),
+                g_eval: GuestGf128::from_u128(sc.g_eval.0),
+                s_ug: GuestGf128::from_u128(sc.s_ug.0),
+                z_g: to_guest_vec(&sc.z_g),
+            }
+        }),
         s_u: GuestGf128::from_u128(p.s_u.0),
         m_masked: to_guest_vec(&p.m_masked),
         m_openings: to_guest_vec(&p.m_openings),
@@ -804,6 +830,11 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
         enc(Op::Addi, 12, 5, 0, 608, 0),
         enc(Op::Addi, 17, 0, 0, SYS_GF128_DOT16 as i64, 0),
         enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 864, 0),
+        enc(Op::Addi, 11, 5, 0, 352, 0),
+        enc(Op::Addi, 12, 5, 0, 608, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GF128_MUL16 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
         enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
         enc(Op::Ecall, 0, 0, 0, 0, 0),
     ];
@@ -824,7 +855,7 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
     let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
 
     // 1. Inline ROM ZK host <-> guest parity
-    let trace1 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape1, 512).unwrap();
+    let trace1 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape1, 1024).unwrap();
     let mut rng1 = HostZkRng::from_seed([0x51u8; 32]);
     let (proof1, _) = prove_magnetar_zk(&rom, trace1, Some(&r1cs), &mut rng1).unwrap();
     verify_magnetar_zk(&rom, &init, &proof1, Some(&r1cs)).unwrap();
@@ -846,7 +877,7 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
     assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &bad_bp).is_err());
 
     // 2. CommittedRom ZK host <-> guest parity
-    let trace2 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape2, 512).unwrap();
+    let trace2 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape2, 1024).unwrap();
     let mut rng2 = HostZkRng::from_seed([0x62u8; 32]);
     let (proof2, _) = prove_magnetar_zk_with_rom(&rom, &crom, trace2, Some(&r1cs), &mut rng2).unwrap();
     verify_magnetar_zk_committed_rom(&crom.header, &init, &proof2, Some(&r1cs)).unwrap();

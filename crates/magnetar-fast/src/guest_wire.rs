@@ -274,6 +274,7 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
     w.write_bool(rom.precompile_cfg.keccak);
     w.write_bool(rom.precompile_cfg.gf128);
     w.write_bool(rom.precompile_cfg.gf128_dot);
+    w.write_bool(rom.precompile_cfg.gf128_mul16);
     w.write_bool(rom.precompile_cfg.hint);
     let has_dma_ops = !rom.dma_ops.is_empty();
     w.write_bool(has_dma_ops);
@@ -394,6 +395,7 @@ fn write_magnetar_core(
         w.write_option(&pre.keccak_proof, write_coproc);
         w.write_option(&pre.gf128_proof, write_coproc);
         w.write_option(&pre.gf128_dot_proof, write_coproc);
+        w.write_option(&pre.gf128_mul16_proof, write_coproc);
     });
 
     write_sumcheck(w, &bytecode_shout.read_proof);
@@ -452,6 +454,7 @@ fn write_committed_rom_header(w: &mut WireWriter, hdr: &CommittedRomHeader) {
     w.write_bool(hdr.precompile_cfg.keccak);
     w.write_bool(hdr.precompile_cfg.gf128);
     w.write_bool(hdr.precompile_cfg.gf128_dot);
+    w.write_bool(hdr.precompile_cfg.gf128_mul16);
     w.write_bool(hdr.precompile_cfg.hint);
     w.write_bool(hdr.uses_muldiv);
     w.write_hash(&hdr.rom_commitment.root);
@@ -591,6 +594,17 @@ fn write_zk_sumcheck(w: &mut WireWriter, sc: &ZkSumcheckProof) {
 
 fn write_zk_small_vector(w: &mut WireWriter, p: &ZkSmallVectorProof) {
     w.write_hash(&p.cm_u);
+    match &p.col_sc {
+        None => w.write_bool(false),
+        Some(sc) => {
+            w.write_bool(true);
+            w.write_gf128(sc.g_sum);
+            write_sumcheck(w, &sc.masked_rounds);
+            w.write_gf128(sc.g_eval);
+            w.write_gf128(sc.s_ug);
+            w.write_gf128_slice(&sc.z_g);
+        }
+    }
     w.write_gf128(p.s_u);
     w.write_gf128_slice(&p.m_masked);
     w.write_gf128_slice(&p.m_openings);

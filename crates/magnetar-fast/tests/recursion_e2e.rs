@@ -119,7 +119,7 @@ fn committed_proof_roundtrip_and_tamper() {
 
     // ELF preprocessing sanity check (all instructions decode cleanly and fit <= 2^16 uops).
     let elf_bytes = recursion_elf_bytes();
-    let loaded = load_elf64_riscv(&elf_bytes, 24).expect("ELF must load cleanly as RV64IM");
+    let loaded = load_elf64_riscv(&elf_bytes, 20).expect("ELF must load cleanly as RV64IM");
     let v_rom = loaded.preprocess().expect("ELF ROM must preprocess cleanly");
     let v_ram = loaded.to_sparse_initial_ram().unwrap();
     assert!(
@@ -435,7 +435,7 @@ fn real_riscv_zk_elf_wrap_leaf_exec_and_tamper() {
     use magnetar_fast::rng::ZkRng;
 
     let zk_elf = recursion_zk_elf_bytes();
-    let loaded = load_elf64_riscv(&zk_elf, 24).expect("ZK ELF must load cleanly as RV64IM");
+    let loaded = load_elf64_riscv(&zk_elf, 20).expect("ZK ELF must load cleanly as RV64IM");
     let v_rom = loaded.preprocess().expect("ZK ELF ROM must preprocess cleanly");
     assert!(
         v_rom.rom_addr_bits <= 16,
@@ -522,10 +522,150 @@ fn real_riscv_zk_elf_wrap_leaf_exec_and_tamper() {
 #[test]
 #[cfg(not(debug_assertions))]
 fn real_riscv_zk_elf_self_referential_tree_and_ivc() {
+    use magnetar_fast::guest_wire::{encode_merge_two_zk_hint, encode_step_ivc_zk_hint};
     use magnetar_fast::rng::ZkRng;
 
     let zk_elf = recursion_zk_elf_bytes();
     let prover = RecursiveProver::from_elf_bytes(&zk_elf, 1 << 26).unwrap();
+    let (app_rom, app_init_ram, app_r1cs) = build_hint_commit_app();
+    let mut rng = ZkRng::from_seed([0xB7u8; 32]);
+
+    let leaf_a = prove_base_zk_leaf(&app_rom, &app_init_ram, &app_r1cs, 0x1111_0001, &mut rng);
+    let leaf_b = prove_base_zk_leaf(&app_rom, &app_init_ram, &app_r1cs, 0x2222_0002, &mut rng);
+
+    // 1. Full 120-bit ZK prove + verify of two base leaves (fits in 2^23 cycles / ~16s each).
+    let (wrap_a_stmt, wrap_a_proof, wrap_a_cyc) = prover
+        .wrap_leaf_zk_committed(&app_rom, &app_init_ram, &leaf_a, &mut rng)
+        .expect("wrap_leaf_zk_committed A must succeed");
+    let (wrap_b_stmt, wrap_b_proof, wrap_b_cyc) = prover
+        .wrap_leaf_zk_committed(&app_rom, &app_init_ram, &leaf_b, &mut rng)
+        .expect("wrap_leaf_zk_committed B must succeed");
+    prover
+        .verify_recursive_root_zk(&wrap_a_stmt, &wrap_a_proof)
+        .expect("verify_recursive_root_zk must accept wrap_a");
+    prover
+        .verify_recursive_root_zk(&wrap_b_stmt, &wrap_b_proof)
+        .expect("verify_recursive_root_zk must accept wrap_b");
+    assert!(wrap_a_proof.proof.log_cycles <= 23);
+    assert!(wrap_b_proof.proof.log_cycles <= 23);
+    eprintln!(
+        "[WrapLeafZk A/B] cycles={wrap_a_cyc}/{wrap_b_cyc}, log_cycles={}/{}",
+        wrap_a_proof.proof.log_cycles, wrap_b_proof.proof.log_cycles
+    );
+
+    let expected_depth2_stmt = RecursionStatement {
+        verifier_rom_digest: prover.verifier_rom_digest,
+        verifier_init_ram_digest: prover.verifier_init_ram_digest,
+        app_rom_digest: wrap_a_stmt.app_rom_digest,
+        app_init_ram_digest: wrap_a_stmt.app_init_ram_digest,
+        folded_io_digest: RecursionStatement::fold_io_digests(
+            &wrap_a_stmt.folded_io_digest,
+            &wrap_b_stmt.folded_io_digest,
+        ),
+        num_verified_proofs: 2,
+        recursion_depth: 2,
+    };
+
+    // 2. Full self-referential StepIvcZk guest ELF verification (<= 2^26) + digest check + tamper trap.
+    let mut ivc_hint = encode_step_ivc_zk_hint(
+        &prover.verifier_committed_rom.header,
+        &prover.verifier_init_ram,
+        &wrap_a_stmt,
+        &wrap_a_proof,
+        &app_rom,
+        &app_init_ram,
+        &leaf_b,
+    );
+    let ivc_exec = execute_to_halt_auto_pad(
+        &prover.verifier_rom,
+        &prover.verifier_init_ram,
+        &mut ivc_hint,
+        1 << 26,
+    )
+    .expect("step_ivc_zk guest exec must halt cleanly within 2^26 cycles");
+    assert!(ivc_exec.trace.log_cycles <= 26);
+    assert_eq!(ivc_exec.public_io_digest, expected_depth2_stmt.digest());
+    eprintln!(
+        "[StepIvcZk guest exec] executed_cycles={}, log_cycles={}",
+        ivc_exec.trace.executed_cycles, ivc_exec.trace.log_cycles
+    );
+
+    let mut bad_leaf_b = leaf_b.clone();
+    bad_leaf_b.pub_out_words[0] ^= 1;
+    let mut bad_ivc_hint = encode_step_ivc_zk_hint(
+        &prover.verifier_committed_rom.header,
+        &prover.verifier_init_ram,
+        &wrap_a_stmt,
+        &wrap_a_proof,
+        &app_rom,
+        &app_init_ram,
+        &bad_leaf_b,
+    );
+    assert!(
+        execute_to_halt_auto_pad(
+            &prover.verifier_rom,
+            &prover.verifier_init_ram,
+            &mut bad_ivc_hint,
+            1 << 26,
+        )
+        .is_err(),
+        "tampered base leaf in step_ivc_zk MUST trap"
+    );
+
+    // 3. Full self-referential MergeTwoZk guest ELF verification (<= 2^27) + digest parity + forged-child trap.
+    let mut m_hint = encode_merge_two_zk_hint(
+        &prover.verifier_committed_rom.header,
+        &prover.verifier_init_ram,
+        &wrap_a_stmt,
+        &wrap_a_proof,
+        &wrap_b_stmt,
+        &wrap_b_proof,
+    );
+    let m_exec = execute_to_halt_auto_pad(
+        &prover.verifier_rom,
+        &prover.verifier_init_ram,
+        &mut m_hint,
+        1 << 27,
+    )
+    .expect("merge_two_zk guest exec must halt cleanly within 2^27 cycles");
+    assert!(m_exec.trace.log_cycles <= 27);
+    assert_eq!(m_exec.public_io_digest, expected_depth2_stmt.digest());
+    assert_eq!(m_exec.public_io_digest, ivc_exec.public_io_digest);
+    eprintln!(
+        "[MergeTwoZk guest exec] executed_cycles={}, log_cycles={}",
+        m_exec.trace.executed_cycles, m_exec.trace.log_cycles
+    );
+
+    let mut forged_child = wrap_a_stmt;
+    forged_child.verifier_rom_digest[0] ^= 1;
+    let mut bad_m_hint = encode_merge_two_zk_hint(
+        &prover.verifier_committed_rom.header,
+        &prover.verifier_init_ram,
+        &forged_child,
+        &wrap_a_proof,
+        &wrap_b_stmt,
+        &wrap_b_proof,
+    );
+    assert!(
+        execute_to_halt_auto_pad(
+            &prover.verifier_rom,
+            &prover.verifier_init_ram,
+            &mut bad_m_hint,
+            1 << 27,
+        )
+        .is_err(),
+        "forged verifier_rom_digest in merge_two_zk child MUST trap"
+    );
+}
+
+#[test]
+#[ignore]
+#[cfg(not(debug_assertions))]
+fn real_riscv_zk_elf_tree_and_ivc_full_prove_128gb() {
+    use magnetar_fast::rng::ZkRng;
+
+    let zk_elf = recursion_zk_elf_bytes();
+    let prover = RecursiveProver::from_elf_bytes(&zk_elf, 1 << 27).unwrap();
     let (app_rom, app_init_ram, app_r1cs) = build_hint_commit_app();
     let mut rng = ZkRng::from_seed([0xB7u8; 32]);
 

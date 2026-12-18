@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::field::{dot, eq_eval, eq_table};
 use crate::merkle::{hash_leaf_bytes, verify_pruned_owned, GuestPrunedMerkleProof, Hash};
-use crate::ntt::GuestBinaryRsCode;
+use crate::ntt::{subspace_evals_for_log_msg, GuestBinaryRsCode};
 use crate::transcript::{verify_sumcheck, GuestSumcheckProof, GuestSumcheckRound};
 use crate::{GuestGf128, GuestSha256, GuestTranscript};
 
@@ -142,14 +142,20 @@ pub struct GuestLigeritoProof {
     pub final_proof: GuestLevelProof,
 }
 
+struct QueryBatch {
+    log_msg: usize,
+    off: usize,
+    hi_only: bool,
+    queries: Vec<usize>,
+    row_c: Vec<GuestGf128>,
+    row_a: Vec<Vec<GuestGf128>>,
+}
+
 pub(crate) struct VerifierBasis {
     eq_scale: GuestGf128,
     eq_point: Vec<GuestGf128>,
     eq_off: usize,
-    row_c: Vec<GuestGf128>,
-    row_a: Vec<Vec<GuestGf128>>,
-    row_off: Vec<usize>,
-    row_hi: Vec<bool>,
+    batches: Vec<QueryBatch>,
 }
 
 impl VerifierBasis {
@@ -158,17 +164,16 @@ impl VerifierBasis {
             eq_scale: GuestGf128::ONE,
             eq_point: r_row.to_vec(),
             eq_off: 0,
-            row_c: Vec::new(),
-            row_a: Vec::new(),
-            row_off: Vec::new(),
-            row_hi: Vec::new(),
+            batches: Vec::new(),
         }
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_queries_ex(
         &mut self,
-        rs: &GuestBinaryRsCode,
+        log_msg: usize,
+        final_log_m: usize,
         opened_rows: &[Vec<GuestGf128>],
         queries: &[usize],
         rho: &[GuestGf128],
@@ -177,19 +182,33 @@ impl VerifierBasis {
         hi_only: bool,
     ) -> GuestGf128 {
         let eq_rho = eq_table(rho);
+        let need_a = if final_log_m >= 6 {
+            log_msg - final_log_m
+        } else {
+            log_msg
+        };
+        let n_q = queries.len();
+        let mut row_c = Vec::with_capacity(n_q);
+        let mut row_a = Vec::with_capacity(n_q);
         let mut s = GuestGf128::ZERO;
         for ((row, &q), &at) in opened_rows.iter().zip(queries).zip(alphas) {
             let mut d = dot(row, &eq_rho);
             crate::sys_gf128_mul(&mut d.0, &at.0);
             s += d;
-            let a = rs.subspace_evals(q);
+            let a = subspace_evals_for_log_msg(need_a, q);
             let mut c = scale;
             crate::sys_gf128_mul(&mut c.0, &at.0);
-            self.row_c.push(c);
-            self.row_a.push(a);
-            self.row_off.push(0);
-            self.row_hi.push(hi_only);
+            row_c.push(c);
+            row_a.push(a);
         }
+        self.batches.push(QueryBatch {
+            log_msg,
+            off: 0,
+            hi_only,
+            queries: queries.to_vec(),
+            row_c,
+            row_a,
+        });
         s
     }
 
@@ -198,17 +217,53 @@ impl VerifierBasis {
         let eq_f = GuestGf128::ONE + self.eq_point[self.eq_off] + r;
         crate::sys_gf128_mul(&mut self.eq_scale.0, &eq_f.0);
         self.eq_off += 1;
-        for ((c, a), off) in self
-            .row_c
-            .iter_mut()
-            .zip(&self.row_a)
-            .zip(self.row_off.iter_mut())
-        {
-            let mut prod = a[*off] + GuestGf128::ONE;
-            crate::sys_gf128_mul(&mut prod.0, &r.0);
-            let factor = GuestGf128::ONE + prod;
-            crate::sys_gf128_mul(&mut c.0, &factor.0);
-            *off += 1;
+        for b in &mut self.batches {
+            let off = b.off;
+            let n_q = b.row_c.len();
+            let mut i = 0usize;
+            #[cfg(feature = "zk")]
+            {
+                let r16 = [r.0; 16];
+                let mut tmp = [[0u64; 2]; 16];
+                while i + 16 <= n_q {
+                    for j in 0..16 {
+                        tmp[j] = (b.row_a[i + j][off] + GuestGf128::ONE).0;
+                    }
+                    unsafe {
+                        crate::sys_gf128_mul16_ptr(tmp.as_mut_ptr(), tmp.as_ptr(), r16.as_ptr());
+                    }
+                    for j in 0..16 {
+                        tmp[j][0] ^= 1;
+                    }
+                    unsafe {
+                        let cp = b.row_c.as_mut_ptr().add(i) as *mut [u64; 2];
+                        crate::sys_gf128_mul16_ptr(cp, cp, tmp.as_ptr());
+                    }
+                    i += 16;
+                }
+            }
+            while i < n_q {
+                let mut prod = b.row_a[i][off] + GuestGf128::ONE;
+                crate::sys_gf128_mul(&mut prod.0, &r.0);
+                let factor = GuestGf128::ONE + prod;
+                crate::sys_gf128_mul(&mut b.row_c[i].0, &factor.0);
+                i += 1;
+            }
+            b.off = off + 1;
+        }
+    }
+
+    #[inline(never)]
+    fn expand_tensor(dst: &mut [GuestGf128], init: GuestGf128, a: &[GuestGf128]) {
+        dst[0] = init;
+        let mut len = 1usize;
+        for &aj in a {
+            for k in 0..len {
+                let mut p = dst[k].0;
+                crate::sys_gf128_mul(&mut p, &aj.0);
+                dst[len + k] = GuestGf128(p);
+            }
+            len <<= 1;
         }
     }
 
@@ -217,86 +272,49 @@ impl VerifierBasis {
         let yr_eq = if split_hi { &yr[yr.len() / 2..] } else { yr };
         let eq_rem = eq_table(&self.eq_point[self.eq_off..]);
         let mut total = self.eq_scale * dot(yr_eq, &eq_rem);
-        let n = yr.len();
-        #[cfg(not(target_arch = "riscv64"))]
-        if !split_hi && n == 16 {
-            let mut w = [GuestGf128::ZERO; 16];
-            let mut acc = [0u64; 2];
-            let yr_blk = unsafe { &*(yr.as_ptr() as *const [[u64; 2]; 16]) };
-            for ((&c, a), &off) in self.row_c.iter().zip(&self.row_a).zip(&self.row_off) {
-                w[0] = c;
-                let mut len = 1usize;
-                for &aj in &a[off..off + 4] {
-                    for k in 0..len {
-                        let mut prod = w[k].0;
-                        crate::sys_gf128_mul(&mut prod, &aj.0);
-                        w[len + k] = GuestGf128(prod);
+        let mut lo_w = [GuestGf128::ZERO; 32];
+        let mut acc16 = [0u64; 2];
+
+        for b in &self.batches {
+            let target_yr = if b.hi_only { yr_eq } else { yr };
+            let m = target_yr.len();
+            if m >= 64 {
+                let d = b.log_msg - b.off;
+                let n_q = b.queries.len();
+                let mut unique_p: Vec<usize> = Vec::with_capacity(n_q);
+                let mut merged_c: Vec<GuestGf128> = Vec::with_capacity(n_q);
+                for (&q, &c) in b.queries.iter().zip(&b.row_c) {
+                    let p = q >> b.off;
+                    if let Some(&last_p) = unique_p.last() {
+                        if last_p == p {
+                            *merged_c.last_mut().unwrap() += c;
+                            continue;
+                        }
                     }
-                    len <<= 1;
+                    unique_p.push(p);
+                    merged_c.push(c);
                 }
-                crate::sys_gf128_dot16(
-                    &mut acc,
-                    yr_blk,
-                    unsafe { &*(w.as_ptr() as *const [[u64; 2]; 16]) },
-                );
-            }
-            return total + GuestGf128(acc);
-        }
-        #[cfg(not(target_arch = "riscv64"))]
-        if !split_hi && n >= 32 && (n & 15) == 0 {
-            let hi_len = n >> 4;
-            let mut lo_w = [GuestGf128::ZERO; 16];
-            let mut hi_w = vec![GuestGf128::ZERO; hi_len];
-            let mut tmp = vec![GuestGf128::ZERO; hi_len];
-            for ((&c, a), &off) in self.row_c.iter().zip(&self.row_a).zip(&self.row_off) {
-                let a_rem = &a[off..];
-                lo_w[0] = GuestGf128::ONE;
-                let mut len = 1usize;
-                for &aj in &a_rem[..4] {
-                    for k in 0..len {
-                        lo_w[len + k] = lo_w[k] * aj;
+                let rs = GuestBinaryRsCode::new_shifted(b.off, d, d + LIGERITO_LOG_INV_RATE);
+                let evals = rs.eval_at_queries(target_yr, &unique_p);
+                total += dot(&evals, &merged_c);
+            } else {
+                for (&c, a) in b.row_c.iter().zip(&b.row_a) {
+                    Self::expand_tensor(&mut lo_w[..m], c, &a[b.off..]);
+                    if m == 16 {
+                        let y_blk = unsafe { &*(target_yr.as_ptr() as *const [[u64; 2]; 16]) };
+                        let l_blk = unsafe { &*(lo_w.as_ptr() as *const [[u64; 2]; 16]) };
+                        crate::sys_gf128_dot16(&mut acc16, y_blk, l_blk);
+                    } else {
+                        total += dot(target_yr, &lo_w[..m]);
                     }
-                    len <<= 1;
                 }
-                hi_w[0] = c;
-                let mut hlen = 1usize;
-                for &aj in &a_rem[4..] {
-                    for k in 0..hlen {
-                        hi_w[hlen + k] = hi_w[k] * aj;
-                    }
-                    hlen <<= 1;
-                }
-                for hi in 0..hi_len {
-                    tmp[hi] = dot(&yr[hi * 16..(hi + 1) * 16], &lo_w);
-                }
-                total += dot(&tmp, &hi_w);
             }
-            return total;
         }
-        let mut weights = vec![GuestGf128::ZERO; n];
-        for (((&c, a), &off), &hi) in self
-            .row_c
-            .iter()
-            .zip(&self.row_a)
-            .zip(&self.row_off)
-            .zip(&self.row_hi)
-        {
-            let target_yr = if hi { yr_eq } else { yr };
-            weights[0] = c;
-            let mut len = 1usize;
-            for &aj in &a[off..] {
-                for k in 0..len {
-                    weights[len + k] = weights[k] * aj;
-                }
-                len <<= 1;
-            }
-            total += dot(target_yr, &weights[..target_yr.len()]);
-        }
-        total
+        total + GuestGf128(acc16)
     }
 }
 
-fn hash_gf128_row_leaf_into(row: &[GuestGf128], out: &mut Hash) {
+pub(crate) fn hash_gf128_row_leaf_into(row: &[GuestGf128], out: &mut Hash) {
     #[cfg(target_endian = "little")]
     if row.len() >= 4 && (row.len() & 3) == 0 {
         #[repr(C, align(8))]
@@ -362,7 +380,8 @@ pub(crate) fn verify_ligerito_queries_step(
     cm_next: Option<&Hash>,
     log_rows_cur: usize,
     col_len: usize,
-    rs_cur: &GuestBinaryRsCode,
+    log_msg_cur: usize,
+    final_log_m: usize,
     rs_chal: &[GuestGf128],
     level_proof: &GuestLevelProof,
     s_val: GuestGf128,
@@ -391,7 +410,8 @@ pub(crate) fn verify_ligerito_queries_step(
     );
     let beta = transcript.challenge_gf128();
     let s_expected = basis.add_queries_ex(
-        rs_cur,
+        log_msg_cur,
+        final_log_m,
         &level_proof.opened_rows,
         &queries,
         rs_chal,
@@ -462,17 +482,21 @@ pub(crate) fn verify_ligerito_final_openings(
     }
 
     let eq_final = eq_table(rs_chal);
-    let mut cw_yr = vec![GuestGf128::ZERO; rs_cur.block_len()];
-    rs_cur.encode_into(yr, &mut cw_yr);
+    let cw_vals = rs_cur.eval_at_queries(yr, &queries);
     if zk_final.is_some() {
-        for ((row, &q), &uq) in final_proof.opened_rows.iter().zip(&queries).zip(u_openings) {
-            if dot(row, &eq_final) + zeta * uq != cw_yr[q] {
+        for ((row, &cw_q), &uq) in final_proof
+            .opened_rows
+            .iter()
+            .zip(&cw_vals)
+            .zip(u_openings)
+        {
+            if dot(row, &eq_final) + zeta * uq != cw_q {
                 return Err("ZK final Ligero row check failed");
             }
         }
     } else {
-        for (row, &q) in final_proof.opened_rows.iter().zip(&queries) {
-            if dot(row, &eq_final) != cw_yr[q] {
+        for (row, &cw_q) in final_proof.opened_rows.iter().zip(&cw_vals) {
+            if dot(row, &eq_final) != cw_q {
                 return Err("final Ligero row check failed");
             }
         }
@@ -620,15 +644,16 @@ pub(crate) fn verify_multilinear_impl(
         .ok_or("degenerate eq(r_col, rho_0)")?;
     let mut running_claim = col_final * inv_eq_col;
 
+    let last_dim = *cfg.log_dims.last().unwrap();
     let log_rows0 = cfg.initial_log_m + LIGERITO_LOG_INV_RATE;
-    let rs0 = GuestBinaryRsCode::new(cfg.initial_log_m, log_rows0);
     let mut basis = VerifierBasis::new(r_row_ref);
     verify_ligerito_queries_step(
         &commitment.root,
         Some(&rec_cms[0]),
         log_rows0,
         1usize << cfg.initial_k,
-        &rs0,
+        cfg.initial_log_m,
+        last_dim,
         &rho_0,
         init_proof,
         init_s,
@@ -689,10 +714,10 @@ pub(crate) fn verify_multilinear_impl(
 
         let log_m_cur = cfg.log_dims[step] + usize::from(is_zk);
         let log_rows_cur = log_m_cur + LIGERITO_LOG_INV_RATE;
-        let rs_cur = GuestBinaryRsCode::new(log_m_cur, log_rows_cur);
         let cm_cur = &rec_cms[step];
 
         if step == steps - 1 {
+            let rs_cur = GuestBinaryRsCode::new(log_m_cur, log_rows_cur);
             let (yr_slice, yr_cm_opt) = match any_proof {
                 AnyLigeritoProof::Plain(proof) => {
                     if sc_cursor != proof.sumcheck_rounds.len() {
@@ -746,7 +771,8 @@ pub(crate) fn verify_multilinear_impl(
             Some(&rec_cms[step + 1]),
             log_rows_cur,
             1usize << k,
-            &rs_cur,
+            log_m_cur,
+            last_dim + usize::from(is_zk),
             &rs_chal,
             &rec_proofs[step],
             rec_s[step],

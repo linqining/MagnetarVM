@@ -7,6 +7,7 @@ rustflags = [
     "-C", "relocation-model=static",
     "-C", "link-arg=-Tmemory.x",
     "-C", "link-arg=--icf=all",
+    "-C", "link-arg=--relax",
     "-Z", "trap-unreachable=no",
     "-Z", "location-detail=none",
     "-Z", "fmt-debug=none",

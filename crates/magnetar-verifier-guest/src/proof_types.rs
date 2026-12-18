@@ -21,18 +21,24 @@ pub struct GuestPrecompileConfig {
     pub keccak: bool,
     pub gf128: bool,
     pub gf128_dot: bool,
+    pub gf128_mul16: bool,
     pub hint: bool,
 }
 
 impl GuestPrecompileConfig {
     #[inline]
     pub const fn any(self) -> bool {
-        self.sha256 || self.keccak || self.gf128 || self.gf128_dot || self.hint
+        self.sha256
+            || self.keccak
+            || self.gf128
+            || self.gf128_dot
+            || self.gf128_mul16
+            || self.hint
     }
 
     #[inline]
     pub const fn any_crypto(self) -> bool {
-        self.sha256 || self.keccak || self.gf128 || self.gf128_dot
+        self.sha256 || self.keccak || self.gf128 || self.gf128_dot || self.gf128_mul16
     }
 }
 
@@ -352,6 +358,7 @@ pub struct GuestMagnetarPrecompilesProof {
     pub keccak_proof: Option<GuestCoprocProof>,
     pub gf128_proof: Option<GuestCoprocProof>,
     pub gf128_dot_proof: Option<GuestCoprocProof>,
+    pub gf128_mul16_proof: Option<GuestCoprocProof>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -602,27 +609,63 @@ pub fn entry_dma_is_non_hint(rom: &GuestPreprocessedRom, mpc: u16) -> Option<(u6
 
 const MAX_VEC_ELEMS: usize = 1 << 20;
 
+enum WireSource<'a> {
+    Slice(&'a [u8]),
+    #[cfg(target_arch = "riscv64")]
+    Hint {
+        total_len: usize,
+        words_rem: usize,
+        buf: [u64; 16],
+        buf_pos: usize,
+        buf_len: usize,
+    },
+}
+
 pub struct WireReader<'a> {
-    data: &'a [u8],
+    src: WireSource<'a>,
     pos: usize,
-    err: Option<&'static str>,
+    pub(crate) err: Option<&'static str>,
 }
 
 impl<'a> WireReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self {
-            data,
+            src: WireSource::Slice(data),
             pos: 0,
             err: None,
         }
     }
 
+    #[cfg(target_arch = "riscv64")]
+    pub fn from_hint(total_len: usize) -> Self {
+        Self {
+            src: WireSource::Hint {
+                total_len,
+                words_rem: (total_len + 7) >> 3,
+                buf: [0u64; 16],
+                buf_pos: 0,
+                buf_len: 0,
+            },
+            pos: 0,
+            err: None,
+        }
+    }
+
+    #[inline(always)]
+    fn total_len(&self) -> usize {
+        match self.src {
+            WireSource::Slice(d) => d.len(),
+            #[cfg(target_arch = "riscv64")]
+            WireSource::Hint { total_len, .. } => total_len,
+        }
+    }
+
     pub fn remaining(&self) -> usize {
-        self.data.len() - self.pos
+        self.total_len().saturating_sub(self.pos)
     }
 
     #[inline(never)]
-    fn set_err(&mut self, msg: &'static str) {
+    pub(crate) fn set_err(&mut self, msg: &'static str) {
         if self.err.is_none() {
             self.err = Some(msg);
         }
@@ -633,35 +676,108 @@ impl<'a> WireReader<'a> {
         if let Some(e) = self.err {
             return Err(e);
         }
-        if self.pos != self.data.len() {
+        if self.pos != self.total_len() {
             return Err("trailing bytes in wire stream");
         }
         Ok(())
     }
 
     #[inline(never)]
-    fn read_span(&mut self, n: usize) -> Option<&'a [u8]> {
+    fn check_avail(&mut self, n: usize) -> Option<usize> {
         if self.err.is_some() {
             return None;
         }
-        let end = match self.pos.checked_add(n) {
-            Some(e) if e <= self.data.len() => e,
+        match self.pos.checked_add(n) {
+            Some(e) if e <= self.total_len() => Some(e),
             _ => {
                 self.set_err("unexpected EOF in wire stream");
-                return None;
+                None
             }
+        }
+    }
+
+    #[inline(never)]
+    fn read_bytes_into(&mut self, dst: *mut u8, n: usize) -> bool {
+        let Some(end) = self.check_avail(n) else {
+            return false;
         };
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Some(slice)
+        if n == 0 {
+            return true;
+        }
+        match &mut self.src {
+            WireSource::Slice(data) => {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr().add(self.pos), dst, n);
+                }
+                self.pos = end;
+                true
+            }
+            #[cfg(target_arch = "riscv64")]
+            WireSource::Hint {
+                words_rem,
+                buf,
+                buf_pos,
+                buf_len,
+                ..
+            } => {
+                let mut done = 0usize;
+                if *buf_pos < *buf_len {
+                    let take = (*buf_len - *buf_pos).min(n);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (buf.as_ptr() as *const u8).add(*buf_pos),
+                            dst,
+                            take,
+                        );
+                    }
+                    *buf_pos += take;
+                    done += take;
+                }
+                while n - done >= 128 && *words_rem >= 16 {
+                    let out_ptr = unsafe { dst.add(done) };
+                    if (out_ptr as usize) & 7 != 0 {
+                        break;
+                    }
+                    unsafe {
+                        crate::sys_hint_read16_ptr(out_ptr as *mut u64);
+                    }
+                    *words_rem -= 16;
+                    done += 128;
+                }
+                while done < n {
+                    if *words_rem >= 16 {
+                        unsafe {
+                            crate::sys_hint_read16_ptr(buf.as_mut_ptr());
+                        }
+                        *words_rem -= 16;
+                        *buf_len = 128;
+                    } else {
+                        buf[0] = crate::sys_hint_read();
+                        *words_rem -= 1;
+                        *buf_len = 8;
+                    }
+                    let take = (*buf_len).min(n - done);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            buf.as_ptr() as *const u8,
+                            dst.add(done),
+                            take,
+                        );
+                    }
+                    *buf_pos = take;
+                    done += take;
+                }
+                self.pos = end;
+                true
+            }
+        }
     }
 
     #[inline(never)]
     pub fn read_u8(&mut self) -> u8 {
-        match self.read_span(1) {
-            Some(s) => s[0],
-            None => 0,
-        }
+        let mut b = 0u8;
+        self.read_bytes_into(&mut b, 1);
+        b
     }
 
     #[inline(never)]
@@ -678,26 +794,23 @@ impl<'a> WireReader<'a> {
 
     #[inline(never)]
     pub fn read_u16(&mut self) -> u16 {
-        match self.read_span(2) {
-            Some(s) => unsafe { core::ptr::read_unaligned(s.as_ptr() as *const u16) }.to_le(),
-            None => 0,
-        }
+        let mut b = [0u8; 2];
+        self.read_bytes_into(b.as_mut_ptr(), 2);
+        u16::from_le_bytes(b)
     }
 
     #[inline(never)]
     pub fn read_u32(&mut self) -> u32 {
-        match self.read_span(4) {
-            Some(s) => unsafe { core::ptr::read_unaligned(s.as_ptr() as *const u32) }.to_le(),
-            None => 0,
-        }
+        let mut b = [0u8; 4];
+        self.read_bytes_into(b.as_mut_ptr(), 4);
+        u32::from_le_bytes(b)
     }
 
     #[inline(never)]
     pub fn read_u64(&mut self) -> u64 {
-        match self.read_span(8) {
-            Some(s) => unsafe { core::ptr::read_unaligned(s.as_ptr() as *const u64) }.to_le(),
-            None => 0,
-        }
+        let mut b = [0u8; 8];
+        self.read_bytes_into(b.as_mut_ptr(), 8);
+        u64::from_le_bytes(b)
     }
 
     #[inline(always)]
@@ -717,30 +830,25 @@ impl<'a> WireReader<'a> {
 
     #[inline(never)]
     pub fn read_hash(&mut self) -> Hash {
-        match self.read_span(32) {
-            Some(s) => unsafe { core::ptr::read_unaligned(s.as_ptr() as *const [u8; 32]) },
-            None => [0u8; 32],
-        }
+        let mut out = [0u8; 32];
+        self.read_bytes_into(out.as_mut_ptr(), 32);
+        out
     }
 
     #[inline(never)]
     pub fn read_gf128(&mut self) -> GuestGf128 {
-        match self.read_span(16) {
-            Some(s) => unsafe {
-                let lo = core::ptr::read_unaligned(s.as_ptr() as *const u64).to_le();
-                let hi = core::ptr::read_unaligned(s.as_ptr().add(8) as *const u64).to_le();
-                GuestGf128([lo, hi])
-            },
-            None => GuestGf128::ZERO,
-        }
+        let mut out = [0u64; 2];
+        self.read_bytes_into(out.as_mut_ptr() as *mut u8, 16);
+        GuestGf128([out[0].to_le(), out[1].to_le()])
     }
 
     #[inline(never)]
     pub fn align_to_8(&mut self) {
         let rem = (8 - (self.pos & 7)) & 7;
         if rem > 0 {
-            if let Some(pad) = self.read_span(rem) {
-                for &b in pad {
+            let mut pad = [0u8; 8];
+            if self.read_bytes_into(pad.as_mut_ptr(), rem) {
+                for &b in &pad[..rem] {
                     if b != 0 {
                         self.set_err("non-zero alignment padding in wire stream");
                         return;
@@ -765,8 +873,8 @@ impl<'a> WireReader<'a> {
         let n = self.read_count(MAX_VEC_ELEMS);
         self.align_to_8();
         let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(self.read_hash());
+        if n > 0 && self.read_bytes_into(out.as_mut_ptr() as *mut u8, n * 32) {
+            unsafe { out.set_len(n) };
         }
         out
     }
@@ -775,8 +883,17 @@ impl<'a> WireReader<'a> {
     pub fn read_gf128_vec(&mut self) -> Vec<GuestGf128> {
         let n = self.read_count(MAX_VEC_ELEMS);
         self.align_to_8();
-        let mut out = alloc::vec![GuestGf128::ZERO; n];
-        self.read_gf128_into(&mut out);
+        let mut out: Vec<GuestGf128> = Vec::with_capacity(n);
+        if n > 0 && self.read_bytes_into(out.as_mut_ptr() as *mut u8, n * 16) {
+            unsafe {
+                out.set_len(n);
+            }
+            #[cfg(not(target_endian = "little"))]
+            for slot in &mut out {
+                slot.0[0] = slot.0[0].to_le();
+                slot.0[1] = slot.0[1].to_le();
+            }
+        }
         out
     }
 
@@ -786,26 +903,11 @@ impl<'a> WireReader<'a> {
         if n == 0 {
             return;
         }
-        if let Some(s) = self.read_span(n * 16) {
-            #[cfg(target_endian = "little")]
-            if ((s.as_ptr() as usize) & 7) == 0 {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        s.as_ptr(),
-                        dst.as_mut_ptr() as *mut u8,
-                        n * 16,
-                    );
-                }
-                return;
-            }
-            let mut ptr = s.as_ptr();
+        if self.read_bytes_into(dst.as_mut_ptr() as *mut u8, n * 16) {
+            #[cfg(not(target_endian = "little"))]
             for slot in dst {
-                unsafe {
-                    let lo = core::ptr::read_unaligned(ptr as *const u64).to_le();
-                    let hi = core::ptr::read_unaligned(ptr.add(8) as *const u64).to_le();
-                    *slot = GuestGf128([lo, hi]);
-                    ptr = ptr.add(16);
-                }
+                slot.0[0] = slot.0[0].to_le();
+                slot.0[1] = slot.0[1].to_le();
             }
         }
     }
@@ -852,9 +954,16 @@ fn read_sumcheck(r: &mut WireReader<'_>) -> GuestSumcheckProof {
     for _ in 0..n {
         let m = r.read_count(16);
         r.align_to_8();
-        let mut coeffs = alloc::vec![GuestGf128::ZERO; m];
-        if m > 0 {
-            r.read_gf128_into(&mut coeffs);
+        let mut coeffs: Vec<GuestGf128> = Vec::with_capacity(m);
+        if m > 0 && r.read_bytes_into(coeffs.as_mut_ptr() as *mut u8, m * 16) {
+            unsafe {
+                coeffs.set_len(m);
+            }
+            #[cfg(not(target_endian = "little"))]
+            for slot in &mut coeffs {
+                slot.0[0] = slot.0[0].to_le();
+                slot.0[1] = slot.0[1].to_le();
+            }
         }
         rounds.push(GuestSumcheckRound { coeffs });
     }
@@ -866,16 +975,9 @@ fn read_merkle_proof(r: &mut WireReader<'_>) -> GuestPrunedMerkleProof {
     let n = r.read_count(1 << 16);
     r.align_to_8();
     let mut siblings = Vec::with_capacity(n);
-    if n > 0 {
-        if let Some(s) = r.read_span(n * 32) {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    s.as_ptr(),
-                    siblings.as_mut_ptr() as *mut u8,
-                    n * 32,
-                );
-                siblings.set_len(n);
-            }
+    if n > 0 && r.read_bytes_into(siblings.as_mut_ptr() as *mut u8, n * 32) {
+        unsafe {
+            siblings.set_len(n);
         }
     }
     GuestPrunedMerkleProof { siblings }
@@ -1096,24 +1198,30 @@ fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
     r.align_to_8();
     let mut entries: Vec<GuestBytecodeEntry> = Vec::with_capacity(n_entries);
     if n_entries > 0 {
-        if let Some(span) = r.read_span(n_entries * 24) {
-            let mut local_err = None;
-            let mut p = span.as_ptr();
-            unsafe {
-                let mut dst = entries.as_mut_ptr();
-                for _ in 0..n_entries {
-                    let w0 = core::ptr::read_unaligned(p as *const u64).to_le();
-                    let w1 = core::ptr::read_unaligned(p.add(8) as *const u64).to_le();
-                    let w2 = core::ptr::read_unaligned(p.add(16) as *const u64).to_le();
-                    dst.write(unpack_rom_entry(w0, w1, w2, &mut local_err));
-                    dst = dst.add(1);
-                    p = p.add(24);
+        let mut local_err = None;
+        let mut words = [0u64; 3];
+        unsafe {
+            let mut dst = entries.as_mut_ptr();
+            let mut ok = true;
+            for _ in 0..n_entries {
+                if !r.read_bytes_into(words.as_mut_ptr() as *mut u8, 24) {
+                    ok = false;
+                    break;
                 }
+                dst.write(unpack_rom_entry(
+                    words[0].to_le(),
+                    words[1].to_le(),
+                    words[2].to_le(),
+                    &mut local_err,
+                ));
+                dst = dst.add(1);
+            }
+            if ok {
                 entries.set_len(n_entries);
             }
-            if let Some(msg) = local_err {
-                r.set_err(msg);
-            }
+        }
+        if let Some(msg) = local_err {
+            r.set_err(msg);
         }
     }
     let precompile_cfg = GuestPrecompileConfig {
@@ -1121,6 +1229,7 @@ fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
         keccak: r.read_bool(),
         gf128: r.read_bool(),
         gf128_dot: r.read_bool(),
+        gf128_mul16: r.read_bool(),
         hint: r.read_bool(),
     };
     let has_dma_ops = r.read_bool();
@@ -1159,7 +1268,7 @@ pub fn decode_preprocessed_rom(bytes: &[u8]) -> Result<GuestPreprocessedRom, &'s
 }
 
 #[inline(never)]
-fn read_sparse_ram_from(r: &mut WireReader<'_>) -> GuestSparseInitialRam {
+pub(crate) fn read_sparse_ram_from(r: &mut WireReader<'_>) -> GuestSparseInitialRam {
     let n = r.read_count(MAX_VEC_ELEMS);
     let mut entries = Vec::with_capacity(n);
     for _ in 0..n {
@@ -1217,6 +1326,7 @@ fn read_magnetar_precompiles(r: &mut WireReader<'_>) -> GuestMagnetarPrecompiles
         keccak_proof: r.read_opt_coproc(),
         gf128_proof: r.read_opt_coproc(),
         gf128_dot_proof: r.read_opt_coproc(),
+        gf128_mul16_proof: r.read_opt_coproc(),
     }
 }
 
@@ -1242,7 +1352,7 @@ fn read_rom_opening(r: &mut WireReader<'_>) -> GuestRomOpeningProof {
 }
 
 #[inline(never)]
-fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCommittedRomHeader {
+pub(crate) fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCommittedRomHeader {
     GuestCommittedRomHeader {
         rom_base: r.read_u64(),
         ram_base: r.read_u64(),
@@ -1256,6 +1366,7 @@ fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCommittedRomHe
             keccak: r.read_bool(),
             gf128: r.read_bool(),
             gf128_dot: r.read_bool(),
+            gf128_mul16: r.read_bool(),
             hint: r.read_bool(),
         },
         uses_muldiv: r.read_bool(),
@@ -1416,7 +1527,7 @@ fn read_delta_link_from(r: &mut WireReader<'_>) -> GuestDeltaLinkProof {
 
 #[cfg(feature = "nonzk")]
 #[inline(never)]
-fn read_committed_proof_from(r: &mut WireReader<'_>) -> GuestCommittedProof {
+pub(crate) fn read_committed_proof_from(r: &mut WireReader<'_>) -> GuestCommittedProof {
     let proof = read_magnetar_proof_from(r);
     let mut end_regs = [0u64; 64];
     for slot in &mut end_regs {
@@ -1451,8 +1562,21 @@ fn read_zk_sumcheck_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSumcheckPr
 #[cfg(feature = "zk")]
 #[inline(never)]
 fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSmallVectorProof {
+    let cm_u = r.read_hash();
+    let col_sc = if r.read_bool() {
+        Some(crate::zk::GuestZkSmallColSumcheck {
+            g_sum: r.read_gf128(),
+            masked_rounds: read_sumcheck(r),
+            g_eval: r.read_gf128(),
+            s_ug: r.read_gf128(),
+            z_g: r.read_gf128_vec(),
+        })
+    } else {
+        None
+    };
     crate::zk::GuestZkSmallVectorProof {
-        cm_u: r.read_hash(),
+        cm_u,
+        col_sc,
         s_u: r.read_gf128(),
         m_masked: r.read_gf128_vec(),
         m_openings: r.read_gf128_vec(),
@@ -1607,7 +1731,7 @@ pub fn decode_magnetar_zk_proof(
 
 #[cfg(feature = "zk")]
 #[inline(never)]
-fn read_committed_zk_proof_from(r: &mut WireReader<'_>) -> GuestCommittedZkProof {
+pub(crate) fn read_committed_zk_proof_from(r: &mut WireReader<'_>) -> GuestCommittedZkProof {
     let proof = read_magnetar_zk_proof_from(r);
     let mut pub_out_words = [0u64; 4];
     for slot in &mut pub_out_words {
@@ -1630,7 +1754,7 @@ pub fn decode_committed_zk_proof(bytes: &[u8]) -> Result<GuestCommittedZkProof, 
 }
 
 #[inline(never)]
-fn read_recursion_stmt_from(r: &mut WireReader<'_>) -> RecursionStatement {
+pub(crate) fn read_recursion_stmt_from(r: &mut WireReader<'_>) -> RecursionStatement {
     RecursionStatement {
         verifier_rom_digest: r.read_hash(),
         verifier_init_ram_digest: r.read_hash(),
@@ -1650,13 +1774,13 @@ pub fn decode_recursion_statement(bytes: &[u8]) -> Result<RecursionStatement, &'
 }
 
 #[inline(never)]
-fn read_boxed_rom(r: &mut WireReader<'_>) -> alloc::boxed::Box<GuestPreprocessedRom> {
+pub(crate) fn read_boxed_rom(r: &mut WireReader<'_>) -> alloc::boxed::Box<GuestPreprocessedRom> {
     alloc::boxed::Box::new(read_rom_from(r))
 }
 
 #[cfg(feature = "zk")]
 #[inline(never)]
-fn read_boxed_zk_proof(r: &mut WireReader<'_>) -> alloc::boxed::Box<GuestCommittedZkProof> {
+pub(crate) fn read_boxed_zk_proof(r: &mut WireReader<'_>) -> alloc::boxed::Box<GuestCommittedZkProof> {
     alloc::boxed::Box::new(read_committed_zk_proof_from(r))
 }
 

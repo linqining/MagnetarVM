@@ -4,7 +4,7 @@ ENTRY(_start)
 MEMORY
 {
     ROM (rx)  : ORIGIN = 0x00020000, LENGTH = 128K
-    RAM (rw)  : ORIGIN = 0x10000000, LENGTH = 128M
+    RAM (rw)  : ORIGIN = 0x10000000, LENGTH = 8M
 }
 
 PHDRS
@@ -46,7 +46,7 @@ SECTIONS
         PROVIDE(_heap_start = .);
     } > RAM :data
 
-    PROVIDE(_heap_end = ORIGIN(RAM) + LENGTH(RAM) - 1M);
+    PROVIDE(_heap_end = ORIGIN(RAM) + LENGTH(RAM) - 256K);
     PROVIDE(_stack_top = ORIGIN(RAM) + LENGTH(RAM) - 16);
 
     /DISCARD/ :

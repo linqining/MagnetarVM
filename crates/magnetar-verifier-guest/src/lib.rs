@@ -30,9 +30,11 @@ pub const SYS_EXIT: usize = 93;
 pub const SYS_SHA256_COMPRESS: usize = 0x0101;
 pub const SYS_GF128_MUL: usize = 0x0103;
 pub const SYS_GF128_DOT16: usize = 0x0104;
+pub const SYS_GF128_MUL16: usize = 0x0107;
 pub const SYS_HINT: usize = 1000;
 pub const SYS_HINT_LEN: usize = 1002;
 pub const SYS_COMMIT: usize = 1003;
+pub const SYS_HINT_READ16: usize = 1004;
 
 #[repr(C, align(8))]
 struct AlignedBlock([u8; 64]);
@@ -132,6 +134,49 @@ pub fn sys_gf128_dot16(acc: &mut [u64; 2], a: &[[u64; 2]; 16], b: &[[u64; 2]; 16
     }
 }
 
+/// Invoke `SYS_GF128_MUL16`: `dst[i] = a[i] * b[i]` in `GF(2^128)` for `i = 0..16`.
+/// Aliasing (`dst == a` or `dst == b` or `a == b`) is safe because all 64 input words are
+/// DMA-loaded before any output word is stored.
+#[inline]
+pub fn sys_gf128_mul16(dst: &mut [[u64; 2]; 16], a: &[[u64; 2]; 16], b: &[[u64; 2]; 16]) {
+    unsafe { sys_gf128_mul16_ptr(dst.as_mut_ptr(), a.as_ptr(), b.as_ptr()) }
+}
+
+/// Raw-pointer form of `SYS_GF128_MUL16` permitting in-place/aliased buffers (`dst == a == b`).
+#[inline(always)]
+pub(crate) unsafe fn sys_gf128_mul16_ptr(
+    dst: *mut [u64; 2],
+    a: *const [u64; 2],
+    b: *const [u64; 2],
+) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        core::arch::asm!(
+            "ecall",
+            in("a0") dst,
+            in("a1") a,
+            in("a2") b,
+            in("a7") SYS_GF128_MUL16,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let mut out = [[0u64; 2]; 16];
+        let mut i = 0;
+        while i < 16 {
+            let av = *a.add(i);
+            let bv = *b.add(i);
+            let lhs = (av[0] as u128) | ((av[1] as u128) << 64);
+            let rhs = (bv[0] as u128) | ((bv[1] as u128) << 64);
+            let prod = host_gf128_mul(lhs, rhs);
+            out[i] = [prod as u64, (prod >> 64) as u64];
+            i += 1;
+        }
+        core::ptr::copy_nonoverlapping(out.as_ptr(), dst, 16);
+    }
+}
+
 /// Pop one `u64` word from the prover's private hint tape (`SYS_HINT = 1000`).
 #[inline]
 pub fn sys_hint_read() -> u64 {
@@ -150,6 +195,31 @@ pub fn sys_hint_read() -> u64 {
     {
         0
     }
+}
+
+/// Pop 16 consecutive `u64` words (`128` bytes) from the prover's hint tape directly into
+/// 8-byte aligned memory `dst` (`SYS_HINT_READ16 = 1004`).
+#[inline(always)]
+pub(crate) unsafe fn sys_hint_read16_ptr(dst: *mut u64) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        core::arch::asm!(
+            "ecall",
+            in("a0") dst,
+            in("a7") SYS_HINT_READ16,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = dst;
+    }
+}
+
+/// Pop 16 consecutive `u64` words from the prover's hint tape into `dst` (`SYS_HINT_READ16 = 1004`).
+#[inline]
+pub fn sys_hint_read16(dst: &mut [u64; 16]) {
+    unsafe { sys_hint_read16_ptr(dst.as_mut_ptr()) }
 }
 
 /// Query remaining `u64` words on the prover's hint tape (`SYS_HINT_LEN = 1002`).

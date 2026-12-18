@@ -30,6 +30,8 @@ use crate::virtual_spartan::VirtualSpartanBoundaries;
 use crate::zk_sumcheck::ZkLinear;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -638,8 +640,72 @@ impl RecursionStatement {
     }
 }
 
+/// Execute `f` over `items` in index order with at most `max_parallel` items executing
+/// concurrently.
+///
+/// Using scoped OS threads rather than submitting outer proving tasks directly onto the global
+/// Rayon pool strictly bounds peak RAM to at most `max_parallel` live proving traces, while each
+/// active proof still utilizes the shared global Rayon worker pool for its inner parallelism.
+fn map_bounded_parallel<T, U, E, F>(
+    items: Vec<T>,
+    max_parallel: usize,
+    f: F,
+) -> Result<Vec<U>, E>
+where
+    T: Send,
+    U: Send,
+    E: Send,
+    F: Fn(T) -> Result<U, E> + Sync,
+{
+    let n = items.len();
+    let workers = max_parallel.max(1).min(n);
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(n);
+        for item in items {
+            out.push(f(item)?);
+        }
+        return Ok(out);
+    }
+
+    let queue: Vec<Mutex<Option<T>>> = items.into_iter().map(|x| Mutex::new(Some(x))).collect();
+    let results: Vec<Mutex<Option<Result<U, E>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                if aborted.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let item = queue[idx].lock().unwrap().take().unwrap();
+                let res = f(item);
+                let is_err = res.is_err();
+                *results[idx].lock().unwrap() = Some(res);
+                if is_err {
+                    aborted.store(true, Ordering::Release);
+                    break;
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(n);
+    for slot in results {
+        if let Some(res) = slot.into_inner().unwrap() {
+            out.push(res?);
+        }
+    }
+    debug_assert_eq!(out.len(), n);
+    Ok(out)
+}
+
 /// Self-referential 2-to-1 tree recursion & IVC prover backed by a real compiled
-/// `riscv64imac-unknown-none-elf` verifier binary.
+/// `riscv64i-unknown-none-elf` verifier binary.
 pub struct RecursiveProver {
     pub verifier_rom: PreprocessedRom,
     pub verifier_committed_rom: CommittedRom,
@@ -651,10 +717,10 @@ pub struct RecursiveProver {
 }
 
 impl RecursiveProver {
-    /// Load and preprocess a compiled bare-metal RISC-V recursive verifier ELF
-    /// (`ram_addr_bits = 24` -> 128 MiB guest RAM).
+    /// Load and preprocess the bare-metal RV64IM recursion verifier ELF
+    /// (`ram_addr_bits = 20` -> 8 MiB guest RAM).
     pub fn from_elf_bytes(elf_bytes: &[u8], max_cycles: usize) -> Result<Self, RecursionError> {
-        let loaded = load_elf64_riscv(elf_bytes, 24)?;
+        let loaded = load_elf64_riscv(elf_bytes, 20)?;
         let verifier_rom = loaded.preprocess()?;
         let verifier_committed_rom = CommittedRom::from_rom(&verifier_rom)?;
         let verifier_init_ram = loaded.to_sparse_initial_ram()?;
@@ -817,35 +883,77 @@ impl RecursiveProver {
         Ok((expected_stmt, proof, executed_cycles))
     }
 
+    fn default_tree_concurrency() -> (usize, usize) {
+        let leaf_par = std::env::var("MAGNETAR_TREE_LEAF_PARALLEL")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2)
+            .max(1);
+        let merge_par = std::env::var("MAGNETAR_TREE_MERGE_PARALLEL")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        (leaf_par, merge_par)
+    }
+
+    /// Reduce a non-empty slice of base-layer `CommittedProof`s via a balanced binary tree,
+    /// bounding concurrent proofs per layer (`leaf_parallel` for `wrap_leaf`, `merge_parallel`
+    /// for `merge_two`).
+    pub fn prove_tree_with_concurrency(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[CommittedProof],
+        leaf_parallel: usize,
+        merge_parallel: usize,
+    ) -> Result<(RecursionStatement, CommittedProof), RecursionError> {
+        if leaves.is_empty() {
+            return Err(RecursionError::Verify("empty leaf list for prove_tree"));
+        }
+        let leaf_refs: Vec<&CommittedProof> = leaves.iter().collect();
+        let mut layer: Vec<(RecursionStatement, CommittedProof)> =
+            map_bounded_parallel(leaf_refs, leaf_parallel, |leaf| -> Result<_, RecursionError> {
+                let (st, pr, _) = self.wrap_leaf(app_rom, app_init_ram, leaf)?;
+                Ok((st, pr))
+            })?;
+        while layer.len() > 1 {
+            let mut pairs = Vec::with_capacity(layer.len() / 2);
+            let mut carry = None;
+            let mut it = layer.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    pairs.push((left, right));
+                } else {
+                    carry = Some(left);
+                }
+            }
+            let mut next =
+                map_bounded_parallel(pairs, merge_parallel, |(left, right)| -> Result<_, RecursionError> {
+                    let (st, pr, _) = self.merge_two(&left.0, &left.1, &right.0, &right.1)?;
+                    Ok((st, pr))
+                })?;
+            if let Some(odd) = carry {
+                next.push(odd);
+            }
+            layer = next;
+        }
+        Ok(layer.into_iter().next().unwrap())
+    }
+
     /// Reduce a non-empty slice of base-layer `CommittedProof`s via a balanced binary tree.
+    ///
+    /// Defaults to bounded parallel leaf wrapping (`MAGNETAR_TREE_LEAF_PARALLEL`, default 2) and
+    /// serialized internal merges (`MAGNETAR_TREE_MERGE_PARALLEL`, default 1) to balance CPU
+    /// utilization and peak memory; call [`Self::prove_tree_with_concurrency`] for explicit control.
     pub fn prove_tree(
         &self,
         app_rom: &PreprocessedRom,
         app_init_ram: &SparseInitialRam,
         leaves: &[CommittedProof],
     ) -> Result<(RecursionStatement, CommittedProof), RecursionError> {
-        if leaves.is_empty() {
-            return Err(RecursionError::Verify("empty leaf list for prove_tree"));
-        }
-        let mut layer: Vec<(RecursionStatement, CommittedProof)> = Vec::with_capacity(leaves.len());
-        for leaf in leaves {
-            let (st, pr, _) = self.wrap_leaf(app_rom, app_init_ram, leaf)?;
-            layer.push((st, pr));
-        }
-        while layer.len() > 1 {
-            let mut next = Vec::with_capacity((layer.len() + 1) / 2);
-            let mut it = layer.into_iter();
-            while let Some(left) = it.next() {
-                if let Some(right) = it.next() {
-                    let (st, pr, _) = self.merge_two(&left.0, &left.1, &right.0, &right.1)?;
-                    next.push((st, pr));
-                } else {
-                    next.push(left);
-                }
-            }
-            layer = next;
-        }
-        Ok(layer.into_iter().next().unwrap())
+        let (leaf_par, merge_par) = Self::default_tree_concurrency();
+        self.prove_tree_with_concurrency(app_rom, app_init_ram, leaves, leaf_par, merge_par)
     }
 
     /// Verify a root recursive proof against `stmt` using the verifier ELF's own VK.
@@ -1039,7 +1147,72 @@ impl RecursiveProver {
     }
 
     /// Reduce a non-empty slice of base-layer [`CommittedZkProof`]s via a balanced binary tree
+    /// of 120-bit ZK proofs (`WrapLeafZk` + `MergeTwoZk`), bounding concurrent proofs per layer.
+    ///
+    /// Independent per-node CSPRNG streams are derived deterministically via `rng.fork_child()`
+    /// in index order prior to parallel execution, so the root proof is deterministic and
+    /// independent of `leaf_parallel`/`merge_parallel`.
+    pub fn prove_tree_zk_with_concurrency(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[CommittedZkProof],
+        rng: &mut ZkRng,
+        leaf_parallel: usize,
+        merge_parallel: usize,
+    ) -> Result<(RecursionStatement, CommittedZkProof), RecursionError> {
+        if leaves.is_empty() {
+            return Err(RecursionError::Verify("empty leaf list for prove_tree_zk"));
+        }
+        let leaf_jobs: Vec<(&CommittedZkProof, ZkRng)> = leaves
+            .iter()
+            .map(|leaf| (leaf, rng.fork_child()))
+            .collect();
+        let mut layer: Vec<(RecursionStatement, CommittedZkProof)> =
+            map_bounded_parallel(leaf_jobs, leaf_parallel, |(leaf, mut child_rng)| -> Result<_, RecursionError> {
+                let (st, pr, _) =
+                    self.wrap_leaf_zk_committed(app_rom, app_init_ram, leaf, &mut child_rng)?;
+                Ok((st, pr))
+            })?;
+        while layer.len() > 1 {
+            let mut pair_jobs = Vec::with_capacity(layer.len() / 2);
+            let mut carry = None;
+            let mut it = layer.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    pair_jobs.push((left, right, rng.fork_child()));
+                } else {
+                    carry = Some(left);
+                }
+            }
+            let mut next = map_bounded_parallel(
+                pair_jobs,
+                merge_parallel,
+                |(left, right, mut child_rng)| -> Result<_, RecursionError> {
+                    let (st, pr, _) = self.merge_two_zk(
+                        &left.0,
+                        &left.1,
+                        &right.0,
+                        &right.1,
+                        &mut child_rng,
+                    )?;
+                    Ok((st, pr))
+                },
+            )?;
+            if let Some(odd) = carry {
+                next.push(odd);
+            }
+            layer = next;
+        }
+        Ok(layer.into_iter().next().unwrap())
+    }
+
+    /// Reduce a non-empty slice of base-layer [`CommittedZkProof`]s via a balanced binary tree
     /// of 120-bit ZK proofs (`WrapLeafZk` + `MergeTwoZk`).
+    ///
+    /// Defaults to bounded parallel leaf wrapping (`MAGNETAR_TREE_LEAF_PARALLEL`, default 2) and
+    /// serialized internal merges (`MAGNETAR_TREE_MERGE_PARALLEL`, default 1); call
+    /// [`Self::prove_tree_zk_with_concurrency`] for explicit control.
     pub fn prove_tree_zk(
         &self,
         app_rom: &PreprocessedRom,
@@ -1047,30 +1220,15 @@ impl RecursiveProver {
         leaves: &[CommittedZkProof],
         rng: &mut ZkRng,
     ) -> Result<(RecursionStatement, CommittedZkProof), RecursionError> {
-        if leaves.is_empty() {
-            return Err(RecursionError::Verify("empty leaf list for prove_tree_zk"));
-        }
-        let mut layer: Vec<(RecursionStatement, CommittedZkProof)> =
-            Vec::with_capacity(leaves.len());
-        for leaf in leaves {
-            let (st, pr, _) = self.wrap_leaf_zk_committed(app_rom, app_init_ram, leaf, rng)?;
-            layer.push((st, pr));
-        }
-        while layer.len() > 1 {
-            let mut next = Vec::with_capacity((layer.len() + 1) / 2);
-            let mut it = layer.into_iter();
-            while let Some(left) = it.next() {
-                if let Some(right) = it.next() {
-                    let (st, pr, _) =
-                        self.merge_two_zk(&left.0, &left.1, &right.0, &right.1, rng)?;
-                    next.push((st, pr));
-                } else {
-                    next.push(left);
-                }
-            }
-            layer = next;
-        }
-        Ok(layer.into_iter().next().unwrap())
+        let (leaf_par, merge_par) = Self::default_tree_concurrency();
+        self.prove_tree_zk_with_concurrency(
+            app_rom,
+            app_init_ram,
+            leaves,
+            rng,
+            leaf_par,
+            merge_par,
+        )
     }
 
     /// Verify a root zero-knowledge recursive proof against `stmt`.
@@ -1180,5 +1338,51 @@ mod tests {
         let mut bad_link = czk;
         bad_link.reg_end_link.wa_eval += Gf128::ONE;
         assert!(verify_committed_magnetar_zk_with_rom_header(&crom.header, &init, &bad_link, None).is_err());
+    }
+
+    #[test]
+    fn recursive_prover_is_send_sync_and_bounded_parallel_preserves_order_and_cap() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RecursiveProver>();
+
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..16).collect();
+        let out: Vec<usize> = map_bounded_parallel(items, 3, |x| -> Result<usize, &'static str> {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis((x % 4) as u64 + 1));
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(x * 10 + 7)
+        })
+        .unwrap();
+        assert_eq!(out, (0..16).map(|x| x * 10 + 7).collect::<Vec<_>>());
+        assert!(peak.load(Ordering::SeqCst) <= 3);
+
+        // Deterministic ZkRng::fork_child under parallel vs sequential execution.
+        let mut rng_seq = ZkRng::from_seed([0x55u8; 32]);
+        let jobs_seq: Vec<(usize, ZkRng)> = (0..8).map(|i| (i, rng_seq.fork_child())).collect();
+        let seq_out = map_bounded_parallel(jobs_seq, 1, |(i, mut r)| -> Result<u64, ()> {
+            Ok(r.next_u64() ^ (i as u64))
+        })
+        .unwrap();
+
+        let mut rng_par = ZkRng::from_seed([0x55u8; 32]);
+        let jobs_par: Vec<(usize, ZkRng)> = (0..8).map(|i| (i, rng_par.fork_child())).collect();
+        let par_out = map_bounded_parallel(jobs_par, 4, |(i, mut r)| -> Result<u64, ()> {
+            Ok(r.next_u64() ^ (i as u64))
+        })
+        .unwrap();
+        assert_eq!(seq_out, par_out);
+
+        // Error propagation + early abort.
+        let err = map_bounded_parallel((0..12).collect(), 3, |x| -> Result<usize, usize> {
+            if x == 4 {
+                Err(404)
+            } else {
+                Ok(x)
+            }
+        });
+        assert_eq!(err, Err(404));
     }
 }

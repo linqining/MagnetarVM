@@ -69,34 +69,29 @@ impl GuestGf128 {
         if self.is_zero() {
             return None;
         }
-        fn pow2n(mut x: GuestGf128, n: usize) -> GuestGf128 {
+        fn pow2n_mul(mut x: GuestGf128, n: usize, rhs: GuestGf128) -> GuestGf128 {
             let mut i = 0;
             while i < n {
                 let s = x.0;
                 crate::sys_gf128_mul(&mut x.0, &s);
                 i += 1;
             }
+            crate::sys_gf128_mul(&mut x.0, &rhs.0);
             x
         }
-        #[inline(always)]
-        fn mul2(mut a: GuestGf128, b: GuestGf128) -> GuestGf128 {
-            crate::sys_gf128_mul(&mut a.0, &b.0);
-            a
+        // Build t[k] = self^(2^(2^k) - 1) for k = 0..=6 (1, 2, 4, 8, 16, 32, 64 bits).
+        let mut t = [self; 7];
+        for k in 0..6 {
+            t[k + 1] = pow2n_mul(t[k], 1usize << k, t[k]);
         }
-        let t1 = self;
-        let t2 = mul2(mul2(t1, t1), t1);
-        let t4 = mul2(pow2n(t2, 2), t2);
-        let t8 = mul2(pow2n(t4, 4), t4);
-        let t16 = mul2(pow2n(t8, 8), t8);
-        let t32 = mul2(pow2n(t16, 16), t16);
-        let t64 = mul2(pow2n(t32, 32), t32);
-        let mut acc = mul2(pow2n(t64, 32), t32); // 2^96 - 1
-        acc = mul2(pow2n(acc, 16), t16); // 2^112 - 1
-        acc = mul2(pow2n(acc, 8), t8); // 2^120 - 1
-        acc = mul2(pow2n(acc, 4), t4); // 2^124 - 1
-        acc = mul2(pow2n(acc, 2), t2); // 2^126 - 1
-        acc = mul2(mul2(acc, acc), t1); // 2^127 - 1
-        Some(mul2(acc, acc)) // 2^128 - 2
+        // Combine 64 + 32 + 16 + 8 + 4 + 2 + 1 = 127 bits, then final square -> 2^128 - 2.
+        let mut acc = t[6];
+        for k in (0..6).rev() {
+            acc = pow2n_mul(acc, 1usize << k, t[k]);
+        }
+        let s = acc.0;
+        crate::sys_gf128_mul(&mut acc.0, &s);
+        Some(acc)
     }
 }
 
@@ -142,6 +137,28 @@ pub fn eq_table_into(r: &[GuestGf128], out: &mut [GuestGf128]) {
         ptr.write(GuestGf128::ONE);
         let mut cur_len = 1usize;
         for &ri in r {
+            #[cfg(feature = "zk")]
+            if cur_len >= 16 {
+                let r16 = [ri.0; 16];
+                let mut off = 0usize;
+                while off < cur_len {
+                    let p_lo = ptr.add(off);
+                    let p_hi = ptr.add(cur_len + off);
+                    crate::sys_gf128_mul16_ptr(
+                        p_hi as *mut [u64; 2],
+                        p_lo as *const [u64; 2],
+                        r16.as_ptr(),
+                    );
+                    for j in 0..16 {
+                        let v = *p_lo.add(j);
+                        let v1 = *p_hi.add(j);
+                        p_lo.add(j).write(v + v1);
+                    }
+                    off += 16;
+                }
+                cur_len <<= 1;
+                continue;
+            }
             let mut p_lo = ptr.add(cur_len);
             let mut p_hi = ptr.add(cur_len * 2);
             while p_lo > ptr {
