@@ -356,10 +356,16 @@ pub fn frobenius_r_prime_and_c(r: &[GuestGf128]) -> Option<(Vec<GuestGf128>, Gue
 /// Pure-RV64I shift-only `trailing_zeros` to avoid De Bruijn 64-bit multiply (`__muldi3`).
 #[inline(never)]
 pub(crate) fn ctz64(mut x: u64) -> usize {
+    const CTZ4: [u8; 16] = [4, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0];
+    let lo = (x & 0xf) as usize;
+    if lo != 0 {
+        return CTZ4[lo] as usize;
+    }
     if x == 0 {
         return 64;
     }
-    let mut n = 0usize;
+    let mut n = 4usize;
+    x >>= 4;
     if (x & 0xffff_ffff) == 0 {
         n += 32;
         x >>= 32;
@@ -376,14 +382,7 @@ pub(crate) fn ctz64(mut x: u64) -> usize {
         n += 4;
         x >>= 4;
     }
-    if (x & 0x3) == 0 {
-        n += 2;
-        x >>= 2;
-    }
-    if (x & 0x1) == 0 {
-        n += 1;
-    }
-    n
+    n + CTZ4[(x & 0xf) as usize] as usize
 }
 
 /// Evaluate bit-vector of `word: u64` weighted by `eq6` (len 64).

@@ -551,6 +551,81 @@ pub(crate) fn verify_delta_link(
     .map(|(v, _)| v)
 }
 
+/// Leaf commitment for one continuation segment `s` in tree-recursive compression.
+pub fn leaf_continuation_cm(
+    seg_idx: u64,
+    boundary_digest: &[u8; 32],
+    seg_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-cont-leaf-cm-v1");
+    h.update(seg_idx.to_le_bytes());
+    h.update(boundary_digest);
+    h.update(seg_root);
+    h.finalize().into()
+}
+
+/// Binary tree merge commitment for two contiguous continuation subtrees.
+pub fn node_continuation_cm(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-cont-node-cm-v1");
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+/// Fold `S >= 1` leaf commitments using the deterministic balanced binary tree topology
+/// (pair adjacent nodes, carry odd tail up to next layer).
+pub fn fold_continuation_cm_tree(leaves: &[[u8; 32]]) -> [u8; 32] {
+    assert!(!leaves.is_empty());
+    let mut layer: Vec<[u8; 32]> = leaves.to_vec();
+    while layer.len() > 1 {
+        let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+        let mut i = 0;
+        while i + 1 < layer.len() {
+            next.push(node_continuation_cm(&layer[i], &layer[i + 1]));
+            i += 2;
+        }
+        if i < layer.len() {
+            next.push(layer[i]);
+        }
+        layer = next;
+    }
+    layer[0]
+}
+
+/// Derive global `MemContChallenges` from the binary commitment tree root `cm_root`
+/// and `scrub_root` (tree-recursion-friendly Fiat–Shamir binding).
+pub fn derive_mem_cont_challenges_tree(
+    rom_digest_bytes: &[u8; 32],
+    public_ram_digest: &[u8; 32],
+    total_segments: u64,
+    cm_root: &[u8; 32],
+    scrub_root: &[u8; 32],
+) -> MemContChallenges {
+    let mut t = Transcript::new(b"magnetar-mem-cont-tree-v1");
+    t.absorb_bytes(b"rom-digest", rom_digest_bytes);
+    t.absorb_bytes(b"init-ram-digest", public_ram_digest);
+    t.absorb_u64(b"num-segs", total_segments);
+    t.absorb_bytes(b"cm-root", cm_root);
+    t.absorb_bytes(b"scrub-root", scrub_root);
+    MemContChallenges::sample(&mut t)
+}
+
+/// Canonical 32-byte digest of `MemContChallenges` for `ContinuationStatement` binding.
+pub fn hash_mem_cont_challenges(ch: &MemContChallenges) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-mem-cont-ch-v1");
+    h.update(ch.gamma.to_le_bytes());
+    for b in &ch.beta {
+        h.update(b.to_le_bytes());
+    }
+    for r in &ch.r_bit6 {
+        h.update(r.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
 fn derive_mem_cont_challenges_digests(
     rom: &PreprocessedRom,
     public_ram_digest: &[u8; 32],
@@ -652,6 +727,40 @@ pub fn prove_segmented_with_hints(
     hint_tape: &mut HintTape,
     window_log_cycles: usize,
     max_segments: usize,
+) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
+    prove_segmented_with_hints_mode(rom, initial_ram, hint_tape, window_log_cycles, max_segments, false)
+}
+
+/// Execute & prove segmented RV64IM execution with tree-friendly `MemContChallenges`
+/// (`derive_mem_cont_challenges_tree`) ready for 2-to-1 tree recursion compression.
+pub fn prove_segmented_tree(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    window_log_cycles: usize,
+    max_segments: usize,
+) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
+    let mut hint = HintTape::default();
+    prove_segmented_with_hints_mode(rom, initial_ram, &mut hint, window_log_cycles, max_segments, true)
+}
+
+/// Execute & prove segmented RV64IM execution with private hints and tree-friendly `MemContChallenges`.
+pub fn prove_segmented_with_hints_tree(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
+    prove_segmented_with_hints_mode(rom, initial_ram, hint_tape, window_log_cycles, max_segments, true)
+}
+
+fn prove_segmented_with_hints_mode(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+    use_tree_challenges: bool,
 ) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
     if window_log_cycles < 4 {
         return Err(ContinuationError::InvalidParams(
@@ -769,13 +878,31 @@ pub fn prove_segmented_with_hints(
     }
 
     // 3. Derive global Fiat–Shamir `MemContChallenges` bound to ALL commitments!
-    let global_ch = derive_mem_cont_challenges(
-        rom,
-        &public_ram_digest,
-        &seg_boundaries,
-        &seg_roots,
-        &scrub_committed.commitment.root,
-    );
+    let global_ch = if use_tree_challenges {
+        let rom_d = rom_digest(rom);
+        let leaf_cms: Vec<[u8; 32]> = seg_boundaries
+            .iter()
+            .zip(seg_roots.iter())
+            .enumerate()
+            .map(|(s, (b, r))| leaf_continuation_cm(s as u64, &b.digest(), r))
+            .collect();
+        let cm_root = fold_continuation_cm_tree(&leaf_cms);
+        derive_mem_cont_challenges_tree(
+            &rom_d,
+            &public_ram_digest,
+            s_count as u64,
+            &cm_root,
+            &scrub_committed.commitment.root,
+        )
+    } else {
+        derive_mem_cont_challenges(
+            rom,
+            &public_ram_digest,
+            &seg_boundaries,
+            &seg_roots,
+            &scrub_committed.commitment.root,
+        )
+    };
     let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
 
     // 4. Pass 2 (Parallel `rayon`): Prove CPU/Twist/Shout + `MemCont` + `RegEndLink` + `MosaicPCS` open!
@@ -914,6 +1041,24 @@ pub fn verify_segmented(
     initial_ram: &SparseInitialRam,
     proof: &SegmentedProof,
 ) -> Result<(), ContinuationError> {
+    verify_segmented_mode(rom, initial_ram, proof, false)
+}
+
+/// Statement-only verifier for a tree-challenged multi-segment [`SegmentedProof`].
+pub fn verify_segmented_tree(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    proof: &SegmentedProof,
+) -> Result<(), ContinuationError> {
+    verify_segmented_mode(rom, initial_ram, proof, true)
+}
+
+fn verify_segmented_mode(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    proof: &SegmentedProof,
+    use_tree_challenges: bool,
+) -> Result<(), ContinuationError> {
     rom.validate()
         .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
     initial_ram
@@ -996,13 +1141,31 @@ pub fn verify_segmented(
         .iter()
         .map(|s| s.proof.commitment.root)
         .collect();
-    let global_ch = derive_mem_cont_challenges(
-        rom,
-        &public_ram_digest,
-        &boundaries,
-        &seg_roots,
-        &proof.mem_scrub.commitment.root,
-    );
+    let global_ch = if use_tree_challenges {
+        let rom_d = rom_digest(rom);
+        let leaf_cms: Vec<[u8; 32]> = boundaries
+            .iter()
+            .zip(seg_roots.iter())
+            .enumerate()
+            .map(|(s, (b, r))| leaf_continuation_cm(s as u64, &b.digest(), r))
+            .collect();
+        let cm_root = fold_continuation_cm_tree(&leaf_cms);
+        derive_mem_cont_challenges_tree(
+            &rom_d,
+            &public_ram_digest,
+            s_count as u64,
+            &cm_root,
+            &proof.mem_scrub.commitment.root,
+        )
+    } else {
+        derive_mem_cont_challenges(
+            rom,
+            &public_ram_digest,
+            &boundaries,
+            &seg_roots,
+            &proof.mem_scrub.commitment.root,
+        )
+    };
     let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
 
     // 2. Verify every segment `s` (Steps 2..6 + `MemCont` + `RegEndLink` + single `MosaicPCS` open)
@@ -1138,6 +1301,67 @@ pub fn prove_segmented_with_hints_zk(
     window_log_cycles: usize,
     max_segments: usize,
     rng: &mut ZkRng,
+) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
+    prove_segmented_with_hints_zk_mode(
+        rom,
+        initial_ram,
+        hint_tape,
+        window_log_cycles,
+        max_segments,
+        rng,
+        false,
+    )
+}
+
+/// Execute & prove 120-bit ZK segmented execution with tree-friendly `MemContChallenges`
+/// ready for 2-to-1 ZK tree recursion compression.
+pub fn prove_segmented_zk_tree(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    window_log_cycles: usize,
+    max_segments: usize,
+    rng: &mut ZkRng,
+) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
+    let mut hint = HintTape::default();
+    prove_segmented_with_hints_zk_mode(
+        rom,
+        initial_ram,
+        &mut hint,
+        window_log_cycles,
+        max_segments,
+        rng,
+        true,
+    )
+}
+
+/// Execute & prove 120-bit ZK segmented execution with private hints and tree-friendly `MemContChallenges`.
+pub fn prove_segmented_with_hints_zk_tree(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+    rng: &mut ZkRng,
+) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
+    prove_segmented_with_hints_zk_mode(
+        rom,
+        initial_ram,
+        hint_tape,
+        window_log_cycles,
+        max_segments,
+        rng,
+        true,
+    )
+}
+
+fn prove_segmented_with_hints_zk_mode(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+    rng: &mut ZkRng,
+    use_tree_challenges: bool,
 ) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
     if window_log_cycles < 4 {
         return Err(ContinuationError::InvalidParams(
@@ -1280,13 +1504,31 @@ pub fn prove_segmented_with_hints_zk(
 
     // 3. Derive global Fiat–Shamir `MemContChallenges` bound to salted boundary commitments!
     let boundary_digests: Vec<[u8; 32]> = seg_boundary_cms.iter().map(|c| c.digest).collect();
-    let global_ch = derive_mem_cont_challenges_digests(
-        rom,
-        &public_ram_digest,
-        &boundary_digests,
-        &seg_roots,
-        &scrub_committed.commitment.root,
-    );
+    let global_ch = if use_tree_challenges {
+        let rom_d = rom_digest(rom);
+        let leaf_cms: Vec<[u8; 32]> = boundary_digests
+            .iter()
+            .zip(seg_roots.iter())
+            .enumerate()
+            .map(|(s, (bd, r))| leaf_continuation_cm(s as u64, bd, r))
+            .collect();
+        let cm_root = fold_continuation_cm_tree(&leaf_cms);
+        derive_mem_cont_challenges_tree(
+            &rom_d,
+            &public_ram_digest,
+            s_count as u64,
+            &cm_root,
+            &scrub_committed.commitment.root,
+        )
+    } else {
+        derive_mem_cont_challenges_digests(
+            rom,
+            &public_ram_digest,
+            &boundary_digests,
+            &seg_roots,
+            &scrub_committed.commitment.root,
+        )
+    };
     let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
 
     // 4. Pass 2 (Parallel `rayon`): Prove ZK CPU/Twist/Shout + `MemCont` + `RegEndLink` + `MosaicZK` + `ZkAux`!
@@ -1446,6 +1688,24 @@ pub fn verify_segmented_zk(
     initial_ram: &SparseInitialRam,
     proof: &SegmentedZkProof,
 ) -> Result<(), ContinuationError> {
+    verify_segmented_zk_mode(rom, initial_ram, proof, false)
+}
+
+/// Statement-only 120-bit Zero-Knowledge verifier for a tree-challenged [`SegmentedZkProof`].
+pub fn verify_segmented_zk_tree(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    proof: &SegmentedZkProof,
+) -> Result<(), ContinuationError> {
+    verify_segmented_zk_mode(rom, initial_ram, proof, true)
+}
+
+fn verify_segmented_zk_mode(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    proof: &SegmentedZkProof,
+    use_tree_challenges: bool,
+) -> Result<(), ContinuationError> {
     rom.validate()
         .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
     initial_ram
@@ -1546,13 +1806,31 @@ pub fn verify_segmented_zk(
         .iter()
         .map(|s| s.proof.commitment.root)
         .collect();
-    let global_ch = derive_mem_cont_challenges_digests(
-        rom,
-        &public_ram_digest,
-        &boundary_digests,
-        &seg_roots,
-        &proof.mem_scrub.commitment.root,
-    );
+    let global_ch = if use_tree_challenges {
+        let rom_d = rom_digest(rom);
+        let leaf_cms: Vec<[u8; 32]> = boundary_digests
+            .iter()
+            .zip(seg_roots.iter())
+            .enumerate()
+            .map(|(s, (bd, r))| leaf_continuation_cm(s as u64, bd, r))
+            .collect();
+        let cm_root = fold_continuation_cm_tree(&leaf_cms);
+        derive_mem_cont_challenges_tree(
+            &rom_d,
+            &public_ram_digest,
+            s_count as u64,
+            &cm_root,
+            &proof.mem_scrub.commitment.root,
+        )
+    } else {
+        derive_mem_cont_challenges_digests(
+            rom,
+            &public_ram_digest,
+            &boundary_digests,
+            &seg_roots,
+            &proof.mem_scrub.commitment.root,
+        )
+    };
     let r1cs = crate::rv64i::build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
 
     // 2. Verify every ZK segment + `MemCont` + `RegEndLink` + `MosaicZK` + `ZkAux`

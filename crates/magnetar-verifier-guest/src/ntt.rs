@@ -227,7 +227,7 @@ impl GuestBinaryRsCode {
         out
     }
 
-    #[inline(always)]
+    #[inline(never)]
     unsafe fn butterfly_block(up: *mut GuestGf128, half: usize, lambda: GuestGf128) {
         let wp = up.add(half);
         if lambda.is_zero() {
@@ -288,6 +288,32 @@ impl GuestBinaryRsCode {
         }
     }
 
+    #[cfg(feature = "zk")]
+    #[inline(never)]
+    unsafe fn flush_sparse_batch(
+        cnt: usize,
+        u_ptrs: &[*mut GuestGf128; 16],
+        w_ptrs: &[*mut GuestGf128; 16],
+        w_in: &mut [[u64; 2]; 16],
+        l_in: &mut [[u64; 2]; 16],
+    ) {
+        if cnt == 0 {
+            return;
+        }
+        let mut prod = [[0u64; 2]; 16];
+        for j in cnt..16 {
+            w_in[j] = [0, 0];
+            l_in[j] = [0, 0];
+        }
+        crate::sys_gf128_mul16_ptr(prod.as_mut_ptr(), w_in.as_ptr(), l_in.as_ptr());
+        for j in 0..cnt {
+            let u = *u_ptrs[j];
+            let u_new = u + GuestGf128(prod[j]);
+            u_ptrs[j].write(u_new);
+            w_ptrs[j].write(GuestGf128(w_in[j]) + u_new);
+        }
+    }
+
     #[inline(never)]
     fn ntt_coset_inner(
         &self,
@@ -313,7 +339,6 @@ impl GuestBinaryRsCode {
                         let mut w_ptrs = [core::ptr::null_mut::<GuestGf128>(); 16];
                         let mut w_in = [[0u64; 2]; 16];
                         let mut l_in = [[0u64; 2]; 16];
-                        let mut prod = [[0u64; 2]; 16];
                         let mut cnt = 0usize;
                         let mut q_cur = 0usize;
                         while q_cur < qs.len() {
@@ -340,52 +365,27 @@ impl GuestBinaryRsCode {
                                     cnt += 1;
                                     if cnt == 16 {
                                         unsafe {
-                                            crate::sys_gf128_mul16_ptr(
-                                                prod.as_mut_ptr(),
-                                                w_in.as_ptr(),
-                                                l_in.as_ptr(),
+                                            Self::flush_sparse_batch(
+                                                16,
+                                                &u_ptrs,
+                                                &w_ptrs,
+                                                &mut w_in,
+                                                &mut l_in,
                                             );
-                                            for j in 0..16 {
-                                                let u = *u_ptrs[j];
-                                                let u_new = u + GuestGf128(prod[j]);
-                                                u_ptrs[j].write(u_new);
-                                                w_ptrs[j].write(GuestGf128(w_in[j]) + u_new);
-                                            }
                                         }
                                         cnt = 0;
                                     }
                                 }
                             }
                         }
-                        if cnt >= 8 {
-                            for j in cnt..16 {
-                                w_in[j] = [0, 0];
-                                l_in[j] = [0, 0];
-                            }
-                            unsafe {
-                                crate::sys_gf128_mul16_ptr(
-                                    prod.as_mut_ptr(),
-                                    w_in.as_ptr(),
-                                    l_in.as_ptr(),
-                                );
-                                for j in 0..cnt {
-                                    let u = *u_ptrs[j];
-                                    let u_new = u + GuestGf128(prod[j]);
-                                    u_ptrs[j].write(u_new);
-                                    w_ptrs[j].write(GuestGf128(w_in[j]) + u_new);
-                                }
-                            }
-                        } else {
-                            for j in 0..cnt {
-                                let mut w = w_in[j];
-                                crate::sys_gf128_mul(&mut w, &l_in[j]);
-                                unsafe {
-                                    let u = *u_ptrs[j];
-                                    let u_new = u + GuestGf128(w);
-                                    u_ptrs[j].write(u_new);
-                                    w_ptrs[j].write(GuestGf128(w_in[j]) + u_new);
-                                }
-                            }
+                        unsafe {
+                            Self::flush_sparse_batch(
+                                cnt,
+                                &u_ptrs,
+                                &w_ptrs,
+                                &mut w_in,
+                                &mut l_in,
+                            );
                         }
                         continue;
                     }

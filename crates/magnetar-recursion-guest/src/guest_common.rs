@@ -6,6 +6,7 @@ use core::cell::UnsafeCell;
 use core::ptr::null_mut;
 
 use magnetar_verifier_guest::proof_types::WireReader;
+#[cfg(not(any(feature = "cont_lift", feature = "cont_join")))]
 use magnetar_verifier_guest::vm_verify::execute_recursion_from_reader;
 use magnetar_verifier_guest::{sys_commit, sys_exit, sys_hint_read};
 
@@ -139,6 +140,10 @@ core::arch::global_asm!(
     ".section .text._start",
     ".globl _start",
     "_start:",
+    "    .option push",
+    "    .option norelax",
+    "    la gp, __global_pointer$",
+    "    .option pop",
     "    la sp, _stack_top",
     "    call rust_main",
     "    li a7, 93",
@@ -271,6 +276,20 @@ core::arch::global_asm!(
     ".section .text.__muldi3",
     ".globl __muldi3",
     "__muldi3:",
+    "    li t0, 24",
+    "    bne a1, t0, 10f",
+    "    slli t0, a0, 4",
+    "    slli a0, a0, 3",
+    "    add a0, a0, t0",
+    "    ret",
+    "10:",
+    "    li t0, 40",
+    "    bne a1, t0, 11f",
+    "    slli t0, a0, 5",
+    "    slli a0, a0, 3",
+    "    add a0, a0, t0",
+    "    ret",
+    "11:",
     "    bgeu a0, a1, 1f",
     "    mv t0, a0",
     "    mv a0, a1",
@@ -341,6 +360,98 @@ core::arch::global_asm!(
     "    srli a3, a3, 1",
     "    or a2, a2, t2",
     "    j 6b",
+    ".section .text.__riscv_save_restore",
+    ".globl __riscv_save_12, __riscv_save_11, __riscv_save_10",
+    ".globl __riscv_save_9, __riscv_save_8, __riscv_save_7",
+    ".globl __riscv_save_6, __riscv_save_5, __riscv_save_4",
+    ".globl __riscv_save_3, __riscv_save_2, __riscv_save_1, __riscv_save_0",
+    "__riscv_save_12:",
+    "    addi t1, zero, -112",
+    "    j .Lsave_12_body",
+    "__riscv_save_11:",
+    "__riscv_save_10:",
+    "    addi t1, zero, -96",
+    "    j .Lsave_10_body",
+    "__riscv_save_9:",
+    "__riscv_save_8:",
+    "    addi t1, zero, -80",
+    "    j .Lsave_8_body",
+    "__riscv_save_7:",
+    "__riscv_save_6:",
+    "    addi t1, zero, -64",
+    "    j .Lsave_6_body",
+    "__riscv_save_5:",
+    "__riscv_save_4:",
+    "    addi t1, zero, -48",
+    "    j .Lsave_4_body",
+    "__riscv_save_3:",
+    "__riscv_save_2:",
+    "    addi t1, zero, -32",
+    "    j .Lsave_2_body",
+    "__riscv_save_1:",
+    "__riscv_save_0:",
+    "    addi t1, zero, -16",
+    "    j .Lsave_0_body",
+    ".Lsave_12_body:",
+    "    sd s11, -112(sp)",
+    ".Lsave_10_body:",
+    "    sd s10, -96(sp)",
+    "    sd s9, -88(sp)",
+    ".Lsave_8_body:",
+    "    sd s8, -80(sp)",
+    "    sd s7, -72(sp)",
+    ".Lsave_6_body:",
+    "    sd s6, -64(sp)",
+    "    sd s5, -56(sp)",
+    ".Lsave_4_body:",
+    "    sd s4, -48(sp)",
+    "    sd s3, -40(sp)",
+    ".Lsave_2_body:",
+    "    sd s2, -32(sp)",
+    "    sd s1, -24(sp)",
+    ".Lsave_0_body:",
+    "    sd s0, -16(sp)",
+    "    sd ra, -8(sp)",
+    "    add sp, sp, t1",
+    "    jr t0",
+    ".globl __riscv_restore_12, __riscv_restore_11, __riscv_restore_10",
+    ".globl __riscv_restore_9, __riscv_restore_8, __riscv_restore_7",
+    ".globl __riscv_restore_6, __riscv_restore_5, __riscv_restore_4",
+    ".globl __riscv_restore_3, __riscv_restore_2, __riscv_restore_1, __riscv_restore_0",
+    "__riscv_restore_12:",
+    "    ld s11, 0(sp)",
+    "    addi sp, sp, 16",
+    "__riscv_restore_11:",
+    "__riscv_restore_10:",
+    "    ld s10, 0(sp)",
+    "    ld s9, 8(sp)",
+    "    addi sp, sp, 16",
+    "__riscv_restore_9:",
+    "__riscv_restore_8:",
+    "    ld s8, 0(sp)",
+    "    ld s7, 8(sp)",
+    "    addi sp, sp, 16",
+    "__riscv_restore_7:",
+    "__riscv_restore_6:",
+    "    ld s6, 0(sp)",
+    "    ld s5, 8(sp)",
+    "    addi sp, sp, 16",
+    "__riscv_restore_5:",
+    "__riscv_restore_4:",
+    "    ld s4, 0(sp)",
+    "    ld s3, 8(sp)",
+    "    addi sp, sp, 16",
+    "__riscv_restore_3:",
+    "__riscv_restore_2:",
+    "    ld s2, 0(sp)",
+    "    ld s1, 8(sp)",
+    "    addi sp, sp, 16",
+    "__riscv_restore_1:",
+    "__riscv_restore_0:",
+    "    ld s0, 0(sp)",
+    "    ld ra, 8(sp)",
+    "    addi sp, sp, 16",
+    "    ret",
     ".option pop",
 );
 
@@ -365,11 +476,25 @@ pub extern "C" fn rust_main() {
         trap();
     }
     let mut reader = WireReader::from_hint(byte_len);
-    let stmt = match execute_recursion_from_reader(&mut reader) {
-        Ok(s) => s,
+    #[cfg(not(any(feature = "cont_lift", feature = "cont_join")))]
+    let digest = match execute_recursion_from_reader(&mut reader) {
+        Ok(s) => s.digest(),
         Err(_) => trap(),
     };
-    let digest = stmt.digest();
+    #[cfg(all(any(feature = "cont_lift", feature = "cont_join"), feature = "nonzk"))]
+    let digest = match magnetar_verifier_guest::mem_cont::execute_cont_recursion_nonzk_from_reader(
+        &mut reader,
+    ) {
+        Ok(s) => s.digest(),
+        Err(_) => trap(),
+    };
+    #[cfg(all(any(feature = "cont_lift", feature = "cont_join"), feature = "zk", not(feature = "nonzk")))]
+    let digest = match magnetar_verifier_guest::mem_cont::execute_cont_recursion_zk_from_reader(
+        &mut reader,
+    ) {
+        Ok(s) => s.digest(),
+        Err(_) => trap(),
+    };
     sys_commit(&digest);
     sys_exit(0);
 }

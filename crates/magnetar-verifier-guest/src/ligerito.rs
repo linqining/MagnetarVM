@@ -446,6 +446,30 @@ pub(crate) fn verify_ligerito_final_openings(
     zk_final: Option<(&Hash, GuestGf128, &[GuestGf128], &GuestPrunedMerkleProof)>,
     transcript: &mut GuestTranscript,
 ) -> Result<(), &'static str> {
+    #[cfg(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk")))]
+    let (zeta, target_claim, yr_u_openings_opt) = {
+        let (cm_yr_u, yr_s_u, u_openings, u_merkle) = zk_final.ok_or("missing zk_final")?;
+        transcript.absorb_hash(b"ligerito-zk-yru-cm", cm_yr_u);
+        transcript.absorb_gf128(b"ligerito-zk-yrsu", yr_s_u);
+        let zeta = transcript.challenge_nonzero();
+        transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", yr);
+        let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
+        if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
+            return Err("ZK final Merkle check failed");
+        }
+        if u_openings.len() != queries.len() {
+            return Err("ZK yr_u openings length mismatch");
+        }
+        let u_leaves: Vec<Hash> = u_openings
+            .iter()
+            .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
+            .collect();
+        if !verify_pruned_owned(cm_yr_u, log_rows_cur, &queries, u_leaves, u_merkle) {
+            return Err("ZK yr_u Merkle check failed");
+        }
+        (zeta, running_claim + zeta * yr_s_u, Some((queries, u_openings)))
+    };
+    #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
     let (zeta, target_claim, yr_u_openings_opt) = if let Some((cm_yr_u, yr_s_u, u_openings, u_merkle)) = zk_final {
         transcript.absorb_hash(b"ligerito-zk-yru-cm", cm_yr_u);
         transcript.absorb_gf128(b"ligerito-zk-yrsu", yr_s_u);
@@ -476,14 +500,18 @@ pub(crate) fn verify_ligerito_final_openings(
     };
 
     let (queries, u_openings) = yr_u_openings_opt.unwrap();
-    let expected_claim = basis.eval_inner_split(yr, zk_final.is_some());
+    #[cfg(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk")))]
+    let is_zk_final = true;
+    #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
+    let is_zk_final = zk_final.is_some();
+    let expected_claim = basis.eval_inner_split(yr, is_zk_final);
     if expected_claim != target_claim {
         return Err("final inner product mismatch");
     }
 
     let eq_final = eq_table(rs_chal);
     let cw_vals = rs_cur.eval_at_queries(yr, &queries);
-    if zk_final.is_some() {
+    if is_zk_final {
         for ((row, &cw_q), &uq) in final_proof
             .opened_rows
             .iter()
@@ -504,6 +532,7 @@ pub(crate) fn verify_ligerito_final_openings(
     Ok(())
 }
 
+#[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
 #[inline(never)]
 pub fn verify_multilinear(
     commitment: &GuestLigeritoCommitment,
@@ -518,6 +547,7 @@ pub fn verify_multilinear(
 
 #[cfg(feature = "zk")]
 pub(crate) enum AnyLigeritoProof<'a> {
+    #[cfg(not(all(feature = "inline_rom_only", not(feature = "nonzk"))))]
     Plain(&'a GuestLigeritoProof),
     Zk(&'a crate::zk::GuestLigeritoZkProof),
 }
@@ -536,7 +566,9 @@ pub(crate) fn verify_multilinear_impl(
     any_proof: AnyLigeritoProof<'_>,
     transcript: &mut GuestTranscript,
 ) -> Result<(), &'static str> {
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk")))]
+    let is_zk = true;
+    #[cfg(all(feature = "zk", not(all(feature = "inline_rom_only", not(feature = "nonzk")))))]
     let is_zk = matches!(any_proof, AnyLigeritoProof::Zk(_));
     #[cfg(not(feature = "zk"))]
     let is_zk = false;
@@ -553,6 +585,7 @@ pub(crate) fn verify_multilinear_impl(
         init_s,
         final_proof,
     ) = match any_proof {
+        #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyLigeritoProof::Plain(proof) => {
             if cfg.num_queries < LIGERITO_QUERIES_120BIT {
                 return Err("num_queries below 120-bit security minimum");
@@ -618,6 +651,7 @@ pub(crate) fn verify_multilinear_impl(
     }
 
     let (rho_0, col_final) = match any_proof {
+        #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyLigeritoProof::Plain(proof) => {
             let col_sc = GuestSumcheckProof {
                 rounds: proof.col_eval_rounds.clone(),
@@ -665,11 +699,13 @@ pub(crate) fn verify_multilinear_impl(
         transcript,
     )?;
 
+    #[allow(unused_mut, unused_variables)]
     let mut sc_cursor = 0usize;
 
     for step in 0..steps {
         let k = cfg.ks[step];
         let rs_chal = match any_proof {
+            #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
             AnyLigeritoProof::Plain(proof) => {
                 if sc_cursor + k > proof.sumcheck_rounds.len() {
                     return Err("truncated sumcheck rounds");
@@ -719,6 +755,7 @@ pub(crate) fn verify_multilinear_impl(
         if step == steps - 1 {
             let rs_cur = GuestBinaryRsCode::new(log_m_cur, log_rows_cur);
             let (yr_slice, yr_cm_opt) = match any_proof {
+                #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
                 AnyLigeritoProof::Plain(proof) => {
                     if sc_cursor != proof.sumcheck_rounds.len() {
                         return Err("trailing sumcheck rounds");
@@ -788,6 +825,7 @@ pub(crate) fn verify_multilinear_impl(
     unreachable!()
 }
 
+#[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
 #[inline(never)]
 pub fn verify_multilinear_with_config(
     cfg: &GuestLigeritoConfig,

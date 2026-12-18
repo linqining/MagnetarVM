@@ -14,12 +14,21 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use magnetar_fast::continuation::{
+    derive_mem_cont_challenges_tree, fold_continuation_cm_tree, leaf_continuation_cm,
+    prove_segmented_with_hints, prove_segmented_with_hints_tree, prove_segmented_with_hints_zk,
+    prove_segmented_with_hints_zk_tree, verify_segmented, verify_segmented_tree,
+    verify_segmented_zk, verify_segmented_zk_tree,
+};
 use magnetar_fast::elf::{load_elf64_riscv, ElfSymbol};
 use magnetar_fast::guest_wire::{
     encode_merge_two_hint, encode_merge_two_zk_hint, encode_step_ivc_hint, encode_step_ivc_zk_hint,
-    encode_wrap_leaf_hint, encode_wrap_leaf_zk_hint,
+    encode_wrap_leaf_committed_rom_hint, encode_wrap_leaf_hint,
+    encode_wrap_leaf_zk_committed_rom_hint, encode_wrap_leaf_zk_hint,
 };
-use magnetar_fast::magnetar::{prove_magnetar, verify_magnetar};
+use magnetar_fast::magnetar::{
+    prove_magnetar, rom_digest, verify_magnetar, CommittedRom,
+};
 use magnetar_fast::mosaic::warm_up_ring_switch;
 use magnetar_fast::precompile::PrecompileConfig;
 use magnetar_fast::rng::ZkRng;
@@ -30,11 +39,13 @@ use magnetar_fast::rv64i::{
 };
 use magnetar_fast::sparse_ram::SparseInitialRam;
 use magnetar_fast::tree_recursion::{
-    prove_committed_magnetar, prove_committed_magnetar_zk, verify_committed_magnetar,
-    verify_committed_magnetar_zk, CommittedProof, CommittedZkProof, RecursiveProver,
+    prove_committed_magnetar, prove_committed_magnetar_with_rom_commitment,
+    prove_committed_magnetar_zk, prove_committed_magnetar_zk_with_rom_commitment,
+    verify_committed_magnetar, verify_committed_magnetar_zk, CommittedProof, CommittedZkProof,
+    ContinuationRecursiveProver, RecursiveProver,
 };
 use magnetar_spec::syscall::{
-    SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT,
+    SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_HINT, SYS_MUL32_8, SYS_NTT_BFLY8,
 };
 use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
 
@@ -75,6 +86,19 @@ fn recursion_zk_elf_bytes() -> Vec<u8> {
     std::fs::read(&elf_path).unwrap_or_else(|e| {
         panic!(
             "Failed to read ZK recursive verifier ELF at {}: {e}\nRun `bash crates/magnetar-recursion-guest/build-elf.sh` first.",
+            elf_path.display()
+        )
+    })
+}
+
+fn cont_elf_bytes(name: &str) -> Vec<u8> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let elf_path = manifest_dir
+        .join("../magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release")
+        .join(name);
+    std::fs::read(&elf_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read continuation verifier ELF at {}: {e}\nRun `bash crates/magnetar-recursion-guest/build-elf.sh` first.",
             elf_path.display()
         )
     })
@@ -367,6 +391,598 @@ fn main() {
     }
 
     println!("=== MagnetarVM Phase 9 Recursion, Precompile & ZK Wrapping Benchmark ===");
+
+    if mode == "baseline-p0p1" {
+        println!("\n=== [Baseline P0-1] Large-ROM App Leaf via Inline ROM ===");
+        let elf_bytes = recursion_elf_bytes();
+        let prover = RecursiveProver::from_elf_bytes(&elf_bytes, 1 << 26).unwrap();
+        let zk_elf_bytes = recursion_zk_elf_bytes();
+        let zk_prover = RecursiveProver::from_elf_bytes(&zk_elf_bytes, 1 << 27).unwrap();
+
+        for target_rom_entries in [1024usize, 4096, 8192] {
+            let rom_base = 0x1000u64;
+            let ram_base = 0x1000_0000u64;
+            let mut prog = vec![
+                enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Lui, 11, 0, 0, ram_base as i64, 0),
+                enc(Op::Sd, 0, 11, 10, 0, 0),
+                enc(Op::Addi, 10, 11, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+                enc(Op::Addi, 10, 0, 0, 0, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+            ];
+            // Pad unreachable code to reach `target_rom_entries` (realistic large app binary).
+            while prog.len() < target_rom_entries - 128 {
+                prog.push(enc(Op::Addi, 0, 0, 0, 0, 0));
+            }
+            let cfg = MachineConfig {
+                entry: rom_base,
+                rom_base,
+                ram_base,
+                ram_size: 1 << 19,
+                stack_top: ram_base + (1 << 19),
+                max_cycles: 256,
+            };
+            let p_cfg = PrecompileConfig {
+                hint: true,
+                ..PrecompileConfig::default()
+            };
+            let large_rom =
+                preprocess_rv64i_with_precompiles(&ProgramImage::new(rom_base, prog), &cfg, 16, p_cfg)
+                    .unwrap();
+            let init_ram = SparseInitialRam::new();
+            let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+            let (leaf_plain, _, _) = prove_base_leaf(&large_rom, &init_ram, &r1cs, 0x1234_5678);
+            let mut h = encode_wrap_leaf_hint(
+                &prover.verifier_rom_digest,
+                &prover.verifier_init_ram_digest,
+                &large_rom,
+                &init_ram,
+                &leaf_plain,
+            );
+            let hw = h.remaining_words();
+            let t0 = Instant::now();
+            let ex = execute_to_halt_auto_pad(
+                &prover.verifier_rom,
+                &prover.verifier_init_ram,
+                &mut h,
+                1 << 26,
+            );
+            match ex {
+                Ok(seg) => println!(
+                    "  Inline Non-ZK  (rom=2^{:<2}, {:>5} entries): hint_words={:>7} | exec={:>9} cyc (pad 2^{:<2}) | wall={:.1}ms",
+                    large_rom.rom_addr_bits,
+                    large_rom.entries.len(),
+                    hw,
+                    seg.trace.executed_cycles,
+                    seg.trace.log_cycles,
+                    t0.elapsed().as_secs_f64() * 1e3,
+                ),
+                Err(e) => println!(
+                    "  Inline Non-ZK  (rom=2^{:<2}, {:>5} entries): hint_words={:>7} | FAILED: {e:?}",
+                    large_rom.rom_addr_bits,
+                    large_rom.entries.len(),
+                    hw,
+                ),
+            }
+
+            let mut rng = ZkRng::from_seed([0x33u8; 32]);
+            let (leaf_zk, _, _) = prove_base_zk_leaf(&large_rom, &init_ram, &r1cs, 0x1234_5678, &mut rng);
+            let mut zh = encode_wrap_leaf_zk_hint(
+                &zk_prover.verifier_rom_digest,
+                &zk_prover.verifier_init_ram_digest,
+                &large_rom,
+                &init_ram,
+                &leaf_zk,
+            );
+            let zhw = zh.remaining_words();
+            let t1 = Instant::now();
+            let zex = execute_to_halt_auto_pad(
+                &zk_prover.verifier_rom,
+                &zk_prover.verifier_init_ram,
+                &mut zh,
+                1 << 27,
+            );
+            match zex {
+                Ok(seg) => println!(
+                    "  Inline 120b ZK (rom=2^{:<2}, {:>5} entries): hint_words={:>7} | exec={:>9} cyc (pad 2^{:<2}) | wall={:.1}ms",
+                    large_rom.rom_addr_bits,
+                    large_rom.entries.len(),
+                    zhw,
+                    seg.trace.executed_cycles,
+                    seg.trace.log_cycles,
+                    t1.elapsed().as_secs_f64() * 1e3,
+                ),
+                Err(e) => println!(
+                    "  Inline 120b ZK (rom=2^{:<2}, {:>5} entries): hint_words={:>7} | FAILED: {e:?}",
+                    large_rom.rom_addr_bits,
+                    large_rom.entries.len(),
+                    zhw,
+                ),
+            }
+        }
+
+        println!("\n=== [Baseline P1] Multi-Segment Continuation Linear O(S) Scaling ===");
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let ram_addr_bits = 12usize;
+        for iters in [80i64, 180, 380] {
+            let prog = vec![
+                enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 5, 10, 0, 0, 0),
+                enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+                enc(Op::Sd, 0, 10, 5, 64, 0),
+                enc(Op::Addi, 8, 0, 0, iters, 0),
+                // loop_head (idx 7): 5 cycles/iter
+                enc(Op::Ld, 7, 10, 0, 64, 0),
+                enc(Op::Addi, 7, 7, 0, 1, 0),
+                enc(Op::Sd, 0, 10, 7, 64, 0),
+                enc(Op::Addi, 8, 8, 0, -1, 0),
+                enc(Op::Bne, 0, 8, 0, -16, 0),
+                enc(Op::Ld, 7, 10, 0, 64, 0),
+                enc(Op::Sd, 0, 10, 7, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+            ];
+            let cfg = MachineConfig {
+                entry: rom_base,
+                rom_base,
+                ram_base,
+                ram_size: 1 << (ram_addr_bits + 3),
+                stack_top: ram_base + (1 << (ram_addr_bits + 3)),
+                max_cycles: 4096,
+            };
+            let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, ram_addr_bits).unwrap();
+            let init_ram = SparseInitialRam::from_pairs(vec![(8, 0x1111_2222)]);
+
+            let mut hint = HintTape::new(vec![42]);
+            let t_p = Instant::now();
+            let (seg_proof, _) =
+                prove_segmented_with_hints(&rom, &init_ram, &mut hint, 8, 32).unwrap();
+            let p_ms = t_p.elapsed().as_secs_f64() * 1e3;
+            let t_v = Instant::now();
+            verify_segmented(&rom, &init_ram, &seg_proof).unwrap();
+            let v_ms = t_v.elapsed().as_secs_f64() * 1e3;
+            let sz_kib = bincode::serialized_size(&seg_proof).unwrap() as f64 / 1024.0;
+            println!(
+                "  SegmentedProof   [NONE] S={:<2} (win 2^8): prove={:>6.1} ms | verify={:>5.2} ms | size={:>7.1} KiB",
+                seg_proof.segments.len(),
+                p_ms,
+                v_ms,
+                sz_kib,
+            );
+
+            let mut hint_zk = HintTape::new(vec![42]);
+            let mut rng = ZkRng::from_seed([0x77u8; 32]);
+            let t_pz = Instant::now();
+            let (seg_zk, _) =
+                prove_segmented_with_hints_zk(&rom, &init_ram, &mut hint_zk, 8, 32, &mut rng).unwrap();
+            let pz_ms = t_pz.elapsed().as_secs_f64() * 1e3;
+            let t_vz = Instant::now();
+            verify_segmented_zk(&rom, &init_ram, &seg_zk).unwrap();
+            let vz_ms = t_vz.elapsed().as_secs_f64() * 1e3;
+            let szz_kib = bincode::serialized_size(&seg_zk).unwrap() as f64 / 1024.0;
+            println!(
+                "  SegmentedZkProof [ZK  ] S={:<2} (win 2^8): prove={:>6.1} ms | verify={:>5.2} ms | size={:>7.1} KiB",
+                seg_zk.segments.len(),
+                pz_ms,
+                vz_ms,
+                szz_kib,
+            );
+        }
+        return;
+    }
+
+    if mode == "after-p0p1" {
+        println!("\n=== [After P0-1] Large-ROM App Leaf via O(1) CommittedRomHeader ===");
+        let elf_bytes = recursion_elf_bytes();
+        let prover = RecursiveProver::from_elf_bytes(&elf_bytes, 1 << 26).unwrap();
+        let zk_elf_bytes = recursion_zk_elf_bytes();
+        let zk_prover = RecursiveProver::from_elf_bytes(&zk_elf_bytes, 1 << 27).unwrap();
+
+        for target_rom_entries in [1024usize, 4096, 8192, 16384] {
+            let rom_base = 0x1000u64;
+            let ram_base = 0x1000_0000u64;
+            let mut prog = vec![
+                enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Lui, 11, 0, 0, ram_base as i64, 0),
+                enc(Op::Sd, 0, 11, 10, 0, 0),
+                enc(Op::Addi, 10, 11, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+                enc(Op::Addi, 10, 0, 0, 0, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+            ];
+            while prog.len() < target_rom_entries - 128 {
+                prog.push(enc(Op::Addi, 0, 0, 0, 0, 0));
+            }
+            let cfg = MachineConfig {
+                entry: rom_base,
+                rom_base,
+                ram_base,
+                ram_size: 1 << 19,
+                stack_top: ram_base + (1 << 19),
+                max_cycles: 256,
+            };
+            let p_cfg = PrecompileConfig {
+                hint: true,
+                ..PrecompileConfig::default()
+            };
+            let large_rom =
+                preprocess_rv64i_with_precompiles(&ProgramImage::new(rom_base, prog), &cfg, 16, p_cfg)
+                    .unwrap();
+            let crom = CommittedRom::from_rom(&large_rom).unwrap();
+            let init_ram = SparseInitialRam::new();
+            let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+
+            let mut hint_p = HintTape::new(vec![0x1234_5678]);
+            let seg_p = execute_to_halt_auto_pad(&large_rom, &init_ram, &mut hint_p, 256).unwrap();
+            let (leaf_plain, _) = prove_committed_magnetar_with_rom_commitment(
+                &large_rom,
+                Some(&crom),
+                seg_p,
+                Some(&r1cs),
+            )
+            .unwrap();
+            let mut h = encode_wrap_leaf_committed_rom_hint(
+                &prover.verifier_rom_digest,
+                &prover.verifier_init_ram_digest,
+                &crom.header,
+                &init_ram,
+                &leaf_plain,
+            );
+            let hw = h.remaining_words();
+            let t0 = Instant::now();
+            let ex = execute_to_halt_auto_pad(
+                &prover.verifier_rom,
+                &prover.verifier_init_ram,
+                &mut h,
+                1 << 26,
+            )
+            .expect("CommittedRom Non-ZK wrap exec failed");
+            println!(
+                "  CommittedRom Non-ZK  (rom=2^{:<2}, {:>5} entries): hint_words={:>7} | exec={:>9} cyc (pad 2^{:<2}) | wall={:.1}ms",
+                large_rom.rom_addr_bits,
+                large_rom.entries.len(),
+                hw,
+                ex.trace.executed_cycles,
+                ex.trace.log_cycles,
+                t0.elapsed().as_secs_f64() * 1e3,
+            );
+
+            let mut hint_z = HintTape::new(vec![0x1234_5678]);
+            let seg_z = execute_to_halt_auto_pad(&large_rom, &init_ram, &mut hint_z, 256).unwrap();
+            let mut rng = ZkRng::from_seed([0x33u8; 32]);
+            let (leaf_zk, _) = prove_committed_magnetar_zk_with_rom_commitment(
+                &large_rom,
+                Some(&crom),
+                seg_z,
+                Some(&r1cs),
+                &mut rng,
+            )
+            .unwrap();
+            let mut zh = encode_wrap_leaf_zk_committed_rom_hint(
+                &zk_prover.verifier_rom_digest,
+                &zk_prover.verifier_init_ram_digest,
+                &crom.header,
+                &init_ram,
+                &leaf_zk,
+            );
+            let zhw = zh.remaining_words();
+            let t1 = Instant::now();
+            let zex = execute_to_halt_auto_pad(
+                &zk_prover.verifier_rom,
+                &zk_prover.verifier_init_ram,
+                &mut zh,
+                1 << 27,
+            )
+            .expect("CommittedRom 120b ZK wrap exec failed");
+            println!(
+                "  CommittedRom 120b ZK (rom=2^{:<2}, {:>5} entries): hint_words={:>7} | exec={:>9} cyc (pad 2^{:<2}) | wall={:.1}ms",
+                large_rom.rom_addr_bits,
+                large_rom.entries.len(),
+                zhw,
+                zex.trace.executed_cycles,
+                zex.trace.log_cycles,
+                t1.elapsed().as_secs_f64() * 1e3,
+            );
+
+            // Real end-to-end wrap prove on rom=2^13 (8,192 entries)
+            if target_rom_entries == 8192 {
+                let tp = Instant::now();
+                let (st_p, pr_p, cyc_p) = prover
+                    .wrap_leaf_committed_rom(&crom.header, &init_ram, &leaf_plain)
+                    .unwrap();
+                let p_s = tp.elapsed().as_secs_f64();
+                let tv = Instant::now();
+                prover.verify_recursive_root(&st_p, &pr_p).unwrap();
+                let v_ms = tv.elapsed().as_secs_f64() * 1e3;
+                println!(
+                    "    -> E2E wrap_leaf_committed_rom [NONE] rom=2^13: {} cyc (2^{}) | prove={:.2}s | verify={:.2}ms | size={:.1} KiB",
+                    cyc_p,
+                    pr_p.proof.log_cycles,
+                    p_s,
+                    v_ms,
+                    bincode::serialized_size(&pr_p).unwrap() as f64 / 1024.0,
+                );
+
+                let tpz = Instant::now();
+                let (st_z, pr_z, cyc_z) = zk_prover
+                    .wrap_leaf_zk_committed_rom(&crom.header, &init_ram, &leaf_zk, &mut rng)
+                    .unwrap();
+                let pz_s = tpz.elapsed().as_secs_f64();
+                let tvz = Instant::now();
+                zk_prover.verify_recursive_root_zk(&st_z, &pr_z).unwrap();
+                let vz_ms = tvz.elapsed().as_secs_f64() * 1e3;
+                println!(
+                    "    -> E2E wrap_leaf_zk_committed_rom [ZK] rom=2^13: {} cyc (2^{}) | prove={:.2}s | verify={:.2}ms | size={:.1} KiB",
+                    cyc_z,
+                    pr_z.proof.log_cycles,
+                    pz_s,
+                    vz_ms,
+                    bincode::serialized_size(&pr_z).unwrap() as f64 / 1024.0,
+                );
+            }
+        }
+
+        println!("\n=== [After P0-2] Bare-Metal Recursive Wrap of SYS_MUL32_8 + SYS_NTT_BFLY8 App ===");
+        {
+            let rom_base = 0x1000u64;
+            let ram_base = 0x1000_0000u64;
+            let mut init_pairs = Vec::new();
+            for k in 0..4u32 {
+                init_pairs.push((158 + k, (0x1234_0001u64 + k as u64) | ((0x5678_0002u64 + k as u64) << 32)));
+                init_pairs.push((162 + k, (0x9abc_0003u64 + k as u64) | ((0x0def_0004u64 + k as u64) << 32)));
+                init_pairs.push((174 + k, (1000u64 + k as u64) | ((2000u64 + k as u64) << 32)));
+                init_pairs.push((178 + k, (3000u64 + k as u64) | ((4000u64 + k as u64) << 32)));
+                init_pairs.push((182 + k, (5000u64 + k as u64) | ((6000u64 + k as u64) << 32)));
+            }
+            init_pairs.push((186, 0));
+            let init_ram = SparseInitialRam::from_pairs(init_pairs);
+            let prog = vec![
+                enc(Op::Lui, 5, 0, 0, ram_base as i64, 0),
+                enc(Op::Addi, 10, 5, 0, 1200, 0),
+                enc(Op::Addi, 11, 5, 0, 1264, 0),
+                enc(Op::Addi, 12, 5, 0, 1296, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_MUL32_8 as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 10, 5, 0, 1328, 0),
+                enc(Op::Addi, 11, 5, 0, 1392, 0),
+                enc(Op::Addi, 12, 5, 0, 1424, 0),
+                enc(Op::Addi, 13, 5, 0, 1456, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_NTT_BFLY8 as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 10, 5, 0, 1200, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+            ];
+            let cfg = MachineConfig {
+                entry: rom_base,
+                rom_base,
+                ram_base,
+                ram_size: 1 << 19,
+                stack_top: ram_base + (1 << 19),
+                max_cycles: 512,
+            };
+            let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+            let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+            let mut h1 = HintTape::new(vec![]);
+            let ex1 = execute_to_halt_auto_pad(&rom, &init_ram, &mut h1, 512).unwrap();
+            let (leaf_p, _) = prove_committed_magnetar(&rom, ex1, Some(&r1cs)).unwrap();
+            let t0 = Instant::now();
+            let (st0, pr0, cyc0) = prover.wrap_leaf(&rom, &init_ram, &leaf_p).unwrap();
+            let p0_s = t0.elapsed().as_secs_f64();
+            let tv0 = Instant::now();
+            prover.verify_recursive_root(&st0, &pr0).unwrap();
+            println!(
+                "  MUL32_8+NTT_BFLY8 wrap_leaf    [NONE]: {} cyc (2^{}) | prove={:.2}s | verify={:.2}ms | size={:.1} KiB",
+                cyc0,
+                pr0.proof.log_cycles,
+                p0_s,
+                tv0.elapsed().as_secs_f64() * 1e3,
+                bincode::serialized_size(&pr0).unwrap() as f64 / 1024.0,
+            );
+
+            let mut h2 = HintTape::new(vec![]);
+            let ex2 = execute_to_halt_auto_pad(&rom, &init_ram, &mut h2, 512).unwrap();
+            let mut rng = ZkRng::from_seed([0x88u8; 32]);
+            let (leaf_z, _) = prove_committed_magnetar_zk(&rom, ex2, Some(&r1cs), &mut rng).unwrap();
+            let t1 = Instant::now();
+            let (st1, pr1, cyc1) = zk_prover
+                .wrap_leaf_zk_committed(&rom, &init_ram, &leaf_z, &mut rng)
+                .unwrap();
+            let p1_s = t1.elapsed().as_secs_f64();
+            let tv1 = Instant::now();
+            zk_prover.verify_recursive_root_zk(&st1, &pr1).unwrap();
+            println!(
+                "  MUL32_8+NTT_BFLY8 wrap_leaf_zk [ZK  ]: {} cyc (2^{}) | prove={:.2}s | verify={:.2}ms | size={:.1} KiB",
+                cyc1,
+                pr1.proof.log_cycles,
+                p1_s,
+                tv1.elapsed().as_secs_f64() * 1e3,
+                bincode::serialized_size(&pr1).unwrap() as f64 / 1024.0,
+            );
+        }
+
+        println!("\n=== [After P1] Continuation-to-Tree-Recursion O(1) Scaling vs Linear O(S) ===");
+        let cont_prover = ContinuationRecursiveProver::from_elf_bytes(
+            &cont_elf_bytes("magnetar-recursion-cont-lift-guest"),
+            &cont_elf_bytes("magnetar-recursion-cont-join-guest"),
+            1 << 26,
+        )
+        .unwrap();
+        let cont_zk_prover = ContinuationRecursiveProver::from_elf_bytes(
+            &cont_elf_bytes("magnetar-recursion-cont-lift-zk-guest"),
+            &cont_elf_bytes("magnetar-recursion-cont-join-zk-guest"),
+            1 << 27,
+        )
+        .unwrap();
+
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let ram_addr_bits = 12usize;
+        let build_loop = |iters: i64| {
+            let prog = vec![
+                enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 5, 10, 0, 0, 0),
+                enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+                enc(Op::Sd, 0, 10, 5, 64, 0),
+                enc(Op::Addi, 8, 0, 0, iters, 0),
+                enc(Op::Ld, 7, 10, 0, 64, 0),
+                enc(Op::Addi, 7, 7, 0, 1, 0),
+                enc(Op::Sd, 0, 10, 7, 64, 0),
+                enc(Op::Addi, 8, 8, 0, -1, 0),
+                enc(Op::Bne, 0, 8, 0, -16, 0),
+                enc(Op::Ld, 7, 10, 0, 64, 0),
+                enc(Op::Sd, 0, 10, 7, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+            ];
+            let cfg = MachineConfig {
+                entry: rom_base,
+                rom_base,
+                ram_base,
+                ram_size: 1 << (ram_addr_bits + 3),
+                stack_top: ram_base + (1 << (ram_addr_bits + 3)),
+                max_cycles: 4096,
+            };
+            preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, ram_addr_bits).unwrap()
+        };
+        let init_ram = SparseInitialRam::from_pairs(vec![(8, 0x1111_2222)]);
+
+        for iters in [80i64, 180, 380] {
+            let rom = build_loop(iters);
+            let app_rom_d = rom_digest(&rom);
+            let app_ram_d = init_ram.digest(ram_addr_bits);
+
+            let mut hint = HintTape::new(vec![42]);
+            let t_p = Instant::now();
+            let (seg_proof, _) =
+                prove_segmented_with_hints_tree(&rom, &init_ram, &mut hint, 8, 32).unwrap();
+            let p_ms = t_p.elapsed().as_secs_f64() * 1e3;
+            let t_v = Instant::now();
+            verify_segmented_tree(&rom, &init_ram, &seg_proof).unwrap();
+            let v_ms = t_v.elapsed().as_secs_f64() * 1e3;
+            let sz_kib = bincode::serialized_size(&seg_proof).unwrap() as f64 / 1024.0;
+            let s_cnt = seg_proof.segments.len();
+            let leaf_cms: Vec<[u8; 32]> = seg_proof
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(s, seg)| {
+                    leaf_continuation_cm(s as u64, &seg.boundary.digest(), &seg.proof.commitment.root)
+                })
+                .collect();
+            let cm_root = fold_continuation_cm_tree(&leaf_cms);
+            let gch = derive_mem_cont_challenges_tree(
+                &app_rom_d,
+                &app_ram_d,
+                s_cnt as u64,
+                &cm_root,
+                &seg_proof.mem_scrub.commitment.root,
+            );
+            let (_, lift0_ex) = cont_prover
+                .execute_wrap_cont_seg(&rom, app_ram_d, 8, s_cnt as u64, &gch, &seg_proof.segments[0])
+                .unwrap();
+            println!(
+                "  SegmentedTree    [NONE] S={:<2} (win 2^8): base_prove={:>5.1}ms | linear_ver={:>5.2}ms | linear_sz={:>6.1}KiB | lift_seg0={} cyc (2^{})",
+                s_cnt,
+                p_ms,
+                v_ms,
+                sz_kib,
+                lift0_ex.trace.executed_cycles,
+                lift0_ex.trace.log_cycles,
+            );
+
+            let mut hint_zk = HintTape::new(vec![42]);
+            let mut rng = ZkRng::from_seed([0x77u8; 32]);
+            let t_pz = Instant::now();
+            let (seg_zk, _) =
+                prove_segmented_with_hints_zk_tree(&rom, &init_ram, &mut hint_zk, 8, 32, &mut rng)
+                    .unwrap();
+            let pz_ms = t_pz.elapsed().as_secs_f64() * 1e3;
+            let t_vz = Instant::now();
+            verify_segmented_zk_tree(&rom, &init_ram, &seg_zk).unwrap();
+            let vz_ms = t_vz.elapsed().as_secs_f64() * 1e3;
+            let szz_kib = bincode::serialized_size(&seg_zk).unwrap() as f64 / 1024.0;
+            let leaf_cms_z: Vec<[u8; 32]> = seg_zk
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(s, seg)| {
+                    leaf_continuation_cm(
+                        s as u64,
+                        &seg.boundary_commitment.digest,
+                        &seg.proof.commitment.root,
+                    )
+                })
+                .collect();
+            let cm_root_z = fold_continuation_cm_tree(&leaf_cms_z);
+            let gch_z = derive_mem_cont_challenges_tree(
+                &app_rom_d,
+                &app_ram_d,
+                s_cnt as u64,
+                &cm_root_z,
+                &seg_zk.mem_scrub.commitment.root,
+            );
+            let (_, lift0_zex) = cont_zk_prover
+                .execute_wrap_cont_seg_zk(&rom, app_ram_d, 8, s_cnt as u64, &gch_z, &seg_zk.segments[0])
+                .unwrap();
+            println!(
+                "  SegmentedZkTree  [ZK  ] S={:<2} (win 2^8): base_prove={:>5.1}ms | linear_ver={:>5.2}ms | linear_sz={:>6.1}KiB | lift_seg0={} cyc (2^{})",
+                s_cnt,
+                pz_ms,
+                vz_ms,
+                szz_kib,
+                lift0_zex.trace.executed_cycles,
+                lift0_zex.trace.log_cycles,
+            );
+        }
+
+        // Measure REAL O(1) finalized ContinuationRecursive root proof size & verify latency (Non-ZK E2E prove)
+        // plus MergeCont / MergeContZk / FinalizeContZk exact bare-metal guest cycles.
+        let rom_s1 = build_loop(10);
+        let mut h_s1 = HintTape::new(vec![42]);
+        let (seg_s1, _) = prove_segmented_with_hints_tree(&rom_s1, &init_ram, &mut h_s1, 8, 8).unwrap();
+        assert_eq!(seg_s1.segments.len(), 1);
+        let t_comp = Instant::now();
+        let (root_stmt, root_proof) = cont_prover
+            .compress_continuation_with_concurrency(&rom_s1, &init_ram, &seg_s1, 1, 1)
+            .unwrap();
+        let comp_s = t_comp.elapsed().as_secs_f64();
+        let t_rv = Instant::now();
+        cont_prover
+            .verify_continuation_root(&root_stmt, &root_proof)
+            .unwrap();
+        let rv_ms = t_rv.elapsed().as_secs_f64() * 1e3;
+        let root_kib = bincode::serialized_size(&root_proof).unwrap() as f64 / 1024.0;
+        println!(
+            "  O(1) ContinuationRecursive Root [NONE] (finalize log_cycles=2^{}): prove={:.2}s | verify={:.2}ms | root_size={:.1} KiB | peak RSS={:.2} GiB",
+            root_proof.proof.log_cycles,
+            comp_s,
+            rv_ms,
+            root_kib,
+            peak_rss_gib(),
+        );
+        return;
+    }
 
     if mode == "profile-all" {
         let (app_rom, app_init_ram, app_r1cs) = build_hint_commit_app();

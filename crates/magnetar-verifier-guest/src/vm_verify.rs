@@ -64,6 +64,8 @@ pub struct GuestCoprocLayout {
     pub gf128_log_rows: Option<usize>,
     pub gf128_dot_log_rows: Option<usize>,
     pub gf128_mul16_log_rows: Option<usize>,
+    pub mul32_8_log_rows: Option<usize>,
+    pub ntt_bfly8_log_rows: Option<usize>,
     pub mem_cont_log_rows: Option<usize>,
 }
 
@@ -131,6 +133,12 @@ pub fn rom_digest(rom: &GuestPreprocessedRom) -> [u8; 32] {
     if rom.precompile_cfg.gf128_mul16 {
         h.update(b"ext-gf128-mul16");
     }
+    if rom.precompile_cfg.mul32_8 {
+        h.update(b"ext-mul32-8");
+    }
+    if rom.precompile_cfg.ntt_bfly8 {
+        h.update(b"ext-ntt-bfly8");
+    }
     h.finalize()
 }
 
@@ -139,6 +147,7 @@ pub const ROM_ROW_LOG_BITS: usize = 8;
 #[derive(Clone, Copy)]
 pub enum GuestRomOracle<'a> {
     Inline(&'a GuestPreprocessedRom),
+    #[cfg(not(feature = "inline_rom_only"))]
     Committed(&'a GuestCommittedRomHeader),
 }
 
@@ -147,6 +156,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn validate(self) -> Result<(), &'static str> {
         match self {
             Self::Inline(rom) => rom.validate(),
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.validate(),
         }
     }
@@ -155,6 +165,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn rom_base(self) -> u64 {
         match self {
             Self::Inline(rom) => rom.rom_base,
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.rom_base,
         }
     }
@@ -163,6 +174,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn ram_base(self) -> u64 {
         match self {
             Self::Inline(rom) => rom.ram_base,
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.ram_base,
         }
     }
@@ -171,6 +183,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn ram_addr_bits(self) -> usize {
         match self {
             Self::Inline(rom) => rom.ram_addr_bits,
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.ram_addr_bits,
         }
     }
@@ -179,6 +192,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn entry_mpc(self) -> u16 {
         match self {
             Self::Inline(rom) => rom.entry_mpc,
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.entry_mpc,
         }
     }
@@ -187,6 +201,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn halt_mpc(self) -> u16 {
         match self {
             Self::Inline(rom) => rom.halt_mpc,
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.halt_mpc,
         }
     }
@@ -195,6 +210,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn rom_addr_bits(self) -> usize {
         match self {
             Self::Inline(rom) => rom.rom_addr_bits,
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.rom_addr_bits,
         }
     }
@@ -203,6 +219,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn precompile_cfg(self) -> GuestPrecompileConfig {
         match self {
             Self::Inline(rom) => rom.precompile_cfg,
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.precompile_cfg,
         }
     }
@@ -211,6 +228,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn uses_muldiv(self) -> bool {
         match self {
             Self::Inline(rom) => rom.uses_muldiv(),
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.uses_muldiv,
         }
     }
@@ -219,6 +237,7 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn uses_precompiles(self) -> bool {
         match self {
             Self::Inline(rom) => rom.uses_precompiles(),
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.uses_precompiles(),
         }
     }
@@ -227,7 +246,34 @@ impl<'a> GuestRomOracle<'a> {
     pub(crate) fn uses_bus_aux(self) -> bool {
         match self {
             Self::Inline(rom) => rom.uses_bus_aux(),
+            #[cfg(not(feature = "inline_rom_only"))]
             Self::Committed(hdr) => hdr.uses_bus_aux(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn digest(self) -> [u8; 32] {
+        match self {
+            Self::Inline(rom) => rom_digest(rom),
+            #[cfg(not(feature = "inline_rom_only"))]
+            Self::Committed(hdr) => committed_rom_digest(hdr),
+        }
+    }
+}
+
+#[cfg(not(feature = "inline_rom_only"))]
+enum OwnedGuestRom {
+    Inline(alloc::boxed::Box<GuestPreprocessedRom>),
+    Committed(GuestCommittedRomHeader),
+}
+
+#[cfg(not(feature = "inline_rom_only"))]
+impl OwnedGuestRom {
+    #[inline]
+    fn as_oracle(&self) -> GuestRomOracle<'_> {
+        match self {
+            Self::Inline(rom) => GuestRomOracle::Inline(rom),
+            Self::Committed(hdr) => GuestRomOracle::Committed(hdr),
         }
     }
 }
@@ -252,6 +298,12 @@ pub fn committed_rom_digest(hdr: &GuestCommittedRomHeader) -> [u8; 32] {
     ]);
     if hdr.precompile_cfg.gf128_mul16 {
         h.update(b"ext-gf128-mul16");
+    }
+    if hdr.precompile_cfg.mul32_8 {
+        h.update(b"ext-mul32-8");
+    }
+    if hdr.precompile_cfg.ntt_bfly8 {
+        h.update(b"ext-ntt-bfly8");
     }
     h.update(&[hdr.uses_muldiv as u8]);
     h.update(&(hdr.rom_commitment.log_size as u64).to_le_bytes());
@@ -325,6 +377,8 @@ pub fn magnetar_mosaic_layout(
         coproc.gf128_log_rows,
         coproc.gf128_dot_log_rows,
         coproc.gf128_mul16_log_rows,
+        coproc.mul32_8_log_rows,
+        coproc.ntt_bfly8_log_rows,
     ] {
         if let Some(l) = opt {
             if l < 4 || l > MAX_LOG_CYCLES {
@@ -374,6 +428,12 @@ pub fn magnetar_mosaic_layout(
     if let Some(l) = coproc.gf128_mul16_log_rows {
         log_bits.push(l + GuestCoprocKind::Gf128Mul16.row_log_bits());
     }
+    if let Some(l) = coproc.mul32_8_log_rows {
+        log_bits.push(l + GuestCoprocKind::Mul32x8.row_log_bits());
+    }
+    if let Some(l) = coproc.ntt_bfly8_log_rows {
+        log_bits.push(l + GuestCoprocKind::NttBfly8.row_log_bits());
+    }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
         for _ in 0..ram_d {
@@ -396,10 +456,13 @@ pub(crate) struct CompIds {
     pub(crate) gf128: Option<usize>,
     pub(crate) gf128_dot: Option<usize>,
     pub(crate) gf128_mul16: Option<usize>,
+    pub(crate) mul32_8: Option<usize>,
+    pub(crate) ntt_bfly8: Option<usize>,
     pub(crate) mem_words: Option<usize>,
     pub(crate) mem_oh_base: Option<usize>,
 }
 
+#[inline(never)]
 pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, bc_d: usize) -> CompIds {
     let mut next = 16 + ram_d + bc_d;
     let mut alloc = || {
@@ -414,6 +477,8 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
     let gf128 = coproc.gf128_log_rows.map(|_| alloc());
     let gf128_dot = coproc.gf128_dot_log_rows.map(|_| alloc());
     let gf128_mul16 = coproc.gf128_mul16_log_rows.map(|_| alloc());
+    let mul32_8 = coproc.mul32_8_log_rows.map(|_| alloc());
+    let ntt_bfly8 = coproc.ntt_bfly8_log_rows.map(|_| alloc());
     let mem_words = coproc.mem_cont_log_rows.map(|_| alloc());
     let mem_oh_base = coproc.mem_cont_log_rows.map(|_| {
         let base = next;
@@ -428,11 +493,14 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
         gf128,
         gf128_dot,
         gf128_mul16,
+        mul32_8,
+        ntt_bfly8,
         mem_words,
         mem_oh_base,
     }
 }
 
+#[inline(never)]
 pub(crate) fn init_magnetar_transcript(
     rom_digest_bytes: &[u8; 32],
     initial_ram_digest: &[u8; 32],
@@ -446,33 +514,23 @@ pub(crate) fn init_magnetar_transcript(
     t.absorb_bytes(b"init-ram-digest", initial_ram_digest);
     t.absorb_u64(b"log-cycles", log_cycles as u64);
     t.absorb_u64(b"bc-addr-bits", bc_addr_bits as u64);
-    t.absorb_u64(
-        b"muldiv-log-rows",
-        coproc.muldiv_log_rows.map_or(u64::MAX, |v| v as u64),
-    );
-    t.absorb_u64(
-        b"sha256-log-rows",
-        coproc.sha256_log_rows.map_or(u64::MAX, |v| v as u64),
-    );
-    t.absorb_u64(
-        b"keccak-log-rows",
-        coproc.keccak_log_rows.map_or(u64::MAX, |v| v as u64),
-    );
-    t.absorb_u64(
-        b"gf128-log-rows",
-        coproc.gf128_log_rows.map_or(u64::MAX, |v| v as u64),
-    );
-    t.absorb_u64(
-        b"gf128-dot-log-rows",
-        coproc.gf128_dot_log_rows.map_or(u64::MAX, |v| v as u64),
-    );
-    if let Some(gl) = coproc.gf128_mul16_log_rows {
-        t.absorb_u64(b"gf128-mul16-log-rows", gl as u64);
+    for &(label, opt, always) in &[
+        (b"muldiv-log-rows".as_slice(), coproc.muldiv_log_rows, true),
+        (b"sha256-log-rows".as_slice(), coproc.sha256_log_rows, true),
+        (b"keccak-log-rows".as_slice(), coproc.keccak_log_rows, true),
+        (b"gf128-log-rows".as_slice(), coproc.gf128_log_rows, true),
+        (b"gf128-dot-log-rows".as_slice(), coproc.gf128_dot_log_rows, true),
+        (b"gf128-mul16-log-rows".as_slice(), coproc.gf128_mul16_log_rows, false),
+        (b"mul32-8-log-rows".as_slice(), coproc.mul32_8_log_rows, false),
+        (b"ntt-bfly8-log-rows".as_slice(), coproc.ntt_bfly8_log_rows, false),
+        (b"mem-cont-log-rows".as_slice(), coproc.mem_cont_log_rows, true),
+    ] {
+        if let Some(v) = opt {
+            t.absorb_u64(label, v as u64);
+        } else if always {
+            t.absorb_u64(label, u64::MAX);
+        }
     }
-    t.absorb_u64(
-        b"mem-cont-log-rows",
-        coproc.mem_cont_log_rows.map_or(u64::MAX, |v| v as u64),
-    );
     if let Some(ctx) = segment_ctx_digest {
         t.absorb_bytes(b"seg-ctx", ctx);
     }
@@ -481,7 +539,7 @@ pub(crate) fn init_magnetar_transcript(
 
 #[cfg(feature = "nonzk")]
 #[inline(never)]
-fn push_word_claim(
+pub(crate) fn push_word_claim(
     claims: &mut Vec<GuestBitClaim>,
     comp_id: usize,
     r_bit: &[GuestGf128],
@@ -500,16 +558,16 @@ fn push_word_claim(
 
 #[cfg(feature = "nonzk")]
 #[derive(Clone, Debug)]
-struct OneHotClaim {
-    comp_idx: usize,
-    r_u: Vec<GuestGf128>,
-    r_j: Vec<GuestGf128>,
-    value: GuestGf128,
+pub(crate) struct OneHotClaim {
+    pub(crate) comp_idx: usize,
+    pub(crate) r_u: Vec<GuestGf128>,
+    pub(crate) r_j: Vec<GuestGf128>,
+    pub(crate) value: GuestGf128,
 }
 
 #[cfg(feature = "nonzk")]
 #[inline(never)]
-fn push_onehot_claims(
+pub(crate) fn push_onehot_claims(
     claims: &mut Vec<GuestBitClaim>,
     base_comp_id: usize,
     oh: &[OneHotClaim],
@@ -878,7 +936,7 @@ fn verify_multi_port_virt(
 
 #[cfg(feature = "nonzk")]
 #[inline(never)]
-fn verify_addr_virtualization(
+pub(crate) fn verify_addr_virtualization(
     d: usize,
     c_bits: usize,
     r_k: &[GuestGf128],
@@ -2070,6 +2128,12 @@ fn verify_cpu_muldiv_step(
         md.cpu_words[2],
     );
 
+    #[cfg(feature = "verifier_core_only")]
+    {
+        let _ = (muldiv_id, r_bus_bit, beta_bus, gamma_bus, md, mosaic_claims, transcript);
+        return Err("muldiv disabled in core-only verifier");
+    }
+    #[cfg(not(feature = "verifier_core_only"))]
     let (md_root_prod, md_claims) = verify_muldiv(
         muldiv_id,
         &r_bus_bit,
@@ -2078,11 +2142,14 @@ fn verify_cpu_muldiv_step(
         &md.muldiv_proof,
         transcript,
     )?;
-    if md.cpu_gp_proof.root_prod != md_root_prod {
-        return Err("CPU/MulDiv GKR Grand-Product root mismatch");
+    #[cfg(not(feature = "verifier_core_only"))]
+    {
+        if md.cpu_gp_proof.root_prod != md_root_prod {
+            return Err("CPU/MulDiv GKR Grand-Product root mismatch");
+        }
+        mosaic_claims.extend(md_claims);
+        Ok((r_cpu_leaf_prime, md.cpu_leaf_proof.en_eval, md.cpu_op_eval))
     }
-    mosaic_claims.extend(md_claims);
-    Ok((r_cpu_leaf_prime, md.cpu_leaf_proof.en_eval, md.cpu_op_eval))
 }
 
 #[cfg(feature = "nonzk")]
@@ -2161,8 +2228,17 @@ fn verify_cpu_precompile_step(
         (GuestCoprocKind::Gf128, &pre.gf128_proof, ids.gf128),
         (GuestCoprocKind::Gf128Dot, &pre.gf128_dot_proof, ids.gf128_dot),
         (GuestCoprocKind::Gf128Mul16, &pre.gf128_mul16_proof, ids.gf128_mul16),
+        (GuestCoprocKind::Mul32x8, &pre.mul32_8_proof, ids.mul32_8),
+        (GuestCoprocKind::NttBfly8, &pre.ntt_bfly8_proof, ids.ntt_bfly8),
     ] {
         if let (Some(ref cp), Some(cid)) = (cp_opt.as_ref(), cid_opt) {
+            #[cfg(feature = "verifier_core_only")]
+            if matches!(
+                kind,
+                GuestCoprocKind::Keccak | GuestCoprocKind::Mul32x8 | GuestCoprocKind::NttBfly8
+            ) {
+                return Err("coproc disabled in core-only verifier");
+            }
             let (in_r, out_r, cls) = verify_coproc_bus(
                 kind,
                 cid,
@@ -2230,7 +2306,7 @@ pub fn verify_magnetar_guest_before_open(
 
 #[cfg(feature = "nonzk")]
 #[inline(never)]
-fn verify_magnetar_guest_before_open_with_rom_digest(
+pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
     rom: GuestRomOracle<'_>,
     rom_digest_bytes: &[u8; 32],
     initial_ram_digest: &[u8; 32],
@@ -2281,6 +2357,8 @@ fn verify_magnetar_guest_before_open_with_rom_digest(
             || pre.gf128_proof.is_some() != p_cfg.gf128
             || pre.gf128_dot_proof.is_some() != p_cfg.gf128_dot
             || pre.gf128_mul16_proof.is_some() != p_cfg.gf128_mul16
+            || pre.mul32_8_proof.is_some() != p_cfg.mul32_8
+            || pre.ntt_bfly8_proof.is_some() != p_cfg.ntt_bfly8
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
@@ -2309,6 +2387,14 @@ fn verify_magnetar_guest_before_open_with_rom_digest(
             .precompiles
             .as_ref()
             .and_then(|p| p.gf128_mul16_proof.as_ref().map(|c| c.log_rows)),
+        mul32_8_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.mul32_8_proof.as_ref().map(|c| c.log_rows)),
+        ntt_bfly8_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.ntt_bfly8_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -2643,7 +2729,6 @@ pub fn verify_magnetar_guest_committed_rom(
     )
 }
 
-#[cfg(feature = "nonzk")]
 pub fn hash_end_regs(end_regs: &[u64; 64]) -> [u8; 32] {
     let mut h = GuestSha256::new();
     h.update(b"magnetar-end-regs-v1");
@@ -2653,8 +2738,8 @@ pub fn hash_end_regs(end_regs: &[u64; 64]) -> [u8; 32] {
     h.finalize()
 }
 
-#[cfg(feature = "nonzk")]
-fn eval_reg_array_mle(
+#[cfg(any(feature = "nonzk", feature = "cont_lift"))]
+pub(crate) fn eval_reg_array_mle(
     regs: &[u64; 64],
     r_bit: &[GuestGf128],
     r_k: &[GuestGf128],
@@ -2672,7 +2757,7 @@ fn eval_reg_array_mle(
 
 #[cfg(feature = "nonzk")]
 #[inline(never)]
-fn verify_delta_link(
+pub(crate) fn verify_delta_link(
     d: usize,
     c_bits: usize,
     base_comp: usize,
@@ -2711,7 +2796,7 @@ fn verify_delta_link(
 
 #[cfg(feature = "nonzk")]
 #[inline(never)]
-fn verify_committed_magnetar_guest_with_digests(
+pub(crate) fn verify_committed_magnetar_guest_with_digests(
     rom: GuestRomOracle<'_>,
     rom_digest_bytes: &[u8; 32],
     initial_ram: &GuestSparseInitialRam,
@@ -2844,7 +2929,7 @@ fn validate_step_ivc_identities(
     verifier_rom_hdr: &GuestCommittedRomHeader,
     verifier_init_ram: &GuestSparseInitialRam,
     prev_stmt: &RecursionStatement,
-    app_rom: &GuestPreprocessedRom,
+    app_rom: GuestRomOracle<'_>,
     app_init_ram: &GuestSparseInitialRam,
     out: &mut RecursionStatement,
 ) -> Result<(), &'static str> {
@@ -2855,9 +2940,9 @@ fn validate_step_ivc_identities(
         &mut out.verifier_init_ram_digest,
     )?;
     app_rom.validate()?;
-    app_init_ram.validate(app_rom.ram_addr_bits)?;
-    out.app_rom_digest = rom_digest(app_rom);
-    out.app_init_ram_digest = sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits);
+    app_init_ram.validate(app_rom.ram_addr_bits())?;
+    out.app_rom_digest = app_rom.digest();
+    out.app_init_ram_digest = sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits());
     if prev_stmt.verifier_rom_digest != out.verifier_rom_digest
         || prev_stmt.verifier_init_ram_digest != out.verifier_init_ram_digest
         || prev_stmt.app_rom_digest != out.app_rom_digest
@@ -2869,7 +2954,7 @@ fn validate_step_ivc_identities(
     Ok(())
 }
 
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "inline_rom_only")))]
 #[inline(never)]
 fn verify_zk_child_stmt(
     verifier_rom_hdr: &GuestCommittedRomHeader,
@@ -2907,15 +2992,15 @@ fn set_stmt_fold(
 
 #[cfg(feature = "zk")]
 #[inline(never)]
-fn verify_inline_app_leaf_zk(
-    app_rom: &GuestPreprocessedRom,
+fn verify_app_leaf_zk(
+    app_rom: GuestRomOracle<'_>,
     app_rom_d: &[u8; 32],
     app_init_ram: &GuestSparseInitialRam,
     app_ram_d: &[u8; 32],
     leaf_proof: &crate::proof_types::GuestCommittedZkProof,
 ) -> Result<(), &'static str> {
     crate::zk::verify_committed_magnetar_zk_guest_with_digests(
-        GuestRomOracle::Inline(app_rom),
+        app_rom,
         app_rom_d,
         app_init_ram,
         app_ram_d,
@@ -2928,16 +3013,16 @@ fn verify_inline_app_leaf_zk(
 fn exec_wrap_leaf_zk(
     verifier_rom_digest: &[u8; 32],
     verifier_init_ram_digest: &[u8; 32],
-    app_rom: &GuestPreprocessedRom,
+    app_rom: GuestRomOracle<'_>,
     app_init_ram: &GuestSparseInitialRam,
     leaf_proof: &crate::proof_types::GuestCommittedZkProof,
     out: &mut RecursionStatement,
 ) -> Result<(), &'static str> {
     app_rom.validate()?;
-    app_init_ram.validate(app_rom.ram_addr_bits)?;
-    let app_rom_digest = rom_digest(app_rom);
-    let app_init_ram_digest = sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits);
-    verify_inline_app_leaf_zk(
+    app_init_ram.validate(app_rom.ram_addr_bits())?;
+    let app_rom_digest = app_rom.digest();
+    let app_init_ram_digest = sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits());
+    verify_app_leaf_zk(
         app_rom,
         &app_rom_digest,
         app_init_ram,
@@ -2954,7 +3039,7 @@ fn exec_wrap_leaf_zk(
     Ok(())
 }
 
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "inline_rom_only")))]
 #[inline(never)]
 fn exec_merge_two_zk(
     verifier_rom_hdr: &GuestCommittedRomHeader,
@@ -2988,14 +3073,14 @@ fn exec_merge_two_zk(
     Ok(())
 }
 
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "inline_rom_only")))]
 #[inline(never)]
 fn exec_step_ivc_zk(
     verifier_rom_hdr: &GuestCommittedRomHeader,
     verifier_init_ram: &GuestSparseInitialRam,
     prev_stmt: &RecursionStatement,
     prev_proof: &crate::proof_types::GuestCommittedZkProof,
-    app_rom: &GuestPreprocessedRom,
+    app_rom: GuestRomOracle<'_>,
     app_init_ram: &GuestSparseInitialRam,
     leaf_proof: &crate::proof_types::GuestCommittedZkProof,
     out: &mut RecursionStatement,
@@ -3009,7 +3094,7 @@ fn exec_step_ivc_zk(
         out,
     )?;
     verify_zk_child_stmt(verifier_rom_hdr, verifier_init_ram, out, prev_stmt, prev_proof)?;
-    verify_inline_app_leaf_zk(app_rom, &out.app_rom_digest, app_init_ram, &out.app_init_ram_digest, leaf_proof)?;
+    verify_app_leaf_zk(app_rom, &out.app_rom_digest, app_init_ram, &out.app_init_ram_digest, leaf_proof)?;
     let num_verified_proofs = prev_stmt
         .num_verified_proofs
         .checked_add(1)
@@ -3024,6 +3109,87 @@ fn exec_step_ivc_zk(
     Ok(())
 }
 
+#[cfg(feature = "nonzk")]
+#[inline(never)]
+fn exec_wrap_leaf_nonzk(
+    verifier_rom_digest: &[u8; 32],
+    verifier_init_ram_digest: &[u8; 32],
+    app_rom: GuestRomOracle<'_>,
+    app_init_ram: &GuestSparseInitialRam,
+    leaf_proof: &GuestCommittedProof,
+) -> Result<RecursionStatement, &'static str> {
+    app_rom.validate()?;
+    app_init_ram.validate(app_rom.ram_addr_bits())?;
+    let app_rom_digest = app_rom.digest();
+    let app_init_ram_digest = sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits());
+    verify_committed_magnetar_guest_with_digests(
+        app_rom,
+        &app_rom_digest,
+        app_init_ram,
+        &app_init_ram_digest,
+        leaf_proof,
+    )?;
+    Ok(RecursionStatement {
+        verifier_rom_digest: *verifier_rom_digest,
+        verifier_init_ram_digest: *verifier_init_ram_digest,
+        app_rom_digest,
+        app_init_ram_digest,
+        folded_io_digest: leaf_proof.public_io_digest(),
+        num_verified_proofs: 1,
+        recursion_depth: 1,
+    })
+}
+
+#[cfg(feature = "nonzk")]
+#[inline(never)]
+fn exec_step_ivc_nonzk(
+    verifier_rom_hdr: &GuestCommittedRomHeader,
+    verifier_init_ram: &GuestSparseInitialRam,
+    prev_stmt: &RecursionStatement,
+    prev_proof: &GuestCommittedProof,
+    app_rom: GuestRomOracle<'_>,
+    app_init_ram: &GuestSparseInitialRam,
+    leaf_proof: &GuestCommittedProof,
+) -> Result<RecursionStatement, &'static str> {
+    let mut out = RecursionStatement::ZERO;
+    validate_step_ivc_identities(
+        verifier_rom_hdr,
+        verifier_init_ram,
+        prev_stmt,
+        app_rom,
+        app_init_ram,
+        &mut out,
+    )?;
+    verify_committed_magnetar_guest_with_digests(
+        GuestRomOracle::Committed(verifier_rom_hdr),
+        &out.verifier_rom_digest,
+        verifier_init_ram,
+        &out.verifier_init_ram_digest,
+        prev_proof,
+    )?;
+    if prev_proof.public_io_digest() != prev_stmt.digest() {
+        return Err("prev_proof committed digest != prev_stmt.digest()");
+    }
+    verify_committed_magnetar_guest_with_digests(
+        app_rom,
+        &out.app_rom_digest,
+        app_init_ram,
+        &out.app_init_ram_digest,
+        leaf_proof,
+    )?;
+    out.num_verified_proofs = prev_stmt
+        .num_verified_proofs
+        .checked_add(1)
+        .ok_or("proof count overflow")?;
+    out.recursion_depth = prev_stmt.recursion_depth + 1;
+    out.folded_io_digest = RecursionStatement::fold_io_digests(
+        &prev_stmt.folded_io_digest,
+        &leaf_proof.public_io_digest(),
+    );
+    Ok(out)
+}
+
+#[cfg(not(feature = "inline_rom_only"))]
 #[inline(never)]
 pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStatement, &'static str> {
     match input {
@@ -3034,29 +3200,27 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
             app_rom,
             app_init_ram,
             leaf_proof,
-        } => {
-            app_rom.validate()?;
-            app_init_ram.validate(app_rom.ram_addr_bits)?;
-            let app_rom_digest = rom_digest(app_rom);
-            let app_init_ram_digest =
-                sparse_initial_ram_digest(app_init_ram, app_rom.ram_addr_bits);
-            verify_committed_magnetar_guest_with_digests(
-                GuestRomOracle::Inline(app_rom),
-                &app_rom_digest,
-                app_init_ram,
-                &app_init_ram_digest,
-                leaf_proof,
-            )?;
-            Ok(RecursionStatement {
-                verifier_rom_digest: *verifier_rom_digest,
-                verifier_init_ram_digest: *verifier_init_ram_digest,
-                app_rom_digest,
-                app_init_ram_digest,
-                folded_io_digest: leaf_proof.public_io_digest(),
-                num_verified_proofs: 1,
-                recursion_depth: 1,
-            })
-        }
+        } => exec_wrap_leaf_nonzk(
+            verifier_rom_digest,
+            verifier_init_ram_digest,
+            GuestRomOracle::Inline(app_rom),
+            app_init_ram,
+            leaf_proof,
+        ),
+        #[cfg(feature = "nonzk")]
+        RecursionInput::WrapLeafCommittedRom {
+            verifier_rom_digest,
+            verifier_init_ram_digest,
+            app_rom_hdr,
+            app_init_ram,
+            leaf_proof,
+        } => exec_wrap_leaf_nonzk(
+            verifier_rom_digest,
+            verifier_init_ram_digest,
+            GuestRomOracle::Committed(app_rom_hdr),
+            app_init_ram,
+            leaf_proof,
+        ),
         #[cfg(feature = "nonzk")]
         RecursionInput::MergeTwo {
             verifier_rom_hdr,
@@ -3114,44 +3278,33 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
             app_rom,
             app_init_ram,
             leaf_proof,
-        } => {
-            let mut out = RecursionStatement::ZERO;
-            validate_step_ivc_identities(
-                verifier_rom_hdr,
-                verifier_init_ram,
-                prev_stmt,
-                app_rom,
-                app_init_ram,
-                &mut out,
-            )?;
-            verify_committed_magnetar_guest_with_digests(
-                GuestRomOracle::Committed(verifier_rom_hdr),
-                &out.verifier_rom_digest,
-                verifier_init_ram,
-                &out.verifier_init_ram_digest,
-                prev_proof,
-            )?;
-            if prev_proof.public_io_digest() != prev_stmt.digest() {
-                return Err("prev_proof committed digest != prev_stmt.digest()");
-            }
-            verify_committed_magnetar_guest_with_digests(
-                GuestRomOracle::Inline(app_rom),
-                &out.app_rom_digest,
-                app_init_ram,
-                &out.app_init_ram_digest,
-                leaf_proof,
-            )?;
-            out.num_verified_proofs = prev_stmt
-                .num_verified_proofs
-                .checked_add(1)
-                .ok_or("proof count overflow")?;
-            out.recursion_depth = prev_stmt.recursion_depth + 1;
-            out.folded_io_digest = RecursionStatement::fold_io_digests(
-                &prev_stmt.folded_io_digest,
-                &leaf_proof.public_io_digest(),
-            );
-            Ok(out)
-        }
+        } => exec_step_ivc_nonzk(
+            verifier_rom_hdr,
+            verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            GuestRomOracle::Inline(app_rom),
+            app_init_ram,
+            leaf_proof,
+        ),
+        #[cfg(feature = "nonzk")]
+        RecursionInput::StepIvcCommittedRom {
+            verifier_rom_hdr,
+            verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            app_rom_hdr,
+            app_init_ram,
+            leaf_proof,
+        } => exec_step_ivc_nonzk(
+            verifier_rom_hdr,
+            verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            GuestRomOracle::Committed(app_rom_hdr),
+            app_init_ram,
+            leaf_proof,
+        ),
         #[cfg(feature = "zk")]
         RecursionInput::WrapLeafZk {
             verifier_rom_digest,
@@ -3160,19 +3313,30 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
             app_init_ram,
             leaf_proof,
         } => {
-            let mut out = RecursionStatement {
-                verifier_rom_digest: [0; 32],
-                verifier_init_ram_digest: [0; 32],
-                app_rom_digest: [0; 32],
-                app_init_ram_digest: [0; 32],
-                folded_io_digest: [0; 32],
-                num_verified_proofs: 0,
-                recursion_depth: 0,
-            };
+            let mut out = RecursionStatement::ZERO;
             exec_wrap_leaf_zk(
                 verifier_rom_digest,
                 verifier_init_ram_digest,
-                app_rom,
+                GuestRomOracle::Inline(app_rom),
+                app_init_ram,
+                leaf_proof,
+                &mut out,
+            )?;
+            Ok(out)
+        }
+        #[cfg(feature = "zk")]
+        RecursionInput::WrapLeafZkCommittedRom {
+            verifier_rom_digest,
+            verifier_init_ram_digest,
+            app_rom_hdr,
+            app_init_ram,
+            leaf_proof,
+        } => {
+            let mut out = RecursionStatement::ZERO;
+            exec_wrap_leaf_zk(
+                verifier_rom_digest,
+                verifier_init_ram_digest,
+                GuestRomOracle::Committed(app_rom_hdr),
                 app_init_ram,
                 leaf_proof,
                 &mut out,
@@ -3216,7 +3380,30 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
                 verifier_init_ram,
                 prev_stmt,
                 prev_proof,
-                app_rom,
+                GuestRomOracle::Inline(app_rom),
+                app_init_ram,
+                leaf_proof,
+                &mut out,
+            )?;
+            Ok(out)
+        }
+        #[cfg(feature = "zk")]
+        RecursionInput::StepIvcZkCommittedRom {
+            verifier_rom_hdr,
+            verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            app_rom_hdr,
+            app_init_ram,
+            leaf_proof,
+        } => {
+            let mut out = *prev_stmt;
+            exec_step_ivc_zk(
+                verifier_rom_hdr,
+                verifier_init_ram,
+                prev_stmt,
+                prev_proof,
+                GuestRomOracle::Committed(app_rom_hdr),
                 app_init_ram,
                 leaf_proof,
                 &mut out,
@@ -3228,6 +3415,7 @@ pub fn execute_recursion_step(input: &RecursionInput) -> Result<RecursionStateme
 
 /// Stream-decode and verify one recursion step directly from a [`WireReader`],
 /// dropping the first child proof before decoding the second to cut peak guest RAM by ~3x.
+#[cfg(not(feature = "inline_rom_only"))]
 #[inline(never)]
 pub fn execute_recursion_from_reader(
     r: &mut crate::proof_types::WireReader<'_>,
@@ -3242,34 +3430,24 @@ pub fn execute_recursion_from_reader(
     }
     match tag {
         #[cfg(feature = "nonzk")]
-        0 => {
+        0 | 6 => {
             let verifier_rom_digest = r.read_hash();
             let verifier_init_ram_digest = r.read_hash();
-            let app_rom = read_boxed_rom(r);
+            let app_rom = if tag == 6 {
+                OwnedGuestRom::Committed(read_committed_rom_header_from(r))
+            } else {
+                OwnedGuestRom::Inline(read_boxed_rom(r))
+            };
             let app_init_ram = read_sparse_ram_from(r);
             let leaf_proof = crate::proof_types::read_committed_proof_from(r);
             r.finish()?;
-            app_rom.validate()?;
-            app_init_ram.validate(app_rom.ram_addr_bits)?;
-            let app_rom_digest = rom_digest(&app_rom);
-            let app_init_ram_digest =
-                sparse_initial_ram_digest(&app_init_ram, app_rom.ram_addr_bits);
-            verify_committed_magnetar_guest_with_digests(
-                GuestRomOracle::Inline(&app_rom),
-                &app_rom_digest,
+            let out = exec_wrap_leaf_nonzk(
+                &verifier_rom_digest,
+                &verifier_init_ram_digest,
+                app_rom.as_oracle(),
                 &app_init_ram,
-                &app_init_ram_digest,
                 &leaf_proof,
             )?;
-            let out = RecursionStatement {
-                verifier_rom_digest,
-                verifier_init_ram_digest,
-                app_rom_digest,
-                app_init_ram_digest,
-                folded_io_digest: leaf_proof.public_io_digest(),
-                num_verified_proofs: 1,
-                recursion_depth: 1,
-            };
             #[cfg(target_arch = "riscv64")]
             core::mem::forget((app_rom, app_init_ram, leaf_proof));
             Ok(out)
@@ -3348,7 +3526,7 @@ pub fn execute_recursion_from_reader(
             Ok(out)
         }
         #[cfg(feature = "nonzk")]
-        2 => {
+        2 | 7 => {
             let verifier_rom_hdr = read_committed_rom_header_from(r);
             let verifier_init_ram = read_sparse_ram_from(r);
             let prev_stmt = read_recursion_stmt_from(r);
@@ -3381,22 +3559,27 @@ pub fn execute_recursion_from_reader(
             }
             drop(prev_proof);
 
-            let app_rom = read_boxed_rom(r);
+            let app_rom = if tag == 7 {
+                OwnedGuestRom::Committed(read_committed_rom_header_from(r))
+            } else {
+                OwnedGuestRom::Inline(read_boxed_rom(r))
+            };
             let app_init_ram = read_sparse_ram_from(r);
             let leaf_proof = crate::proof_types::read_committed_proof_from(r);
             r.finish()?;
-            app_rom.validate()?;
-            app_init_ram.validate(app_rom.ram_addr_bits)?;
-            out.app_rom_digest = rom_digest(&app_rom);
+            let app_oracle = app_rom.as_oracle();
+            app_oracle.validate()?;
+            app_init_ram.validate(app_oracle.ram_addr_bits())?;
+            out.app_rom_digest = app_oracle.digest();
             out.app_init_ram_digest =
-                sparse_initial_ram_digest(&app_init_ram, app_rom.ram_addr_bits);
+                sparse_initial_ram_digest(&app_init_ram, app_oracle.ram_addr_bits());
             if prev_stmt.app_rom_digest != out.app_rom_digest
                 || prev_stmt.app_init_ram_digest != out.app_init_ram_digest
             {
                 return Err("prev_stmt identity mismatch");
             }
             verify_committed_magnetar_guest_with_digests(
-                GuestRomOracle::Inline(&app_rom),
+                app_oracle,
                 &out.app_rom_digest,
                 &app_init_ram,
                 &out.app_init_ram_digest,
@@ -3416,10 +3599,14 @@ pub fn execute_recursion_from_reader(
             Ok(out)
         }
         #[cfg(feature = "zk")]
-        3 => {
+        3 | 8 => {
             let verifier_rom_digest = r.read_hash();
             let verifier_init_ram_digest = r.read_hash();
-            let app_rom = read_boxed_rom(r);
+            let app_rom = if tag == 8 {
+                OwnedGuestRom::Committed(read_committed_rom_header_from(r))
+            } else {
+                OwnedGuestRom::Inline(read_boxed_rom(r))
+            };
             let app_init_ram = read_sparse_ram_from(r);
             let leaf_proof = crate::proof_types::read_boxed_zk_proof(r);
             r.finish()?;
@@ -3427,7 +3614,7 @@ pub fn execute_recursion_from_reader(
             exec_wrap_leaf_zk(
                 &verifier_rom_digest,
                 &verifier_init_ram_digest,
-                &app_rom,
+                app_rom.as_oracle(),
                 &app_init_ram,
                 &leaf_proof,
                 &mut out,
@@ -3506,7 +3693,7 @@ pub fn execute_recursion_from_reader(
             Ok(out)
         }
         #[cfg(feature = "zk")]
-        5 => {
+        5 | 9 => {
             let verifier_rom_hdr = read_committed_rom_header_from(r);
             let verifier_init_ram = read_sparse_ram_from(r);
             let prev_stmt = read_recursion_stmt_from(r);
@@ -3536,22 +3723,27 @@ pub fn execute_recursion_from_reader(
             )?;
             drop(prev_proof);
 
-            let app_rom = read_boxed_rom(r);
+            let app_rom = if tag == 9 {
+                OwnedGuestRom::Committed(read_committed_rom_header_from(r))
+            } else {
+                OwnedGuestRom::Inline(read_boxed_rom(r))
+            };
             let app_init_ram = read_sparse_ram_from(r);
             let leaf_proof = crate::proof_types::read_boxed_zk_proof(r);
             r.finish()?;
-            app_rom.validate()?;
-            app_init_ram.validate(app_rom.ram_addr_bits)?;
-            out.app_rom_digest = rom_digest(&app_rom);
+            let app_oracle = app_rom.as_oracle();
+            app_oracle.validate()?;
+            app_init_ram.validate(app_oracle.ram_addr_bits())?;
+            out.app_rom_digest = app_oracle.digest();
             out.app_init_ram_digest =
-                sparse_initial_ram_digest(&app_init_ram, app_rom.ram_addr_bits);
+                sparse_initial_ram_digest(&app_init_ram, app_oracle.ram_addr_bits());
             if prev_stmt.app_rom_digest != out.app_rom_digest
                 || prev_stmt.app_init_ram_digest != out.app_init_ram_digest
             {
                 return Err("prev_stmt identity mismatch");
             }
-            verify_inline_app_leaf_zk(
-                &app_rom,
+            verify_app_leaf_zk(
+                app_oracle,
                 &out.app_rom_digest,
                 &app_init_ram,
                 &out.app_init_ram_digest,

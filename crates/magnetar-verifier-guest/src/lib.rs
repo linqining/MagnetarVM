@@ -16,6 +16,8 @@ extern crate alloc;
 pub mod bus;
 pub mod field;
 pub mod ligerito;
+#[cfg(any(feature = "cont_lift", feature = "cont_join"))]
+pub mod mem_cont;
 pub mod merkle;
 pub mod mosaic;
 pub mod ntt;
@@ -604,10 +606,12 @@ impl GuestTranscript {
         self.counter = 0;
     }
 
+    #[inline(never)]
     pub fn absorb_u64(&mut self, label: &[u8], value: u64) {
         self.absorb_bytes(label, &value.to_le_bytes());
     }
 
+    #[inline(never)]
     pub fn absorb_hash(&mut self, label: &[u8], hash: &[u8; 32]) {
         self.absorb_bytes(label, hash);
     }

@@ -18,10 +18,9 @@ use crate::ligerito::{
     LIGERITO_MAX_LOG_SIZE, LIGERITO_QUERIES_120BIT,
 };
 use crate::merkle::{verify_pruned_owned, GuestPrunedMerkleProof, Hash};
-use crate::mosaic::{
-    verify_mosaic, GuestBitClaim,
-    GuestMosaicLayout,
-};
+#[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
+use crate::mosaic::{verify_mosaic, GuestBitClaim};
+use crate::mosaic::GuestMosaicLayout;
 use crate::ntt::GuestBinaryRsCode;
 use crate::r1cs::{
     eval_dual_cpu_matrices, eval_muldiv_matrices_comb,
@@ -215,7 +214,7 @@ impl Default for ZkLin {
 }
 
 impl ZkLin {
-    const ZERO: Self = Self {
+    pub(crate) const ZERO: Self = Self {
         pub_offset: GuestGf128::ZERO,
         start: 0,
         len: 0,
@@ -231,7 +230,7 @@ impl ZkLin {
     }
 
     #[inline(always)]
-    fn add_pub(self, delta: GuestGf128) -> Self {
+    pub(crate) fn add_pub(self, delta: GuestGf128) -> Self {
         Self {
             pub_offset: self.pub_offset + delta,
             ..self
@@ -342,7 +341,7 @@ fn verify_pruned_gf128_rows(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn verify_weighted_2d<F>(
+fn verify_weighted_2d(
     cm_m: &Hash,
     log_r: usize,
     log_data: usize,
@@ -350,18 +349,16 @@ fn verify_weighted_2d<F>(
     v_comb: GuestGf128,
     proof: &GuestZkSmallVectorProof,
     transcript: &mut GuestTranscript,
-    build_w_fold: F,
-) -> Result<(), &'static str>
-where
-    F: FnOnce(&[GuestGf128]) -> Vec<GuestGf128>,
-{
+    build_w_fold: &mut dyn FnMut(&[GuestGf128]) -> Vec<GuestGf128>,
+) -> Result<(), &'static str> {
     let r = 1usize << log_r;
     let d = 1usize << log_data;
     let k = 1usize << log_k;
     let log_block = log_r + ZK_SMALL_LOG_INV_RATE;
     let rs = GuestBinaryRsCode::new(log_r, log_block);
 
-    if log_k == 0 {
+    let u_row_len = if log_k == 0 { 1 } else { 3 };
+    let (v_fold, zeta, eta, r_c, sc_opt) = if log_k == 0 {
         if proof.col_sc.is_some() {
             return Err("ZkSmallVectorPcs unexpected col_sc for log_k == 0");
         }
@@ -369,75 +366,46 @@ where
         transcript.absorb_gf128(b"zk-small-su", proof.s_u);
         let zeta = transcript.challenge_nonzero();
         transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
+        (v_comb, zeta, GuestGf128::ZERO, Vec::new(), None)
+    } else {
+        let sc = proof
+            .col_sc
+            .as_ref()
+            .ok_or("ZkSmallVectorPcs missing col_sc for log_k > 0")?;
+        if sc.z_g.len() != r {
+            return Err("ZkSmallVectorPcs z_g length mismatch");
+        }
+        transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
+        transcript.absorb_gf128(b"zk-small-gsum", sc.g_sum);
+        let rho = transcript.challenge_nonzero();
+        let (r_c, masked_final) = verify_sumcheck(
+            &sc.masked_rounds,
+            v_comb + rho * sc.g_sum,
+            log_k,
+            2,
+            transcript,
+        )
+        .ok_or("ZkSmallVectorPcs col sumcheck failed")?;
+        transcript.absorb_gf128(b"zk-small-geval", sc.g_eval);
+        let v_fold = masked_final + rho * sc.g_eval;
+        let lambda_g = transcript.challenge_gf128();
+        transcript.absorb_gf128(b"zk-small-su", proof.s_u);
+        transcript.absorb_gf128(b"zk-small-sug", sc.s_ug);
+        let zeta = transcript.challenge_nonzero();
+        transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
+        transcript.absorb_gf128_slice(b"zk-small-zg", &sc.z_g);
+        let eta = transcript.challenge_gf128();
+        (v_fold, zeta, eta, r_c, Some((sc, lambda_g)))
+    };
 
-        let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
-        if proof.m_openings.len() != queries.len() || proof.u_openings.len() != queries.len() {
-            return Err("ZkSmallVectorPcs query opening count mismatch");
-        }
-        if !verify_pruned_gf128_rows(cm_m, log_block, &queries, &proof.m_openings, 1, &proof.m_merkle) {
-            return Err("ZkSmallVectorPcs m Merkle verification failed");
-        }
-        if !verify_pruned_gf128_rows(&proof.cm_u, log_block, &queries, &proof.u_openings, 1, &proof.u_merkle) {
-            return Err("ZkSmallVectorPcs u Merkle verification failed");
-        }
-        let w_fold = build_w_fold(&[GuestGf128::ONE]);
-        let got_inner = dot(&proof.m_masked[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], &w_fold);
-        if got_inner != v_comb + zeta * proof.s_u {
-            return Err("ZkSmallVectorPcs inner product mismatch");
-        }
-        let cw_vals = rs.eval_at_queries(&proof.m_masked, &queries);
-        for ((&cw_q, &mq), &uq) in cw_vals
-            .iter()
-            .zip(&proof.m_openings)
-            .zip(&proof.u_openings)
-        {
-            let mut z_u = uq;
-            crate::sys_gf128_mul(&mut z_u.0, &zeta.0);
-            if cw_q != mq + z_u {
-                return Err("ZkSmallVectorPcs RS consistency check failed");
-            }
-        }
-        return Ok(());
-    }
-
-    let sc = proof
-        .col_sc
-        .as_ref()
-        .ok_or("ZkSmallVectorPcs missing col_sc for log_k > 0")?;
-    if sc.z_g.len() != r {
-        return Err("ZkSmallVectorPcs z_g length mismatch");
-    }
-
-    transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
-    transcript.absorb_gf128(b"zk-small-gsum", sc.g_sum);
-    let rho = transcript.challenge_nonzero();
-    let (r_c, masked_final) = verify_sumcheck(
-        &sc.masked_rounds,
-        v_comb + rho * sc.g_sum,
-        log_k,
-        2,
-        transcript,
-    )
-    .ok_or("ZkSmallVectorPcs col sumcheck failed")?;
-    transcript.absorb_gf128(b"zk-small-geval", sc.g_eval);
-    let v_fold = masked_final + rho * sc.g_eval;
-
-    let lambda_g = transcript.challenge_gf128();
-    transcript.absorb_gf128(b"zk-small-su", proof.s_u);
-    transcript.absorb_gf128(b"zk-small-sug", sc.s_ug);
-    let zeta = transcript.challenge_nonzero();
-    transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
-    transcript.absorb_gf128_slice(b"zk-small-zg", &sc.z_g);
-    let eta = transcript.challenge_gf128();
     let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
-
-    if proof.m_openings.len() != queries.len() * k || proof.u_openings.len() != queries.len() * 3 {
+    if proof.m_openings.len() != queries.len() * k || proof.u_openings.len() != queries.len() * u_row_len {
         return Err("ZkSmallVectorPcs query opening count mismatch");
     }
     if !verify_pruned_gf128_rows(cm_m, log_block, &queries, &proof.m_openings, k, &proof.m_merkle) {
         return Err("ZkSmallVectorPcs m Merkle verification failed");
     }
-    if !verify_pruned_gf128_rows(&proof.cm_u, log_block, &queries, &proof.u_openings, 3, &proof.u_merkle) {
+    if !verify_pruned_gf128_rows(&proof.cm_u, log_block, &queries, &proof.u_openings, u_row_len, &proof.u_merkle) {
         return Err("ZkSmallVectorPcs u Merkle verification failed");
     }
 
@@ -448,39 +416,50 @@ where
         return Err("ZkSmallVectorPcs inner product mismatch");
     }
 
-    let w_gsum = mask_linear_weights_for_sum(log_k, 2);
-    let w_geval = mask_linear_weights_for_eval(&r_c, 2);
-    let mut w_g = Vec::with_capacity(w_gsum.len());
-    for (&a, &b) in w_gsum.iter().zip(&w_geval) {
-        let mut lb = b;
-        crate::sys_gf128_mul(&mut lb.0, &lambda_g.0);
-        w_g.push(a + lb);
-    }
-    let v_g = sc.g_sum + lambda_g * sc.g_eval;
-    let got_g = dot(&sc.z_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()], &w_g);
-    if got_g != v_g + zeta * sc.s_ug {
-        return Err("ZkSmallVectorPcs mask inner product mismatch");
-    }
+    let z_comb_buf: Vec<GuestGf128>;
+    let z_slice: &[GuestGf128] = if let Some((sc, lambda_g)) = sc_opt {
+        let w_gsum = mask_linear_weights_for_sum(log_k, 2);
+        let w_geval = mask_linear_weights_for_eval(&r_c, 2);
+        let mut w_g = Vec::with_capacity(w_gsum.len());
+        for (&a, &b) in w_gsum.iter().zip(&w_geval) {
+            let mut lb = b;
+            crate::sys_gf128_mul(&mut lb.0, &lambda_g.0);
+            w_g.push(a + lb);
+        }
+        let v_g = sc.g_sum + lambda_g * sc.g_eval;
+        let got_g = dot(&sc.z_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()], &w_g);
+        if got_g != v_g + zeta * sc.s_ug {
+            return Err("ZkSmallVectorPcs mask inner product mismatch");
+        }
+        let mut zc = Vec::with_capacity(r);
+        for i in 0..r {
+            let mut ez = sc.z_g[i];
+            crate::sys_gf128_mul(&mut ez.0, &eta.0);
+            zc.push(proof.m_masked[i] + ez);
+        }
+        z_comb_buf = zc;
+        &z_comb_buf
+    } else {
+        &proof.m_masked
+    };
 
-    let mut z_comb = Vec::with_capacity(r);
-    for i in 0..r {
-        let mut ez = sc.z_g[i];
-        crate::sys_gf128_mul(&mut ez.0, &eta.0);
-        z_comb.push(proof.m_masked[i] + ez);
-    }
-    let cw_vals = rs.eval_at_queries(&z_comb, &queries);
-
+    let cw_vals = rs.eval_at_queries(z_slice, &queries);
     for (i, &cw_q) in cw_vals.iter().enumerate() {
         let m_row = &proof.m_openings[i * k..(i + 1) * k];
-        let u_row = &proof.u_openings[i * 3..(i + 1) * 3];
+        let u_row = &proof.u_openings[i * u_row_len..(i + 1) * u_row_len];
         let m_fold_q = dot(m_row, &eq_rc);
         let mut z_um = u_row[0];
         crate::sys_gf128_mul(&mut z_um.0, &zeta.0);
-        let mut z_ug = u_row[2];
-        crate::sys_gf128_mul(&mut z_ug.0, &zeta.0);
-        let mut rhs_g = u_row[1] + z_ug;
-        crate::sys_gf128_mul(&mut rhs_g.0, &eta.0);
-        if cw_q != (m_fold_q + z_um) + rhs_g {
+        let rhs = if sc_opt.is_some() {
+            let mut z_ug = u_row[2];
+            crate::sys_gf128_mul(&mut z_ug.0, &zeta.0);
+            let mut rhs_g = u_row[1] + z_ug;
+            crate::sys_gf128_mul(&mut rhs_g.0, &eta.0);
+            (m_fold_q + z_um) + rhs_g
+        } else {
+            m_fold_q + z_um
+        };
+        if cw_q != rhs {
             return Err("ZkSmallVectorPcs RS consistency check failed");
         }
     }
@@ -527,7 +506,7 @@ pub(crate) fn verify_small_linear_claims(
         v_comb,
         proof,
         transcript,
-        |eq_rc| {
+        &mut |eq_rc| {
             let mut w_fold = vec![GuestGf128::ZERO; d];
             for (c, &lam) in claims.iter().zip(&lambdas) {
                 if lam.is_zero() {
@@ -618,7 +597,7 @@ fn verify_sparse_arena_claims(
         v_comb,
         proof,
         transcript,
-        |eq_rc| {
+        &mut |eq_rc| {
             let mut w_fold = vec![GuestGf128::ZERO; d];
             for (c, &lam) in claims.iter().zip(&lambdas) {
                 if lam.is_zero() {
@@ -725,7 +704,7 @@ impl<'a> GuestZkVerifierCtx<'a> {
     }
 
     #[inline(never)]
-    fn lin_scale(&mut self, lin: ZkLin, k: GuestGf128) -> ZkLin {
+    pub(crate) fn lin_scale(&mut self, lin: ZkLin, k: GuestGf128) -> ZkLin {
         if k.is_zero() {
             return ZkLin::ZERO;
         }
@@ -793,21 +772,21 @@ impl<'a> GuestZkVerifierCtx<'a> {
     }
 
     #[inline(never)]
-    fn assert_eq_scaled(&mut self, lhs: ZkLin, rhs: ZkLin, scale: GuestGf128) {
+    pub(crate) fn assert_eq_scaled(&mut self, lhs: ZkLin, rhs: ZkLin, scale: GuestGf128) {
         let c = self.lin_comb(GuestGf128::ZERO, &[(lhs, GuestGf128::ONE), (rhs, scale)]);
         self.claims.push(c);
     }
 
     #[inline(never)]
-    pub(crate) fn verify_sumcheck_into(
+    pub(crate) fn verify_sumcheck_slice(
         &mut self,
         proof: &GuestSumcheckProof,
         init_lin: ZkLin,
-        num_vars: usize,
         degree: usize,
-        r_out: &mut Vec<GuestGf128>,
+        r_out: &mut [GuestGf128],
         transcript: &mut GuestTranscript,
     ) -> Result<ZkLin, &'static str> {
+        let num_vars = r_out.len();
         if self.next_sc >= self.sc_masked_inits.len() {
             return Err("missing sc_masked_init entry");
         }
@@ -836,11 +815,16 @@ impl<'a> GuestZkVerifierCtx<'a> {
             len: slen,
         });
 
-        let (challenges, masked_final) =
-            verify_sumcheck(proof, masked_init, num_vars, degree, transcript)
-                .ok_or("masked sumcheck round verification failed")?;
+        let masked_final = crate::transcript::verify_sumcheck_into_slice(
+            proof,
+            masked_init,
+            degree,
+            r_out,
+            transcript,
+        )
+        .ok_or("masked sumcheck round verification failed")?;
 
-        let eval_w = mask_linear_weights_for_eval(&challenges, degree);
+        let eval_w = mask_linear_weights_for_eval(r_out, degree);
         let rstart = self.arena.len();
         for (i, &w) in eval_w.iter().enumerate() {
             let rw = rho * w;
@@ -849,7 +833,6 @@ impl<'a> GuestZkVerifierCtx<'a> {
             }
         }
         let rlen = (self.arena.len() - rstart) as u32;
-        *r_out = challenges;
         Ok(ZkLin {
             pub_offset: masked_final,
             start: rstart as u32,
@@ -858,7 +841,21 @@ impl<'a> GuestZkVerifierCtx<'a> {
     }
 
     #[inline(never)]
-    fn unblind_wire(
+    pub(crate) fn verify_sumcheck_into(
+        &mut self,
+        proof: &GuestSumcheckProof,
+        init_lin: ZkLin,
+        num_vars: usize,
+        degree: usize,
+        r_out: &mut Vec<GuestGf128>,
+        transcript: &mut GuestTranscript,
+    ) -> Result<ZkLin, &'static str> {
+        r_out.resize(num_vars, GuestGf128::ZERO);
+        self.verify_sumcheck_slice(proof, init_lin, degree, r_out, transcript)
+    }
+
+    #[inline(never)]
+    pub(crate) fn unblind_wire(
         &mut self,
         v_blind: GuestGf128,
         label: &[u8],
@@ -870,7 +867,7 @@ impl<'a> GuestZkVerifierCtx<'a> {
     }
 
     #[inline(never)]
-    fn unblind_into(
+    pub(crate) fn unblind_into(
         &mut self,
         dst: &mut [ZkLin],
         v_blinds: &[GuestGf128],
@@ -901,7 +898,7 @@ impl<'a> GuestZkVerifierCtx<'a> {
     }
 
     #[inline(never)]
-    fn verify_product(
+    pub(crate) fn verify_product(
         &mut self,
         a_lin: ZkLin,
         b_lin: ZkLin,
@@ -961,8 +958,8 @@ impl<'a> GuestZkVerifierCtx<'a> {
     }
 
     #[inline(never)]
-    fn finish(
-        self,
+    pub(crate) fn finish(
+        &self,
         aux_proof: &GuestZkSmallVectorProof,
         transcript: &mut GuestTranscript,
     ) -> Result<(), &'static str> {
@@ -1114,7 +1111,7 @@ pub(crate) struct ZkMosaicClaims {
 }
 
 impl ZkMosaicClaims {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             pts: Vec::with_capacity(2048),
             claims: Vec::with_capacity(192),
@@ -1122,7 +1119,7 @@ impl ZkMosaicClaims {
     }
 
     #[inline(never)]
-    fn push_pair(
+    pub(crate) fn push_pair(
         &mut self,
         comp_id: usize,
         pt_a: &[GuestGf128],
@@ -1148,7 +1145,7 @@ impl ZkMosaicClaims {
 }
 
 #[inline(never)]
-fn verify_mosaic_zk_with_ctx(
+pub(crate) fn verify_mosaic_zk_with_ctx(
     layout: &GuestMosaicLayout,
     commitment: &GuestLigeritoCommitment,
     mc: &ZkMosaicClaims,
@@ -1164,6 +1161,7 @@ fn verify_mosaic_zk_with_ctx(
     )
 }
 
+#[inline(never)]
 pub fn magnetar_mosaic_layout_zk(
     log_cycles: usize,
     ram_addr_bits: usize,
@@ -1179,18 +1177,22 @@ pub fn magnetar_mosaic_layout_zk(
     if bc_addr_bits == 0 || bc_addr_bits > 16 || bc_addr_bits % 4 != 0 {
         return Err("bc_addr_bits must be a multiple of 4 in 4..=16");
     }
-    for opt in [
-        coproc.muldiv_log_rows,
-        coproc.sha256_log_rows,
-        coproc.keccak_log_rows,
-        coproc.gf128_log_rows,
-        coproc.gf128_dot_log_rows,
-        coproc.gf128_mul16_log_rows,
-    ] {
+    let coproc_specs = [
+        (coproc.muldiv_log_rows, MULDIV_ROW_LOG_BITS),
+        (coproc.sha256_log_rows, GuestCoprocKind::Sha256.row_log_bits()),
+        (coproc.keccak_log_rows, GuestCoprocKind::Keccak.row_log_bits()),
+        (coproc.gf128_log_rows, GuestCoprocKind::Gf128.row_log_bits()),
+        (coproc.gf128_dot_log_rows, GuestCoprocKind::Gf128Dot.row_log_bits()),
+        (coproc.gf128_mul16_log_rows, GuestCoprocKind::Gf128Mul16.row_log_bits()),
+        (coproc.mul32_8_log_rows, GuestCoprocKind::Mul32x8.row_log_bits()),
+        (coproc.ntt_bfly8_log_rows, GuestCoprocKind::NttBfly8.row_log_bits()),
+    ];
+    for &(opt, row_bits) in &coproc_specs {
         if let Some(l) = opt {
             if l < 4 || l > MAX_LOG_CYCLES {
                 return Err("coprocessor log_rows must be in 4..=28");
             }
+            let _ = row_bits;
         }
     }
     if let Some(l) = coproc.mem_cont_log_rows {
@@ -1201,38 +1203,18 @@ pub fn magnetar_mosaic_layout_zk(
     let ram_d = ram_addr_bits / 4;
     let bc_d = bc_addr_bits / 4;
     let mut log_bits = Vec::with_capacity(24 + 2 * ram_d + bc_d);
-    for _ in 0..10 {
-        log_bits.push(log_cycles + 6);
-    }
-    for _ in 0..6 {
-        log_bits.push(log_cycles + 3);
-    }
-    for _ in 0..ram_d {
-        log_bits.push(log_cycles + 4);
-    }
-    for _ in 0..bc_d {
-        log_bits.push(log_cycles + 4);
+    for (cnt, bits) in [(10, log_cycles + 6), (6, log_cycles + 3), (ram_d, log_cycles + 4), (bc_d, log_cycles + 4)] {
+        for _ in 0..cnt {
+            log_bits.push(bits);
+        }
     }
     if coproc.has_bus_aux {
         log_bits.push(log_cycles + 6);
     }
-    if let Some(l) = coproc.muldiv_log_rows {
-        log_bits.push(l + MULDIV_ROW_LOG_BITS);
-    }
-    if let Some(l) = coproc.sha256_log_rows {
-        log_bits.push(l + GuestCoprocKind::Sha256.row_log_bits());
-    }
-    if let Some(l) = coproc.keccak_log_rows {
-        log_bits.push(l + GuestCoprocKind::Keccak.row_log_bits());
-    }
-    if let Some(l) = coproc.gf128_log_rows {
-        log_bits.push(l + GuestCoprocKind::Gf128.row_log_bits());
-    }
-    if let Some(l) = coproc.gf128_dot_log_rows {
-        log_bits.push(l + GuestCoprocKind::Gf128Dot.row_log_bits());
-    }
-    if let Some(l) = coproc.gf128_mul16_log_rows {
-        log_bits.push(l + GuestCoprocKind::Gf128Mul16.row_log_bits());
+    for &(opt, row_bits) in &coproc_specs {
+        if let Some(l) = opt {
+            log_bits.push(l + row_bits);
+        }
     }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
@@ -1275,13 +1257,13 @@ struct VirtualSpartanZkClaims {
 }
 
 #[derive(Default)]
-struct SpartanOuterZkResult {
-    r_row_1: Vec<GuestGf128>,
-    r_row_2: Vec<GuestGf128>,
-    gamma_sc: GuestGf128,
-    r_cyc: Vec<GuestGf128>,
-    cyc_lins: [ZkLin; 5],
-    alpha: [GuestGf128; 5],
+pub(crate) struct SpartanOuterZkResult {
+    pub r_row_1: Vec<GuestGf128>,
+    pub r_row_2: Vec<GuestGf128>,
+    pub gamma_sc: GuestGf128,
+    pub r_cyc: Vec<GuestGf128>,
+    pub cyc_lins: [ZkLin; 5],
+    pub alpha: [GuestGf128; 5],
 }
 
 #[inline(never)]
@@ -1322,7 +1304,7 @@ fn spartan_opt_row_sc_zk(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn verify_spartan_outer_zk(
+pub(crate) fn verify_spartan_outer_zk(
     log_rows: usize,
     s1: Option<(&GuestSumcheckProof, usize)>,
     s2: Option<(&GuestSumcheckProof, usize)>,
@@ -1372,7 +1354,7 @@ fn verify_spartan_outer_zk(
 }
 
 #[inline(never)]
-fn spartan_inner_sumcheck_zk(
+pub(crate) fn spartan_inner_sumcheck_zk(
     inner_proof: &GuestSumcheckProof,
     num_vars: usize,
     c_const: GuestGf128,
@@ -1638,13 +1620,12 @@ fn verify_onehot_batch_zk(
     for &x in &mu[..m] {
         init_sum += x;
     }
-    let mut r_u = Vec::new();
-    let rs_final_lin = zk.verify_sumcheck_into(
+    let mut r_u = [GuestGf128::ZERO; 8];
+    let rs_final_lin = zk.verify_sumcheck_slice(
         &proof.row_sum_proof,
         ZkLin::public(init_sum),
-        c_bits,
         1,
-        &mut r_u,
+        &mut r_u[..c_bits],
         transcript,
     )?;
     let mut rho_lins = [ZkLin::ZERO; 16];
@@ -1658,7 +1639,7 @@ fn verify_onehot_batch_zk(
     for comp in 0..m {
         claims.push_pair(base_comp + comp, &r[..c_bits], &r_coll, r_lins[comp]);
         claims.push_pair(base_comp + comp, &r_prime, &r_coll, rp_lins[comp]);
-        claims.push_pair(base_comp + comp, &r_u, &rho, rho_lins[comp]);
+        claims.push_pair(base_comp + comp, &r_u[..c_bits], &rho, rho_lins[comp]);
     }
     Ok(())
 }
@@ -1687,13 +1668,22 @@ fn verify_multi_port_virt_zk(
         return Err("mpv comp_evals len mismatch");
     }
     let n = r_j.len();
-    let mut r_out = Vec::new();
-    let final_lin =
-        zk.verify_sumcheck_into(&proof.sumcheck, init_lin, n, d + 1, &mut r_out, transcript)?;
+    if n > 28 {
+        return Err("mpv log_cycles out of range");
+    }
+    let mut r_out = [GuestGf128::ZERO; 28];
+    let final_lin = zk.verify_sumcheck_slice(
+        &proof.sumcheck,
+        init_lin,
+        d + 1,
+        &mut r_out[..n],
+        transcript,
+    )?;
+    let r_out = &r_out[..n];
     let mut clins = [ZkLin::ZERO; 16];
     zk.unblind_into(&mut clins[..total_comps], &proof.comp_evals, b"mpv-comp-evals", transcript)?;
-    let w_rj = eq_eval(r_j, &r_out);
-    let w_wa = port_lams[wa_port] * w_rj + mu_wa * eq_eval(r_jp, &r_out);
+    let w_rj = eq_eval(r_j, r_out);
+    let w_wa = port_lams[wa_port] * w_rj + mu_wa * eq_eval(r_jp, r_out);
     let mut rhs_pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 4];
     for p in 0..p_cnt {
         let w_p = if p == wa_port {
@@ -1708,14 +1698,14 @@ fn verify_multi_port_virt_zk(
     zk.assert_eq(final_lin, rhs);
     for idx in 0..total_comps {
         let c = idx % d;
-        claims.push_pair(base_comp + idx, &r_k[c * c_bits..(c + 1) * c_bits], &r_out, clins[idx]);
+        claims.push_pair(base_comp + idx, &r_k[c * c_bits..(c + 1) * c_bits], r_out, clins[idx]);
     }
     Ok(())
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn verify_addr_virtualization_zk(
+pub(crate) fn verify_addr_virtualization_zk(
     d: usize,
     c_bits: usize,
     base_comp: usize,
@@ -1749,22 +1739,28 @@ fn verify_addr_virtualization_zk(
         claims.push_pair(base_comp, r_k, r_js[0], val);
         return Ok(());
     }
-    if d > MAX_AV_D || proof.comp_evals.len() != d {
+    if n > 28 || d > MAX_AV_D || proof.comp_evals.len() != d {
         return Err("addr virt comp_evals len mismatch");
     }
-    let mut r_jp = Vec::new();
-    let final_lin =
-        zk.verify_sumcheck_into(&proof.sumcheck, init_lin, n, d + 1, &mut r_jp, transcript)?;
+    let mut r_jp = [GuestGf128::ZERO; 28];
+    let final_lin = zk.verify_sumcheck_slice(
+        &proof.sumcheck,
+        init_lin,
+        d + 1,
+        &mut r_jp[..n],
+        transcript,
+    )?;
+    let r_jp = &r_jp[..n];
     let mut clins = [ZkLin::ZERO; MAX_AV_D];
     zk.unblind_into(&mut clins[..d], &proof.comp_evals, b"av-comp-evals", transcript)?;
     let mut w_eval = GuestGf128::ZERO;
     for (rj, &mu) in r_js.iter().zip(mus.iter()) {
-        w_eval += mu * eq_eval(rj, &r_jp);
+        w_eval += mu * eq_eval(rj, r_jp);
     }
     let prod = mul_chain_verifier_zk(&clins[..d], zk, transcript)?;
     zk.assert_eq_scaled(final_lin, prod, w_eval);
     for c in 0..d {
-        claims.push_pair(base_comp + c, &r_k[c * c_bits..(c + 1) * c_bits], &r_jp, clins[c]);
+        claims.push_pair(base_comp + c, &r_k[c * c_bits..(c + 1) * c_bits], r_jp, clins[c]);
     }
     Ok(())
 }
@@ -1797,12 +1793,13 @@ fn verify_addr_bits_consistency_zk(
         return Err("invalid addr bits parameters");
     }
     let total_comps = num_ports * d;
-    if d > MAX_AV_D || total_comps > 16 || proof.comp_evals.len() != total_comps {
+    if c_bits > 8 || d > MAX_AV_D || total_comps > 16 || proof.comp_evals.len() != total_comps {
         return Err("addr bits comp_evals len mismatch");
     }
-    let mut r_u = Vec::new();
+    let mut r_u = [GuestGf128::ZERO; 8];
     let final_lin =
-        zk.verify_sumcheck_into(&proof.sumcheck, init_lin, c_bits, 2, &mut r_u, transcript)?;
+        zk.verify_sumcheck_slice(&proof.sumcheck, init_lin, 2, &mut r_u[..c_bits], transcript)?;
+    let r_u = &r_u[..c_bits];
     let mut clins = [ZkLin::ZERO; 16];
     zk.unblind_into(&mut clins[..total_comps], &proof.comp_evals, b"ab-comp-evals", transcript)?;
 
@@ -1828,7 +1825,7 @@ fn verify_addr_bits_consistency_zk(
     let rhs = zk.lin_comb(GuestGf128::ZERO, &rhs_pairs[..total_comps]);
     zk.assert_eq(final_lin, rhs);
     for c in 0..total_comps {
-        claims.push_pair(base_comp + c, &r_u, r_cyc, clins[c]);
+        claims.push_pair(base_comp + c, r_u, r_cyc, clins[c]);
     }
     Ok(())
 }
@@ -1838,6 +1835,8 @@ fn verify_addr_bits_consistency_zk(
 fn verify_binary_twist_with_m0_eval_zk(
     cfg: TwistConfig,
     initial_mem: Option<&GuestSparseInitialRam>,
+    m0_override: Option<GuestGf128>,
+    mut out_rk: Option<&mut Vec<GuestGf128>>,
     base_oh_comp: usize,
     inc_comp: usize,
     r_bit: &[GuestGf128],
@@ -1858,8 +1857,10 @@ fn verify_binary_twist_with_m0_eval_zk(
     {
         return Err("invalid twist config or input lengths");
     }
-    let mem = initial_mem.ok_or("missing initial_mem")?;
-    mem.validate(cfg.addr_bits)?;
+    if m0_override.is_none() {
+        let mem = initial_mem.ok_or("missing initial_mem")?;
+        mem.validate(cfg.addr_bits)?;
+    }
 
     let n = r_cyc.len();
     let p_cnt = cfg.num_addr_ports;
@@ -1913,7 +1914,15 @@ fn verify_binary_twist_with_m0_eval_zk(
     let rw_prod_lin = zk.verify_product(r_comb_lin, rw_val_lin, transcript)?;
     zk.assert_eq(addr_final_lin, rw_prod_lin);
 
-    let m0_eval = eval_sparse_initial_ram_mle(mem, r_bit, &r_k);
+    let m0_eval = if let Some(ov) = m0_override {
+        ov
+    } else {
+        eval_sparse_initial_ram_mle(initial_mem.unwrap(), r_bit, &r_k)
+    };
+    if let Some(dst) = out_rk.as_deref_mut() {
+        dst.clear();
+        dst.extend_from_slice(&r_k);
+    }
     let val_init_lin = rw_val_lin.add_pub(m0_eval);
 
     let mut r_jp = Vec::new();
@@ -2068,11 +2077,10 @@ fn verify_store_router_zk(
     transcript.challenge_fill(&mut out.r_st_bit);
     out.r_st_cyc = transcript.challenge_vec(log_cycles);
     out.inc_ram_lin = zk.unblind_wire(proof.inc_ram_eval, b"store-inc-eval", transcript)?;
-    let mut stage1_r = Vec::new();
-    let s1_flin = zk.verify_sumcheck_into(
+    let mut stage1_r = [GuestGf128::ZERO; 12];
+    let s1_flin = zk.verify_sumcheck_slice(
         &proof.stage1_proof,
         out.inc_ram_lin,
-        12,
         2,
         &mut stage1_r,
         transcript,
@@ -2121,15 +2129,15 @@ fn verify_store_router_zk(
 }
 
 #[inline(never)]
-fn verify_grand_product_zk(
+pub(crate) fn verify_grand_product_zk(
     expected_log_len: usize,
     proof: &crate::bus::GuestGrandProductProof,
     zk: &mut GuestZkVerifierCtx<'_>,
-    r_out: &mut Vec<GuestGf128>,
+    r_out: &mut [GuestGf128],
     transcript: &mut GuestTranscript,
 ) -> Result<(ZkLin, ZkLin), &'static str> {
     let n = proof.log_len;
-    if n == 0 || n != expected_log_len || proof.layers.len() != n - 1 {
+    if n == 0 || n > 28 || n != expected_log_len || r_out.len() != n || proof.layers.len() != n - 1 {
         return Err("grand product log_len/layers mismatch");
     }
     let root_lin = zk.unblind_wire(proof.root_prod, b"gkr-root", transcript)?;
@@ -2138,8 +2146,7 @@ fn verify_grand_product_zk(
     zk.assert_eq(root_lin, prod1);
 
     let alpha0 = transcript.challenge_gf128();
-    r_out.clear();
-    r_out.push(alpha0);
+    r_out[0] = alpha0;
     let mut v_k_lin = zk.lin_comb(
         GuestGf128::ZERO,
         &[
@@ -2148,18 +2155,18 @@ fn verify_grand_product_zk(
         ],
     );
 
-    let mut r_prime = Vec::new();
+    let mut r_prime = [GuestGf128::ZERO; 28];
     for (idx, lp) in proof.layers.iter().enumerate() {
         let k = idx + 1;
-        let flin = zk.verify_sumcheck_into(&lp.sumcheck, v_k_lin, k, 3, &mut r_prime, transcript)?;
+        let flin =
+            zk.verify_sumcheck_slice(&lp.sumcheck, v_k_lin, 3, &mut r_prime[..k], transcript)?;
         let u_lins: [ZkLin; 2] = zk.unblind_array(&[lp.u0, lp.u1], b"gkr-u", transcript)?;
         let prod_u = zk.verify_product(u_lins[0], u_lins[1], transcript)?;
-        zk.assert_eq_scaled(flin, prod_u, eq_eval(r_out, &r_prime));
+        zk.assert_eq_scaled(flin, prod_u, eq_eval(&r_out[..k], &r_prime[..k]));
 
         let alpha_k = transcript.challenge_gf128();
-        r_out.clear();
-        r_out.push(alpha_k);
-        r_out.extend_from_slice(&r_prime);
+        r_out[0] = alpha_k;
+        r_out[1..k + 1].copy_from_slice(&r_prime[..k]);
 
         v_k_lin = zk.lin_comb(
             GuestGf128::ZERO,
@@ -2170,17 +2177,16 @@ fn verify_grand_product_zk(
 }
 
 #[inline(never)]
-fn verify_bus_leaf_zk(
+pub(crate) fn verify_bus_leaf_zk(
     r_leaf: &[GuestGf128],
     v_leaf_lin: ZkLin,
     proof: &crate::bus::GuestBusLeafProof,
     zk: &mut GuestZkVerifierCtx<'_>,
-    r_prime: &mut Vec<GuestGf128>,
+    r_prime: &mut [GuestGf128],
     transcript: &mut GuestTranscript,
 ) -> Result<(ZkLin, ZkLin), &'static str> {
-    let n = r_leaf.len();
     let init_lin = v_leaf_lin.add_pub(GuestGf128::ONE);
-    let flin = zk.verify_sumcheck_into(&proof.sumcheck, init_lin, n, 3, r_prime, transcript)?;
+    let flin = zk.verify_sumcheck_slice(&proof.sumcheck, init_lin, 3, r_prime, transcript)?;
     let eval_lins: [ZkLin; 2] =
         zk.unblind_array(&[proof.en_eval, proof.h_eval], b"bus-leaf-evals", transcript)?;
     let prod_lin = zk.verify_product(eval_lins[0], eval_lins[1].add_pub(GuestGf128::ONE), transcript)?;
@@ -2236,23 +2242,28 @@ fn verify_muldiv_zk(
     let row_w_lin = zk.unblind_wire(proof.row_w_eval, b"md-row-w", transcript)?;
     zk.assert_eq_scaled(inner_flin, row_w_lin, comb.eval_at(&r_col));
 
-    let mut r_gp_leaf = Vec::new();
-    let (v_gp_leaf_lin, gp_root_lin) =
-        verify_grand_product_zk(log_rows, &proof.gp_proof, zk, &mut r_gp_leaf, transcript)?;
-    let mut r_leaf_prime = Vec::new();
+    let mut r_gp_leaf = [GuestGf128::ZERO; 28];
+    let (v_gp_leaf_lin, gp_root_lin) = verify_grand_product_zk(
+        log_rows,
+        &proof.gp_proof,
+        zk,
+        &mut r_gp_leaf[..log_rows],
+        transcript,
+    )?;
+    let mut r_leaf_prime = [GuestGf128::ZERO; 28];
     let (leaf_en_lin, leaf_h_lin) = verify_bus_leaf_zk(
-        &r_gp_leaf,
+        &r_gp_leaf[..log_rows],
         v_gp_leaf_lin,
         &proof.leaf_proof,
         zk,
-        &mut r_leaf_prime,
+        &mut r_leaf_prime[..log_rows],
         transcript,
     )?;
 
     let bus_lin = leaf_h_lin.add_pub(gamma_bus + beta_bus[0].mul_u64(TAG_MULDIV));
-    let mut r_col_bus = Vec::new();
+    let mut r_col_bus = [GuestGf128::ZERO; 8];
     let bus_flin =
-        zk.verify_sumcheck_into(&proof.bus_col_proof, bus_lin, 8, 2, &mut r_col_bus, transcript)?;
+        zk.verify_sumcheck_slice(&proof.bus_col_proof, bus_lin, 2, &mut r_col_bus, transcript)?;
     let bus_col_lin = zk.unblind_wire(proof.bus_col_eval, b"md-bus-col", transcript)?;
     let (r_bit6, r_word) = r_col_bus.split_at(6);
     let mut pow2_mle = (GuestGf128::ONE + r_bit6[0] + r_bit6[0] * GuestGf128::bit(1))
@@ -2270,10 +2281,10 @@ fn verify_muldiv_zk(
     claims.push_pair(comp_id, &r_col, &outer.r_cyc, row_w_lin);
     let bits_en: [GuestGf128; MULDIV_ROW_LOG_BITS] =
         core::array::from_fn(|b| GuestGf128::from_bool(((MULDIV_BIT_EN >> b) & 1) != 0));
-    claims.push_pair(comp_id, &bits_en, &r_leaf_prime, leaf_en_lin);
+    claims.push_pair(comp_id, &bits_en, &r_leaf_prime[..log_rows], leaf_en_lin);
     let mut col_bus_padded = [GuestGf128::ZERO; MULDIV_ROW_LOG_BITS];
-    col_bus_padded[..r_col_bus.len()].copy_from_slice(&r_col_bus);
-    claims.push_pair(comp_id, &col_bus_padded, &r_leaf_prime, bus_col_lin);
+    col_bus_padded[..8].copy_from_slice(&r_col_bus);
+    claims.push_pair(comp_id, &col_bus_padded, &r_leaf_prime[..log_rows], bus_col_lin);
 
     Ok(gp_root_lin)
 }
@@ -2298,25 +2309,29 @@ fn verify_coproc_half_bus_zk(
     } else {
         kind.in_log_beats()
     };
-    let mut r_gp_leaf = Vec::new();
+    let total_log = log_beats + log_rows;
+    if total_log > 28 {
+        return Err("coproc half bus log_len out of range");
+    }
+    let mut r_gp_leaf = [GuestGf128::ZERO; 28];
     let (v_gp_leaf_lin, gp_root_lin) = verify_grand_product_zk(
-        log_beats + log_rows,
+        total_log,
         &half.gp_proof,
         zk,
-        &mut r_gp_leaf,
+        &mut r_gp_leaf[..total_log],
         transcript,
     )?;
-    let mut r_leaf_prime = Vec::new();
+    let mut r_leaf_prime = [GuestGf128::ZERO; 28];
     let (leaf_en_lin, leaf_h_lin) = verify_bus_leaf_zk(
-        &r_gp_leaf,
+        &r_gp_leaf[..total_log],
         v_gp_leaf_lin,
         &half.leaf_proof,
         zk,
-        &mut r_leaf_prime,
+        &mut r_leaf_prime[..total_log],
         transcript,
     )?;
     let r_beat = &r_leaf_prime[..log_beats];
-    let r_row = &r_leaf_prime[log_beats..];
+    let r_row = &r_leaf_prime[log_beats..total_log];
 
     let eq_b = eq_table(r_beat);
     let b_len = 1usize << log_beats;
@@ -2337,17 +2352,17 @@ fn verify_coproc_half_bus_zk(
     let en_row_lin = zk.lin_scale(leaf_en_lin, bv_inv);
 
     let bus_init_lin = leaf_h_lin.add_pub(const_term);
-    let mut r_col_bus = Vec::new();
-    let bus_flin = zk.verify_sumcheck_into(
+    let bus_col_bits = kind.bus_col_log_bits();
+    let mut r_col_bus = [GuestGf128::ZERO; 16];
+    let bus_flin = zk.verify_sumcheck_slice(
         &half.bus_col_proof,
         bus_init_lin,
-        kind.bus_col_log_bits(),
         2,
-        &mut r_col_bus,
+        &mut r_col_bus[..bus_col_bits],
         transcript,
     )?;
     let bus_col_lin = zk.unblind_wire(half.bus_col_eval, b"cp-bus-col", transcript)?;
-    let (r_bit6, r_word) = r_col_bus.split_at(6);
+    let (r_bit6, r_word) = r_col_bus[..bus_col_bits].split_at(6);
     let eq_words = eq_table(r_word);
     let mut word_acc = bv * beta_bus[2] * eq_words[W_COPROC_CID];
     let mut beat_word_acc = GuestGf128::ZERO;
@@ -2363,7 +2378,7 @@ fn verify_coproc_half_bus_zk(
     let row_log_bits = kind.row_log_bits();
     let mut pad_bus = [GuestGf128::ZERO; 16];
     claims.push_pair(comp_id, &pad_bus[..row_log_bits], r_row, en_row_lin);
-    pad_bus[..r_col_bus.len()].copy_from_slice(&r_col_bus);
+    pad_bus[..bus_col_bits].copy_from_slice(&r_col_bus[..bus_col_bits]);
     claims.push_pair(comp_id, &pad_bus[..row_log_bits], r_row, bus_col_lin);
 
     Ok(gp_root_lin)
@@ -2585,6 +2600,7 @@ fn verify_shout_inline_zk(
     zk.assert_eq(read_final_lin, rhs_lin);
 }
 
+#[cfg(not(feature = "inline_rom_only"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn verify_shout_committed_zk(
@@ -2815,6 +2831,7 @@ fn verify_binary_shout_zk(
         transcript,
     )?;
 
+    #[cfg(not(feature = "inline_rom_only"))]
     if let GuestRomOracle::Committed(hdr) = rom {
         let rom_open = rom_opening.ok_or("missing rom_opening for committed ROM")?;
         verify_shout_committed_zk(
@@ -2884,16 +2901,22 @@ fn verify_cpu_bus_port_zk(
     transcript: &mut GuestTranscript,
     out: &mut CpuBusPortOut,
 ) -> Result<(), &'static str> {
-    if words.len() != word_comp_ids.len() || words.len() > 4 {
+    if words.len() != word_comp_ids.len() || words.len() > 4 || log_cycles > 28 {
         return Err("cpu bus word count mismatch");
     }
     let n_words = words.len();
-    let mut r_gp = Vec::new();
+    let mut r_gp = [GuestGf128::ZERO; 28];
     let (v_gp_lin, root_lin) =
-        verify_grand_product_zk(log_cycles, gp_proof, zk, &mut r_gp, transcript)?;
-    let mut r_leaf = Vec::new();
-    let (en_lin, h_lin) =
-        verify_bus_leaf_zk(&r_gp, v_gp_lin, leaf_proof, zk, &mut r_leaf, transcript)?;
+        verify_grand_product_zk(log_cycles, gp_proof, zk, &mut r_gp[..log_cycles], transcript)?;
+    let mut r_leaf = [GuestGf128::ZERO; 28];
+    let (en_lin, h_lin) = verify_bus_leaf_zk(
+        &r_gp[..log_cycles],
+        v_gp_lin,
+        leaf_proof,
+        zk,
+        &mut r_leaf[..log_cycles],
+        transcript,
+    )?;
     let mut w_lins = [ZkLin::ZERO; 4];
     zk.unblind_into(&mut w_lins[..n_words], words, words_label, transcript)?;
     let mut pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 6];
@@ -2914,10 +2937,11 @@ fn verify_cpu_bus_port_zk(
     let exp_h = zk.lin_comb(pub_off, &pairs[..n_fixed + n_words]);
     zk.assert_eq(h_lin, exp_h);
     for (&cid, &wl) in word_comp_ids.iter().zip(&w_lins[..n_words]) {
-        claims.push_pair(cid, r_bus_bit, &r_leaf, wl);
+        claims.push_pair(cid, r_bus_bit, &r_leaf[..log_cycles], wl);
     }
     out.root = root_lin;
-    out.r_leaf = r_leaf;
+    out.r_leaf.clear();
+    out.r_leaf.extend_from_slice(&r_leaf[..log_cycles]);
     out.en = en_lin;
     out.tag = tag_lin;
     out.op_or_beat = op_beat_lin;
@@ -2963,21 +2987,29 @@ fn verify_step_muldiv_zk(
         &mut cpu,
     )?;
 
-    let md_root_lin = verify_muldiv_zk(
-        muldiv_cid,
-        &r_bus_bit,
-        &beta_bus,
-        gamma_bus,
-        &md.muldiv_proof,
-        zk,
-        mosaic_claims,
-        transcript,
-    )?;
-    zk.assert_eq(cpu.root, md_root_lin);
-    out.r_leaf = cpu.r_leaf;
-    out.en = cpu.en;
-    out.op = cpu.op_or_beat;
-    Ok(())
+    #[cfg(feature = "verifier_core_only")]
+    {
+        let _ = (muldiv_cid, r_bus_bit, beta_bus, gamma_bus, md, zk, mosaic_claims, transcript, out, cpu);
+        return Err("muldiv disabled in core-only verifier");
+    }
+    #[cfg(not(feature = "verifier_core_only"))]
+    {
+        let md_root_lin = verify_muldiv_zk(
+            muldiv_cid,
+            &r_bus_bit,
+            &beta_bus,
+            gamma_bus,
+            &md.muldiv_proof,
+            zk,
+            mosaic_claims,
+            transcript,
+        )?;
+        zk.assert_eq(cpu.root, md_root_lin);
+        out.r_leaf = cpu.r_leaf;
+        out.en = cpu.en;
+        out.op = cpu.op_or_beat;
+        Ok(())
+    }
 }
 
 #[inline(never)]
@@ -3044,8 +3076,8 @@ fn verify_step_precompiles_zk(
         &mut cpu_out,
     )?;
 
-    let mut in_roots = [ZkLin::ZERO; 5];
-    let mut out_roots = [ZkLin::ZERO; 5];
+    let mut in_roots = [ZkLin::ZERO; 7];
+    let mut out_roots = [ZkLin::ZERO; 7];
     let mut nc = 0usize;
     for (opt_cp, opt_cid, kind) in [
         (&pre.sha256_proof, ids.sha256, GuestCoprocKind::Sha256),
@@ -3053,8 +3085,17 @@ fn verify_step_precompiles_zk(
         (&pre.gf128_proof, ids.gf128, GuestCoprocKind::Gf128),
         (&pre.gf128_dot_proof, ids.gf128_dot, GuestCoprocKind::Gf128Dot),
         (&pre.gf128_mul16_proof, ids.gf128_mul16, GuestCoprocKind::Gf128Mul16),
+        (&pre.mul32_8_proof, ids.mul32_8, GuestCoprocKind::Mul32x8),
+        (&pre.ntt_bfly8_proof, ids.ntt_bfly8, GuestCoprocKind::NttBfly8),
     ] {
         if let (Some(cp), Some(cid)) = (opt_cp.as_ref(), opt_cid) {
+            #[cfg(feature = "verifier_core_only")]
+            if matches!(
+                kind,
+                GuestCoprocKind::Keccak | GuestCoprocKind::Mul32x8 | GuestCoprocKind::NttBfly8
+            ) {
+                return Err("coproc disabled in core-only verifier");
+            }
             let (ir, or) = verify_coproc_bus_zk(
                 kind,
                 cid,
@@ -3112,6 +3153,7 @@ fn check_zk_proof_config(
                 return Err("unexpected rom_opening for inline ROM");
             }
         }
+        #[cfg(not(feature = "inline_rom_only"))]
         GuestRomOracle::Committed(_) => {
             if proof.rom_opening.is_none() {
                 return Err("missing rom_opening for committed ROM");
@@ -3136,6 +3178,8 @@ fn check_zk_proof_config(
             || pre.gf128_proof.is_some() != p_cfg.gf128
             || pre.gf128_dot_proof.is_some() != p_cfg.gf128_dot
             || pre.gf128_mul16_proof.is_some() != p_cfg.gf128_mul16
+            || pre.mul32_8_proof.is_some() != p_cfg.mul32_8
+            || pre.ntt_bfly8_proof.is_some() != p_cfg.ntt_bfly8
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
@@ -3164,23 +3208,42 @@ fn check_zk_proof_config(
             .precompiles
             .as_ref()
             .and_then(|p| p.gf128_mul16_proof.as_ref().map(|c| c.log_rows)),
+        mul32_8_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.mul32_8_proof.as_ref().map(|c| c.log_rows)),
+        ntt_bfly8_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.ntt_bfly8_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     })
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn verify_magnetar_zk_with_digests(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn verify_magnetar_zk_with_hook(
     rom: GuestRomOracle<'_>,
     rom_digest_bytes: &[u8; 32],
     initial_ram: Option<&GuestSparseInitialRam>,
+    ram_m0_override: Option<GuestGf128>,
     initial_ram_digest: &[u8; 32],
     initial_regs_sparse: &GuestSparseInitialRam,
     vs_boundaries: GuestVirtualSpartanBoundaries,
     segment_ctx_digest: Option<&[u8; 32]>,
     mem_cont_log_rows: Option<usize>,
     proof: &GuestMagnetarZkProof,
-    committed_pub: Option<(&[u64; 4], &GuestDeltaLinkProof)>,
+    before_open: Option<
+        &mut dyn FnMut(
+            Option<usize>,
+            Option<usize>,
+            &[GuestGf128; 6],
+            &[GuestGf128],
+            &mut GuestZkVerifierCtx<'_>,
+            &mut ZkMosaicClaims,
+            &mut GuestTranscript,
+        ) -> Result<(), &'static str>,
+    >,
 ) -> Result<(), &'static str> {
     let coproc_layout = check_zk_proof_config(
         rom,
@@ -3224,9 +3287,10 @@ fn verify_magnetar_zk_with_digests(
     transcript.absorb_u64(b"zk-aux-prod", proof.zk_num_prods as u64);
 
     let mut mosaic_claims = ZkMosaicClaims::new();
+    let mut ram_r_bit = [GuestGf128::ZERO; 6];
+    let mut ram_r_k = Vec::new();
 
     {
-        // Step 2: Virtual Spartan (ZK)
         let mut vs_zk = VirtualSpartanZkClaims::default();
         verify_virtual_spartan_with_boundaries_zk(
             rom.rom_base(),
@@ -3239,6 +3303,7 @@ fn verify_magnetar_zk_with_digests(
             &mut transcript,
             &mut vs_zk,
         )?;
+        ram_r_bit.copy_from_slice(&vs_zk.r_bit);
 
         if let Some(ba_lin) = vs_zk.bus_aux {
             mosaic_claims.push_pair(ids.bus_aux, &vs_zk.r_bit, &vs_zk.r_cyc, ba_lin);
@@ -3252,7 +3317,6 @@ fn verify_magnetar_zk_with_digests(
         let pt_jalr_tgt = [r_p16[0], r_p16[1], r_p16[2], r_p16[3], GuestGf128::ONE, GuestGf128::ZERO];
         mosaic_claims.push_pair(7, &pt_jalr_tgt, &vs_zk.r_pc, vs_zk.ctrl_jalr_tgt_claim);
 
-        // Step 3 & Step 4: Register & RAM BinaryTwists + Address Bits (ZK)
         let mut r_reg_idx_bit = [GuestGf128::ZERO; 3];
         let mut r_reg_idx_cyc = Vec::new();
         let mut reg_idx_lins = [ZkLin::ZERO; 3];
@@ -3261,6 +3325,8 @@ fn verify_magnetar_zk_with_digests(
             ram_d,
             n,
             initial_ram,
+            ram_m0_override,
+            Some(&mut ram_r_k),
             initial_regs_sparse,
             &vs_zk,
             proof,
@@ -3272,7 +3338,6 @@ fn verify_magnetar_zk_with_digests(
             &mut reg_idx_lins,
         )?;
 
-        // Step 5 & 5b & 5c & 6: Shift/Store Routers, Coprocessors, Bytecode BinaryShout (ZK)
         verify_routers_coprocs_shout_zk(
             rom,
             bc_addr_bits,
@@ -3290,30 +3355,12 @@ fn verify_magnetar_zk_with_digests(
         )?;
     }
 
-    if let Some((pub_out_words, reg_end_link)) = committed_pub {
-        let mut r_end_bit = [GuestGf128::ZERO; 6];
-        let mut r_pub = [GuestGf128::ZERO; 2];
-        transcript.challenge_fill(&mut r_end_bit);
-        transcript.challenge_fill(&mut r_pub);
-        let r_end_k = [
-            r_pub[0],
-            r_pub[1],
-            GuestGf128::ONE,
-            GuestGf128::ZERO,
-            GuestGf128::ZERO,
-            GuestGf128::ONE,
-        ];
-        let expected = eval_pub_out_mle(pub_out_words, &r_end_bit, &r_pub);
-        verify_delta_link_pub_zk(
-            2,
-            3,
-            14,
-            8,
-            proof.log_cycles,
-            &r_end_bit,
-            &r_end_k,
-            expected,
-            reg_end_link,
+    if let Some(hook) = before_open {
+        hook(
+            ids.mem_words,
+            ids.mem_oh_base,
+            &ram_r_bit,
+            &ram_r_k,
             &mut zk,
             &mut mosaic_claims,
             &mut transcript,
@@ -3333,11 +3380,85 @@ fn verify_magnetar_zk_with_digests(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn verify_magnetar_zk_with_digests(
+    rom: GuestRomOracle<'_>,
+    rom_digest_bytes: &[u8; 32],
+    initial_ram: Option<&GuestSparseInitialRam>,
+    initial_ram_digest: &[u8; 32],
+    initial_regs_sparse: &GuestSparseInitialRam,
+    vs_boundaries: GuestVirtualSpartanBoundaries,
+    segment_ctx_digest: Option<&[u8; 32]>,
+    mem_cont_log_rows: Option<usize>,
+    proof: &GuestMagnetarZkProof,
+    committed_pub: Option<(&[u64; 4], &GuestDeltaLinkProof)>,
+) -> Result<(), &'static str> {
+    let mut pub_hook = |_: Option<usize>,
+                        _: Option<usize>,
+                        _: &[GuestGf128; 6],
+                        _: &[GuestGf128],
+                        zk: &mut GuestZkVerifierCtx<'_>,
+                        mc: &mut ZkMosaicClaims,
+                        tr: &mut GuestTranscript|
+     -> Result<(), &'static str> {
+        if let Some((pub_out_words, reg_end_link)) = committed_pub {
+            let mut r_end_bit = [GuestGf128::ZERO; 6];
+            let mut r_pub = [GuestGf128::ZERO; 2];
+            tr.challenge_fill(&mut r_end_bit);
+            tr.challenge_fill(&mut r_pub);
+            let r_end_k = [
+                r_pub[0],
+                r_pub[1],
+                GuestGf128::ONE,
+                GuestGf128::ZERO,
+                GuestGf128::ZERO,
+                GuestGf128::ONE,
+            ];
+            let expected = eval_pub_out_mle(pub_out_words, &r_end_bit, &r_pub);
+            verify_delta_link_pub_zk(
+                2,
+                3,
+                14,
+                8,
+                proof.log_cycles,
+                &r_end_bit,
+                &r_end_k,
+                expected,
+                reg_end_link,
+                zk,
+                mc,
+                tr,
+            )?;
+        }
+        Ok(())
+    };
+    verify_magnetar_zk_with_hook(
+        rom,
+        rom_digest_bytes,
+        initial_ram,
+        None,
+        initial_ram_digest,
+        initial_regs_sparse,
+        vs_boundaries,
+        segment_ctx_digest,
+        mem_cont_log_rows,
+        proof,
+        if committed_pub.is_some() {
+            Some(&mut pub_hook)
+        } else {
+            None
+        },
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn verify_reg_and_ram_zk(
     ram_addr_bits: usize,
     ram_d: usize,
     n: usize,
     initial_ram: Option<&GuestSparseInitialRam>,
+    ram_m0_override: Option<GuestGf128>,
+    out_ram_rk: Option<&mut Vec<GuestGf128>>,
     initial_regs_sparse: &GuestSparseInitialRam,
     vs_zk: &VirtualSpartanZkClaims,
     proof: &GuestMagnetarZkProof,
@@ -3358,6 +3479,8 @@ fn verify_reg_and_ram_zk(
     verify_binary_twist_with_m0_eval_zk(
         reg_cfg,
         Some(initial_regs_sparse),
+        None,
+        None,
         10,
         8,
         &vs_zk.r_bit,
@@ -3400,6 +3523,8 @@ fn verify_reg_and_ram_zk(
     verify_binary_twist_with_m0_eval_zk(
         ram_cfg,
         initial_ram,
+        ram_m0_override,
+        out_ram_rk,
         16,
         9,
         &vs_zk.r_bit,
@@ -3590,7 +3715,7 @@ fn eval_pub_out_mle(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn verify_delta_link_pub_zk(
+pub(crate) fn verify_delta_link_zk(
     d: usize,
     c_bits: usize,
     base_comp: usize,
@@ -3598,17 +3723,21 @@ fn verify_delta_link_pub_zk(
     log_cycles: usize,
     r_bit: &[GuestGf128],
     r_k: &[GuestGf128],
-    expected_public: GuestGf128,
+    expected_public: Option<GuestGf128>,
     proof: &GuestDeltaLinkProof,
     zk: &mut GuestZkVerifierCtx<'_>,
     mosaic_claims: &mut ZkMosaicClaims,
     transcript: &mut GuestTranscript,
-) -> Result<(), &'static str> {
-    if proof.delta_eval != expected_public {
-        return Err("delta_eval != expected_public");
-    }
-    transcript.absorb_gf128(b"cont-delta", proof.delta_eval);
-    let init_lin = ZkLin::public(expected_public);
+) -> Result<ZkLin, &'static str> {
+    let init_lin = if let Some(exp) = expected_public {
+        if proof.delta_eval != exp {
+            return Err("delta_eval != expected_public");
+        }
+        transcript.absorb_gf128(b"cont-delta", proof.delta_eval);
+        ZkLin::public(exp)
+    } else {
+        zk.unblind_wire(proof.delta_eval, b"cont-delta", transcript)?
+    };
     let mut r_j = Vec::new();
     let sc_final_lin = zk.verify_sumcheck_into(
         &proof.sumcheck,
@@ -3637,6 +3766,39 @@ fn verify_delta_link_pub_zk(
         transcript,
     )?;
     mosaic_claims.push_pair(inc_comp_id, r_bit, &r_j, inc_lin);
+    Ok(init_lin)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn verify_delta_link_pub_zk(
+    d: usize,
+    c_bits: usize,
+    base_comp: usize,
+    inc_comp_id: usize,
+    log_cycles: usize,
+    r_bit: &[GuestGf128],
+    r_k: &[GuestGf128],
+    expected_public: GuestGf128,
+    proof: &GuestDeltaLinkProof,
+    zk: &mut GuestZkVerifierCtx<'_>,
+    mosaic_claims: &mut ZkMosaicClaims,
+    transcript: &mut GuestTranscript,
+) -> Result<(), &'static str> {
+    verify_delta_link_zk(
+        d,
+        c_bits,
+        base_comp,
+        inc_comp_id,
+        log_cycles,
+        r_bit,
+        r_k,
+        Some(expected_public),
+        proof,
+        zk,
+        mosaic_claims,
+        transcript,
+    )?;
     Ok(())
 }
 
@@ -3688,6 +3850,7 @@ pub fn verify_committed_magnetar_zk_guest(
     )
 }
 
+#[cfg(not(feature = "inline_rom_only"))]
 /// Guest 120-bit Zero-Knowledge Magnetar Verifier (succinct [`GuestCommittedRomHeader`]).
 pub fn verify_magnetar_zk_guest_committed_rom(
     rom_hdr: &GuestCommittedRomHeader,
@@ -3715,5 +3878,26 @@ pub fn verify_magnetar_zk_guest_committed_rom(
         None,
         proof,
         None,
+    )
+}
+
+#[cfg(not(feature = "inline_rom_only"))]
+/// Guest 120-bit Zero-Knowledge verifier for a [`GuestCommittedZkProof`] against a succinct
+/// [`GuestCommittedRomHeader`] (binding `pub_out_words` via `reg_end_link`).
+pub fn verify_committed_magnetar_zk_guest_with_rom_header(
+    rom_hdr: &GuestCommittedRomHeader,
+    initial_ram: &GuestSparseInitialRam,
+    committed: &GuestCommittedZkProof,
+) -> Result<(), &'static str> {
+    rom_hdr.validate()?;
+    initial_ram.validate(rom_hdr.ram_addr_bits)?;
+    let rom_d = committed_rom_digest(rom_hdr);
+    let init_ram_d = sparse_initial_ram_digest(initial_ram, rom_hdr.ram_addr_bits);
+    verify_committed_magnetar_zk_guest_with_digests(
+        GuestRomOracle::Committed(rom_hdr),
+        &rom_d,
+        initial_ram,
+        &init_ram_d,
+        committed,
     )
 }

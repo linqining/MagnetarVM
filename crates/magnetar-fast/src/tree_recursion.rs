@@ -2,14 +2,20 @@
 //! bare-metal `riscv64imac-unknown-none-elf` Magnetar verifier ELF (Phase 7C).
 
 use crate::continuation::{
-    eval_reg_array_mle, prove_delta_link, prove_delta_link_inner, verify_delta_link,
-    verify_delta_link_inner, ContinuationError, DeltaLinkProof,
+    derive_mem_cont_challenges_tree, eval_reg_array_mle, fold_continuation_cm_tree,
+    hash_mem_cont_challenges, leaf_continuation_cm, node_continuation_cm, prove_delta_link,
+    prove_delta_link_inner, verify_delta_link, verify_delta_link_inner, ContinuationError,
+    DeltaLinkProof, SegmentProof, SegmentZkProof, SegmentedProof, SegmentedZkProof,
 };
 use crate::elf::{load_elf64_riscv, ElfError};
 use crate::field::{eq_table, ByteBitLut, Gf128};
 use crate::guest_wire::{
-    encode_merge_two_hint, encode_merge_two_zk_hint, encode_step_ivc_hint, encode_step_ivc_zk_hint,
-    encode_wrap_leaf_hint, encode_wrap_leaf_zk_hint,
+    encode_finalize_cont_hint, encode_finalize_cont_zk_hint, encode_merge_cont_hint,
+    encode_merge_cont_zk_hint, encode_merge_two_hint, encode_merge_two_zk_hint,
+    encode_step_ivc_committed_rom_hint, encode_step_ivc_hint,
+    encode_step_ivc_zk_committed_rom_hint, encode_step_ivc_zk_hint, encode_wrap_cont_seg_hint,
+    encode_wrap_cont_seg_zk_hint, encode_wrap_leaf_committed_rom_hint, encode_wrap_leaf_hint,
+    encode_wrap_leaf_zk_committed_rom_hint, encode_wrap_leaf_zk_hint,
 };
 use crate::magnetar::{
     commit_magnetar_segment, commit_magnetar_segment_zk, committed_rom_digest,
@@ -19,6 +25,7 @@ use crate::magnetar::{
     verify_magnetar_zk_before_open_committed_rom, CommittedRom, CommittedRomHeader, MagnetarError,
     MagnetarProof, MagnetarTimings, MagnetarZkProof,
 };
+use crate::mem_cont::{MemContChallenges, MemScrubProof, MemScrubZkProof};
 use crate::mosaic::{verify_mosaic, verify_mosaic_zk_with_ctx};
 use crate::rng::ZkRng;
 use crate::rv64i::{
@@ -956,6 +963,167 @@ impl RecursiveProver {
         self.prove_tree_with_concurrency(app_rom, app_init_ram, leaves, leaf_par, merge_par)
     }
 
+    /// Wrap one base-layer `CommittedProof` (proved with `CommittedRom`) using a succinct
+    /// $O(1)$ [`CommittedRomHeader`] instead of inlining the entire app ROM into the guest.
+    pub fn wrap_leaf_committed_rom(
+        &self,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedProof,
+    ) -> Result<(RecursionStatement, CommittedProof, usize), RecursionError> {
+        let mut hint = encode_wrap_leaf_committed_rom_hint(
+            &self.verifier_rom_digest,
+            &self.verifier_init_ram_digest,
+            app_rom_hdr,
+            app_init_ram,
+            leaf_proof,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.verifier_rom,
+            &self.verifier_init_ram,
+            &mut hint,
+            self.max_cycles,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: committed_rom_digest(app_rom_hdr),
+            app_init_ram_digest: app_init_ram.digest(app_rom_hdr.ram_addr_bits),
+            folded_io_digest: leaf_proof.public_io_digest(),
+            num_verified_proofs: 1,
+            recursion_depth: 1,
+        };
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in wrap_leaf_committed_rom",
+            ));
+        }
+        let (proof, _) = prove_committed_magnetar_with_rom_commitment(
+            &self.verifier_rom,
+            Some(&self.verifier_committed_rom),
+            seg_exec,
+            Some(&self.verifier_r1cs),
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Fold one new `CommittedRom`-backed base-layer `leaf_proof` into a running IVC `(prev_stmt, prev_proof)`.
+    pub fn step_ivc_committed_rom(
+        &self,
+        prev_stmt: &RecursionStatement,
+        prev_proof: &CommittedProof,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedProof,
+    ) -> Result<(RecursionStatement, CommittedProof, usize), RecursionError> {
+        let mut hint = encode_step_ivc_committed_rom_hint(
+            &self.verifier_committed_rom.header,
+            &self.verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            app_rom_hdr,
+            app_init_ram,
+            leaf_proof,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.verifier_rom,
+            &self.verifier_init_ram,
+            &mut hint,
+            self.max_cycles,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: committed_rom_digest(app_rom_hdr),
+            app_init_ram_digest: app_init_ram.digest(app_rom_hdr.ram_addr_bits),
+            folded_io_digest: RecursionStatement::fold_io_digests(
+                &prev_stmt.folded_io_digest,
+                &leaf_proof.public_io_digest(),
+            ),
+            num_verified_proofs: prev_stmt.num_verified_proofs + 1,
+            recursion_depth: prev_stmt.recursion_depth + 1,
+        };
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in step_ivc_committed_rom",
+            ));
+        }
+        let (proof, _) = prove_committed_magnetar_with_rom_commitment(
+            &self.verifier_rom,
+            Some(&self.verifier_committed_rom),
+            seg_exec,
+            Some(&self.verifier_r1cs),
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Reduce `CommittedRom`-backed base leaves via a balanced binary tree with explicit concurrency.
+    pub fn prove_tree_committed_rom_with_concurrency(
+        &self,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[CommittedProof],
+        leaf_parallel: usize,
+        merge_parallel: usize,
+    ) -> Result<(RecursionStatement, CommittedProof), RecursionError> {
+        if leaves.is_empty() {
+            return Err(RecursionError::Verify(
+                "empty leaf list for prove_tree_committed_rom",
+            ));
+        }
+        let leaf_refs: Vec<&CommittedProof> = leaves.iter().collect();
+        let mut layer: Vec<(RecursionStatement, CommittedProof)> =
+            map_bounded_parallel(leaf_refs, leaf_parallel, |leaf| -> Result<_, RecursionError> {
+                let (st, pr, _) =
+                    self.wrap_leaf_committed_rom(app_rom_hdr, app_init_ram, leaf)?;
+                Ok((st, pr))
+            })?;
+        while layer.len() > 1 {
+            let mut pairs = Vec::with_capacity(layer.len() / 2);
+            let mut carry = None;
+            let mut it = layer.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    pairs.push((left, right));
+                } else {
+                    carry = Some(left);
+                }
+            }
+            let mut next = map_bounded_parallel(
+                pairs,
+                merge_parallel,
+                |(left, right)| -> Result<_, RecursionError> {
+                    let (st, pr, _) = self.merge_two(&left.0, &left.1, &right.0, &right.1)?;
+                    Ok((st, pr))
+                },
+            )?;
+            if let Some(odd) = carry {
+                next.push(odd);
+            }
+            layer = next;
+        }
+        Ok(layer.into_iter().next().unwrap())
+    }
+
+    /// Reduce `CommittedRom`-backed base leaves via a balanced binary tree with default bounded concurrency.
+    pub fn prove_tree_committed_rom(
+        &self,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[CommittedProof],
+    ) -> Result<(RecursionStatement, CommittedProof), RecursionError> {
+        let (leaf_par, merge_par) = Self::default_tree_concurrency();
+        self.prove_tree_committed_rom_with_concurrency(
+            app_rom_hdr,
+            app_init_ram,
+            leaves,
+            leaf_par,
+            merge_par,
+        )
+    }
+
     /// Verify a root recursive proof against `stmt` using the verifier ELF's own VK.
     pub fn verify_recursive_root(
         &self,
@@ -1231,6 +1399,153 @@ impl RecursiveProver {
         )
     }
 
+    /// Wrap one base-layer `CommittedRom`-backed 120-bit ZK [`CommittedZkProof`] using a succinct
+    /// $O(1)$ [`CommittedRomHeader`] (`WrapLeafZkCommittedRom`).
+    pub fn wrap_leaf_zk_committed_rom(
+        &self,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof, usize), RecursionError> {
+        let mut hint = encode_wrap_leaf_zk_committed_rom_hint(
+            &self.verifier_rom_digest,
+            &self.verifier_init_ram_digest,
+            app_rom_hdr,
+            app_init_ram,
+            leaf_proof,
+        );
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: committed_rom_digest(app_rom_hdr),
+            app_init_ram_digest: app_init_ram.digest(app_rom_hdr.ram_addr_bits),
+            folded_io_digest: leaf_proof.public_io_digest(),
+            num_verified_proofs: 1,
+            recursion_depth: 1,
+        };
+        self.execute_and_prove_zk(&mut hint, expected_stmt, "wrap_leaf_zk_committed", rng)
+    }
+
+    /// Fold one `CommittedRom`-backed base-layer 120-bit ZK [`CommittedZkProof`] into a running
+    /// ZK IVC accumulator (`StepIvcZkCommittedRom`).
+    pub fn step_ivc_zk_committed_rom(
+        &self,
+        prev_stmt: &RecursionStatement,
+        prev_proof: &CommittedZkProof,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaf_proof: &CommittedZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof, usize), RecursionError> {
+        let mut hint = encode_step_ivc_zk_committed_rom_hint(
+            &self.verifier_committed_rom.header,
+            &self.verifier_init_ram,
+            prev_stmt,
+            prev_proof,
+            app_rom_hdr,
+            app_init_ram,
+            leaf_proof,
+        );
+        let expected_stmt = RecursionStatement {
+            verifier_rom_digest: self.verifier_rom_digest,
+            verifier_init_ram_digest: self.verifier_init_ram_digest,
+            app_rom_digest: committed_rom_digest(app_rom_hdr),
+            app_init_ram_digest: app_init_ram.digest(app_rom_hdr.ram_addr_bits),
+            folded_io_digest: RecursionStatement::fold_io_digests(
+                &prev_stmt.folded_io_digest,
+                &leaf_proof.public_io_digest(),
+            ),
+            num_verified_proofs: prev_stmt.num_verified_proofs + 1,
+            recursion_depth: prev_stmt.recursion_depth + 1,
+        };
+        self.execute_and_prove_zk(&mut hint, expected_stmt, "step_ivc_zk", rng)
+    }
+
+    /// Reduce `CommittedRom`-backed 120-bit ZK base leaves via a balanced binary tree with explicit concurrency.
+    pub fn prove_tree_zk_committed_rom_with_concurrency(
+        &self,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[CommittedZkProof],
+        rng: &mut ZkRng,
+        leaf_parallel: usize,
+        merge_parallel: usize,
+    ) -> Result<(RecursionStatement, CommittedZkProof), RecursionError> {
+        if leaves.is_empty() {
+            return Err(RecursionError::Verify(
+                "empty leaf list for prove_tree_zk_committed_rom",
+            ));
+        }
+        let leaf_jobs: Vec<(&CommittedZkProof, ZkRng)> = leaves
+            .iter()
+            .map(|leaf| (leaf, rng.fork_child()))
+            .collect();
+        let mut layer: Vec<(RecursionStatement, CommittedZkProof)> = map_bounded_parallel(
+            leaf_jobs,
+            leaf_parallel,
+            |(leaf, mut child_rng)| -> Result<_, RecursionError> {
+                let (st, pr, _) = self.wrap_leaf_zk_committed_rom(
+                    app_rom_hdr,
+                    app_init_ram,
+                    leaf,
+                    &mut child_rng,
+                )?;
+                Ok((st, pr))
+            },
+        )?;
+        while layer.len() > 1 {
+            let mut pair_jobs = Vec::with_capacity(layer.len() / 2);
+            let mut carry = None;
+            let mut it = layer.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    pair_jobs.push((left, right, rng.fork_child()));
+                } else {
+                    carry = Some(left);
+                }
+            }
+            let mut next = map_bounded_parallel(
+                pair_jobs,
+                merge_parallel,
+                |(left, right, mut child_rng)| -> Result<_, RecursionError> {
+                    let (st, pr, _) = self.merge_two_zk(
+                        &left.0,
+                        &left.1,
+                        &right.0,
+                        &right.1,
+                        &mut child_rng,
+                    )?;
+                    Ok((st, pr))
+                },
+            )?;
+            if let Some(odd) = carry {
+                next.push(odd);
+            }
+            layer = next;
+        }
+        Ok(layer.into_iter().next().unwrap())
+    }
+
+    /// Reduce `CommittedRom`-backed 120-bit ZK base leaves via a balanced binary tree with default concurrency.
+    pub fn prove_tree_zk_committed_rom(
+        &self,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[CommittedZkProof],
+        rng: &mut ZkRng,
+    ) -> Result<(RecursionStatement, CommittedZkProof), RecursionError> {
+        let (leaf_par, merge_par) = Self::default_tree_concurrency();
+        self.prove_tree_zk_committed_rom_with_concurrency(
+            app_rom_hdr,
+            app_init_ram,
+            leaves,
+            rng,
+            leaf_par,
+            merge_par,
+        )
+    }
+
     /// Verify a root zero-knowledge recursive proof against `stmt`.
     pub fn verify_recursive_root_zk(
         &self,
@@ -1256,6 +1571,970 @@ impl RecursiveProver {
             ));
         }
         Ok(())
+    }
+}
+
+// ============================================================================
+// P1: Continuation-to-Tree-Recursion Statement & Orchestrator
+// ============================================================================
+
+#[inline]
+fn gf128_to_u64x2(x: Gf128) -> [u64; 2] {
+    [x.0 as u64, (x.0 >> 64) as u64]
+}
+
+#[inline]
+fn u64x2_to_gf128(v: [u64; 2]) -> Gf128 {
+    Gf128((v[0] as u128) | ((v[1] as u128) << 64))
+}
+
+/// Public continuation recursion statement committed via `SYS_COMMIT` at every
+/// `WrapContSeg` (lift), `MergeCont` (join), and `FinalizeCont` (scrub closure) node.
+///
+/// Mirrors `magnetar_verifier_guest::mem_cont::ContinuationStatement` byte-for-byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinuationStatement {
+    pub leaf_verifier_rom_digest: [u8; 32],
+    pub leaf_verifier_init_ram_digest: [u8; 32],
+    pub verifier_rom_digest: [u8; 32],
+    pub verifier_init_ram_digest: [u8; 32],
+    pub app_rom_digest: [u8; 32],
+    pub app_init_ram_digest: [u8; 32],
+    pub window_log_cycles: u64,
+    pub total_segments: u64,
+    pub start_seg_idx: u64,
+    pub end_seg_idx: u64,
+    pub start_mpc: u16,
+    pub final_mpc: u16,
+    pub next_mpc: u16,
+    pub is_finalized: u8,
+    pub start_regs_digest: [u8; 32],
+    pub end_regs_digest: [u8; 32],
+    pub cm_root: [u8; 32],
+    pub global_ch_digest: [u8; 32],
+    pub read_prod: [u64; 2],
+    pub write_prod: [u64; 2],
+    pub pub_io_digest: [u8; 32],
+}
+
+impl ContinuationStatement {
+    /// Canonical 32-byte digest matching `magnetar-verifier-guest::mem_cont::ContinuationStatement::digest`.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"magnetar-cont-stmt-v1");
+        h.update(self.leaf_verifier_rom_digest);
+        h.update(self.leaf_verifier_init_ram_digest);
+        h.update(self.verifier_rom_digest);
+        h.update(self.verifier_init_ram_digest);
+        h.update(self.app_rom_digest);
+        h.update(self.app_init_ram_digest);
+        h.update(self.window_log_cycles.to_le_bytes());
+        h.update(self.total_segments.to_le_bytes());
+        h.update(self.start_seg_idx.to_le_bytes());
+        h.update(self.end_seg_idx.to_le_bytes());
+        h.update(self.start_mpc.to_le_bytes());
+        h.update(self.final_mpc.to_le_bytes());
+        h.update(self.next_mpc.to_le_bytes());
+        h.update([self.is_finalized]);
+        h.update(self.start_regs_digest);
+        h.update(self.end_regs_digest);
+        h.update(self.cm_root);
+        h.update(self.global_ch_digest);
+        h.update(self.read_prod[0].to_le_bytes());
+        h.update(self.read_prod[1].to_le_bytes());
+        h.update(self.write_prod[0].to_le_bytes());
+        h.update(self.write_prod[1].to_le_bytes());
+        h.update(self.pub_io_digest);
+        h.finalize().into()
+    }
+}
+
+/// Succinct $O(1)$ verifier for a finalized Non-ZK continuation recursive root proof
+/// using only the lift verifier digests and join verifier's `CommittedRomHeader` + initial RAM.
+pub fn verify_continuation_root_with_vk(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    stmt: &ContinuationStatement,
+    root_proof: &CommittedProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
+    let join_rom_d = committed_rom_digest(join_verifier_rom_hdr);
+    let join_ram_d = join_verifier_init_ram.digest(join_verifier_rom_hdr.ram_addr_bits);
+    if stmt.is_finalized != 1
+        || stmt.total_segments == 0
+        || stmt.total_segments > u16::MAX as u64
+        || stmt.start_seg_idx != 0
+        || stmt.end_seg_idx != stmt.total_segments
+    {
+        return Err(RecursionError::Verify(
+            "continuation root statement is not finalized over 0..total_segments",
+        ));
+    }
+    if stmt.leaf_verifier_rom_digest != *leaf_verifier_rom_digest
+        || stmt.leaf_verifier_init_ram_digest != *leaf_verifier_init_ram_digest
+        || stmt.verifier_rom_digest != join_rom_d
+        || stmt.verifier_init_ram_digest != join_ram_d
+    {
+        return Err(RecursionError::Verify(
+            "continuation root statement verifier identity mismatch",
+        ));
+    }
+    verify_committed_magnetar_with_rom_header(
+        join_verifier_rom_hdr,
+        join_verifier_init_ram,
+        root_proof,
+        r1cs,
+    )?;
+    if root_proof.public_io_digest() != stmt.digest() {
+        return Err(RecursionError::Verify(
+            "continuation root proof SYS_COMMIT digest != stmt.digest()",
+        ));
+    }
+    Ok(())
+}
+
+/// Succinct $O(1)$ verifier for a finalized 120-bit ZK continuation recursive root proof
+/// using only the lift verifier digests and join verifier's `CommittedRomHeader` + initial RAM.
+pub fn verify_continuation_root_zk_with_vk(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    stmt: &ContinuationStatement,
+    root_proof: &CommittedZkProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
+    let join_rom_d = committed_rom_digest(join_verifier_rom_hdr);
+    let join_ram_d = join_verifier_init_ram.digest(join_verifier_rom_hdr.ram_addr_bits);
+    if stmt.is_finalized != 1
+        || stmt.total_segments == 0
+        || stmt.total_segments > u16::MAX as u64
+        || stmt.start_seg_idx != 0
+        || stmt.end_seg_idx != stmt.total_segments
+    {
+        return Err(RecursionError::Verify(
+            "continuation ZK root statement is not finalized over 0..total_segments",
+        ));
+    }
+    if stmt.leaf_verifier_rom_digest != *leaf_verifier_rom_digest
+        || stmt.leaf_verifier_init_ram_digest != *leaf_verifier_init_ram_digest
+        || stmt.verifier_rom_digest != join_rom_d
+        || stmt.verifier_init_ram_digest != join_ram_d
+    {
+        return Err(RecursionError::Verify(
+            "continuation ZK root statement verifier identity mismatch",
+        ));
+    }
+    verify_committed_magnetar_zk_with_rom_header(
+        join_verifier_rom_hdr,
+        join_verifier_init_ram,
+        root_proof,
+        r1cs,
+    )?;
+    if root_proof.public_io_digest() != stmt.digest() {
+        return Err(RecursionError::Verify(
+            "continuation ZK root proof SYS_COMMIT digest != stmt.digest()",
+        ));
+    }
+    Ok(())
+}
+
+/// Host orchestrator bridging multi-segment continuations (`SegmentedProof` /
+/// `SegmentedZkProof` generated with tree challenges) into a single $O(1)$-size,
+/// $O(1)$-verify recursive root proof using a pair of bare-metal RV64I verifier ELFs:
+/// - `lift` (`magnetar-recursion-cont-lift-[zk-]guest`): verifies one app segment + `MemCont` + `RegEndLink`
+/// - `join` (`magnetar-recursion-cont-join-[zk-]guest`): verifies `MergeCont` tree merges & `FinalizeCont` + `MemScrub`
+pub struct ContinuationRecursiveProver {
+    pub lift: RecursiveProver,
+    pub join: RecursiveProver,
+}
+
+impl ContinuationRecursiveProver {
+    /// Load and preprocess both the `lift` and `join` bare-metal RV64I recursion ELFs.
+    pub fn from_elf_bytes(
+        lift_elf: &[u8],
+        join_elf: &[u8],
+        max_cycles: usize,
+    ) -> Result<Self, RecursionError> {
+        let lift = RecursiveProver::from_elf_bytes(lift_elf, max_cycles)?;
+        let join = RecursiveProver::from_elf_bytes(join_elf, max_cycles)?;
+        Ok(Self { lift, join })
+    }
+
+    /// Default bounded concurrency `(leaf_parallel, merge_parallel)`.
+    pub fn default_concurrency() -> (usize, usize) {
+        RecursiveProver::default_tree_concurrency()
+    }
+
+    fn expected_wrap_stmt(
+        &self,
+        app_rom_digest: [u8; 32],
+        app_init_ram_digest: [u8; 32],
+        window_log_cycles: u64,
+        total_segments: u64,
+        global_ch: &MemContChallenges,
+        boundary: &crate::continuation::SegmentBoundary,
+        ctx_digest: [u8; 32],
+        seg_root: [u8; 32],
+        read_prod: Gf128,
+        write_prod: Gf128,
+    ) -> ContinuationStatement {
+        let mut pub_io_digest = [0u8; 32];
+        if (boundary.seg_idx as u64) + 1 == total_segments {
+            for i in 0..4 {
+                pub_io_digest[i * 8..(i + 1) * 8]
+                    .copy_from_slice(&boundary.end_regs[REG_PUB_IO_0 as usize + i].to_le_bytes());
+            }
+        }
+        ContinuationStatement {
+            leaf_verifier_rom_digest: self.lift.verifier_rom_digest,
+            leaf_verifier_init_ram_digest: self.lift.verifier_init_ram_digest,
+            verifier_rom_digest: self.join.verifier_rom_digest,
+            verifier_init_ram_digest: self.join.verifier_init_ram_digest,
+            app_rom_digest,
+            app_init_ram_digest,
+            window_log_cycles,
+            total_segments,
+            start_seg_idx: boundary.seg_idx as u64,
+            end_seg_idx: boundary.seg_idx as u64 + 1,
+            start_mpc: boundary.start_mpc,
+            final_mpc: boundary.final_mpc,
+            next_mpc: boundary.next_mpc,
+            is_finalized: 0,
+            start_regs_digest: hash_end_regs(&boundary.start_regs),
+            end_regs_digest: hash_end_regs(&boundary.end_regs),
+            cm_root: leaf_continuation_cm(boundary.seg_idx as u64, &ctx_digest, &seg_root),
+            global_ch_digest: hash_mem_cont_challenges(global_ch),
+            read_prod: gf128_to_u64x2(read_prod),
+            write_prod: gf128_to_u64x2(write_prod),
+            pub_io_digest,
+        }
+    }
+
+    fn expected_merge_stmt(
+        &self,
+        left: &ContinuationStatement,
+        right: &ContinuationStatement,
+    ) -> ContinuationStatement {
+        let rp = u64x2_to_gf128(left.read_prod) * u64x2_to_gf128(right.read_prod);
+        let wp = u64x2_to_gf128(left.write_prod) * u64x2_to_gf128(right.write_prod);
+        ContinuationStatement {
+            leaf_verifier_rom_digest: left.leaf_verifier_rom_digest,
+            leaf_verifier_init_ram_digest: left.leaf_verifier_init_ram_digest,
+            verifier_rom_digest: self.join.verifier_rom_digest,
+            verifier_init_ram_digest: self.join.verifier_init_ram_digest,
+            app_rom_digest: left.app_rom_digest,
+            app_init_ram_digest: left.app_init_ram_digest,
+            window_log_cycles: left.window_log_cycles,
+            total_segments: left.total_segments,
+            start_seg_idx: left.start_seg_idx,
+            end_seg_idx: right.end_seg_idx,
+            start_mpc: left.start_mpc,
+            final_mpc: right.final_mpc,
+            next_mpc: right.next_mpc,
+            is_finalized: 0,
+            start_regs_digest: left.start_regs_digest,
+            end_regs_digest: right.end_regs_digest,
+            cm_root: node_continuation_cm(&left.cm_root, &right.cm_root),
+            global_ch_digest: left.global_ch_digest,
+            read_prod: gf128_to_u64x2(rp),
+            write_prod: gf128_to_u64x2(wp),
+            pub_io_digest: right.pub_io_digest,
+        }
+    }
+
+    fn expected_finalize_stmt(&self, acc: &ContinuationStatement) -> ContinuationStatement {
+        ContinuationStatement {
+            leaf_verifier_rom_digest: acc.leaf_verifier_rom_digest,
+            leaf_verifier_init_ram_digest: acc.leaf_verifier_init_ram_digest,
+            verifier_rom_digest: self.join.verifier_rom_digest,
+            verifier_init_ram_digest: self.join.verifier_init_ram_digest,
+            app_rom_digest: acc.app_rom_digest,
+            app_init_ram_digest: acc.app_init_ram_digest,
+            window_log_cycles: acc.window_log_cycles,
+            total_segments: acc.total_segments,
+            start_seg_idx: 0,
+            end_seg_idx: acc.total_segments,
+            start_mpc: acc.start_mpc,
+            final_mpc: acc.final_mpc,
+            next_mpc: acc.next_mpc,
+            is_finalized: 1,
+            start_regs_digest: [0u8; 32],
+            end_regs_digest: [0u8; 32],
+            cm_root: acc.cm_root,
+            global_ch_digest: acc.global_ch_digest,
+            read_prod: [0, 0],
+            write_prod: [0, 0],
+            pub_io_digest: acc.pub_io_digest,
+        }
+    }
+
+    fn opt_leaf_vk(&self, needs_leaf: bool) -> Option<(&CommittedRomHeader, &SparseInitialRam)> {
+        if needs_leaf {
+            Some((
+                &self.lift.verifier_committed_rom.header,
+                &self.lift.verifier_init_ram,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Execute (dry-run without proving) `WrapContSeg` (`tag = 0`) inside the bare-metal `lift` ELF.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_wrap_cont_seg(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram_digest: [u8; 32],
+        window_log_cycles: u64,
+        total_segments: u64,
+        global_ch: &MemContChallenges,
+        seg: &SegmentProof,
+    ) -> Result<(ContinuationStatement, SegmentExecution), RecursionError> {
+        let mut hint = encode_wrap_cont_seg_hint(
+            &self.lift.verifier_rom_digest,
+            &self.lift.verifier_init_ram_digest,
+            &self.join.verifier_rom_digest,
+            &self.join.verifier_init_ram_digest,
+            app_rom,
+            &app_init_ram_digest,
+            window_log_cycles,
+            total_segments,
+            global_ch,
+            seg,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.lift.verifier_rom,
+            &self.lift.verifier_init_ram,
+            &mut hint,
+            self.lift.max_cycles,
+        )?;
+        let expected_stmt = self.expected_wrap_stmt(
+            rom_digest(app_rom),
+            app_init_ram_digest,
+            window_log_cycles,
+            total_segments,
+            global_ch,
+            &seg.boundary,
+            seg.boundary.digest(),
+            seg.proof.commitment.root,
+            seg.mem_cont.read_bus.root_prod,
+            seg.mem_cont.write_bus.root_prod,
+        );
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in wrap_cont_seg",
+            ));
+        }
+        Ok((expected_stmt, seg_exec))
+    }
+
+    /// Lift one Non-ZK continuation segment proof (`tag = 0`) into a recursive [`CommittedProof`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_cont_seg(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram_digest: [u8; 32],
+        window_log_cycles: u64,
+        total_segments: u64,
+        global_ch: &MemContChallenges,
+        seg: &SegmentProof,
+    ) -> Result<(ContinuationStatement, CommittedProof, usize), RecursionError> {
+        let (expected_stmt, seg_exec) = self.execute_wrap_cont_seg(
+            app_rom,
+            app_init_ram_digest,
+            window_log_cycles,
+            total_segments,
+            global_ch,
+            seg,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let (proof, _) = prove_committed_magnetar_with_rom_commitment(
+            &self.lift.verifier_rom,
+            Some(&self.lift.verifier_committed_rom),
+            seg_exec,
+            Some(&self.lift.verifier_r1cs),
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Execute (dry-run without proving) `MergeCont` (`tag = 1`) inside the bare-metal `join` ELF.
+    pub fn execute_merge_cont(
+        &self,
+        left_stmt: &ContinuationStatement,
+        left_proof: &CommittedProof,
+        right_stmt: &ContinuationStatement,
+        right_proof: &CommittedProof,
+    ) -> Result<(ContinuationStatement, SegmentExecution), RecursionError> {
+        let needs_leaf = (left_stmt.end_seg_idx - left_stmt.start_seg_idx == 1)
+            || (right_stmt.end_seg_idx - right_stmt.start_seg_idx == 1);
+        let mut hint = encode_merge_cont_hint(
+            &self.join.verifier_committed_rom.header,
+            &self.join.verifier_init_ram,
+            self.opt_leaf_vk(needs_leaf),
+            left_stmt,
+            left_proof,
+            right_stmt,
+            right_proof,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.join.verifier_rom,
+            &self.join.verifier_init_ram,
+            &mut hint,
+            self.join.max_cycles,
+        )?;
+        let expected_stmt = self.expected_merge_stmt(left_stmt, right_stmt);
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in merge_cont",
+            ));
+        }
+        Ok((expected_stmt, seg_exec))
+    }
+
+    /// Merge two contiguous Non-ZK continuation subtrees (`tag = 1`).
+    pub fn merge_cont(
+        &self,
+        left_stmt: &ContinuationStatement,
+        left_proof: &CommittedProof,
+        right_stmt: &ContinuationStatement,
+        right_proof: &CommittedProof,
+    ) -> Result<(ContinuationStatement, CommittedProof, usize), RecursionError> {
+        let (expected_stmt, seg_exec) =
+            self.execute_merge_cont(left_stmt, left_proof, right_stmt, right_proof)?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let (proof, _) = prove_committed_magnetar_with_rom_commitment(
+            &self.join.verifier_rom,
+            Some(&self.join.verifier_committed_rom),
+            seg_exec,
+            Some(&self.join.verifier_r1cs),
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Execute (dry-run without proving) `FinalizeCont` (`tag = 2`) inside the bare-metal `join` ELF.
+    pub fn execute_finalize_cont(
+        &self,
+        acc_stmt: &ContinuationStatement,
+        acc_proof: &CommittedProof,
+        app_init_ram: &SparseInitialRam,
+        ram_addr_bits: usize,
+        mem_scrub: &MemScrubProof,
+    ) -> Result<(ContinuationStatement, SegmentExecution), RecursionError> {
+        let needs_leaf = acc_stmt.end_seg_idx - acc_stmt.start_seg_idx == 1;
+        let mut hint = encode_finalize_cont_hint(
+            &self.join.verifier_committed_rom.header,
+            &self.join.verifier_init_ram,
+            self.opt_leaf_vk(needs_leaf),
+            acc_stmt,
+            acc_proof,
+            app_init_ram,
+            ram_addr_bits,
+            mem_scrub,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.join.verifier_rom,
+            &self.join.verifier_init_ram,
+            &mut hint,
+            self.join.max_cycles,
+        )?;
+        let expected_stmt = self.expected_finalize_stmt(acc_stmt);
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in finalize_cont",
+            ));
+        }
+        Ok((expected_stmt, seg_exec))
+    }
+
+    /// Finalize a Non-ZK continuation accumulator with `MemScrubProof` (`tag = 2`).
+    pub fn finalize_cont(
+        &self,
+        acc_stmt: &ContinuationStatement,
+        acc_proof: &CommittedProof,
+        app_init_ram: &SparseInitialRam,
+        ram_addr_bits: usize,
+        mem_scrub: &MemScrubProof,
+    ) -> Result<(ContinuationStatement, CommittedProof, usize), RecursionError> {
+        let (expected_stmt, seg_exec) = self.execute_finalize_cont(
+            acc_stmt,
+            acc_proof,
+            app_init_ram,
+            ram_addr_bits,
+            mem_scrub,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let (proof, _) = prove_committed_magnetar_with_rom_commitment(
+            &self.join.verifier_rom,
+            Some(&self.join.verifier_committed_rom),
+            seg_exec,
+            Some(&self.join.verifier_r1cs),
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Compress an entire $S$-segment tree-challenge [`SegmentedProof`] into one
+    /// constant-size, $O(1)$-verifiable recursive root proof with explicit concurrency.
+    pub fn compress_continuation_with_concurrency(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        seg_proof: &SegmentedProof,
+        leaf_parallel: usize,
+        merge_parallel: usize,
+    ) -> Result<(ContinuationStatement, CommittedProof), RecursionError> {
+        let s_count = seg_proof.segments.len();
+        if s_count == 0 || s_count > u16::MAX as usize {
+            return Err(RecursionError::Verify(
+                "invalid segment count for compress_continuation",
+            ));
+        }
+        let app_rom_d = rom_digest(app_rom);
+        let app_ram_d = app_init_ram.digest(app_rom.ram_addr_bits);
+        let leaf_cms: Vec<[u8; 32]> = seg_proof
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(s, seg)| {
+                leaf_continuation_cm(s as u64, &seg.boundary.digest(), &seg.proof.commitment.root)
+            })
+            .collect();
+        let cm_root = fold_continuation_cm_tree(&leaf_cms);
+        let global_ch = derive_mem_cont_challenges_tree(
+            &app_rom_d,
+            &app_ram_d,
+            s_count as u64,
+            &cm_root,
+            &seg_proof.mem_scrub.commitment.root,
+        );
+
+        let seg_refs: Vec<&SegmentProof> = seg_proof.segments.iter().collect();
+        let mut layer: Vec<(ContinuationStatement, CommittedProof)> =
+            map_bounded_parallel(seg_refs, leaf_parallel, |seg| -> Result<_, RecursionError> {
+                let (st, pr, _) = self.wrap_cont_seg(
+                    app_rom,
+                    app_ram_d,
+                    seg_proof.window_log_cycles as u64,
+                    s_count as u64,
+                    &global_ch,
+                    seg,
+                )?;
+                Ok((st, pr))
+            })?;
+
+        while layer.len() > 1 {
+            let mut pairs = Vec::with_capacity(layer.len() / 2);
+            let mut carry = None;
+            let mut it = layer.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    pairs.push((left, right));
+                } else {
+                    carry = Some(left);
+                }
+            }
+            let mut next = map_bounded_parallel(
+                pairs,
+                merge_parallel,
+                |(left, right)| -> Result<_, RecursionError> {
+                    let (st, pr, _) = self.merge_cont(&left.0, &left.1, &right.0, &right.1)?;
+                    Ok((st, pr))
+                },
+            )?;
+            if let Some(odd) = carry {
+                next.push(odd);
+            }
+            layer = next;
+        }
+
+        let (acc_stmt, acc_proof) = layer.into_iter().next().unwrap();
+        let (final_stmt, final_proof, _) = self.finalize_cont(
+            &acc_stmt,
+            &acc_proof,
+            app_init_ram,
+            app_rom.ram_addr_bits,
+            &seg_proof.mem_scrub,
+        )?;
+        Ok((final_stmt, final_proof))
+    }
+
+    /// Compress an entire $S$-segment tree-challenge [`SegmentedProof`] into one
+    /// constant-size, $O(1)$-verifiable recursive root proof with default concurrency.
+    pub fn compress_continuation(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        seg_proof: &SegmentedProof,
+    ) -> Result<(ContinuationStatement, CommittedProof), RecursionError> {
+        let (leaf_par, merge_par) = Self::default_concurrency();
+        self.compress_continuation_with_concurrency(
+            app_rom,
+            app_init_ram,
+            seg_proof,
+            leaf_par,
+            merge_par,
+        )
+    }
+
+    /// Verify a finalized Non-ZK continuation recursive root proof in $O(1)$ time.
+    pub fn verify_continuation_root(
+        &self,
+        stmt: &ContinuationStatement,
+        root_proof: &CommittedProof,
+    ) -> Result<(), RecursionError> {
+        verify_continuation_root_with_vk(
+            &self.lift.verifier_rom_digest,
+            &self.lift.verifier_init_ram_digest,
+            &self.join.verifier_committed_rom.header,
+            &self.join.verifier_init_ram,
+            stmt,
+            root_proof,
+            Some(&self.join.verifier_r1cs),
+        )
+    }
+
+    /// Execute (dry-run without proving) `WrapContSegZk` (`tag = 3`) inside the bare-metal ZK `lift` ELF.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_wrap_cont_seg_zk(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram_digest: [u8; 32],
+        window_log_cycles: u64,
+        total_segments: u64,
+        global_ch: &MemContChallenges,
+        seg: &SegmentZkProof,
+    ) -> Result<(ContinuationStatement, SegmentExecution), RecursionError> {
+        let mut hint = encode_wrap_cont_seg_zk_hint(
+            &self.lift.verifier_rom_digest,
+            &self.lift.verifier_init_ram_digest,
+            &self.join.verifier_rom_digest,
+            &self.join.verifier_init_ram_digest,
+            app_rom,
+            &app_init_ram_digest,
+            window_log_cycles,
+            total_segments,
+            global_ch,
+            seg,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.lift.verifier_rom,
+            &self.lift.verifier_init_ram,
+            &mut hint,
+            self.lift.max_cycles,
+        )?;
+        let expected_stmt = self.expected_wrap_stmt(
+            rom_digest(app_rom),
+            app_init_ram_digest,
+            window_log_cycles,
+            total_segments,
+            global_ch,
+            &seg.boundary,
+            seg.boundary_commitment.digest,
+            seg.proof.commitment.root,
+            seg.mem_cont.read_bus.root_prod,
+            seg.mem_cont.write_bus.root_prod,
+        );
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in wrap_cont_seg_zk",
+            ));
+        }
+        Ok((expected_stmt, seg_exec))
+    }
+
+    /// Lift one 120-bit ZK continuation segment proof (`tag = 3`) into a recursive [`CommittedZkProof`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_cont_seg_zk(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram_digest: [u8; 32],
+        window_log_cycles: u64,
+        total_segments: u64,
+        global_ch: &MemContChallenges,
+        seg: &SegmentZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(ContinuationStatement, CommittedZkProof, usize), RecursionError> {
+        let (expected_stmt, seg_exec) = self.execute_wrap_cont_seg_zk(
+            app_rom,
+            app_init_ram_digest,
+            window_log_cycles,
+            total_segments,
+            global_ch,
+            seg,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let (proof, _) = prove_committed_magnetar_zk_with_rom_commitment(
+            &self.lift.verifier_rom,
+            Some(&self.lift.verifier_committed_rom),
+            seg_exec,
+            Some(&self.lift.verifier_r1cs),
+            rng,
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Execute (dry-run without proving) `MergeContZk` (`tag = 4`) inside the bare-metal ZK `join` ELF.
+    pub fn execute_merge_cont_zk(
+        &self,
+        left_stmt: &ContinuationStatement,
+        left_proof: &CommittedZkProof,
+        right_stmt: &ContinuationStatement,
+        right_proof: &CommittedZkProof,
+    ) -> Result<(ContinuationStatement, SegmentExecution), RecursionError> {
+        let needs_leaf = (left_stmt.end_seg_idx - left_stmt.start_seg_idx == 1)
+            || (right_stmt.end_seg_idx - right_stmt.start_seg_idx == 1);
+        let mut hint = encode_merge_cont_zk_hint(
+            &self.join.verifier_committed_rom.header,
+            &self.join.verifier_init_ram,
+            self.opt_leaf_vk(needs_leaf),
+            left_stmt,
+            left_proof,
+            right_stmt,
+            right_proof,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.join.verifier_rom,
+            &self.join.verifier_init_ram,
+            &mut hint,
+            self.join.max_cycles,
+        )?;
+        let expected_stmt = self.expected_merge_stmt(left_stmt, right_stmt);
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in merge_cont_zk",
+            ));
+        }
+        Ok((expected_stmt, seg_exec))
+    }
+
+    /// Merge two contiguous 120-bit ZK continuation subtrees (`tag = 4`).
+    pub fn merge_cont_zk(
+        &self,
+        left_stmt: &ContinuationStatement,
+        left_proof: &CommittedZkProof,
+        right_stmt: &ContinuationStatement,
+        right_proof: &CommittedZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(ContinuationStatement, CommittedZkProof, usize), RecursionError> {
+        let (expected_stmt, seg_exec) =
+            self.execute_merge_cont_zk(left_stmt, left_proof, right_stmt, right_proof)?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let (proof, _) = prove_committed_magnetar_zk_with_rom_commitment(
+            &self.join.verifier_rom,
+            Some(&self.join.verifier_committed_rom),
+            seg_exec,
+            Some(&self.join.verifier_r1cs),
+            rng,
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Execute (dry-run without proving) `FinalizeContZk` (`tag = 5`) inside the bare-metal ZK `join` ELF.
+    pub fn execute_finalize_cont_zk(
+        &self,
+        acc_stmt: &ContinuationStatement,
+        acc_proof: &CommittedZkProof,
+        app_init_ram: &SparseInitialRam,
+        ram_addr_bits: usize,
+        mem_scrub: &MemScrubZkProof,
+    ) -> Result<(ContinuationStatement, SegmentExecution), RecursionError> {
+        let needs_leaf = acc_stmt.end_seg_idx - acc_stmt.start_seg_idx == 1;
+        let mut hint = encode_finalize_cont_zk_hint(
+            &self.join.verifier_committed_rom.header,
+            &self.join.verifier_init_ram,
+            self.opt_leaf_vk(needs_leaf),
+            acc_stmt,
+            acc_proof,
+            app_init_ram,
+            ram_addr_bits,
+            mem_scrub,
+        );
+        let seg_exec = execute_to_halt_auto_pad(
+            &self.join.verifier_rom,
+            &self.join.verifier_init_ram,
+            &mut hint,
+            self.join.max_cycles,
+        )?;
+        let expected_stmt = self.expected_finalize_stmt(acc_stmt);
+        if seg_exec.public_io_digest != expected_stmt.digest() {
+            return Err(RecursionError::Verify(
+                "guest SYS_COMMIT digest mismatch in finalize_cont_zk",
+            ));
+        }
+        Ok((expected_stmt, seg_exec))
+    }
+
+    /// Finalize a 120-bit ZK continuation accumulator with `MemScrubZkProof` (`tag = 5`).
+    pub fn finalize_cont_zk(
+        &self,
+        acc_stmt: &ContinuationStatement,
+        acc_proof: &CommittedZkProof,
+        app_init_ram: &SparseInitialRam,
+        ram_addr_bits: usize,
+        mem_scrub: &MemScrubZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(ContinuationStatement, CommittedZkProof, usize), RecursionError> {
+        let (expected_stmt, seg_exec) = self.execute_finalize_cont_zk(
+            acc_stmt,
+            acc_proof,
+            app_init_ram,
+            ram_addr_bits,
+            mem_scrub,
+        )?;
+        let executed_cycles = seg_exec.trace.executed_cycles;
+        let (proof, _) = prove_committed_magnetar_zk_with_rom_commitment(
+            &self.join.verifier_rom,
+            Some(&self.join.verifier_committed_rom),
+            seg_exec,
+            Some(&self.join.verifier_r1cs),
+            rng,
+        )?;
+        Ok((expected_stmt, proof, executed_cycles))
+    }
+
+    /// Compress an entire $S$-segment tree-challenge 120-bit ZK [`SegmentedZkProof`] into one
+    /// constant-size, $O(1)$-verifiable 120-bit ZK recursive root proof with explicit concurrency.
+    pub fn compress_continuation_zk_with_concurrency(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        seg_proof: &SegmentedZkProof,
+        rng: &mut ZkRng,
+        leaf_parallel: usize,
+        merge_parallel: usize,
+    ) -> Result<(ContinuationStatement, CommittedZkProof), RecursionError> {
+        let s_count = seg_proof.segments.len();
+        if s_count == 0 || s_count > u16::MAX as usize {
+            return Err(RecursionError::Verify(
+                "invalid segment count for compress_continuation_zk",
+            ));
+        }
+        let app_rom_d = rom_digest(app_rom);
+        let app_ram_d = app_init_ram.digest(app_rom.ram_addr_bits);
+        let leaf_cms: Vec<[u8; 32]> = seg_proof
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(s, seg)| {
+                leaf_continuation_cm(
+                    s as u64,
+                    &seg.boundary_commitment.digest,
+                    &seg.proof.commitment.root,
+                )
+            })
+            .collect();
+        let cm_root = fold_continuation_cm_tree(&leaf_cms);
+        let global_ch = derive_mem_cont_challenges_tree(
+            &app_rom_d,
+            &app_ram_d,
+            s_count as u64,
+            &cm_root,
+            &seg_proof.mem_scrub.commitment.root,
+        );
+
+        let leaf_jobs: Vec<(&SegmentZkProof, ZkRng)> = seg_proof
+            .segments
+            .iter()
+            .map(|seg| (seg, rng.fork_child()))
+            .collect();
+        let mut layer: Vec<(ContinuationStatement, CommittedZkProof)> = map_bounded_parallel(
+            leaf_jobs,
+            leaf_parallel,
+            |(seg, mut child_rng)| -> Result<_, RecursionError> {
+                let (st, pr, _) = self.wrap_cont_seg_zk(
+                    app_rom,
+                    app_ram_d,
+                    seg_proof.window_log_cycles as u64,
+                    s_count as u64,
+                    &global_ch,
+                    seg,
+                    &mut child_rng,
+                )?;
+                Ok((st, pr))
+            },
+        )?;
+
+        while layer.len() > 1 {
+            let mut pair_jobs = Vec::with_capacity(layer.len() / 2);
+            let mut carry = None;
+            let mut it = layer.into_iter();
+            while let Some(left) = it.next() {
+                if let Some(right) = it.next() {
+                    pair_jobs.push((left, right, rng.fork_child()));
+                } else {
+                    carry = Some(left);
+                }
+            }
+            let mut next = map_bounded_parallel(
+                pair_jobs,
+                merge_parallel,
+                |(left, right, mut child_rng)| -> Result<_, RecursionError> {
+                    let (st, pr, _) = self.merge_cont_zk(
+                        &left.0,
+                        &left.1,
+                        &right.0,
+                        &right.1,
+                        &mut child_rng,
+                    )?;
+                    Ok((st, pr))
+                },
+            )?;
+            if let Some(odd) = carry {
+                next.push(odd);
+            }
+            layer = next;
+        }
+
+        let (acc_stmt, acc_proof) = layer.into_iter().next().unwrap();
+        let mut fin_rng = rng.fork_child();
+        let (final_stmt, final_proof, _) = self.finalize_cont_zk(
+            &acc_stmt,
+            &acc_proof,
+            app_init_ram,
+            app_rom.ram_addr_bits,
+            &seg_proof.mem_scrub,
+            &mut fin_rng,
+        )?;
+        Ok((final_stmt, final_proof))
+    }
+
+    /// Compress an entire $S$-segment tree-challenge 120-bit ZK [`SegmentedZkProof`] into one
+    /// constant-size, $O(1)$-verifiable 120-bit ZK recursive root proof with default concurrency.
+    pub fn compress_continuation_zk(
+        &self,
+        app_rom: &PreprocessedRom,
+        app_init_ram: &SparseInitialRam,
+        seg_proof: &SegmentedZkProof,
+        rng: &mut ZkRng,
+    ) -> Result<(ContinuationStatement, CommittedZkProof), RecursionError> {
+        let (leaf_par, merge_par) = Self::default_concurrency();
+        self.compress_continuation_zk_with_concurrency(
+            app_rom,
+            app_init_ram,
+            seg_proof,
+            rng,
+            leaf_par,
+            merge_par,
+        )
+    }
+
+    /// Verify a finalized 120-bit ZK continuation recursive root proof in $O(1)$ time.
+    pub fn verify_continuation_root_zk(
+        &self,
+        stmt: &ContinuationStatement,
+        root_proof: &CommittedZkProof,
+    ) -> Result<(), RecursionError> {
+        verify_continuation_root_zk_with_vk(
+            &self.lift.verifier_rom_digest,
+            &self.lift.verifier_init_ram_digest,
+            &self.join.verifier_committed_rom.header,
+            &self.join.verifier_init_ram,
+            stmt,
+            root_proof,
+            Some(&self.join.verifier_r1cs),
+        )
     }
 }
 

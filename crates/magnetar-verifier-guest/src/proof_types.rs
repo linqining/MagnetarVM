@@ -22,6 +22,8 @@ pub struct GuestPrecompileConfig {
     pub gf128: bool,
     pub gf128_dot: bool,
     pub gf128_mul16: bool,
+    pub mul32_8: bool,
+    pub ntt_bfly8: bool,
     pub hint: bool,
 }
 
@@ -33,12 +35,20 @@ impl GuestPrecompileConfig {
             || self.gf128
             || self.gf128_dot
             || self.gf128_mul16
+            || self.mul32_8
+            || self.ntt_bfly8
             || self.hint
     }
 
     #[inline]
     pub const fn any_crypto(self) -> bool {
-        self.sha256 || self.keccak || self.gf128 || self.gf128_dot || self.gf128_mul16
+        self.sha256
+            || self.keccak
+            || self.gf128
+            || self.gf128_dot
+            || self.gf128_mul16
+            || self.mul32_8
+            || self.ntt_bfly8
     }
 }
 
@@ -359,6 +369,8 @@ pub struct GuestMagnetarPrecompilesProof {
     pub gf128_proof: Option<GuestCoprocProof>,
     pub gf128_dot_proof: Option<GuestCoprocProof>,
     pub gf128_mul16_proof: Option<GuestCoprocProof>,
+    pub mul32_8_proof: Option<GuestCoprocProof>,
+    pub ntt_bfly8_proof: Option<GuestCoprocProof>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -568,11 +580,37 @@ pub enum RecursionInput {
         app_init_ram: GuestSparseInitialRam,
         leaf_proof: alloc::boxed::Box<GuestCommittedProof>,
     },
+    #[cfg(feature = "nonzk")]
+    WrapLeafCommittedRom {
+        verifier_rom_digest: [u8; 32],
+        verifier_init_ram_digest: [u8; 32],
+        app_rom_hdr: GuestCommittedRomHeader,
+        app_init_ram: GuestSparseInitialRam,
+        leaf_proof: alloc::boxed::Box<GuestCommittedProof>,
+    },
+    #[cfg(feature = "nonzk")]
+    StepIvcCommittedRom {
+        verifier_rom_hdr: GuestCommittedRomHeader,
+        verifier_init_ram: GuestSparseInitialRam,
+        prev_stmt: RecursionStatement,
+        prev_proof: alloc::boxed::Box<GuestCommittedProof>,
+        app_rom_hdr: GuestCommittedRomHeader,
+        app_init_ram: GuestSparseInitialRam,
+        leaf_proof: alloc::boxed::Box<GuestCommittedProof>,
+    },
     #[cfg(feature = "zk")]
     WrapLeafZk {
         verifier_rom_digest: [u8; 32],
         verifier_init_ram_digest: [u8; 32],
         app_rom: alloc::boxed::Box<GuestPreprocessedRom>,
+        app_init_ram: GuestSparseInitialRam,
+        leaf_proof: alloc::boxed::Box<GuestCommittedZkProof>,
+    },
+    #[cfg(feature = "zk")]
+    WrapLeafZkCommittedRom {
+        verifier_rom_digest: [u8; 32],
+        verifier_init_ram_digest: [u8; 32],
+        app_rom_hdr: GuestCommittedRomHeader,
         app_init_ram: GuestSparseInitialRam,
         leaf_proof: alloc::boxed::Box<GuestCommittedZkProof>,
     },
@@ -592,6 +630,16 @@ pub enum RecursionInput {
         prev_stmt: RecursionStatement,
         prev_proof: alloc::boxed::Box<GuestCommittedZkProof>,
         app_rom: alloc::boxed::Box<GuestPreprocessedRom>,
+        app_init_ram: GuestSparseInitialRam,
+        leaf_proof: alloc::boxed::Box<GuestCommittedZkProof>,
+    },
+    #[cfg(feature = "zk")]
+    StepIvcZkCommittedRom {
+        verifier_rom_hdr: GuestCommittedRomHeader,
+        verifier_init_ram: GuestSparseInitialRam,
+        prev_stmt: RecursionStatement,
+        prev_proof: alloc::boxed::Box<GuestCommittedZkProof>,
+        app_rom_hdr: GuestCommittedRomHeader,
         app_init_ram: GuestSparseInitialRam,
         leaf_proof: alloc::boxed::Box<GuestCommittedZkProof>,
     },
@@ -948,7 +996,7 @@ impl<'a> WireReader<'a> {
 }
 
 #[inline(never)]
-fn read_sumcheck(r: &mut WireReader<'_>) -> GuestSumcheckProof {
+pub(crate) fn read_sumcheck(r: &mut WireReader<'_>) -> GuestSumcheckProof {
     let n = r.read_count(64);
     let mut rounds = Vec::with_capacity(n);
     for _ in 0..n {
@@ -1042,7 +1090,7 @@ fn read_ligerito_proof(r: &mut WireReader<'_>) -> GuestLigeritoProof {
 }
 
 #[inline(never)]
-fn read_grand_product(r: &mut WireReader<'_>) -> GuestGrandProductProof {
+pub(crate) fn read_grand_product(r: &mut WireReader<'_>) -> GuestGrandProductProof {
     let log_len = r.read_usize();
     let root_prod = r.read_gf128();
     let l1_0 = r.read_gf128();
@@ -1065,7 +1113,7 @@ fn read_grand_product(r: &mut WireReader<'_>) -> GuestGrandProductProof {
 }
 
 #[inline(never)]
-fn read_bus_leaf(r: &mut WireReader<'_>) -> GuestBusLeafProof {
+pub(crate) fn read_bus_leaf(r: &mut WireReader<'_>) -> GuestBusLeafProof {
     GuestBusLeafProof {
         sumcheck: read_sumcheck(r),
         en_eval: r.read_gf128(),
@@ -1085,7 +1133,7 @@ fn read_onehot(r: &mut WireReader<'_>) -> GuestOneHotProof {
 }
 
 #[inline(never)]
-fn read_addr_virt(r: &mut WireReader<'_>) -> GuestAddrVirtProof {
+pub(crate) fn read_addr_virt(r: &mut WireReader<'_>) -> GuestAddrVirtProof {
     GuestAddrVirtProof {
         sumcheck: read_sumcheck(r),
         comp_evals: r.read_gf128_vec(),
@@ -1186,7 +1234,7 @@ fn unpack_rom_entry(
 }
 
 #[inline(never)]
-fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
+pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
     let rom_base = r.read_u64();
     let ram_base = r.read_u64();
     let ram_addr_bits = r.read_usize();
@@ -1230,6 +1278,8 @@ fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
         gf128: r.read_bool(),
         gf128_dot: r.read_bool(),
         gf128_mul16: r.read_bool(),
+        mul32_8: r.read_bool(),
+        ntt_bfly8: r.read_bool(),
         hint: r.read_bool(),
     };
     let has_dma_ops = r.read_bool();
@@ -1327,11 +1377,13 @@ fn read_magnetar_precompiles(r: &mut WireReader<'_>) -> GuestMagnetarPrecompiles
         gf128_proof: r.read_opt_coproc(),
         gf128_dot_proof: r.read_opt_coproc(),
         gf128_mul16_proof: r.read_opt_coproc(),
+        mul32_8_proof: r.read_opt_coproc(),
+        ntt_bfly8_proof: r.read_opt_coproc(),
     }
 }
 
 #[inline(never)]
-fn read_mosaic_proof(r: &mut WireReader<'_>) -> GuestMosaicProof {
+pub(crate) fn read_mosaic_proof(r: &mut WireReader<'_>) -> GuestMosaicProof {
     GuestMosaicProof {
         batch_sumcheck: read_sumcheck(r),
         v_g: r.read_gf128(),
@@ -1367,6 +1419,8 @@ pub(crate) fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCom
             gf128: r.read_bool(),
             gf128_dot: r.read_bool(),
             gf128_mul16: r.read_bool(),
+            mul32_8: r.read_bool(),
+            ntt_bfly8: r.read_bool(),
             hint: r.read_bool(),
         },
         uses_muldiv: r.read_bool(),
@@ -1457,6 +1511,14 @@ fn read_magnetar_core_from(r: &mut WireReader<'_>) -> MagnetarCoreFields {
         onehot_proof: read_onehot(r),
     };
     let rom_opening = if r.read_bool() {
+        #[cfg(feature = "inline_rom_only")]
+        {
+            if r.err.is_none() {
+                r.err = Some("committed rom_opening disabled");
+            }
+            None
+        }
+        #[cfg(not(feature = "inline_rom_only"))]
         Some(read_rom_opening(r))
     } else {
         None
@@ -1479,7 +1541,7 @@ fn read_magnetar_core_from(r: &mut WireReader<'_>) -> MagnetarCoreFields {
 
 #[cfg(feature = "nonzk")]
 #[inline(never)]
-fn read_magnetar_proof_from(r: &mut WireReader<'_>) -> GuestMagnetarProof {
+pub(crate) fn read_magnetar_proof_from(r: &mut WireReader<'_>) -> GuestMagnetarProof {
     let log_cycles = r.read_usize();
     let commitment = GuestLigeritoCommitment {
         root: r.read_hash(),
@@ -1515,7 +1577,7 @@ pub fn decode_magnetar_proof(bytes: &[u8]) -> Result<GuestMagnetarProof, &'stati
 }
 
 #[inline(never)]
-fn read_delta_link_from(r: &mut WireReader<'_>) -> GuestDeltaLinkProof {
+pub(crate) fn read_delta_link_from(r: &mut WireReader<'_>) -> GuestDeltaLinkProof {
     GuestDeltaLinkProof {
         delta_eval: r.read_gf128(),
         sumcheck: read_sumcheck(r),
@@ -1561,7 +1623,7 @@ fn read_zk_sumcheck_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSumcheckPr
 
 #[cfg(feature = "zk")]
 #[inline(never)]
-fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSmallVectorProof {
+pub(crate) fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSmallVectorProof {
     let cm_u = r.read_hash();
     let col_sc = if r.read_bool() {
         Some(crate::zk::GuestZkSmallColSumcheck {
@@ -1588,7 +1650,7 @@ fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSmallV
 
 #[cfg(feature = "zk")]
 #[inline(never)]
-fn read_blinded_product_from(r: &mut WireReader<'_>) -> crate::zk::GuestBlindedProductProof {
+pub(crate) fn read_blinded_product_from(r: &mut WireReader<'_>) -> crate::zk::GuestBlindedProductProof {
     crate::zk::GuestBlindedProductProof {
         a_blind: r.read_gf128(),
         b_blind: r.read_gf128(),
@@ -1661,7 +1723,7 @@ fn read_ligerito_zk_from(r: &mut WireReader<'_>) -> crate::zk::GuestLigeritoZkPr
 
 #[cfg(feature = "zk")]
 #[inline(never)]
-fn read_mosaic_zk_shared_from(r: &mut WireReader<'_>) -> crate::zk::GuestMosaicZkSharedProof {
+pub(crate) fn read_mosaic_zk_shared_from(r: &mut WireReader<'_>) -> crate::zk::GuestMosaicZkSharedProof {
     crate::zk::GuestMosaicZkSharedProof {
         batch_sumcheck: read_sumcheck(r),
         v_g: r.read_gf128(),
@@ -1674,7 +1736,7 @@ fn read_mosaic_zk_shared_from(r: &mut WireReader<'_>) -> crate::zk::GuestMosaicZ
 
 #[cfg(feature = "zk")]
 #[inline(never)]
-fn read_magnetar_zk_proof_from(r: &mut WireReader<'_>) -> crate::zk::GuestMagnetarZkProof {
+pub(crate) fn read_magnetar_zk_proof_from(r: &mut WireReader<'_>) -> crate::zk::GuestMagnetarZkProof {
     let log_cycles = r.read_usize();
     let commitment = GuestLigeritoCommitment {
         root: r.read_hash(),
@@ -1842,6 +1904,42 @@ pub fn decode_recursion_input(bytes: &[u8]) -> Result<RecursionInput, &'static s
             prev_stmt: read_recursion_stmt_from(&mut r),
             prev_proof: read_boxed_zk_proof(&mut r),
             app_rom: read_boxed_rom(&mut r),
+            app_init_ram: read_sparse_ram_from(&mut r),
+            leaf_proof: read_boxed_zk_proof(&mut r),
+        },
+        #[cfg(feature = "nonzk")]
+        6 => RecursionInput::WrapLeafCommittedRom {
+            verifier_rom_digest: r.read_hash(),
+            verifier_init_ram_digest: r.read_hash(),
+            app_rom_hdr: read_committed_rom_header_from(&mut r),
+            app_init_ram: read_sparse_ram_from(&mut r),
+            leaf_proof: alloc::boxed::Box::new(read_committed_proof_from(&mut r)),
+        },
+        #[cfg(feature = "nonzk")]
+        7 => RecursionInput::StepIvcCommittedRom {
+            verifier_rom_hdr: read_committed_rom_header_from(&mut r),
+            verifier_init_ram: read_sparse_ram_from(&mut r),
+            prev_stmt: read_recursion_stmt_from(&mut r),
+            prev_proof: alloc::boxed::Box::new(read_committed_proof_from(&mut r)),
+            app_rom_hdr: read_committed_rom_header_from(&mut r),
+            app_init_ram: read_sparse_ram_from(&mut r),
+            leaf_proof: alloc::boxed::Box::new(read_committed_proof_from(&mut r)),
+        },
+        #[cfg(feature = "zk")]
+        8 => RecursionInput::WrapLeafZkCommittedRom {
+            verifier_rom_digest: r.read_hash(),
+            verifier_init_ram_digest: r.read_hash(),
+            app_rom_hdr: read_committed_rom_header_from(&mut r),
+            app_init_ram: read_sparse_ram_from(&mut r),
+            leaf_proof: read_boxed_zk_proof(&mut r),
+        },
+        #[cfg(feature = "zk")]
+        9 => RecursionInput::StepIvcZkCommittedRom {
+            verifier_rom_hdr: read_committed_rom_header_from(&mut r),
+            verifier_init_ram: read_sparse_ram_from(&mut r),
+            prev_stmt: read_recursion_stmt_from(&mut r),
+            prev_proof: read_boxed_zk_proof(&mut r),
+            app_rom_hdr: read_committed_rom_header_from(&mut r),
             app_init_ram: read_sparse_ram_from(&mut r),
             leaf_proof: read_boxed_zk_proof(&mut r),
         },

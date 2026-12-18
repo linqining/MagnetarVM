@@ -22,7 +22,7 @@ use magnetar_fast::virtual_spartan::eval_combined_base_matrices;
 use magnetar_fast::zk_sumcheck::{ZkSmallVectorProof, ZkSumcheckProof};
 use magnetar_spec::syscall::{
     SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_GF128_MUL16, SYS_HINT, SYS_HINT_LEN,
-    SYS_KECCAK_PERMUTE, SYS_SHA256_COMPRESS,
+    SYS_KECCAK_PERMUTE, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_SHA256_COMPRESS,
 };
 use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
 use magnetar_verifier_guest::ligerito::{GuestLigeritoConfig, GuestLevelProof};
@@ -291,6 +291,18 @@ fn full_rv64im_and_all_precompiles_parity_and_tamper() {
     for i in 0..4u32 {
         init_pairs.push((110 + i, 0xaa00 + i as u64));
     }
+    // MUL32_8 operands: a at word 158..162 (+1264), b at word 162..166 (+1296), dst at word 150..158 (+1200)
+    for k in 0..4u32 {
+        init_pairs.push((158 + k, (0x1234_0001u64 + k as u64) | ((0x5678_0002u64 + k as u64) << 32)));
+        init_pairs.push((162 + k, (0x9abc_0003u64 + k as u64) | ((0x0def_0004u64 + k as u64) << 32)));
+    }
+    // NTT_BFLY8 operands: u at word 174..178 (+1392), b at word 178..182 (+1424), zeta+limb at word 182..187 (+1456), dst at word 166..174 (+1328)
+    for k in 0..4u32 {
+        init_pairs.push((174 + k, (1000u64 + k as u64) | ((2000u64 + k as u64) << 32)));
+        init_pairs.push((178 + k, (3000u64 + k as u64) | ((4000u64 + k as u64) << 32)));
+        init_pairs.push((182 + k, (5000u64 + k as u64) | ((6000u64 + k as u64) << 32)));
+    }
+    init_pairs.push((186, 1)); // limb = 1 (Q1)
 
     let init = SparseInitialRam::from_pairs(init_pairs);
     let mut hint_tape = HintTape::new(vec![0x1122_3344_5566_7788]);
@@ -338,6 +350,19 @@ fn full_rv64im_and_all_precompiles_parity_and_tamper() {
         enc(Op::Addi, 12, 5, 0, 608, 0),
         enc(Op::Addi, 17, 0, 0, SYS_GF128_MUL16 as i64, 0),
         enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // MUL32_8 (dst=1200, a=1264, b=1296)
+        enc(Op::Addi, 10, 5, 0, 1200, 0),
+        enc(Op::Addi, 11, 5, 0, 1264, 0),
+        enc(Op::Addi, 12, 5, 0, 1296, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_MUL32_8 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // NTT_BFLY8 (dst=1328, u=1392, b=1424, zeta+limb=1456)
+        enc(Op::Addi, 10, 5, 0, 1328, 0),
+        enc(Op::Addi, 11, 5, 0, 1392, 0),
+        enc(Op::Addi, 12, 5, 0, 1424, 0),
+        enc(Op::Addi, 13, 5, 0, 1456, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_NTT_BFLY8 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
         // Exit
         enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
         enc(Op::Ecall, 0, 0, 0, 0, 0),
@@ -348,7 +373,7 @@ fn full_rv64im_and_all_precompiles_parity_and_tamper() {
         ram_base,
         ram_size: 1 << 19,
         stack_top: ram_base + (1 << 19),
-        max_cycles: 1024,
+        max_cycles: 2048,
     };
     let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
     assert!(rom.uses_muldiv());
@@ -357,9 +382,11 @@ fn full_rv64im_and_all_precompiles_parity_and_tamper() {
     assert!(rom.precompile_cfg.gf128);
     assert!(rom.precompile_cfg.gf128_dot);
     assert!(rom.precompile_cfg.gf128_mul16);
+    assert!(rom.precompile_cfg.mul32_8);
+    assert!(rom.precompile_cfg.ntt_bfly8);
     assert!(rom.precompile_cfg.hint);
 
-    let trace = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape, 1024).unwrap();
+    let trace = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape, 2048).unwrap();
     let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
     let (proof, _) = prove_magnetar(&rom, trace, Some(&r1cs)).unwrap();
     verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
@@ -421,6 +448,26 @@ fn full_rv64im_and_all_precompiles_parity_and_tamper() {
         .as_mut()
         .unwrap()
         .gf128_mul16_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.precompiles
+        .as_mut()
+        .unwrap()
+        .mul32_8_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&p)).unwrap()).is_err());
+
+    let mut p = proof.clone();
+    p.precompiles
+        .as_mut()
+        .unwrap()
+        .ntt_bfly8_proof
         .as_mut()
         .unwrap()
         .row_w_eval += Gf128::ONE;
@@ -797,6 +844,16 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
     for i in 0..4u32 {
         init_pairs.push((110 + i, 0xaa00 + i as u64));
     }
+    for k in 0..4u32 {
+        init_pairs.push((158 + k, (0x1234_0001u64 + k as u64) | ((0x5678_0002u64 + k as u64) << 32)));
+        init_pairs.push((162 + k, (0x9abc_0003u64 + k as u64) | ((0x0def_0004u64 + k as u64) << 32)));
+    }
+    for k in 0..4u32 {
+        init_pairs.push((174 + k, (1000u64 + k as u64) | ((2000u64 + k as u64) << 32)));
+        init_pairs.push((178 + k, (3000u64 + k as u64) | ((4000u64 + k as u64) << 32)));
+        init_pairs.push((182 + k, (5000u64 + k as u64) | ((6000u64 + k as u64) << 32)));
+    }
+    init_pairs.push((186, 0)); // limb = 0 (Q0)
 
     let init = SparseInitialRam::from_pairs(init_pairs);
     let mut hint_tape1 = HintTape::new(vec![0x1122_3344_5566_7788]);
@@ -835,6 +892,17 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
         enc(Op::Addi, 12, 5, 0, 608, 0),
         enc(Op::Addi, 17, 0, 0, SYS_GF128_MUL16 as i64, 0),
         enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 1200, 0),
+        enc(Op::Addi, 11, 5, 0, 1264, 0),
+        enc(Op::Addi, 12, 5, 0, 1296, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_MUL32_8 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 10, 5, 0, 1328, 0),
+        enc(Op::Addi, 11, 5, 0, 1392, 0),
+        enc(Op::Addi, 12, 5, 0, 1424, 0),
+        enc(Op::Addi, 13, 5, 0, 1456, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_NTT_BFLY8 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
         enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
         enc(Op::Ecall, 0, 0, 0, 0, 0),
     ];
@@ -844,7 +912,7 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
         ram_base,
         ram_size: 1 << 19,
         stack_top: ram_base + (1 << 19),
-        max_cycles: 1024,
+        max_cycles: 2048,
     };
     let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
     let crom = CommittedRom::from_rom(&rom).unwrap();
@@ -855,7 +923,7 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
     let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
 
     // 1. Inline ROM ZK host <-> guest parity
-    let trace1 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape1, 1024).unwrap();
+    let trace1 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape1, 2048).unwrap();
     let mut rng1 = HostZkRng::from_seed([0x51u8; 32]);
     let (proof1, _) = prove_magnetar_zk(&rom, trace1, Some(&r1cs), &mut rng1).unwrap();
     verify_magnetar_zk(&rom, &init, &proof1, Some(&r1cs)).unwrap();
@@ -877,7 +945,7 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
     assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &bad_bp).is_err());
 
     // 2. CommittedRom ZK host <-> guest parity
-    let trace2 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape2, 1024).unwrap();
+    let trace2 = execute_compact_sparse_with_hints(&rom, &init, &mut hint_tape2, 2048).unwrap();
     let mut rng2 = HostZkRng::from_seed([0x62u8; 32]);
     let (proof2, _) = prove_magnetar_zk_with_rom(&rom, &crom, trace2, Some(&r1cs), &mut rng2).unwrap();
     verify_magnetar_zk_committed_rom(&crom.header, &init, &proof2, Some(&r1cs)).unwrap();
@@ -889,4 +957,560 @@ fn magnetar_zk_guest_parity_inline_and_committed_rom() {
     bad_rom_open.rom_opening.as_mut().unwrap().rom_point_eval =
         bad_rom_open.rom_opening.as_ref().unwrap().rom_point_eval + GuestGf128::ONE;
     assert!(verify_magnetar_zk_guest_committed_rom(&g_hdr, &g_ram, &bad_rom_open).is_err());
+}
+
+/// Build a tiny RV64I program that reads 4 u64 words from `SYS_HINT`, commits them
+/// via `SYS_COMMIT`, and exits. `extra_nops` lets lift vs join mock VKs have distinct ROM digests.
+fn build_mock_verifier_rom(extra_nops: usize) -> (magnetar_fast::rv64i::PreprocessedRom, CommittedRom, SparseInitialRam) {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    let mut prog = vec![
+        enc(Op::Lui, 5, 0, 0, ram_base as i64, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+    ];
+    for i in 0..4i64 {
+        prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+        prog.push(enc(Op::Sd, 0, 5, 10, i * 8, 0));
+    }
+    for _ in 0..extra_nops {
+        prog.push(enc(Op::Addi, 0, 0, 0, 0, 0));
+    }
+    prog.push(enc(Op::Addi, 10, 5, 0, 0, 0));
+    prog.push(enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0));
+    prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+    prog.push(enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0));
+    prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 11,
+        stack_top: ram_base + (1 << 11),
+        max_cycles: 256,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 8).unwrap();
+    let crom = CommittedRom::from_rom(&rom).unwrap();
+    (rom, crom, SparseInitialRam::new())
+}
+
+fn digest_to_words(d: &[u8; 32]) -> Vec<u64> {
+    (0..4)
+        .map(|i| u64::from_le_bytes(d[i * 8..(i + 1) * 8].try_into().unwrap()))
+        .collect()
+}
+
+fn build_multi_segment_cont_app() -> (
+    magnetar_fast::rv64i::PreprocessedRom,
+    SparseInitialRam,
+    Vec<u64>,
+) {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    let ram_addr_bits = 12;
+    // Reads 2 secret hints, loops 10 times incrementing RAM[base+64] across >= 3 segments
+    // (window_log_cycles = 5 => 32 cycles/segment), commits digest at ram_base, exits.
+    let prog = vec![
+        enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 5, 10, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Add, 6, 5, 10, 0, 0),
+        enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+        enc(Op::Sd, 0, 10, 6, 64, 0),
+        enc(Op::Addi, 8, 0, 0, 11, 0),
+        // loop_head (idx 10):
+        enc(Op::Ld, 7, 10, 0, 64, 0),
+        enc(Op::Addi, 7, 7, 0, 1, 0),
+        enc(Op::Sd, 0, 10, 7, 64, 0),
+        enc(Op::Addi, 8, 8, 0, -1, 0),
+        enc(Op::Bne, 0, 8, 0, -16, 0),
+        enc(Op::Ld, 7, 10, 0, 64, 0),
+        enc(Op::Ld, 9, 10, 0, 128, 0), // untouched init_ram word (idx 16)
+        enc(Op::Add, 7, 7, 9, 0, 0),
+        enc(Op::Sd, 0, 10, 7, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << (ram_addr_bits + 3),
+        stack_top: ram_base + (1 << (ram_addr_bits + 3)),
+        max_cycles: 512,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, ram_addr_bits).unwrap();
+    let init_ram = SparseInitialRam::from_pairs(vec![(16, 0x1000), (99, 0xfeed_face)]);
+    (rom, init_ram, vec![17, 25])
+}
+
+fn guest_to_host_cont_stmt(
+    s: &magnetar_verifier_guest::mem_cont::ContinuationStatement,
+) -> magnetar_fast::tree_recursion::ContinuationStatement {
+    magnetar_fast::tree_recursion::ContinuationStatement {
+        leaf_verifier_rom_digest: s.leaf_verifier_rom_digest,
+        leaf_verifier_init_ram_digest: s.leaf_verifier_init_ram_digest,
+        verifier_rom_digest: s.verifier_rom_digest,
+        verifier_init_ram_digest: s.verifier_init_ram_digest,
+        app_rom_digest: s.app_rom_digest,
+        app_init_ram_digest: s.app_init_ram_digest,
+        window_log_cycles: s.window_log_cycles,
+        total_segments: s.total_segments,
+        start_seg_idx: s.start_seg_idx,
+        end_seg_idx: s.end_seg_idx,
+        start_mpc: s.start_mpc,
+        final_mpc: s.final_mpc,
+        next_mpc: s.next_mpc,
+        is_finalized: s.is_finalized,
+        start_regs_digest: s.start_regs_digest,
+        end_regs_digest: s.end_regs_digest,
+        cm_root: s.cm_root,
+        global_ch_digest: s.global_ch_digest,
+        read_prod: s.read_prod,
+        write_prod: s.write_prod,
+        pub_io_digest: s.pub_io_digest,
+    }
+}
+
+#[test]
+fn p1_continuation_guest_parity_and_tamper_nonzk() {
+    use magnetar_fast::continuation::{
+        derive_mem_cont_challenges_tree, fold_continuation_cm_tree, leaf_continuation_cm,
+        prove_segmented_with_hints_tree, verify_segmented_tree,
+    };
+    use magnetar_fast::guest_wire::{
+        encode_continuation_statement, encode_finalize_cont_bytes, encode_merge_cont_bytes,
+        encode_wrap_cont_seg_bytes,
+    };
+    use magnetar_fast::magnetar::{committed_rom_digest, rom_digest};
+    use magnetar_fast::rv64i::execute_to_halt_auto_pad;
+    use magnetar_fast::tree_recursion::prove_committed_magnetar_with_rom_commitment;
+    use magnetar_verifier_guest::mem_cont::{
+        decode_continuation_statement, execute_cont_recursion_nonzk_from_reader,
+    };
+    use magnetar_verifier_guest::proof_types::WireReader;
+
+    let (app_rom, app_init_ram, hint_words) = build_multi_segment_cont_app();
+    let mut hints = HintTape::new(hint_words);
+    let (seg_proof, _) =
+        prove_segmented_with_hints_tree(&app_rom, &app_init_ram, &mut hints, 5, 16)
+            .expect("prove_segmented_with_hints_tree");
+    assert!(
+        seg_proof.segments.len() >= 3,
+        "expected >= 3 segments to exercise odd-tail tree merge, got {}",
+        seg_proof.segments.len()
+    );
+    verify_segmented_tree(&app_rom, &app_init_ram, &seg_proof).expect("host verify_segmented_tree");
+
+    let (lift_rom, lift_crom, lift_ram) = build_mock_verifier_rom(0);
+    let (join_rom, join_crom, join_ram) = build_mock_verifier_rom(2);
+    let lift_rom_d = committed_rom_digest(&lift_crom.header);
+    let lift_ram_d = lift_ram.digest(lift_rom.ram_addr_bits);
+    let join_rom_d = committed_rom_digest(&join_crom.header);
+    let join_ram_d = join_ram.digest(join_rom.ram_addr_bits);
+    let app_rom_d = rom_digest(&app_rom);
+    let app_ram_d = app_init_ram.digest(app_rom.ram_addr_bits);
+    let s_count = seg_proof.segments.len() as u64;
+
+    let leaf_cms: Vec<[u8; 32]> = seg_proof
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(s, seg)| {
+            leaf_continuation_cm(s as u64, &seg.boundary.digest(), &seg.proof.commitment.root)
+        })
+        .collect();
+    let cm_root = fold_continuation_cm_tree(&leaf_cms);
+    let global_ch = derive_mem_cont_challenges_tree(
+        &app_rom_d,
+        &app_ram_d,
+        s_count,
+        &cm_root,
+        &seg_proof.mem_scrub.commitment.root,
+    );
+
+    let prove_mock = |is_leaf: bool, digest: &[u8; 32]| {
+        let (r, cr, ir) = if is_leaf {
+            (&lift_rom, &lift_crom, &lift_ram)
+        } else {
+            (&join_rom, &join_crom, &join_ram)
+        };
+        let mut h = HintTape::new(digest_to_words(digest));
+        let exec = execute_to_halt_auto_pad(r, ir, &mut h, 256).unwrap();
+        prove_committed_magnetar_with_rom_commitment(r, Some(cr), exec, None)
+            .unwrap()
+            .0
+    };
+
+    // 1. Tag 0: WrapContSeg on every segment
+    let mut layer = Vec::new();
+    for seg in &seg_proof.segments {
+        let bytes = encode_wrap_cont_seg_bytes(
+            &lift_rom_d,
+            &lift_ram_d,
+            &join_rom_d,
+            &join_ram_d,
+            &app_rom,
+            &app_ram_d,
+            seg_proof.window_log_cycles as u64,
+            s_count,
+            &global_ch,
+            seg,
+        );
+        let mut r = WireReader::new(&bytes);
+        let g_stmt = execute_cont_recursion_nonzk_from_reader(&mut r)
+            .expect("guest tag 0 WrapContSeg failed");
+        let h_stmt = guest_to_host_cont_stmt(&g_stmt);
+        assert_eq!(g_stmt.digest(), h_stmt.digest());
+        assert_eq!(
+            decode_continuation_statement(&encode_continuation_statement(&h_stmt)).unwrap(),
+            g_stmt
+        );
+        let mock_proof = prove_mock(true, &h_stmt.digest());
+        layer.push((h_stmt, mock_proof));
+    }
+
+    // Tamper tag 0: m_init_eval and global_ch
+    {
+        let mut bad_seg = seg_proof.segments[0].clone();
+        bad_seg.mem_cont.m_init_eval += Gf128::ONE;
+        let bytes = encode_wrap_cont_seg_bytes(
+            &lift_rom_d,
+            &lift_ram_d,
+            &join_rom_d,
+            &join_ram_d,
+            &app_rom,
+            &app_ram_d,
+            seg_proof.window_log_cycles as u64,
+            s_count,
+            &global_ch,
+            &bad_seg,
+        );
+        assert!(execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bytes)).is_err());
+
+        let mut bad_ch = global_ch;
+        bad_ch.gamma += Gf128::ONE;
+        let bytes2 = encode_wrap_cont_seg_bytes(
+            &lift_rom_d,
+            &lift_ram_d,
+            &join_rom_d,
+            &join_ram_d,
+            &app_rom,
+            &app_ram_d,
+            seg_proof.window_log_cycles as u64,
+            s_count,
+            &bad_ch,
+            &seg_proof.segments[0],
+        );
+        assert!(execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bytes2)).is_err());
+    }
+
+    // Tamper tag 1: mismatched boundary `next_mpc` between adjacent segments
+    {
+        let mut bad_left = layer[0].0;
+        bad_left.next_mpc ^= 1;
+        let bad_left_proof = prove_mock(true, &bad_left.digest());
+        let bytes = encode_merge_cont_bytes(
+            &join_crom.header,
+            &join_ram,
+            Some((&lift_crom.header, &lift_ram)),
+            &bad_left,
+            &bad_left_proof,
+            &layer[1].0,
+            &layer[1].1,
+        );
+        assert!(execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bytes)).is_err());
+    }
+
+    // 2. Tag 1: Balanced binary-tree MergeCont folding (exercises both leaf+leaf and join+leaf!)
+    while layer.len() > 1 {
+        let mut next = Vec::new();
+        let mut it = layer.into_iter();
+        while let Some(left) = it.next() {
+            if let Some(right) = it.next() {
+                let needs_leaf = (left.0.end_seg_idx - left.0.start_seg_idx == 1)
+                    || (right.0.end_seg_idx - right.0.start_seg_idx == 1);
+                let opt_leaf = if needs_leaf {
+                    Some((&lift_crom.header, &lift_ram))
+                } else {
+                    None
+                };
+                let bytes = encode_merge_cont_bytes(
+                    &join_crom.header,
+                    &join_ram,
+                    opt_leaf,
+                    &left.0,
+                    &left.1,
+                    &right.0,
+                    &right.1,
+                );
+                let g_stmt = execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bytes))
+                    .expect("guest tag 1 MergeCont failed");
+                let h_stmt = guest_to_host_cont_stmt(&g_stmt);
+                assert_eq!(g_stmt.digest(), h_stmt.digest());
+                let mock_proof = prove_mock(false, &h_stmt.digest());
+                next.push((h_stmt, mock_proof));
+            } else {
+                next.push(left);
+            }
+        }
+        layer = next;
+    }
+
+    let (acc_stmt, acc_proof) = layer.into_iter().next().unwrap();
+    assert_eq!(acc_stmt.cm_root, cm_root);
+    assert_eq!(acc_stmt.pub_io_digest, seg_proof.public_io_digest);
+
+    // 3. Tag 2: FinalizeCont with real MemScrubProof
+    let fin_bytes = encode_finalize_cont_bytes(
+        &join_crom.header,
+        &join_ram,
+        None,
+        &acc_stmt,
+        &acc_proof,
+        &app_init_ram,
+        app_rom.ram_addr_bits,
+        &seg_proof.mem_scrub,
+    );
+    let final_g_stmt = execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&fin_bytes))
+        .expect("guest tag 2 FinalizeCont failed");
+    assert_eq!(final_g_stmt.is_finalized, 1);
+    assert_eq!(final_g_stmt.start_seg_idx, 0);
+    assert_eq!(final_g_stmt.end_seg_idx, s_count);
+    assert_eq!(final_g_stmt.pub_io_digest, seg_proof.public_io_digest);
+
+    // Tamper tag 2: corrupted MemScrub & corrupted read_prod
+    let mut bad_scrub = seg_proof.mem_scrub.clone();
+    bad_scrub.init_ram_eval += Gf128::ONE;
+    let bad_fin1 = encode_finalize_cont_bytes(
+        &join_crom.header,
+        &join_ram,
+        None,
+        &acc_stmt,
+        &acc_proof,
+        &app_init_ram,
+        app_rom.ram_addr_bits,
+        &bad_scrub,
+    );
+    assert!(execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bad_fin1)).is_err());
+
+    let mut bad_acc = acc_stmt;
+    bad_acc.read_prod[0] ^= 1;
+    let bad_acc_proof = prove_mock(false, &bad_acc.digest());
+    let bad_fin2 = encode_finalize_cont_bytes(
+        &join_crom.header,
+        &join_ram,
+        None,
+        &bad_acc,
+        &bad_acc_proof,
+        &app_init_ram,
+        app_rom.ram_addr_bits,
+        &seg_proof.mem_scrub,
+    );
+    assert!(execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bad_fin2)).is_err());
+}
+
+#[test]
+fn p1_continuation_guest_parity_and_tamper_zk() {
+    use magnetar_fast::continuation::{
+        derive_mem_cont_challenges_tree, fold_continuation_cm_tree, leaf_continuation_cm,
+        prove_segmented_with_hints_zk_tree, verify_segmented_zk_tree,
+    };
+    use magnetar_fast::guest_wire::{
+        encode_finalize_cont_zk_bytes, encode_merge_cont_zk_bytes, encode_wrap_cont_seg_zk_bytes,
+    };
+    use magnetar_fast::magnetar::{committed_rom_digest, rom_digest};
+    use magnetar_fast::rv64i::execute_to_halt_auto_pad;
+    use magnetar_fast::tree_recursion::prove_committed_magnetar_zk_with_rom_commitment;
+    use magnetar_verifier_guest::mem_cont::execute_cont_recursion_zk_from_reader;
+    use magnetar_verifier_guest::proof_types::WireReader;
+
+    let (app_rom, app_init_ram, hint_words) = build_multi_segment_cont_app();
+    let mut hints = HintTape::new(hint_words);
+    let mut rng = HostZkRng::from_seed([0x99u8; 32]);
+    let (seg_proof, _) =
+        prove_segmented_with_hints_zk_tree(&app_rom, &app_init_ram, &mut hints, 5, 16, &mut rng)
+            .expect("prove_segmented_with_hints_zk_tree");
+    assert!(seg_proof.segments.len() >= 3);
+    verify_segmented_zk_tree(&app_rom, &app_init_ram, &seg_proof)
+        .expect("host verify_segmented_zk_tree");
+
+    let (lift_rom, lift_crom, lift_ram) = build_mock_verifier_rom(1);
+    let (join_rom, join_crom, join_ram) = build_mock_verifier_rom(3);
+    let lift_rom_d = committed_rom_digest(&lift_crom.header);
+    let lift_ram_d = lift_ram.digest(lift_rom.ram_addr_bits);
+    let join_rom_d = committed_rom_digest(&join_crom.header);
+    let join_ram_d = join_ram.digest(join_rom.ram_addr_bits);
+    let app_rom_d = rom_digest(&app_rom);
+    let app_ram_d = app_init_ram.digest(app_rom.ram_addr_bits);
+    let s_count = seg_proof.segments.len() as u64;
+
+    let leaf_cms: Vec<[u8; 32]> = seg_proof
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(s, seg)| {
+            leaf_continuation_cm(
+                s as u64,
+                &seg.boundary_commitment.digest,
+                &seg.proof.commitment.root,
+            )
+        })
+        .collect();
+    let cm_root = fold_continuation_cm_tree(&leaf_cms);
+    let global_ch = derive_mem_cont_challenges_tree(
+        &app_rom_d,
+        &app_ram_d,
+        s_count,
+        &cm_root,
+        &seg_proof.mem_scrub.commitment.root,
+    );
+
+    let mut prove_mock_zk = |is_leaf: bool, digest: &[u8; 32]| {
+        let (r, cr, ir) = if is_leaf {
+            (&lift_rom, &lift_crom, &lift_ram)
+        } else {
+            (&join_rom, &join_crom, &join_ram)
+        };
+        let mut h = HintTape::new(digest_to_words(digest));
+        let exec = execute_to_halt_auto_pad(r, ir, &mut h, 256).unwrap();
+        prove_committed_magnetar_zk_with_rom_commitment(r, Some(cr), exec, None, &mut rng)
+            .unwrap()
+            .0
+    };
+
+    // 1. Tag 3: WrapContSegZk on every segment
+    let mut layer = Vec::new();
+    for seg in &seg_proof.segments {
+        let bytes = encode_wrap_cont_seg_zk_bytes(
+            &lift_rom_d,
+            &lift_ram_d,
+            &join_rom_d,
+            &join_ram_d,
+            &app_rom,
+            &app_ram_d,
+            seg_proof.window_log_cycles as u64,
+            s_count,
+            &global_ch,
+            seg,
+        );
+        let g_stmt = execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bytes))
+            .expect("guest tag 3 WrapContSegZk failed");
+        let h_stmt = guest_to_host_cont_stmt(&g_stmt);
+        assert_eq!(g_stmt.digest(), h_stmt.digest());
+        let mock_proof = prove_mock_zk(true, &h_stmt.digest());
+        layer.push((h_stmt, mock_proof));
+    }
+
+    // Tamper tag 3: salted boundary commitment and m_init_eval
+    {
+        let mut bad_seg = seg_proof.segments[0].clone();
+        bad_seg.boundary_commitment.digest[0] ^= 1;
+        let bytes = encode_wrap_cont_seg_zk_bytes(
+            &lift_rom_d,
+            &lift_ram_d,
+            &join_rom_d,
+            &join_ram_d,
+            &app_rom,
+            &app_ram_d,
+            seg_proof.window_log_cycles as u64,
+            s_count,
+            &global_ch,
+            &bad_seg,
+        );
+        assert!(execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bytes)).is_err());
+
+        let mut bad_m0 = seg_proof.segments[0].clone();
+        bad_m0.mem_cont.m_init_eval += Gf128::ONE;
+        let bytes2 = encode_wrap_cont_seg_zk_bytes(
+            &lift_rom_d,
+            &lift_ram_d,
+            &join_rom_d,
+            &join_ram_d,
+            &app_rom,
+            &app_ram_d,
+            seg_proof.window_log_cycles as u64,
+            s_count,
+            &global_ch,
+            &bad_m0,
+        );
+        assert!(execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bytes2)).is_err());
+    }
+
+    // 2. Tag 4: MergeContZk tree folding
+    while layer.len() > 1 {
+        let mut next = Vec::new();
+        let mut it = layer.into_iter();
+        while let Some(left) = it.next() {
+            if let Some(right) = it.next() {
+                let needs_leaf = (left.0.end_seg_idx - left.0.start_seg_idx == 1)
+                    || (right.0.end_seg_idx - right.0.start_seg_idx == 1);
+                let opt_leaf = if needs_leaf {
+                    Some((&lift_crom.header, &lift_ram))
+                } else {
+                    None
+                };
+                let bytes = encode_merge_cont_zk_bytes(
+                    &join_crom.header,
+                    &join_ram,
+                    opt_leaf,
+                    &left.0,
+                    &left.1,
+                    &right.0,
+                    &right.1,
+                );
+                let g_stmt = execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bytes))
+                    .expect("guest tag 4 MergeContZk failed");
+                let h_stmt = guest_to_host_cont_stmt(&g_stmt);
+                assert_eq!(g_stmt.digest(), h_stmt.digest());
+                let mock_proof = prove_mock_zk(false, &h_stmt.digest());
+                next.push((h_stmt, mock_proof));
+            } else {
+                next.push(left);
+            }
+        }
+        layer = next;
+    }
+
+    let (acc_stmt, acc_proof) = layer.into_iter().next().unwrap();
+    assert_eq!(acc_stmt.cm_root, cm_root);
+    assert_eq!(acc_stmt.pub_io_digest, seg_proof.public_io_digest);
+
+    // 3. Tag 5: FinalizeContZk with real MemScrubZkProof
+    let fin_bytes = encode_finalize_cont_zk_bytes(
+        &join_crom.header,
+        &join_ram,
+        None,
+        &acc_stmt,
+        &acc_proof,
+        &app_init_ram,
+        app_rom.ram_addr_bits,
+        &seg_proof.mem_scrub,
+    );
+    let final_g_stmt = execute_cont_recursion_zk_from_reader(&mut WireReader::new(&fin_bytes))
+        .expect("guest tag 5 FinalizeContZk failed");
+    assert_eq!(final_g_stmt.is_finalized, 1);
+    assert_eq!(final_g_stmt.start_seg_idx, 0);
+    assert_eq!(final_g_stmt.end_seg_idx, s_count);
+    assert_eq!(final_g_stmt.pub_io_digest, seg_proof.public_io_digest);
+
+    // Tamper tag 5: corrupted MemScrubZkProof
+    let mut bad_scrub = seg_proof.mem_scrub.clone();
+    bad_scrub.init_ram_eval += Gf128::ONE;
+    let bad_fin = encode_finalize_cont_zk_bytes(
+        &join_crom.header,
+        &join_ram,
+        None,
+        &acc_stmt,
+        &acc_proof,
+        &app_init_ram,
+        app_rom.ram_addr_bits,
+        &bad_scrub,
+    );
+    assert!(execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bad_fin)).is_err());
 }

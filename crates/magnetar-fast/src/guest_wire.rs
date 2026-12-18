@@ -1,21 +1,27 @@
 //! Canonical little-endian binary wire encoders for `magnetar-verifier-guest`.
 
 use crate::bus::{BusLeafProof, GrandProductProof};
-use crate::continuation::DeltaLinkProof;
+use crate::continuation::{DeltaLinkProof, SegmentBoundary, SegmentProof, SegmentZkProof};
 use crate::field::Gf128;
 use crate::ligerito::{LevelProof, LigeritoConfig, LigeritoProof, LigeritoZkProof};
 use crate::magnetar::{
     CommittedRomHeader, MagnetarMulDivProof, MagnetarPrecompilesProof, MagnetarProof,
     MagnetarZkProof, RomOpeningProof,
 };
+use crate::mem_cont::{
+    MemContChallenges, MemContSegmentProof, MemGpHalfProof, MemScrubProof, MemScrubZkProof,
+    MemTableProof, TableMProof,
+};
 use crate::merkle::PrunedMerkleProof;
 use crate::mosaic::{MosaicProof, MosaicZkSharedProof};
-use crate::precompile::{CoprocBusHalfProof, CoprocProof};
+use crate::precompile::{CoprocBusHalfProof, CoprocProof, CoprocR1csProof};
 use crate::router::{ShiftRouterProof, StoreRouterProof};
 use crate::rv64i::{HintTape, PreprocessedRom, ShiftOp, StoreKind, NUM_VIRTUAL_REGS};
 use crate::sparse_ram::SparseInitialRam;
 use crate::sumcheck::SumcheckProof;
-use crate::tree_recursion::{CommittedProof, CommittedZkProof, RecursionStatement};
+use crate::tree_recursion::{
+    CommittedProof, CommittedZkProof, ContinuationStatement, RecursionStatement,
+};
 use crate::twist_shout::{
     AddrBitsProof, AddrVirtProof, BinaryShoutProof, BinaryTwistProof, OneHotProof,
 };
@@ -275,6 +281,8 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
     w.write_bool(rom.precompile_cfg.gf128);
     w.write_bool(rom.precompile_cfg.gf128_dot);
     w.write_bool(rom.precompile_cfg.gf128_mul16);
+    w.write_bool(rom.precompile_cfg.mul32_8);
+    w.write_bool(rom.precompile_cfg.ntt_bfly8);
     w.write_bool(rom.precompile_cfg.hint);
     let has_dma_ops = !rom.dma_ops.is_empty();
     w.write_bool(has_dma_ops);
@@ -396,6 +404,8 @@ fn write_magnetar_core(
         w.write_option(&pre.gf128_proof, write_coproc);
         w.write_option(&pre.gf128_dot_proof, write_coproc);
         w.write_option(&pre.gf128_mul16_proof, write_coproc);
+        w.write_option(&pre.mul32_8_proof, write_coproc);
+        w.write_option(&pre.ntt_bfly8_proof, write_coproc);
     });
 
     write_sumcheck(w, &bytecode_shout.read_proof);
@@ -455,6 +465,8 @@ fn write_committed_rom_header(w: &mut WireWriter, hdr: &CommittedRomHeader) {
     w.write_bool(hdr.precompile_cfg.gf128);
     w.write_bool(hdr.precompile_cfg.gf128_dot);
     w.write_bool(hdr.precompile_cfg.gf128_mul16);
+    w.write_bool(hdr.precompile_cfg.mul32_8);
+    w.write_bool(hdr.precompile_cfg.ntt_bfly8);
     w.write_bool(hdr.precompile_cfg.hint);
     w.write_bool(hdr.uses_muldiv);
     w.write_hash(&hdr.rom_commitment.root);
@@ -780,4 +792,561 @@ pub fn encode_step_ivc_zk_hint(
     write_sparse_ram(&mut w, app_init_ram);
     write_committed_zk_proof(&mut w, leaf_proof);
     payload_to_hint_tape(&w.buf)
+}
+
+/// Hint encoder for bare-metal `WrapLeafCommittedRom` (`tag = 6`, succinct O(1) app ROM header).
+pub fn encode_wrap_leaf_committed_rom_hint(
+    verifier_rom_digest: &[u8; 32],
+    verifier_init_ram_digest: &[u8; 32],
+    app_rom_hdr: &CommittedRomHeader,
+    app_init_ram: &SparseInitialRam,
+    leaf_proof: &CommittedProof,
+) -> HintTape {
+    let mut w = WireWriter::new(128 * 1024);
+    w.write_u8(6);
+    w.write_hash(verifier_rom_digest);
+    w.write_hash(verifier_init_ram_digest);
+    write_committed_rom_header(&mut w, app_rom_hdr);
+    write_sparse_ram(&mut w, app_init_ram);
+    write_committed_proof(&mut w, leaf_proof);
+    payload_to_hint_tape(&w.buf)
+}
+
+/// Hint encoder for bare-metal `StepIvcCommittedRom` (`tag = 7`, succinct O(1) app ROM header).
+pub fn encode_step_ivc_committed_rom_hint(
+    verifier_rom_hdr: &CommittedRomHeader,
+    verifier_init_ram: &SparseInitialRam,
+    prev_stmt: &RecursionStatement,
+    prev_proof: &CommittedProof,
+    app_rom_hdr: &CommittedRomHeader,
+    app_init_ram: &SparseInitialRam,
+    leaf_proof: &CommittedProof,
+) -> HintTape {
+    let mut w = WireWriter::new(512 * 1024);
+    w.write_u8(7);
+    write_committed_rom_header(&mut w, verifier_rom_hdr);
+    write_sparse_ram(&mut w, verifier_init_ram);
+    write_recursion_statement(&mut w, prev_stmt);
+    write_committed_proof(&mut w, prev_proof);
+    write_committed_rom_header(&mut w, app_rom_hdr);
+    write_sparse_ram(&mut w, app_init_ram);
+    write_committed_proof(&mut w, leaf_proof);
+    payload_to_hint_tape(&w.buf)
+}
+
+/// Hint encoder for bare-metal `WrapLeafZkCommittedRom` (`tag = 8`, succinct O(1) app ROM header).
+pub fn encode_wrap_leaf_zk_committed_rom_hint(
+    verifier_rom_digest: &[u8; 32],
+    verifier_init_ram_digest: &[u8; 32],
+    app_rom_hdr: &CommittedRomHeader,
+    app_init_ram: &SparseInitialRam,
+    leaf_proof: &CommittedZkProof,
+) -> HintTape {
+    let mut w = WireWriter::new(256 * 1024);
+    w.write_u8(8);
+    w.write_hash(verifier_rom_digest);
+    w.write_hash(verifier_init_ram_digest);
+    write_committed_rom_header(&mut w, app_rom_hdr);
+    write_sparse_ram(&mut w, app_init_ram);
+    write_committed_zk_proof(&mut w, leaf_proof);
+    payload_to_hint_tape(&w.buf)
+}
+
+/// Hint encoder for bare-metal `StepIvcZkCommittedRom` (`tag = 9`, succinct O(1) app ROM header).
+pub fn encode_step_ivc_zk_committed_rom_hint(
+    verifier_rom_hdr: &CommittedRomHeader,
+    verifier_init_ram: &SparseInitialRam,
+    prev_stmt: &RecursionStatement,
+    prev_proof: &CommittedZkProof,
+    app_rom_hdr: &CommittedRomHeader,
+    app_init_ram: &SparseInitialRam,
+    leaf_proof: &CommittedZkProof,
+) -> HintTape {
+    let mut w = WireWriter::new(1024 * 1024);
+    w.write_u8(9);
+    write_committed_rom_header(&mut w, verifier_rom_hdr);
+    write_sparse_ram(&mut w, verifier_init_ram);
+    write_recursion_statement(&mut w, prev_stmt);
+    write_committed_zk_proof(&mut w, prev_proof);
+    write_committed_rom_header(&mut w, app_rom_hdr);
+    write_sparse_ram(&mut w, app_init_ram);
+    write_committed_zk_proof(&mut w, leaf_proof);
+    payload_to_hint_tape(&w.buf)
+}
+
+// ============================================================================
+// P1: Continuation-to-Tree-Recursion Wire Encoders (Tags 0..5)
+// ============================================================================
+
+fn write_segment_boundary(w: &mut WireWriter, b: &SegmentBoundary) {
+    w.write_u64(b.seg_idx as u64);
+    w.write_usize(b.log_cycles);
+    w.write_u16(b.start_mpc);
+    w.write_u16(b.final_mpc);
+    w.write_u16(b.next_mpc);
+    for &r in &b.start_regs {
+        w.write_u64(r);
+    }
+    for &r in &b.end_regs {
+        w.write_u64(r);
+    }
+}
+
+fn write_mem_cont_challenges(w: &mut WireWriter, ch: &MemContChallenges) {
+    w.write_gf128(ch.gamma);
+    w.write_gf128_raw(&ch.beta);
+    w.write_gf128_raw(&ch.r_bit6);
+}
+
+fn write_continuation_statement(w: &mut WireWriter, s: &ContinuationStatement) {
+    w.write_hash(&s.leaf_verifier_rom_digest);
+    w.write_hash(&s.leaf_verifier_init_ram_digest);
+    w.write_hash(&s.verifier_rom_digest);
+    w.write_hash(&s.verifier_init_ram_digest);
+    w.write_hash(&s.app_rom_digest);
+    w.write_hash(&s.app_init_ram_digest);
+    w.write_u64(s.window_log_cycles);
+    w.write_u64(s.total_segments);
+    w.write_u64(s.start_seg_idx);
+    w.write_u64(s.end_seg_idx);
+    w.write_u16(s.start_mpc);
+    w.write_u16(s.final_mpc);
+    w.write_u16(s.next_mpc);
+    w.write_u8(s.is_finalized);
+    w.write_hash(&s.start_regs_digest);
+    w.write_hash(&s.end_regs_digest);
+    w.write_hash(&s.cm_root);
+    w.write_hash(&s.global_ch_digest);
+    w.write_u64(s.read_prod[0]);
+    w.write_u64(s.read_prod[1]);
+    w.write_u64(s.write_prod[0]);
+    w.write_u64(s.write_prod[1]);
+    w.write_hash(&s.pub_io_digest);
+}
+
+/// Canonical wire encoder for a [`ContinuationStatement`].
+pub fn encode_continuation_statement(s: &ContinuationStatement) -> Vec<u8> {
+    let mut w = WireWriter::new(400);
+    write_continuation_statement(&mut w, s);
+    w.buf
+}
+
+fn write_coproc_r1cs(w: &mut WireWriter, r: &CoprocR1csProof) {
+    w.write_usize(r.log_rows);
+    w.write_option(&r.s1_row_proof, write_sumcheck);
+    w.write_option(&r.s2_row_proof, write_sumcheck);
+    write_sumcheck(w, &r.cyc_proof);
+    w.write_gf128_raw(&r.cyc_evals);
+    write_sumcheck(w, &r.inner_col_proof);
+    w.write_gf128(r.row_w_eval);
+}
+
+fn write_mem_table(w: &mut WireWriter, t: &MemTableProof) {
+    w.write_usize(t.log_rows);
+    write_coproc_r1cs(w, &t.r1cs);
+    w.write_gf128(t.not_row0_eval);
+    w.write_gf128(t.shift_v_f);
+    write_sumcheck(w, &t.shift_sumcheck);
+    w.write_gf128(t.shift_f_addr);
+    w.write_gf128(t.shift_f_en);
+    w.write_gf128(t.shift_g_addr);
+    w.write_gf128(t.shift_g_en);
+    write_sumcheck(w, &t.oh_sc);
+    w.write_gf128_slice(&t.oh_evals);
+    w.write_gf128_slice(&t.addr_bit_evals);
+}
+
+fn write_table_m(w: &mut WireWriter, m: &TableMProof) {
+    write_sumcheck(w, &m.sc);
+    w.write_gf128(m.en_eval);
+    w.write_gf128_slice(&m.word_evals);
+    w.write_gf128_slice(&m.oh_evals);
+}
+
+fn write_mem_gp_half(w: &mut WireWriter, g: &MemGpHalfProof) {
+    w.write_gf128(g.root_prod);
+    write_grand_product(w, &g.gp);
+    write_bus_leaf(w, &g.leaf);
+    w.write_gf128_slice(&g.words);
+}
+
+fn write_mem_cont_segment(w: &mut WireWriter, m: &MemContSegmentProof) {
+    write_mem_table(w, &m.table);
+    write_sumcheck(w, &m.comp_sumcheck);
+    w.write_gf128(m.comp_v_ra);
+    w.write_gf128(m.comp_v_valid);
+    write_addr_virt(w, &m.comp_ra_virt);
+    write_sumcheck(w, &m.comp_valid_sc);
+    w.write_gf128(m.comp_valid_en);
+    w.write_gf128_slice(&m.comp_valid_oh);
+    w.write_gf128(m.m_init_eval);
+    write_table_m(w, &m.m_init_proof);
+    write_delta_link(w, &m.delta_link);
+    write_table_m(w, &m.delta_table_proof);
+    write_mem_gp_half(w, &m.read_bus);
+    write_mem_gp_half(w, &m.write_bus);
+}
+
+fn write_segment_proof(w: &mut WireWriter, s: &SegmentProof) {
+    write_segment_boundary(w, &s.boundary);
+    write_magnetar_proof(w, &s.proof);
+    w.write_option(&s.reg_end_link, write_delta_link);
+    write_mem_cont_segment(w, &s.mem_cont);
+}
+
+fn write_segment_zk_proof(w: &mut WireWriter, s: &SegmentZkProof) {
+    write_segment_boundary(w, &s.boundary);
+    w.write_hash(&s.boundary_salt);
+    w.write_hash(&s.boundary_commitment.digest);
+    write_magnetar_zk_proof(w, &s.proof);
+    w.write_option(&s.reg_end_link, write_delta_link);
+    write_mem_cont_segment(w, &s.mem_cont);
+}
+
+fn write_mem_scrub_proof(w: &mut WireWriter, s: &MemScrubProof) {
+    w.write_hash(&s.commitment.root);
+    w.write_usize(s.commitment.log_size);
+    write_mem_table(w, &s.table);
+    w.write_gf128(s.init_ram_eval);
+    write_table_m(w, &s.init_ram_proof);
+    write_mem_gp_half(w, &s.init_write_bus);
+    write_mem_gp_half(w, &s.final_read_bus);
+    write_mosaic_proof(w, &s.mosaic_proof);
+}
+
+fn write_mem_scrub_zk_proof(w: &mut WireWriter, s: &MemScrubZkProof) {
+    w.write_hash(&s.commitment.root);
+    w.write_usize(s.commitment.log_size);
+    w.write_hash(&s.cm_zk_aux);
+    w.write_usize(s.zk_aux_log_m);
+    w.write_usize(s.zk_num_rand_slots);
+    w.write_usize(s.zk_num_prods);
+    w.write_gf128_slice(&s.zk_sc_inits);
+    w.write_usize(s.zk_products.len());
+    for bp in &s.zk_products {
+        write_blinded_product(w, bp);
+    }
+    write_mem_table(w, &s.table);
+    w.write_gf128(s.init_ram_eval);
+    write_table_m(w, &s.init_ram_proof);
+    write_mem_gp_half(w, &s.init_write_bus);
+    write_mem_gp_half(w, &s.final_read_bus);
+    write_mosaic_zk_shared(w, &s.mosaic_zk_proof);
+    write_zk_small_vector(w, &s.zk_aux_proof);
+}
+
+fn write_opt_leaf_verifier(
+    w: &mut WireWriter,
+    opt: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+) {
+    match opt {
+        None => w.write_bool(false),
+        Some((hdr, ram)) => {
+            w.write_bool(true);
+            write_committed_rom_header(w, hdr);
+            write_sparse_ram(w, ram);
+        }
+    }
+}
+
+/// Raw wire payload for `WrapContSeg` (`tag = 0`, Non-ZK lift).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_wrap_cont_seg_bytes(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_digest: &[u8; 32],
+    join_verifier_init_ram_digest: &[u8; 32],
+    app_rom: &PreprocessedRom,
+    app_init_ram_digest: &[u8; 32],
+    window_log_cycles: u64,
+    total_segments: u64,
+    global_ch: &MemContChallenges,
+    seg: &SegmentProof,
+) -> Vec<u8> {
+    let mut w = WireWriter::new(256 * 1024);
+    w.write_u8(0);
+    w.write_hash(leaf_verifier_rom_digest);
+    w.write_hash(leaf_verifier_init_ram_digest);
+    w.write_hash(join_verifier_rom_digest);
+    w.write_hash(join_verifier_init_ram_digest);
+    write_rom(&mut w, app_rom);
+    w.write_hash(app_init_ram_digest);
+    w.write_u64(window_log_cycles);
+    w.write_u64(total_segments);
+    write_mem_cont_challenges(&mut w, global_ch);
+    write_segment_proof(&mut w, seg);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `WrapContSeg` (`tag = 0`, Non-ZK lift).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_wrap_cont_seg_hint(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_digest: &[u8; 32],
+    join_verifier_init_ram_digest: &[u8; 32],
+    app_rom: &PreprocessedRom,
+    app_init_ram_digest: &[u8; 32],
+    window_log_cycles: u64,
+    total_segments: u64,
+    global_ch: &MemContChallenges,
+    seg: &SegmentProof,
+) -> HintTape {
+    payload_to_hint_tape(&encode_wrap_cont_seg_bytes(
+        leaf_verifier_rom_digest,
+        leaf_verifier_init_ram_digest,
+        join_verifier_rom_digest,
+        join_verifier_init_ram_digest,
+        app_rom,
+        app_init_ram_digest,
+        window_log_cycles,
+        total_segments,
+        global_ch,
+        seg,
+    ))
+}
+
+/// Raw wire payload for `MergeCont` (`tag = 1`, Non-ZK join).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_merge_cont_bytes(
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    opt_leaf_verifier: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+    left_stmt: &ContinuationStatement,
+    left_proof: &CommittedProof,
+    right_stmt: &ContinuationStatement,
+    right_proof: &CommittedProof,
+) -> Vec<u8> {
+    let mut w = WireWriter::new(512 * 1024);
+    w.write_u8(1);
+    write_committed_rom_header(&mut w, join_verifier_rom_hdr);
+    write_sparse_ram(&mut w, join_verifier_init_ram);
+    write_opt_leaf_verifier(&mut w, opt_leaf_verifier);
+    write_continuation_statement(&mut w, left_stmt);
+    write_committed_proof(&mut w, left_proof);
+    write_continuation_statement(&mut w, right_stmt);
+    write_committed_proof(&mut w, right_proof);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `MergeCont` (`tag = 1`, Non-ZK join).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_merge_cont_hint(
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    opt_leaf_verifier: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+    left_stmt: &ContinuationStatement,
+    left_proof: &CommittedProof,
+    right_stmt: &ContinuationStatement,
+    right_proof: &CommittedProof,
+) -> HintTape {
+    payload_to_hint_tape(&encode_merge_cont_bytes(
+        join_verifier_rom_hdr,
+        join_verifier_init_ram,
+        opt_leaf_verifier,
+        left_stmt,
+        left_proof,
+        right_stmt,
+        right_proof,
+    ))
+}
+
+/// Raw wire payload for `FinalizeCont` (`tag = 2`, Non-ZK join).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_finalize_cont_bytes(
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    opt_leaf_verifier: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+    acc_stmt: &ContinuationStatement,
+    acc_proof: &CommittedProof,
+    app_init_ram: &SparseInitialRam,
+    ram_addr_bits: usize,
+    mem_scrub: &MemScrubProof,
+) -> Vec<u8> {
+    let mut w = WireWriter::new(512 * 1024);
+    w.write_u8(2);
+    write_committed_rom_header(&mut w, join_verifier_rom_hdr);
+    write_sparse_ram(&mut w, join_verifier_init_ram);
+    write_opt_leaf_verifier(&mut w, opt_leaf_verifier);
+    write_continuation_statement(&mut w, acc_stmt);
+    write_committed_proof(&mut w, acc_proof);
+    write_sparse_ram(&mut w, app_init_ram);
+    w.write_usize(ram_addr_bits);
+    write_mem_scrub_proof(&mut w, mem_scrub);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `FinalizeCont` (`tag = 2`, Non-ZK join).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_finalize_cont_hint(
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    opt_leaf_verifier: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+    acc_stmt: &ContinuationStatement,
+    acc_proof: &CommittedProof,
+    app_init_ram: &SparseInitialRam,
+    ram_addr_bits: usize,
+    mem_scrub: &MemScrubProof,
+) -> HintTape {
+    payload_to_hint_tape(&encode_finalize_cont_bytes(
+        join_verifier_rom_hdr,
+        join_verifier_init_ram,
+        opt_leaf_verifier,
+        acc_stmt,
+        acc_proof,
+        app_init_ram,
+        ram_addr_bits,
+        mem_scrub,
+    ))
+}
+
+/// Raw wire payload for `WrapContSegZk` (`tag = 3`, 120-bit ZK lift).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_wrap_cont_seg_zk_bytes(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_digest: &[u8; 32],
+    join_verifier_init_ram_digest: &[u8; 32],
+    app_rom: &PreprocessedRom,
+    app_init_ram_digest: &[u8; 32],
+    window_log_cycles: u64,
+    total_segments: u64,
+    global_ch: &MemContChallenges,
+    seg: &SegmentZkProof,
+) -> Vec<u8> {
+    let mut w = WireWriter::new(512 * 1024);
+    w.write_u8(3);
+    w.write_hash(leaf_verifier_rom_digest);
+    w.write_hash(leaf_verifier_init_ram_digest);
+    w.write_hash(join_verifier_rom_digest);
+    w.write_hash(join_verifier_init_ram_digest);
+    write_rom(&mut w, app_rom);
+    w.write_hash(app_init_ram_digest);
+    w.write_u64(window_log_cycles);
+    w.write_u64(total_segments);
+    write_mem_cont_challenges(&mut w, global_ch);
+    write_segment_zk_proof(&mut w, seg);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `WrapContSegZk` (`tag = 3`, 120-bit ZK lift).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_wrap_cont_seg_zk_hint(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_digest: &[u8; 32],
+    join_verifier_init_ram_digest: &[u8; 32],
+    app_rom: &PreprocessedRom,
+    app_init_ram_digest: &[u8; 32],
+    window_log_cycles: u64,
+    total_segments: u64,
+    global_ch: &MemContChallenges,
+    seg: &SegmentZkProof,
+) -> HintTape {
+    payload_to_hint_tape(&encode_wrap_cont_seg_zk_bytes(
+        leaf_verifier_rom_digest,
+        leaf_verifier_init_ram_digest,
+        join_verifier_rom_digest,
+        join_verifier_init_ram_digest,
+        app_rom,
+        app_init_ram_digest,
+        window_log_cycles,
+        total_segments,
+        global_ch,
+        seg,
+    ))
+}
+
+/// Raw wire payload for `MergeContZk` (`tag = 4`, 120-bit ZK join).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_merge_cont_zk_bytes(
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    opt_leaf_verifier: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+    left_stmt: &ContinuationStatement,
+    left_proof: &CommittedZkProof,
+    right_stmt: &ContinuationStatement,
+    right_proof: &CommittedZkProof,
+) -> Vec<u8> {
+    let mut w = WireWriter::new(1024 * 1024);
+    w.write_u8(4);
+    write_committed_rom_header(&mut w, join_verifier_rom_hdr);
+    write_sparse_ram(&mut w, join_verifier_init_ram);
+    write_opt_leaf_verifier(&mut w, opt_leaf_verifier);
+    write_continuation_statement(&mut w, left_stmt);
+    write_committed_zk_proof(&mut w, left_proof);
+    write_continuation_statement(&mut w, right_stmt);
+    write_committed_zk_proof(&mut w, right_proof);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `MergeContZk` (`tag = 4`, 120-bit ZK join).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_merge_cont_zk_hint(
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    opt_leaf_verifier: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+    left_stmt: &ContinuationStatement,
+    left_proof: &CommittedZkProof,
+    right_stmt: &ContinuationStatement,
+    right_proof: &CommittedZkProof,
+) -> HintTape {
+    payload_to_hint_tape(&encode_merge_cont_zk_bytes(
+        join_verifier_rom_hdr,
+        join_verifier_init_ram,
+        opt_leaf_verifier,
+        left_stmt,
+        left_proof,
+        right_stmt,
+        right_proof,
+    ))
+}
+
+/// Raw wire payload for `FinalizeContZk` (`tag = 5`, 120-bit ZK join).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_finalize_cont_zk_bytes(
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    opt_leaf_verifier: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+    acc_stmt: &ContinuationStatement,
+    acc_proof: &CommittedZkProof,
+    app_init_ram: &SparseInitialRam,
+    ram_addr_bits: usize,
+    mem_scrub: &MemScrubZkProof,
+) -> Vec<u8> {
+    let mut w = WireWriter::new(1024 * 1024);
+    w.write_u8(5);
+    write_committed_rom_header(&mut w, join_verifier_rom_hdr);
+    write_sparse_ram(&mut w, join_verifier_init_ram);
+    write_opt_leaf_verifier(&mut w, opt_leaf_verifier);
+    write_continuation_statement(&mut w, acc_stmt);
+    write_committed_zk_proof(&mut w, acc_proof);
+    write_sparse_ram(&mut w, app_init_ram);
+    w.write_usize(ram_addr_bits);
+    write_mem_scrub_zk_proof(&mut w, mem_scrub);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `FinalizeContZk` (`tag = 5`, 120-bit ZK join).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_finalize_cont_zk_hint(
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    opt_leaf_verifier: Option<(&CommittedRomHeader, &SparseInitialRam)>,
+    acc_stmt: &ContinuationStatement,
+    acc_proof: &CommittedZkProof,
+    app_init_ram: &SparseInitialRam,
+    ram_addr_bits: usize,
+    mem_scrub: &MemScrubZkProof,
+) -> HintTape {
+    payload_to_hint_tape(&encode_finalize_cont_zk_bytes(
+        join_verifier_rom_hdr,
+        join_verifier_init_ram,
+        opt_leaf_verifier,
+        acc_stmt,
+        acc_proof,
+        app_init_ram,
+        ram_addr_bits,
+        mem_scrub,
+    ))
 }

@@ -9,6 +9,10 @@ description = "Bare-metal riscv64imac-unknown-none-elf self-referential recursiv
 default = ["nonzk"]
 nonzk = ["magnetar-verifier-guest/nonzk"]
 zk = ["magnetar-verifier-guest/zk"]
+cont_lift = ["magnetar-verifier-guest/cont_lift"]
+cont_join = ["magnetar-verifier-guest/cont_join"]
+verifier_core_only = ["magnetar-verifier-guest/verifier_core_only"]
+inline_rom_only = ["magnetar-verifier-guest/inline_rom_only"]
 
 [[bin]]
 name = "magnetar-recursion-guest"
@@ -19,6 +23,26 @@ required-features = ["nonzk"]
 name = "magnetar-recursion-zk-guest"
 path = "src/zk_main.rs"
 required-features = ["zk"]
+
+[[bin]]
+name = "magnetar-recursion-cont-lift-guest"
+path = "src/cont_main.rs"
+required-features = ["nonzk", "cont_lift"]
+
+[[bin]]
+name = "magnetar-recursion-cont-join-guest"
+path = "src/cont_main.rs"
+required-features = ["nonzk", "cont_join"]
+
+[[bin]]
+name = "magnetar-recursion-cont-lift-zk-guest"
+path = "src/cont_zk_main.rs"
+required-features = ["zk", "cont_lift"]
+
+[[bin]]
+name = "magnetar-recursion-cont-join-zk-guest"
+path = "src/cont_zk_main.rs"
+required-features = ["zk", "cont_join"]
 
 [dependencies]
 magnetar-verifier-guest = { path = "../magnetar-verifier-guest", default-features = false }

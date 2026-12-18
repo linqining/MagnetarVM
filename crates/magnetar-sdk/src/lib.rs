@@ -24,11 +24,14 @@
 pub mod evm;
 
 use magnetar_fast::continuation::{
-    prove_segmented_with_hints, prove_segmented_with_hints_zk, verify_segmented,
-    verify_segmented_zk, ContinuationError, SegmentedProof, SegmentedZkProof,
+    prove_segmented_with_hints, prove_segmented_with_hints_tree, prove_segmented_with_hints_zk,
+    prove_segmented_with_hints_zk_tree, verify_segmented, verify_segmented_tree,
+    verify_segmented_zk, verify_segmented_zk_tree, ContinuationError, SegmentedProof,
+    SegmentedZkProof,
 };
 use magnetar_fast::elf::{load_elf64_riscv, ElfDataSegment, ElfError, ElfSymbol};
-use magnetar_fast::magnetar::{rom_digest, MagnetarError};
+use magnetar_fast::magnetar::{committed_rom_digest, rom_digest, MagnetarError};
+pub use magnetar_fast::magnetar::{CommittedRom, CommittedRomHeader};
 use magnetar_fast::profiler::{
     profile_execution_sparse, CycleProfile, DEFAULT_THROUGHPUT_MCYC_PER_SEC,
 };
@@ -39,8 +42,15 @@ use magnetar_fast::rv64i::{
 };
 use magnetar_fast::sparse_ram::SparseInitialRam;
 use magnetar_fast::tree_recursion::{
-    prove_committed_magnetar, prove_committed_magnetar_zk, verify_committed_magnetar,
-    verify_committed_magnetar_zk, CommittedProof, CommittedZkProof, RecursionError,
+    prove_committed_magnetar, prove_committed_magnetar_with_rom_commitment,
+    prove_committed_magnetar_zk, prove_committed_magnetar_zk_with_rom_commitment,
+    verify_committed_magnetar, verify_committed_magnetar_with_rom_header,
+    verify_committed_magnetar_zk, verify_committed_magnetar_zk_with_rom_header,
+    verify_continuation_root_with_vk, verify_continuation_root_zk_with_vk, CommittedProof,
+    CommittedZkProof, RecursionError,
+};
+pub use magnetar_fast::tree_recursion::{
+    ContinuationRecursiveProver, ContinuationStatement, RecursionStatement, RecursiveProver,
 };
 use magnetar_spec::{MachineConfig, ProgramImage};
 use serde::{Deserialize, Serialize};
@@ -224,6 +234,12 @@ impl ProvingKey {
         &self.initial_ram
     }
 
+    /// Pre-commit the preprocessed ROM into a succinct [`CommittedRom`] (needed for `O(1)` ROM
+    /// verification and succinct recursive wrapping of large app ELFs).
+    pub fn commit_rom(&self) -> Result<CommittedRom, SdkError> {
+        Ok(CommittedRom::from_rom(&self.rom)?)
+    }
+
     /// Extract the corresponding serializable [`VerifyingKey`].
     pub fn verifying_key(&self) -> VerifyingKey {
         VerifyingKey {
@@ -256,6 +272,21 @@ impl VerifyingKey {
         self.initial_ram_digest
     }
 
+    /// Access the underlying `PreprocessedRom`.
+    pub fn rom(&self) -> &PreprocessedRom {
+        &self.rom
+    }
+
+    /// Access the underlying `SparseInitialRam`.
+    pub fn initial_ram(&self) -> &SparseInitialRam {
+        &self.initial_ram
+    }
+
+    /// Compute the succinct [`CommittedRomHeader`] for this verifying key.
+    pub fn committed_rom_header(&self) -> Result<CommittedRomHeader, SdkError> {
+        Ok(CommittedRom::from_rom(&self.rom)?.header)
+    }
+
     /// Serialize this verifying key to bytes (`bincode`).
     pub fn to_bytes(&self) -> Result<Vec<u8>, SdkError> {
         Ok(bincode::serialize(self)?)
@@ -274,6 +305,148 @@ impl VerifyingKey {
     }
 }
 
+/// Succinct verifying key for verifying recursive root proofs (`ProofKind::Recursive` and
+/// `ProofKind::RecursiveZk`) without loading the full verifier ELF or `PreprocessedRom`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecursiveVerifyingKey {
+    verifier_rom_hdr: CommittedRomHeader,
+    verifier_init_ram: SparseInitialRam,
+    verifier_rom_digest: [u8; 32],
+    verifier_init_ram_digest: [u8; 32],
+}
+
+impl RecursiveVerifyingKey {
+    /// Construct from a [`RecursiveProver`]'s succinct verifier commitments.
+    pub fn from_prover(prover: &RecursiveProver) -> Self {
+        Self {
+            verifier_rom_hdr: prover.verifier_committed_rom.header.clone(),
+            verifier_init_ram: prover.verifier_init_ram.clone(),
+            verifier_rom_digest: prover.verifier_rom_digest,
+            verifier_init_ram_digest: prover.verifier_init_ram_digest,
+        }
+    }
+
+    /// Succinct `CommittedRomHeader` of the bare-metal recursion verifier ELF.
+    pub fn verifier_rom_header(&self) -> &CommittedRomHeader {
+        &self.verifier_rom_hdr
+    }
+
+    /// Sparse initial RAM of the bare-metal recursion verifier ELF.
+    pub fn verifier_init_ram(&self) -> &SparseInitialRam {
+        &self.verifier_init_ram
+    }
+
+    /// 32-byte digest of the verifier ELF's committed ROM.
+    pub fn verifier_rom_digest(&self) -> [u8; 32] {
+        self.verifier_rom_digest
+    }
+
+    /// 32-byte digest of the verifier ELF's sparse initial RAM.
+    pub fn verifier_init_ram_digest(&self) -> [u8; 32] {
+        self.verifier_init_ram_digest
+    }
+
+    /// Serialize this recursive verifying key to bytes (`bincode`).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SdkError> {
+        Ok(bincode::serialize(self)?)
+    }
+
+    /// Deserialize a recursive verifying key from bytes (`bincode`) and validate its digests.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SdkError> {
+        let rvk: Self = bincode::deserialize(bytes)?;
+        if committed_rom_digest(&rvk.verifier_rom_hdr) != rvk.verifier_rom_digest {
+            return Err(SdkError::Verify(
+                "recursive verifying key ROM digest mismatch",
+            ));
+        }
+        if rvk
+            .verifier_init_ram
+            .digest(rvk.verifier_rom_hdr.ram_addr_bits)
+            != rvk.verifier_init_ram_digest
+        {
+            return Err(SdkError::Verify(
+                "recursive verifying key initial RAM digest mismatch",
+            ));
+        }
+        Ok(rvk)
+    }
+}
+
+/// Succinct verifying key for verifying constant-size compressed continuation root proofs
+/// (`ProofKind::ContinuationRecursive` and `ProofKind::ContinuationRecursiveZk`) in `O(1)` time.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContinuationVerifyingKey {
+    leaf_verifier_rom_digest: [u8; 32],
+    leaf_verifier_init_ram_digest: [u8; 32],
+    join_verifier_rom_hdr: CommittedRomHeader,
+    join_verifier_init_ram: SparseInitialRam,
+    join_verifier_rom_digest: [u8; 32],
+    join_verifier_init_ram_digest: [u8; 32],
+}
+
+impl ContinuationVerifyingKey {
+    /// Construct from a [`ContinuationRecursiveProver`]'s succinct lift/join verifier commitments.
+    pub fn from_prover(prover: &ContinuationRecursiveProver) -> Self {
+        Self {
+            leaf_verifier_rom_digest: prover.lift.verifier_rom_digest,
+            leaf_verifier_init_ram_digest: prover.lift.verifier_init_ram_digest,
+            join_verifier_rom_hdr: prover.join.verifier_committed_rom.header.clone(),
+            join_verifier_init_ram: prover.join.verifier_init_ram.clone(),
+            join_verifier_rom_digest: prover.join.verifier_rom_digest,
+            join_verifier_init_ram_digest: prover.join.verifier_init_ram_digest,
+        }
+    }
+
+    pub fn leaf_verifier_rom_digest(&self) -> [u8; 32] {
+        self.leaf_verifier_rom_digest
+    }
+
+    pub fn leaf_verifier_init_ram_digest(&self) -> [u8; 32] {
+        self.leaf_verifier_init_ram_digest
+    }
+
+    pub fn join_verifier_rom_header(&self) -> &CommittedRomHeader {
+        &self.join_verifier_rom_hdr
+    }
+
+    pub fn join_verifier_init_ram(&self) -> &SparseInitialRam {
+        &self.join_verifier_init_ram
+    }
+
+    pub fn join_verifier_rom_digest(&self) -> [u8; 32] {
+        self.join_verifier_rom_digest
+    }
+
+    pub fn join_verifier_init_ram_digest(&self) -> [u8; 32] {
+        self.join_verifier_init_ram_digest
+    }
+
+    /// Serialize this continuation verifying key to bytes (`bincode`).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SdkError> {
+        Ok(bincode::serialize(self)?)
+    }
+
+    /// Deserialize a continuation verifying key from bytes (`bincode`) and validate its digests.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SdkError> {
+        let cvk: Self = bincode::deserialize(bytes)?;
+        if committed_rom_digest(&cvk.join_verifier_rom_hdr) != cvk.join_verifier_rom_digest {
+            return Err(SdkError::Verify(
+                "continuation verifying key join ROM digest mismatch",
+            ));
+        }
+        if cvk
+            .join_verifier_init_ram
+            .digest(cvk.join_verifier_rom_hdr.ram_addr_bits)
+            != cvk.join_verifier_init_ram_digest
+        {
+            return Err(SdkError::Verify(
+                "continuation verifying key join initial RAM digest mismatch",
+            ));
+        }
+        Ok(cvk)
+    }
+}
+
 /// Summary returned by [`ProverClient::execute`] (fast dry-run without generating a proof).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionSummary {
@@ -289,10 +462,34 @@ pub enum ProofKind {
     Single(CommittedProof),
     /// Single-segment 120-bit Zero-Knowledge Magnetar proof with bound `SYS_COMMIT` outputs.
     SingleZk(CommittedZkProof),
-    /// Multi-segment continuation transparent (non-ZK) proof.
+    /// Multi-segment continuation transparent (non-ZK) proof (linear challenge schedule).
     Segmented(SegmentedProof),
-    /// Multi-segment continuation 120-bit Zero-Knowledge proof.
+    /// Multi-segment continuation 120-bit Zero-Knowledge proof (linear challenge schedule).
     SegmentedZk(SegmentedZkProof),
+    /// Multi-segment continuation transparent (non-ZK) proof with tree-recursion challenge schedule.
+    SegmentedTree(SegmentedProof),
+    /// Multi-segment continuation 120-bit ZK proof with tree-recursion challenge schedule.
+    SegmentedZkTree(SegmentedZkProof),
+    /// Constant-size recursive root transparent (non-ZK) proof over `statement.num_verified_proofs` leaves.
+    Recursive {
+        statement: RecursionStatement,
+        proof: Box<CommittedProof>,
+    },
+    /// Constant-size 120-bit Zero-Knowledge recursive root proof over `statement.num_verified_proofs` leaves.
+    RecursiveZk {
+        statement: RecursionStatement,
+        proof: Box<CommittedZkProof>,
+    },
+    /// Constant-size transparent (non-ZK) recursive root proof compressing an `S`-segment continuation.
+    ContinuationRecursive {
+        statement: ContinuationStatement,
+        proof: Box<CommittedProof>,
+    },
+    /// Constant-size 120-bit ZK recursive root proof compressing an `S`-segment continuation.
+    ContinuationRecursiveZk {
+        statement: ContinuationStatement,
+        proof: Box<CommittedZkProof>,
+    },
 }
 
 /// Self-contained, serializable MagnetarVM proof bundle.
@@ -306,20 +503,70 @@ pub struct ProofBundle {
 impl ProofBundle {
     /// Return `true` if this proof provides 120-bit Zero-Knowledge.
     pub fn is_zk(&self) -> bool {
-        matches!(self.kind, ProofKind::SingleZk(_) | ProofKind::SegmentedZk(_))
+        matches!(
+            self.kind,
+            ProofKind::SingleZk(_)
+                | ProofKind::SegmentedZk(_)
+                | ProofKind::SegmentedZkTree(_)
+                | ProofKind::RecursiveZk { .. }
+                | ProofKind::ContinuationRecursiveZk { .. }
+        )
     }
 
-    /// Return `true` if this proof uses multi-segment continuations.
+    /// Return `true` if this proof uses multi-segment continuations (uncompressed).
     pub fn is_segmented(&self) -> bool {
-        matches!(self.kind, ProofKind::Segmented(_) | ProofKind::SegmentedZk(_))
+        matches!(
+            self.kind,
+            ProofKind::Segmented(_)
+                | ProofKind::SegmentedZk(_)
+                | ProofKind::SegmentedTree(_)
+                | ProofKind::SegmentedZkTree(_)
+        )
     }
 
-    /// Number of proved segments (`1` for single-shot proofs).
+    /// Return `true` if this proof is a constant-size recursive root proof.
+    pub fn is_recursive(&self) -> bool {
+        matches!(
+            self.kind,
+            ProofKind::Recursive { .. }
+                | ProofKind::RecursiveZk { .. }
+                | ProofKind::ContinuationRecursive { .. }
+                | ProofKind::ContinuationRecursiveZk { .. }
+        )
+    }
+
+    /// Access the recursive [`RecursionStatement`] when this is a tree/IVC recursive bundle.
+    pub fn recursion_statement(&self) -> Option<&RecursionStatement> {
+        match &self.kind {
+            ProofKind::Recursive { statement, .. } | ProofKind::RecursiveZk { statement, .. } => {
+                Some(statement)
+            }
+            _ => None,
+        }
+    }
+
+    /// Access the [`ContinuationStatement`] when this is a compressed continuation root bundle.
+    pub fn continuation_statement(&self) -> Option<&ContinuationStatement> {
+        match &self.kind {
+            ProofKind::ContinuationRecursive { statement, .. }
+            | ProofKind::ContinuationRecursiveZk { statement, .. } => Some(statement),
+            _ => None,
+        }
+    }
+
+    /// Number of proved segments or folded leaf proofs (`1` for single-shot proofs).
     pub fn num_segments(&self) -> usize {
         match &self.kind {
             ProofKind::Single(_) | ProofKind::SingleZk(_) => 1,
-            ProofKind::Segmented(p) => p.segments.len(),
-            ProofKind::SegmentedZk(p) => p.segments.len(),
+            ProofKind::Segmented(p) | ProofKind::SegmentedTree(p) => p.segments.len(),
+            ProofKind::SegmentedZk(p) | ProofKind::SegmentedZkTree(p) => p.segments.len(),
+            ProofKind::Recursive { statement, .. } | ProofKind::RecursiveZk { statement, .. } => {
+                statement.num_verified_proofs as usize
+            }
+            ProofKind::ContinuationRecursive { statement, .. }
+            | ProofKind::ContinuationRecursiveZk { statement, .. } => {
+                statement.total_segments as usize
+            }
         }
     }
 
@@ -457,7 +704,209 @@ impl ProverClient {
             max_cycles: DEFAULT_MAX_CYCLES,
             segment_log_cycles: None,
             max_segments: DEFAULT_MAX_SEGMENTS,
+            tree_challenges: false,
+            committed_rom: None,
         }
+    }
+
+    /// Initialize a bare-metal recursive prover client from a compiled recursion verifier ELF
+    /// (`magnetar-recursion-guest` for Non-ZK or `magnetar-recursion-zk-guest` for 120-bit ZK).
+    pub fn setup_recursive_elf(
+        &self,
+        verifier_elf_bytes: &[u8],
+        max_cycles: usize,
+    ) -> Result<RecursiveClient, SdkError> {
+        let prover = RecursiveProver::from_elf_bytes(verifier_elf_bytes, max_cycles)?;
+        Ok(RecursiveClient { prover })
+    }
+
+    /// Initialize a bare-metal continuation-to-tree-recursion client from compiled `lift` and `join`
+    /// RV64I verifier ELFs (`cont-lift-[zk-]guest` + `cont-join-[zk-]guest`).
+    pub fn setup_continuation_recursive_elfs(
+        &self,
+        lift_elf_bytes: &[u8],
+        join_elf_bytes: &[u8],
+        max_cycles: usize,
+    ) -> Result<ContinuationRecursiveClient, SdkError> {
+        let prover =
+            ContinuationRecursiveProver::from_elf_bytes(lift_elf_bytes, join_elf_bytes, max_cycles)?;
+        Ok(ContinuationRecursiveClient { prover })
+    }
+
+    /// Verify a single-shot proof bundle against a succinct [`CommittedRomHeader`] (`O(1)` ROM cost).
+    pub fn verify_committed_rom(
+        &self,
+        rom_hdr: &CommittedRomHeader,
+        initial_ram: &SparseInitialRam,
+        bundle: &ProofBundle,
+    ) -> Result<(), SdkError> {
+        let r1cs = build_dual_cpu_r1cs(rom_hdr.rom_base, rom_hdr.ram_base);
+        match &bundle.kind {
+            ProofKind::Single(proof) => {
+                verify_committed_magnetar_with_rom_header(rom_hdr, initial_ram, proof, Some(&r1cs))?;
+                if proof.public_io_digest() != *bundle.public_outputs.as_bytes() {
+                    return Err(SdkError::Verify("bundle public_outputs mismatch"));
+                }
+            }
+            ProofKind::SingleZk(proof) => {
+                verify_committed_magnetar_zk_with_rom_header(
+                    rom_hdr,
+                    initial_ram,
+                    proof,
+                    Some(&r1cs),
+                )?;
+                if proof.public_io_digest() != *bundle.public_outputs.as_bytes() {
+                    return Err(SdkError::Verify("bundle public_outputs mismatch"));
+                }
+            }
+            _ => {
+                return Err(SdkError::Verify(
+                    "verify_committed_rom only supports Single / SingleZk bundles",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify a constant-size recursive root [`ProofBundle`] (`ProofKind::Recursive` or
+    /// `ProofKind::RecursiveZk`) against a succinct [`RecursiveVerifyingKey`].
+    ///
+    /// Optionally asserts that `statement.app_rom_digest` and `statement.app_init_ram_digest`
+    /// match the expected application digests.
+    pub fn verify_recursive(
+        &self,
+        rvk: &RecursiveVerifyingKey,
+        expected_app_rom_digest: Option<&[u8; 32]>,
+        expected_app_ram_digest: Option<&[u8; 32]>,
+        bundle: &ProofBundle,
+    ) -> Result<(), SdkError> {
+        let r1cs = build_dual_cpu_r1cs(
+            rvk.verifier_rom_hdr.rom_base,
+            rvk.verifier_rom_hdr.ram_base,
+        );
+        let check_stmt = |stmt: &RecursionStatement, pub_io: [u8; 32]| -> Result<(), SdkError> {
+            if stmt.num_verified_proofs == 0 {
+                return Err(SdkError::Verify("recursive statement has zero proofs"));
+            }
+            if stmt.verifier_rom_digest != rvk.verifier_rom_digest
+                || stmt.verifier_init_ram_digest != rvk.verifier_init_ram_digest
+            {
+                return Err(SdkError::Verify("recursive verifier identity mismatch"));
+            }
+            if let Some(exp_rom) = expected_app_rom_digest {
+                if &stmt.app_rom_digest != exp_rom {
+                    return Err(SdkError::Verify("recursive app_rom_digest mismatch"));
+                }
+            }
+            if let Some(exp_ram) = expected_app_ram_digest {
+                if &stmt.app_init_ram_digest != exp_ram {
+                    return Err(SdkError::Verify("recursive app_init_ram_digest mismatch"));
+                }
+            }
+            if pub_io != stmt.digest() {
+                return Err(SdkError::Verify(
+                    "recursive root proof SYS_COMMIT != statement.digest()",
+                ));
+            }
+            if stmt.folded_io_digest != *bundle.public_outputs.as_bytes() {
+                return Err(SdkError::Verify("bundle public_outputs != folded_io_digest"));
+            }
+            Ok(())
+        };
+
+        match &bundle.kind {
+            ProofKind::Recursive { statement, proof } => {
+                check_stmt(statement, proof.public_io_digest())?;
+                verify_committed_magnetar_with_rom_header(
+                    &rvk.verifier_rom_hdr,
+                    &rvk.verifier_init_ram,
+                    proof,
+                    Some(&r1cs),
+                )?;
+            }
+            ProofKind::RecursiveZk { statement, proof } => {
+                check_stmt(statement, proof.public_io_digest())?;
+                verify_committed_magnetar_zk_with_rom_header(
+                    &rvk.verifier_rom_hdr,
+                    &rvk.verifier_init_ram,
+                    proof,
+                    Some(&r1cs),
+                )?;
+            }
+            _ => {
+                return Err(SdkError::Verify(
+                    "verify_recursive requires ProofKind::Recursive or ProofKind::RecursiveZk",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify a constant-size compressed continuation root [`ProofBundle`]
+    /// (`ProofKind::ContinuationRecursive` or `ProofKind::ContinuationRecursiveZk`)
+    /// against a succinct [`ContinuationVerifyingKey`] in `O(1)` time.
+    pub fn verify_continuation_recursive(
+        &self,
+        cvk: &ContinuationVerifyingKey,
+        expected_app_rom_digest: Option<&[u8; 32]>,
+        expected_app_ram_digest: Option<&[u8; 32]>,
+        bundle: &ProofBundle,
+    ) -> Result<(), SdkError> {
+        let r1cs = build_dual_cpu_r1cs(
+            cvk.join_verifier_rom_hdr.rom_base,
+            cvk.join_verifier_rom_hdr.ram_base,
+        );
+        let check_app_and_pub = |stmt: &ContinuationStatement| -> Result<(), SdkError> {
+            if let Some(exp_rom) = expected_app_rom_digest {
+                if &stmt.app_rom_digest != exp_rom {
+                    return Err(SdkError::Verify("continuation app_rom_digest mismatch"));
+                }
+            }
+            if let Some(exp_ram) = expected_app_ram_digest {
+                if &stmt.app_init_ram_digest != exp_ram {
+                    return Err(SdkError::Verify("continuation app_init_ram_digest mismatch"));
+                }
+            }
+            if stmt.pub_io_digest != *bundle.public_outputs.as_bytes() {
+                return Err(SdkError::Verify(
+                    "bundle public_outputs != continuation pub_io_digest",
+                ));
+            }
+            Ok(())
+        };
+
+        match &bundle.kind {
+            ProofKind::ContinuationRecursive { statement, proof } => {
+                check_app_and_pub(statement)?;
+                verify_continuation_root_with_vk(
+                    &cvk.leaf_verifier_rom_digest,
+                    &cvk.leaf_verifier_init_ram_digest,
+                    &cvk.join_verifier_rom_hdr,
+                    &cvk.join_verifier_init_ram,
+                    statement,
+                    proof,
+                    Some(&r1cs),
+                )?;
+            }
+            ProofKind::ContinuationRecursiveZk { statement, proof } => {
+                check_app_and_pub(statement)?;
+                verify_continuation_root_zk_with_vk(
+                    &cvk.leaf_verifier_rom_digest,
+                    &cvk.leaf_verifier_init_ram_digest,
+                    &cvk.join_verifier_rom_hdr,
+                    &cvk.join_verifier_init_ram,
+                    statement,
+                    proof,
+                    Some(&r1cs),
+                )?;
+            }
+            _ => {
+                return Err(SdkError::Verify(
+                    "verify_continuation_recursive requires ContinuationRecursive or ContinuationRecursiveZk",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Verify a [`ProofBundle`] against a [`VerifyingKey`].
@@ -488,8 +937,537 @@ impl ProverClient {
                     return Err(SdkError::Verify("bundle public_outputs mismatch"));
                 }
             }
+            ProofKind::SegmentedTree(proof) => {
+                verify_segmented_tree(&vk.rom, &vk.initial_ram, proof)?;
+                if proof.public_io_digest != *bundle.public_outputs.as_bytes() {
+                    return Err(SdkError::Verify("bundle public_outputs mismatch"));
+                }
+            }
+            ProofKind::SegmentedZkTree(proof) => {
+                verify_segmented_zk_tree(&vk.rom, &vk.initial_ram, proof)?;
+                if proof.public_io_digest != *bundle.public_outputs.as_bytes() {
+                    return Err(SdkError::Verify("bundle public_outputs mismatch"));
+                }
+            }
+            ProofKind::Recursive { .. } | ProofKind::RecursiveZk { .. } => {
+                return Err(SdkError::Verify(
+                    "use verify_recursive with RecursiveVerifyingKey for recursive proofs",
+                ));
+            }
+            ProofKind::ContinuationRecursive { .. }
+            | ProofKind::ContinuationRecursiveZk { .. } => {
+                return Err(SdkError::Verify(
+                    "use verify_continuation_recursive with ContinuationVerifyingKey for continuation root proofs",
+                ));
+            }
         }
         Ok(())
+    }
+}
+
+/// High-level client for bare-metal tree recursion and IVC wrapping (`WrapLeaf`, `MergeTwo`,
+/// `StepIvc`, and parallel binary-tree folding for both Non-ZK and 120-bit ZK proofs).
+pub struct RecursiveClient {
+    prover: RecursiveProver,
+}
+
+impl RecursiveClient {
+    /// Extract the succinct serializable [`RecursiveVerifyingKey`] for this verifier ELF.
+    pub fn verifying_key(&self) -> RecursiveVerifyingKey {
+        RecursiveVerifyingKey::from_prover(&self.prover)
+    }
+
+    /// Borrow the underlying [`RecursiveProver`].
+    pub fn prover(&self) -> &RecursiveProver {
+        &self.prover
+    }
+
+    fn make_rng(seed: Option<[u8; 32]>) -> ZkRng {
+        match seed {
+            Some(s) => ZkRng::from_seed(s),
+            None => ZkRng::from_os(),
+        }
+    }
+
+    /// Wrap one single-shot leaf proof (`Single` or `SingleZk`) using inline `PreprocessedRom`.
+    pub fn wrap_leaf(
+        &self,
+        app_vk: &VerifyingKey,
+        leaf: &ProofBundle,
+        seed: Option<[u8; 32]>,
+    ) -> Result<ProofBundle, SdkError> {
+        match &leaf.kind {
+            ProofKind::Single(p) => {
+                let (statement, proof, executed_cycles) =
+                    self.prover.wrap_leaf(&app_vk.rom, &app_vk.initial_ram, p)?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::Recursive {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            ProofKind::SingleZk(p) => {
+                let mut rng = Self::make_rng(seed);
+                let (statement, proof, executed_cycles) = self.prover.wrap_leaf_zk_committed(
+                    &app_vk.rom,
+                    &app_vk.initial_ram,
+                    p,
+                    &mut rng,
+                )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::RecursiveZk {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            _ => Err(SdkError::Verify(
+                "wrap_leaf requires ProofKind::Single or ProofKind::SingleZk",
+            )),
+        }
+    }
+
+    /// Wrap one single-shot `CommittedRom`-backed leaf proof (`Single` or `SingleZk`) in `O(1)`
+    /// ROM verification cost (ideal for large app ELFs).
+    pub fn wrap_leaf_committed_rom(
+        &self,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaf: &ProofBundle,
+        seed: Option<[u8; 32]>,
+    ) -> Result<ProofBundle, SdkError> {
+        match &leaf.kind {
+            ProofKind::Single(p) => {
+                let (statement, proof, executed_cycles) = self
+                    .prover
+                    .wrap_leaf_committed_rom(app_rom_hdr, app_init_ram, p)?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::Recursive {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            ProofKind::SingleZk(p) => {
+                let mut rng = Self::make_rng(seed);
+                let (statement, proof, executed_cycles) = self
+                    .prover
+                    .wrap_leaf_zk_committed_rom(app_rom_hdr, app_init_ram, p, &mut rng)?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::RecursiveZk {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            _ => Err(SdkError::Verify(
+                "wrap_leaf_committed_rom requires ProofKind::Single or ProofKind::SingleZk",
+            )),
+        }
+    }
+
+    /// Merge two recursive proofs (`Recursive` + `Recursive` or `RecursiveZk` + `RecursiveZk`).
+    pub fn merge_two(
+        &self,
+        left: &ProofBundle,
+        right: &ProofBundle,
+        seed: Option<[u8; 32]>,
+    ) -> Result<ProofBundle, SdkError> {
+        match (&left.kind, &right.kind) {
+            (
+                ProofKind::Recursive {
+                    statement: ls,
+                    proof: lp,
+                },
+                ProofKind::Recursive {
+                    statement: rs,
+                    proof: rp,
+                },
+            ) => {
+                let (statement, proof, executed_cycles) =
+                    self.prover.merge_two(ls, lp, rs, rp)?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::Recursive {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            (
+                ProofKind::RecursiveZk {
+                    statement: ls,
+                    proof: lp,
+                },
+                ProofKind::RecursiveZk {
+                    statement: rs,
+                    proof: rp,
+                },
+            ) => {
+                let mut rng = Self::make_rng(seed);
+                let (statement, proof, executed_cycles) =
+                    self.prover.merge_two_zk(ls, lp, rs, rp, &mut rng)?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::RecursiveZk {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            _ => Err(SdkError::Verify(
+                "merge_two requires matching Recursive or RecursiveZk bundles",
+            )),
+        }
+    }
+
+    /// Fold one fresh leaf proof into an existing recursive accumulator (`StepIvc`).
+    pub fn step_ivc(
+        &self,
+        acc: &ProofBundle,
+        app_vk: &VerifyingKey,
+        leaf: &ProofBundle,
+        seed: Option<[u8; 32]>,
+    ) -> Result<ProofBundle, SdkError> {
+        match (&acc.kind, &leaf.kind) {
+            (
+                ProofKind::Recursive {
+                    statement: prev_s,
+                    proof: prev_p,
+                },
+                ProofKind::Single(leaf_p),
+            ) => {
+                let (statement, proof, executed_cycles) = self.prover.step_ivc(
+                    prev_s,
+                    prev_p,
+                    &app_vk.rom,
+                    &app_vk.initial_ram,
+                    leaf_p,
+                )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::Recursive {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            (
+                ProofKind::RecursiveZk {
+                    statement: prev_s,
+                    proof: prev_p,
+                },
+                ProofKind::SingleZk(leaf_p),
+            ) => {
+                let mut rng = Self::make_rng(seed);
+                let (statement, proof, executed_cycles) = self.prover.step_ivc_zk(
+                    prev_s,
+                    prev_p,
+                    &app_vk.rom,
+                    &app_vk.initial_ram,
+                    leaf_p,
+                    &mut rng,
+                )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::RecursiveZk {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            _ => Err(SdkError::Verify(
+                "step_ivc requires (Recursive, Single) or (RecursiveZk, SingleZk)",
+            )),
+        }
+    }
+
+    /// Fold one `CommittedRom`-backed leaf proof into an existing recursive accumulator in `O(1)` ROM cost.
+    pub fn step_ivc_committed_rom(
+        &self,
+        acc: &ProofBundle,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaf: &ProofBundle,
+        seed: Option<[u8; 32]>,
+    ) -> Result<ProofBundle, SdkError> {
+        match (&acc.kind, &leaf.kind) {
+            (
+                ProofKind::Recursive {
+                    statement: prev_s,
+                    proof: prev_p,
+                },
+                ProofKind::Single(leaf_p),
+            ) => {
+                let (statement, proof, executed_cycles) = self.prover.step_ivc_committed_rom(
+                    prev_s,
+                    prev_p,
+                    app_rom_hdr,
+                    app_init_ram,
+                    leaf_p,
+                )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::Recursive {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            (
+                ProofKind::RecursiveZk {
+                    statement: prev_s,
+                    proof: prev_p,
+                },
+                ProofKind::SingleZk(leaf_p),
+            ) => {
+                let mut rng = Self::make_rng(seed);
+                let (statement, proof, executed_cycles) =
+                    self.prover.step_ivc_zk_committed_rom(
+                        prev_s,
+                        prev_p,
+                        app_rom_hdr,
+                        app_init_ram,
+                        leaf_p,
+                        &mut rng,
+                    )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::RecursiveZk {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles,
+                })
+            }
+            _ => Err(SdkError::Verify(
+                "step_ivc_committed_rom requires (Recursive, Single) or (RecursiveZk, SingleZk)",
+            )),
+        }
+    }
+
+    /// Fold a slice of single-shot leaf proofs (`Single` or `SingleZk`) via a parallel binary tree.
+    pub fn prove_tree(
+        &self,
+        app_vk: &VerifyingKey,
+        leaves: &[ProofBundle],
+        seed: Option<[u8; 32]>,
+    ) -> Result<ProofBundle, SdkError> {
+        if leaves.is_empty() {
+            return Err(SdkError::Verify("prove_tree requires at least 1 leaf"));
+        }
+        match &leaves[0].kind {
+            ProofKind::Single(_) => {
+                let mut raw = Vec::with_capacity(leaves.len());
+                for b in leaves {
+                    match &b.kind {
+                        ProofKind::Single(p) => raw.push(p.clone()),
+                        _ => {
+                            return Err(SdkError::Verify(
+                                "prove_tree leaves must all share ProofKind::Single",
+                            ))
+                        }
+                    }
+                }
+                let (statement, proof) =
+                    self.prover
+                        .prove_tree(&app_vk.rom, &app_vk.initial_ram, &raw)?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::Recursive {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles: leaves.iter().map(|b| b.executed_cycles).sum(),
+                })
+            }
+            ProofKind::SingleZk(_) => {
+                let mut raw = Vec::with_capacity(leaves.len());
+                for b in leaves {
+                    match &b.kind {
+                        ProofKind::SingleZk(p) => raw.push(p.clone()),
+                        _ => {
+                            return Err(SdkError::Verify(
+                                "prove_tree leaves must all share ProofKind::SingleZk",
+                            ))
+                        }
+                    }
+                }
+                let mut rng = Self::make_rng(seed);
+                let (statement, proof) = self.prover.prove_tree_zk(
+                    &app_vk.rom,
+                    &app_vk.initial_ram,
+                    &raw,
+                    &mut rng,
+                )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::RecursiveZk {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles: leaves.iter().map(|b| b.executed_cycles).sum(),
+                })
+            }
+            _ => Err(SdkError::Verify(
+                "prove_tree requires ProofKind::Single or ProofKind::SingleZk leaves",
+            )),
+        }
+    }
+
+    /// Fold `CommittedRom`-backed single-shot leaf proofs via a parallel binary tree (`O(1)` ROM cost).
+    pub fn prove_tree_committed_rom(
+        &self,
+        app_rom_hdr: &CommittedRomHeader,
+        app_init_ram: &SparseInitialRam,
+        leaves: &[ProofBundle],
+        seed: Option<[u8; 32]>,
+    ) -> Result<ProofBundle, SdkError> {
+        if leaves.is_empty() {
+            return Err(SdkError::Verify(
+                "prove_tree_committed_rom requires at least 1 leaf",
+            ));
+        }
+        match &leaves[0].kind {
+            ProofKind::Single(_) => {
+                let mut raw = Vec::with_capacity(leaves.len());
+                for b in leaves {
+                    match &b.kind {
+                        ProofKind::Single(p) => raw.push(p.clone()),
+                        _ => {
+                            return Err(SdkError::Verify(
+                                "prove_tree_committed_rom leaves must all share ProofKind::Single",
+                            ))
+                        }
+                    }
+                }
+                let (statement, proof) =
+                    self.prover
+                        .prove_tree_committed_rom(app_rom_hdr, app_init_ram, &raw)?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::Recursive {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles: leaves.iter().map(|b| b.executed_cycles).sum(),
+                })
+            }
+            ProofKind::SingleZk(_) => {
+                let mut raw = Vec::with_capacity(leaves.len());
+                for b in leaves {
+                    match &b.kind {
+                        ProofKind::SingleZk(p) => raw.push(p.clone()),
+                        _ => {
+                            return Err(SdkError::Verify(
+                                "prove_tree_committed_rom leaves must all share ProofKind::SingleZk",
+                            ))
+                        }
+                    }
+                }
+                let mut rng = Self::make_rng(seed);
+                let (statement, proof) = self.prover.prove_tree_zk_committed_rom(
+                    app_rom_hdr,
+                    app_init_ram,
+                    &raw,
+                    &mut rng,
+                )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.folded_io_digest),
+                    kind: ProofKind::RecursiveZk {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles: leaves.iter().map(|b| b.executed_cycles).sum(),
+                })
+            }
+            _ => Err(SdkError::Verify(
+                "prove_tree_committed_rom requires ProofKind::Single or ProofKind::SingleZk leaves",
+            )),
+        }
+    }
+}
+
+/// High-level client for compressing multi-segment tree-challenge continuations
+/// (`SegmentedTree` / `SegmentedZkTree`) into a single constant-size, `O(1)`-verifiable
+/// recursive root proof using bare-metal `lift` + `join` RV64I verifier ELFs.
+pub struct ContinuationRecursiveClient {
+    prover: ContinuationRecursiveProver,
+}
+
+impl ContinuationRecursiveClient {
+    /// Extract the succinct serializable [`ContinuationVerifyingKey`].
+    pub fn verifying_key(&self) -> ContinuationVerifyingKey {
+        ContinuationVerifyingKey::from_prover(&self.prover)
+    }
+
+    /// Borrow the underlying [`ContinuationRecursiveProver`].
+    pub fn prover(&self) -> &ContinuationRecursiveProver {
+        &self.prover
+    }
+
+    /// Compress a tree-challenge segmented continuation bundle (`SegmentedTree` or `SegmentedZkTree`)
+    /// into one constant-size recursive root [`ProofBundle`].
+    pub fn compress_continuation(
+        &self,
+        app_vk: &VerifyingKey,
+        segmented: &ProofBundle,
+        seed: Option<[u8; 32]>,
+    ) -> Result<ProofBundle, SdkError> {
+        match &segmented.kind {
+            ProofKind::SegmentedTree(seg_proof) => {
+                let (statement, proof) = self.prover.compress_continuation(
+                    &app_vk.rom,
+                    &app_vk.initial_ram,
+                    seg_proof,
+                )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.pub_io_digest),
+                    kind: ProofKind::ContinuationRecursive {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles: segmented.executed_cycles,
+                })
+            }
+            ProofKind::SegmentedZkTree(seg_proof) => {
+                let mut rng = match seed {
+                    Some(s) => ZkRng::from_seed(s),
+                    None => ZkRng::from_os(),
+                };
+                let (statement, proof) = self.prover.compress_continuation_zk(
+                    &app_vk.rom,
+                    &app_vk.initial_ram,
+                    seg_proof,
+                    &mut rng,
+                )?;
+                Ok(ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(statement.pub_io_digest),
+                    kind: ProofKind::ContinuationRecursiveZk {
+                        statement,
+                        proof: Box::new(proof),
+                    },
+                    executed_cycles: segmented.executed_cycles,
+                })
+            }
+            _ => Err(SdkError::Verify(
+                "compress_continuation requires ProofKind::SegmentedTree or ProofKind::SegmentedZkTree (build with .tree_challenges())",
+            )),
+        }
     }
 }
 
@@ -502,12 +1480,21 @@ pub struct ProveBuilder<'a> {
     max_cycles: usize,
     segment_log_cycles: Option<usize>,
     max_segments: usize,
+    tree_challenges: bool,
+    committed_rom: Option<&'a CommittedRom>,
 }
 
 impl<'a> ProveBuilder<'a> {
     /// Enable 120-bit Zero-Knowledge proving (masks witness, sumcheck rounds, and PCS openings).
     pub fn zk(mut self) -> Self {
         self.zk = true;
+        self
+    }
+
+    /// Use a pre-committed succinct [`CommittedRom`] for single-shot proving (`O(1)` ROM
+    /// verification & succinct recursive wrapping).
+    pub fn committed_rom(mut self, committed_rom: &'a CommittedRom) -> Self {
+        self.committed_rom = Some(committed_rom);
         self
     }
 
@@ -536,6 +1523,13 @@ impl<'a> ProveBuilder<'a> {
         self
     }
 
+    /// Use tree-structured Fiat–Shamir challenges for segmented continuations so the
+    /// resulting bundle can be compressed to `O(1)` via [`ContinuationRecursiveClient`].
+    pub fn tree_challenges(mut self) -> Self {
+        self.tree_challenges = true;
+        self
+    }
+
     /// Execute the guest and generate the configured [`ProofBundle`].
     pub fn run(self) -> Result<ProofBundle, SdkError> {
         let mut hints = self.stdin.to_hint_tape();
@@ -548,8 +1542,16 @@ impl<'a> ProveBuilder<'a> {
                     self.max_cycles,
                 )?;
                 let executed_cycles = seg.trace.executed_cycles;
-                let (proof, _) =
-                    prove_committed_magnetar(&self.pk.rom, seg, Some(&self.pk.r1cs))?;
+                let (proof, _) = if let Some(crom) = self.committed_rom {
+                    prove_committed_magnetar_with_rom_commitment(
+                        &self.pk.rom,
+                        Some(crom),
+                        seg,
+                        Some(&self.pk.r1cs),
+                    )?
+                } else {
+                    prove_committed_magnetar(&self.pk.rom, seg, Some(&self.pk.r1cs))?
+                };
                 let public_outputs = PublicOutputs::from_digest(proof.public_io_digest());
                 Ok(ProofBundle {
                     kind: ProofKind::Single(proof),
@@ -569,12 +1571,22 @@ impl<'a> ProveBuilder<'a> {
                     Some(s) => ZkRng::from_seed(s),
                     None => ZkRng::from_os(),
                 };
-                let (proof, _) = prove_committed_magnetar_zk(
-                    &self.pk.rom,
-                    seg,
-                    Some(&self.pk.r1cs),
-                    &mut rng,
-                )?;
+                let (proof, _) = if let Some(crom) = self.committed_rom {
+                    prove_committed_magnetar_zk_with_rom_commitment(
+                        &self.pk.rom,
+                        Some(crom),
+                        seg,
+                        Some(&self.pk.r1cs),
+                        &mut rng,
+                    )?
+                } else {
+                    prove_committed_magnetar_zk(
+                        &self.pk.rom,
+                        seg,
+                        Some(&self.pk.r1cs),
+                        &mut rng,
+                    )?
+                };
                 let public_outputs = PublicOutputs::from_digest(proof.public_io_digest());
                 Ok(ProofBundle {
                     kind: ProofKind::SingleZk(proof),
@@ -583,41 +1595,76 @@ impl<'a> ProveBuilder<'a> {
                 })
             }
             (Some(window_log), false) => {
-                let (proof, _) = prove_segmented_with_hints(
-                    &self.pk.rom,
-                    &self.pk.initial_ram,
-                    &mut hints,
-                    window_log,
-                    self.max_segments,
-                )?;
-                let executed_cycles = proof.segments.len() << window_log;
-                let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
-                Ok(ProofBundle {
-                    kind: ProofKind::Segmented(proof),
-                    public_outputs,
-                    executed_cycles,
-                })
+                if self.tree_challenges {
+                    let (proof, _) = prove_segmented_with_hints_tree(
+                        &self.pk.rom,
+                        &self.pk.initial_ram,
+                        &mut hints,
+                        window_log,
+                        self.max_segments,
+                    )?;
+                    let executed_cycles = proof.segments.len() << window_log;
+                    let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
+                    Ok(ProofBundle {
+                        kind: ProofKind::SegmentedTree(proof),
+                        public_outputs,
+                        executed_cycles,
+                    })
+                } else {
+                    let (proof, _) = prove_segmented_with_hints(
+                        &self.pk.rom,
+                        &self.pk.initial_ram,
+                        &mut hints,
+                        window_log,
+                        self.max_segments,
+                    )?;
+                    let executed_cycles = proof.segments.len() << window_log;
+                    let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
+                    Ok(ProofBundle {
+                        kind: ProofKind::Segmented(proof),
+                        public_outputs,
+                        executed_cycles,
+                    })
+                }
             }
             (Some(window_log), true) => {
                 let mut rng = match self.seed {
                     Some(s) => ZkRng::from_seed(s),
                     None => ZkRng::from_os(),
                 };
-                let (proof, _) = prove_segmented_with_hints_zk(
-                    &self.pk.rom,
-                    &self.pk.initial_ram,
-                    &mut hints,
-                    window_log,
-                    self.max_segments,
-                    &mut rng,
-                )?;
-                let executed_cycles = proof.segments.len() << window_log;
-                let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
-                Ok(ProofBundle {
-                    kind: ProofKind::SegmentedZk(proof),
-                    public_outputs,
-                    executed_cycles,
-                })
+                if self.tree_challenges {
+                    let (proof, _) = prove_segmented_with_hints_zk_tree(
+                        &self.pk.rom,
+                        &self.pk.initial_ram,
+                        &mut hints,
+                        window_log,
+                        self.max_segments,
+                        &mut rng,
+                    )?;
+                    let executed_cycles = proof.segments.len() << window_log;
+                    let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
+                    Ok(ProofBundle {
+                        kind: ProofKind::SegmentedZkTree(proof),
+                        public_outputs,
+                        executed_cycles,
+                    })
+                } else {
+                    let (proof, _) = prove_segmented_with_hints_zk(
+                        &self.pk.rom,
+                        &self.pk.initial_ram,
+                        &mut hints,
+                        window_log,
+                        self.max_segments,
+                        &mut rng,
+                    )?;
+                    let executed_cycles = proof.segments.len() << window_log;
+                    let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
+                    Ok(ProofBundle {
+                        kind: ProofKind::SegmentedZk(proof),
+                        public_outputs,
+                        executed_cycles,
+                    })
+                }
             }
         }
     }
@@ -767,5 +1814,139 @@ mod tests {
         assert!(seg_zk_bundle.num_segments() >= 2);
         assert_eq!(seg_zk_bundle.public_outputs, expected);
         client.verify(&vk, &seg_zk_bundle).expect("verify segmented zk");
+
+        // 5. Succinct CommittedRom single-shot proof (Non-ZK + 120-bit ZK)
+        let crom = pk.commit_rom().expect("commit_rom");
+        let crom_bundle = client
+            .prove(&pk, &stdin)
+            .committed_rom(&crom)
+            .run()
+            .expect("prove committed_rom non-zk");
+        client
+            .verify_committed_rom(&crom.header, vk.initial_ram(), &crom_bundle)
+            .expect("verify committed_rom non-zk");
+        let crom_zk_bundle = client
+            .prove(&pk, &stdin)
+            .committed_rom(&crom)
+            .zk()
+            .seed([11u8; 32])
+            .run()
+            .expect("prove committed_rom zk");
+        client
+            .verify_committed_rom(&crom.header, vk.initial_ram(), &crom_zk_bundle)
+            .expect("verify committed_rom zk");
+    }
+
+    #[test]
+    fn sdk_recursive_wrap_committed_rom_and_verify() {
+        let elf_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-guest");
+        let Ok(elf_bytes) = std::fs::read(&elf_path) else {
+            return; // skip if bare-metal recursion ELF has not been built
+        };
+        let (program, config) = build_hint_commit_program();
+        let client = ProverClient::new();
+        let (pk, vk) = client
+            .setup_program(&program, &config, 8, SparseInitialRam::new())
+            .expect("setup_program");
+        let crom = pk.commit_rom().expect("commit_rom");
+
+        let mut stdin = StdinBuilder::new();
+        stdin.write_u64(0x1111_2222_3333_4444).write_u64(0x5555_6666_7777_8888);
+        let leaf = client
+            .prove(&pk, &stdin)
+            .committed_rom(&crom)
+            .run()
+            .expect("prove leaf");
+
+        let rec = client
+            .setup_recursive_elf(&elf_bytes, 1 << 23)
+            .expect("setup_recursive_elf");
+        let rvk = rec.verifying_key();
+        let rvk_restored =
+            RecursiveVerifyingKey::from_bytes(&rvk.to_bytes().expect("rvk bytes"))
+                .expect("rvk restore");
+
+        let wrapped = rec
+            .wrap_leaf_committed_rom(&crom.header, vk.initial_ram(), &leaf, None)
+            .expect("wrap_leaf_committed_rom");
+        assert!(wrapped.is_recursive());
+        assert!(!wrapped.is_zk());
+        assert_eq!(wrapped.public_outputs, leaf.public_outputs);
+        assert_eq!(wrapped.num_segments(), 1);
+
+        let app_rom_d = committed_rom_digest(&crom.header);
+        let app_ram_d = vk.initial_ram_digest();
+        client
+            .verify_recursive(&rvk_restored, Some(&app_rom_d), Some(&app_ram_d), &wrapped)
+            .expect("verify_recursive");
+
+        // Reject wrong app digest or tampered public_outputs
+        let mut wrong_rom = app_rom_d;
+        wrong_rom[0] ^= 1;
+        assert!(client
+            .verify_recursive(&rvk_restored, Some(&wrong_rom), Some(&app_ram_d), &wrapped)
+            .is_err());
+        let mut tampered = wrapped.clone();
+        tampered.public_outputs = PublicOutputs::from_u64s([0; 4]);
+        assert!(client
+            .verify_recursive(&rvk_restored, Some(&app_rom_d), Some(&app_ram_d), &tampered)
+            .is_err());
+    }
+
+    #[test]
+    fn sdk_continuation_tree_challenges_and_vk_roundtrip() {
+        let (program, config) = build_hint_commit_program();
+        let client = ProverClient::new();
+        let (pk, vk) = client
+            .setup_program(&program, &config, 8, SparseInitialRam::new())
+            .expect("setup_program");
+
+        let mut stdin = StdinBuilder::new();
+        stdin.write_u64(0x1111_2222).write_u64(0x3333_4444);
+
+        // Non-ZK & 120-bit ZK tree-challenge continuations
+        let seg_tree = client
+            .prove(&pk, &stdin)
+            .segment_log_cycles(7)
+            .tree_challenges()
+            .run()
+            .expect("prove segmented tree non-zk");
+        assert!(seg_tree.is_segmented());
+        assert!(!seg_tree.is_zk());
+        assert!(seg_tree.num_segments() >= 2);
+        client.verify(&vk, &seg_tree).expect("verify segmented tree non-zk");
+
+        let seg_zk_tree = client
+            .prove(&pk, &stdin)
+            .zk()
+            .seed([0x21u8; 32])
+            .segment_log_cycles(7)
+            .tree_challenges()
+            .run()
+            .expect("prove segmented tree zk");
+        assert!(seg_zk_tree.is_segmented());
+        assert!(seg_zk_tree.is_zk());
+        assert!(seg_zk_tree.num_segments() >= 2);
+        client.verify(&vk, &seg_zk_tree).expect("verify segmented tree zk");
+
+        // Setup bare-metal continuation recursion ELFs + ContinuationVerifyingKey roundtrip
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release");
+        let (Ok(lift_elf), Ok(join_elf)) = (
+            std::fs::read(base.join("magnetar-recursion-cont-lift-guest")),
+            std::fs::read(base.join("magnetar-recursion-cont-join-guest")),
+        ) else {
+            return;
+        };
+        let cont_client = client
+            .setup_continuation_recursive_elfs(&lift_elf, &join_elf, 1 << 24)
+            .expect("setup_continuation_recursive_elfs");
+        let cvk = cont_client.verifying_key();
+        let cvk_restored =
+            ContinuationVerifyingKey::from_bytes(&cvk.to_bytes().expect("cvk bytes"))
+                .expect("cvk restore");
+        assert_eq!(cvk.leaf_verifier_rom_digest(), cvk_restored.leaf_verifier_rom_digest());
+        assert_eq!(cvk.join_verifier_rom_digest(), cvk_restored.join_verifier_rom_digest());
     }
 }

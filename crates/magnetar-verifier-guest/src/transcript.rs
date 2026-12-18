@@ -106,6 +106,31 @@ pub struct GuestSumcheckProof {
     pub rounds: Vec<GuestSumcheckRound>,
 }
 
+/// Verify `challenges_out.len()` rounds of compact sum-check directly into a caller slice.
+#[inline(never)]
+pub fn verify_sumcheck_into_slice(
+    proof: &GuestSumcheckProof,
+    initial_claim: GuestGf128,
+    max_degree: usize,
+    challenges_out: &mut [GuestGf128],
+    transcript: &mut GuestTranscript,
+) -> Option<GuestGf128> {
+    if max_degree == 0 || proof.rounds.len() != challenges_out.len() {
+        return None;
+    }
+    let mut claim = initial_claim;
+    for (round, dst) in proof.rounds.iter().zip(challenges_out.iter_mut()) {
+        if round.coeffs.len() != max_degree {
+            return None;
+        }
+        transcript.absorb_gf128_slice(b"sc-round", &round.coeffs);
+        let r = transcript.challenge_gf128();
+        claim = round.eval_at(claim, r);
+        *dst = r;
+    }
+    Some(claim)
+}
+
 /// Verify `num_rounds` of compact sum-check with per-round degree `max_degree`.
 #[inline(never)]
 pub fn verify_sumcheck(
@@ -115,19 +140,13 @@ pub fn verify_sumcheck(
     max_degree: usize,
     transcript: &mut GuestTranscript,
 ) -> Option<(Vec<GuestGf128>, GuestGf128)> {
-    if max_degree == 0 || proof.rounds.len() != num_rounds {
-        return None;
-    }
-    let mut claim = initial_claim;
-    let mut challenges = Vec::with_capacity(num_rounds);
-    for round in &proof.rounds {
-        if round.coeffs.len() != max_degree {
-            return None;
-        }
-        transcript.absorb_gf128_slice(b"sc-round", &round.coeffs);
-        let r = transcript.challenge_gf128();
-        claim = round.eval_at(claim, r);
-        challenges.push(r);
-    }
+    let mut challenges = alloc::vec![GuestGf128::ZERO; num_rounds];
+    let claim = verify_sumcheck_into_slice(
+        proof,
+        initial_claim,
+        max_degree,
+        &mut challenges,
+        transcript,
+    )?;
     Some((challenges, claim))
 }

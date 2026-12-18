@@ -24,14 +24,15 @@ SECTIONS
 
     .rodata : ALIGN(16)
     {
-        *(.rodata .rodata.*)
+        PROVIDE(__global_pointer$ = . + 0x800);
+        *(.rodata.str* .rodata.cst*)
         *(.srodata .srodata.*)
+        *(.rodata .rodata.*)
         . = ALIGN(16);
     } > RAM :data
 
     .data : ALIGN(16)
     {
-        PROVIDE(__global_pointer$ = . + 0x800);
         *(.sdata .sdata.*)
         *(.data .data.*)
         . = ALIGN(16);

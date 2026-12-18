@@ -4,7 +4,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::field::{dot, eq_eval, eq_eval_bool, eq_table};
-use crate::ligerito::{verify_multilinear, GuestLigeritoCommitment, GuestLigeritoProof};
+#[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
+use crate::ligerito::verify_multilinear;
+use crate::ligerito::{GuestLigeritoCommitment, GuestLigeritoProof};
 use crate::transcript::{verify_sumcheck, GuestSumcheckProof};
 use crate::{GuestGf128, GuestTranscript};
 
@@ -337,6 +339,7 @@ pub(crate) fn eval_ring_switch_partials_target(
 
 #[cfg(feature = "zk")]
 pub(crate) enum AnyMosaic<'a, 'b> {
+    #[cfg(not(all(feature = "inline_rom_only", not(feature = "nonzk"))))]
     Plain {
         claims: &'a [GuestBitClaim],
         proof: &'a GuestMosaicProof,
@@ -369,6 +372,7 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
         return Err("invalid Mosaic layout or commitment log_size");
     }
     let (num_claims, rs_partials_slice, v_g, v_star) = match &any {
+        #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyMosaic::Plain { claims, proof } => {
             if claims.is_empty() || layout.packed_log_len < 6 {
                 return Err("invalid Mosaic claims or layout");
@@ -396,6 +400,7 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
 
     for i in 0..num_claims {
         let (cid, pt_len) = match &any {
+            #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
             AnyMosaic::Plain { claims, .. } => (claims[i].comp_id, claims[i].point.len()),
             #[cfg(feature = "zk")]
             AnyMosaic::Zk { mc, .. } => (mc.claims[i].comp_id as usize, mc.claims[i].pt_len as usize),
@@ -414,6 +419,7 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
     transcript.absorb_u64(b"mosaic-num-claims", num_claims as u64);
     for i in 0..num_claims {
         match &any {
+            #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
             AnyMosaic::Plain { claims, .. } => {
                 transcript.absorb_u64(b"mosaic-cid", claims[i].comp_id as u64);
                 transcript.absorb_gf128_slice(b"mosaic-pt", &claims[i].point);
@@ -434,7 +440,9 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
     #[cfg(feature = "zk")]
     let mut batch_final_zk = crate::zk::ZkLin::public(GuestGf128::ZERO);
 
+    #[allow(unused_variables)]
     let (r_g, batch_final_plain) = match &mut any {
+        #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyMosaic::Plain { claims, proof } => {
             let mut batch_target = GuestGf128::ZERO;
             for (c, &a) in claims.iter().zip(&alphas) {
@@ -476,6 +484,7 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
     let mut w_at_rg = GuestGf128::ZERO;
     for (i, &alpha) in alphas.iter().enumerate() {
         let (cid, pt): (usize, &[GuestGf128]) = match &any {
+            #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
             AnyMosaic::Plain { claims, .. } => (claims[i].comp_id, &claims[i].point),
             #[cfg(feature = "zk")]
             AnyMosaic::Zk { mc, .. } => (mc.claims[i].comp_id as usize, mc.pt_slice(&mc.claims[i])),
@@ -489,6 +498,7 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
     }
     let expected_rg = v_g * w_at_rg;
     match &mut any {
+        #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyMosaic::Plain { .. } => {
             if batch_final_plain != expected_rg {
                 return Err("batch sumcheck terminal mismatch");
@@ -509,7 +519,9 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
     #[cfg(feature = "zk")]
     let mut rs_final_zk = crate::zk::ZkLin::public(GuestGf128::ZERO);
 
+    #[allow(unused_variables)]
     let (r_star, rs_final_plain) = match &mut any {
+        #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyMosaic::Plain { proof, .. } => {
             let (rs, rf) = verify_sumcheck(
                 &proof.rs_sumcheck,
@@ -541,6 +553,7 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
     let a_at_rstar = eval_ring_switch_eq_indicator(&r_pp, &r_g[7..], &r_star);
     let expected_rs = v_star * a_at_rstar;
     match &mut any {
+        #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyMosaic::Plain { .. } => {
             if rs_final_plain != expected_rs {
                 return Err("ring switch terminal mismatch");
@@ -556,6 +569,7 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
     transcript.absorb_gf128(b"rs-vstar", v_star);
 
     match any {
+        #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyMosaic::Plain { proof, .. } => verify_multilinear(
             commitment,
             &r_star,
@@ -576,6 +590,7 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
     }
 }
 
+#[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
 #[inline(never)]
 pub fn verify_mosaic(
     layout: &GuestMosaicLayout,

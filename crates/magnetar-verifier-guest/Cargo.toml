@@ -5,9 +5,14 @@ edition = "2021"
 description = "Zero-dependency no_std recursive verifier primitives and 2-to-1 continuation aggregator for MagnetarVM guests"
 
 [features]
-default = ["nonzk", "zk"]
+default = ["nonzk", "zk", "cont"]
 nonzk = []
 zk = []
+cont = ["cont_lift", "cont_join"]
+cont_lift = []
+cont_join = []
+verifier_core_only = []
+inline_rom_only = []
 
 [dependencies]
 
