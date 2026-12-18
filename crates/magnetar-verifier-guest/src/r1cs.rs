@@ -9,8 +9,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bus::{
-    TAG_BLAKE3, TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_KECCAK, TAG_MUL32_8, TAG_NTT_BFLY8,
-    TAG_SHA256, TAG_UINT256,
+    TAG_BLAKE3, TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_KECCAK, TAG_M31_MUL8, TAG_MUL32_8,
+    TAG_NTT_BFLY8, TAG_SHA256, TAG_UINT256,
 };
 use crate::field::{eq_table, mle_eval, mle_eval_with_eq};
 use crate::GuestGf128;
@@ -1605,6 +1605,7 @@ pub const MUL32_8_ROW_LOG_BITS: usize = 15;
 pub const NTT_BFLY8_ROW_LOG_BITS: usize = 15;
 pub const BLAKE3_ROW_LOG_BITS: usize = 15;
 pub const UINT256_ROW_LOG_BITS: usize = 18;
+pub const M31_MUL8_ROW_LOG_BITS: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestCoprocKind {
@@ -1617,6 +1618,7 @@ pub enum GuestCoprocKind {
     NttBfly8,
     Blake3,
     Uint256,
+    M31Mul8,
 }
 
 pub enum CoprocMatrixEval {
@@ -1640,6 +1642,7 @@ impl GuestCoprocKind {
             Self::NttBfly8 => TAG_NTT_BFLY8,
             Self::Blake3 => TAG_BLAKE3,
             Self::Uint256 => TAG_UINT256,
+            Self::M31Mul8 => TAG_M31_MUL8,
         }
     }
 
@@ -1654,6 +1657,7 @@ impl GuestCoprocKind {
             Self::NttBfly8 => NTT_BFLY8_ROW_LOG_BITS,
             Self::Blake3 => BLAKE3_ROW_LOG_BITS,
             Self::Uint256 => UINT256_ROW_LOG_BITS,
+            Self::M31Mul8 => M31_MUL8_ROW_LOG_BITS,
         }
     }
 
@@ -1666,6 +1670,7 @@ impl GuestCoprocKind {
             Self::Gf128Mul16 => GF128_MUL16_ROW_LOG_BITS,
             Self::Mul32x8 => MUL32_8_ROW_LOG_BITS,
             Self::NttBfly8 => NTT_BFLY8_ROW_LOG_BITS,
+            Self::M31Mul8 => M31_MUL8_ROW_LOG_BITS,
         }
     }
 
@@ -1673,7 +1678,7 @@ impl GuestCoprocKind {
         match self {
             Self::Sha256 | Self::Mul32x8 => 15,
             Self::Keccak => 16,
-            Self::NttBfly8 | Self::Blake3 => 14,
+            Self::NttBfly8 | Self::Blake3 | Self::M31Mul8 => 14,
             Self::Uint256 => 17,
             Self::Gf128 | Self::Gf128Dot | Self::Gf128Mul16 => 0,
         }
@@ -1681,7 +1686,7 @@ impl GuestCoprocKind {
 
     pub const fn s2_log_rows(self) -> usize {
         match self {
-            Self::Sha256 | Self::Mul32x8 => 8,
+            Self::Sha256 | Self::Mul32x8 | Self::M31Mul8 => 8,
             Self::Keccak => 0,
             Self::Gf128 => 2,
             Self::Gf128Dot => 5,
@@ -1701,6 +1706,7 @@ impl GuestCoprocKind {
                 | Self::NttBfly8
                 | Self::Blake3
                 | Self::Uint256
+                | Self::M31Mul8
         )
     }
 
@@ -1715,6 +1721,7 @@ impl GuestCoprocKind {
                 | Self::NttBfly8
                 | Self::Blake3
                 | Self::Uint256
+                | Self::M31Mul8
         )
     }
 
@@ -1725,13 +1732,13 @@ impl GuestCoprocKind {
             Self::Gf128 => 2,
             Self::Gf128Dot => 7,
             Self::Gf128Mul16 => 6,
-            Self::Mul32x8 => 3,
+            Self::Mul32x8 | Self::M31Mul8 => 3,
         }
     }
 
     pub const fn out_log_beats(self) -> usize {
         match self {
-            Self::Sha256 | Self::Uint256 => 2,
+            Self::Sha256 | Self::Uint256 | Self::M31Mul8 => 2,
             Self::Keccak | Self::Gf128Mul16 => 5,
             Self::Gf128 | Self::Gf128Dot => 1,
             Self::Mul32x8 | Self::NttBfly8 | Self::Blake3 => 3,
@@ -1867,6 +1874,20 @@ impl GuestCoprocKind {
                     None
                 }
             }
+            (Self::M31Mul8, false) => {
+                if beat < 8 {
+                    Some(2 + beat)
+                } else {
+                    None
+                }
+            }
+            (Self::M31Mul8, true) => {
+                if beat < 4 {
+                    Some(10 + beat)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1915,8 +1936,17 @@ impl GuestCoprocKind {
             Self::Uint256 => CoprocMatrixEval::Uint256 {
                 c_const: uint256_c_const(r_row_2, alpha),
             },
+            #[cfg(not(feature = "verifier_core_only"))]
+            Self::M31Mul8 => CoprocMatrixEval::Comb(eval_m31_mul8_matrices_comb(
+                r_row_1, r_row_2, alpha, gamma,
+            )),
             #[cfg(feature = "verifier_core_only")]
-            Self::Keccak | Self::Mul32x8 | Self::NttBfly8 | Self::Blake3 | Self::Uint256 => {
+            Self::Keccak
+            | Self::Mul32x8
+            | Self::NttBfly8
+            | Self::Blake3
+            | Self::Uint256
+            | Self::M31Mul8 => {
                 unreachable!()
             }
         }
@@ -2747,6 +2777,100 @@ pub fn eval_mul32_8_matrices_comb(
     }
     let inactive = [col_c1, col_en];
     for pair in 0..8usize {
+        let start_w = 2 + 2 * pair;
+        acc.push_s2_packed_eq(&inactive, start_w * 64, 128, None, &[]);
+    }
+    acc.finish_comb()
+}
+
+#[inline(never)]
+pub fn eval_m31_mul8_matrices_comb(
+    r_row_1: &[GuestGf128],
+    r_row_2: &[GuestGf128],
+    alpha: &[GuestGf128; 5],
+    gamma: GuestGf128,
+) -> R1csCombResult {
+    let row_bits = 1usize << M31_MUL8_ROW_LOG_BITS;
+    let col_c1 = row_bits as u16;
+    let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u16;
+    let mut acc = R1csCombAccum::new(row_bits, row_bits, r_row_1, r_row_2, *alpha, gamma);
+    {
+        let mut gb = GuestBitAdder {
+            next_bit: 14 * 64,
+            acc: &mut acc,
+            col_c1,
+        };
+        let mut target_62 = [BitRef::Zero; 62];
+        for lane in 0..8usize {
+            let a_base = (2 + (lane >> 1)) * 64 + (lane & 1) * 32;
+            let b_base = (6 + (lane >> 1)) * 64 + (lane & 1) * 32;
+            let c_base = (10 + (lane >> 1)) * 64 + (lane & 1) * 32;
+
+            let q_off = gb.alloc(31);
+            let mut q_refs = [BitRef::Zero; 31];
+            fill_col_refs(&mut q_refs, q_off);
+
+            let mut cur: Vec<Vec<BitRef>> = Vec::with_capacity(31);
+            for k in 0..31 {
+                let bk = (b_base + k) as u16;
+                let mut row_cols = Vec::with_capacity(31);
+                for j in 0..31 {
+                    row_cols.push(BitRef::Col(gb.emit_and((a_base + j) as u16, bk)));
+                }
+                cur.push(row_cols);
+            }
+            cur[0] = gb.emit_add_shifted(&cur[0], &q_refs, 0, None);
+
+            let mut shift = 1usize;
+            while cur.len() > 2 {
+                let pairs = cur.len() / 2;
+                let has_odd = (cur.len() & 1) != 0;
+                let mut next = Vec::with_capacity(pairs + has_odd as usize);
+                for t in 0..pairs {
+                    next.push(gb.emit_add_shifted(&cur[2 * t], &cur[2 * t + 1], shift, None));
+                }
+                if has_odd {
+                    next.push(cur.pop().unwrap());
+                }
+                cur = next;
+                shift <<= 1;
+            }
+            fill_col_refs(&mut target_62[..31], c_base);
+            fill_col_refs(&mut target_62[31..62], q_off);
+            gb.emit_add_shifted(&cur[0], &cur[1], 16, Some((&target_62, true)));
+
+            let and_off = gb.alloc(29);
+            gb.acc
+                .push_s1_1bit(c_base as u16, (c_base + 1) as u16, and_off as u16);
+            for k in 1..29 {
+                gb.acc.push_s1_1bit(
+                    (and_off + k - 1) as u16,
+                    (c_base + k + 1) as u16,
+                    (and_off + k) as u16,
+                );
+            }
+            gb.acc
+                .push_s1(&[(and_off + 28) as u16], &[(c_base + 30) as u16], &[]);
+        }
+    }
+    // 1 s2 row enforcing bit 31 == 0 on all 8 a_i, 8 b_i, 8 c_i.
+    {
+        let er = acc.eq_r2[acc.s2_idx];
+        acc.s2_idx += 1;
+        if !er.is_zero() {
+            acc.acc_col(col_c1 as usize, acc.alpha[2] * er);
+            let mut scale = acc.alpha[3] * er;
+            for base_w in [2usize, 6, 10] {
+                for lane in 0..8usize {
+                    let msb_col = (base_w + (lane >> 1)) * 64 + (lane & 1) * 32 + 31;
+                    acc.acc_col(msb_col, scale);
+                    scale = gf128_mul_x(scale);
+                }
+            }
+        }
+    }
+    let inactive = [col_c1, col_en];
+    for pair in 0..6usize {
         let start_w = 2 + 2 * pair;
         acc.push_s2_packed_eq(&inactive, start_w * 64, 128, None, &[]);
     }

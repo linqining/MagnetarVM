@@ -15,6 +15,7 @@ pub const SYS_NTT_BFLY8: usize = 0x0106;
 pub const SYS_BLAKE3_COMPRESS: usize = 0x0108;
 pub const SYS_UINT256_MODMUL: usize = 0x0109;
 pub const SYS_VERIFY_DEFERRED: usize = 0x010A;
+pub const SYS_M31_MUL8: usize = 0x010B;
 
 #[cfg(target_arch = "riscv64")]
 #[repr(C, align(8))]
@@ -311,6 +312,78 @@ pub fn sys_mul32_8(out: &mut [u64; 8], a: &[u32; 8], b: &[u32; 8]) {
     {
         for i in 0..8 {
             out[i] = (a[i] as u64) * (b[i] as u64);
+        }
+    }
+}
+
+/// Hardware-accelerated 8-lane Mersenne-31 (`P = 2^31 - 1`) modular multiply (`SYS_M31_MUL8`).
+///
+/// Computes `out[i] = ((a[i] as u64) * (b[i] as u64) % 0x7FFF_FFFF) as u32` for `i in 0..8`.
+/// All inputs must satisfy `a[i] < 2^31` and `b[i] < 2^31`; outputs are canonical `< 2^31 - 1`.
+#[inline]
+pub fn sys_m31_mul8(out: &mut [u32; 8], a: &[u32; 8], b: &[u32; 8]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        #[repr(C, align(8))]
+        struct Aligned8U32([u32; 8]);
+        let aligned = ((out.as_ptr() as usize) | (a.as_ptr() as usize) | (b.as_ptr() as usize)) & 7 == 0;
+        if aligned {
+            core::arch::asm!(
+                "ecall",
+                in("a0") out.as_mut_ptr(),
+                in("a1") a.as_ptr(),
+                in("a2") b.as_ptr(),
+                in("a7") SYS_M31_MUL8,
+                options(nostack),
+            );
+        } else {
+            let mut oo = Aligned8U32([0; 8]);
+            let aa = Aligned8U32(*a);
+            let bb = Aligned8U32(*b);
+            core::arch::asm!(
+                "ecall",
+                in("a0") oo.0.as_mut_ptr(),
+                in("a1") aa.0.as_ptr(),
+                in("a2") bb.0.as_ptr(),
+                in("a7") SYS_M31_MUL8,
+                options(nostack),
+            );
+            *out = oo.0;
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        const P: u64 = 0x7FFF_FFFF;
+        for i in 0..8 {
+            debug_assert!(a[i] <= 0x7FFF_FFFF && b[i] <= 0x7FFF_FFFF);
+            out[i] = (((a[i] as u64) * (b[i] as u64)) % P) as u32;
+        }
+    }
+}
+
+/// Zero-copy 8-byte-aligned variant of `sys_m31_mul8` operating on packed `2 x u32` per `u64` words.
+#[inline]
+pub fn sys_m31_mul8_words(out: &mut [u64; 4], a: &[u64; 4], b: &[u64; 4]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a0") out.as_mut_ptr(),
+            in("a1") a.as_ptr(),
+            in("a2") b.as_ptr(),
+            in("a7") SYS_M31_MUL8,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        const P: u64 = 0x7FFF_FFFF;
+        for k in 0..4 {
+            let a0 = (a[k] as u32) as u64;
+            let a1 = ((a[k] >> 32) as u32) as u64;
+            let b0 = (b[k] as u32) as u64;
+            let b1 = ((b[k] >> 32) as u32) as u64;
+            out[k] = ((a0 * b0) % P) | (((a1 * b1) % P) << 32);
         }
     }
 }

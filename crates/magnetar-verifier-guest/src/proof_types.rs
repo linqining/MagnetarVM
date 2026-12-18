@@ -26,6 +26,7 @@ pub struct GuestPrecompileConfig {
     pub ntt_bfly8: bool,
     pub blake3: bool,
     pub uint256: bool,
+    pub m31_mul8: bool,
     pub hint: bool,
 }
 
@@ -41,6 +42,7 @@ impl GuestPrecompileConfig {
             || self.ntt_bfly8
             || self.blake3
             || self.uint256
+            || self.m31_mul8
             || self.hint
     }
 
@@ -55,6 +57,7 @@ impl GuestPrecompileConfig {
             || self.ntt_bfly8
             || self.blake3
             || self.uint256
+            || self.m31_mul8
     }
 }
 
@@ -386,6 +389,7 @@ pub struct GuestMagnetarPrecompilesProof {
     pub ntt_bfly8_proof: Option<GuestCoprocProof>,
     pub blake3_proof: Option<GuestCoprocProof>,
     pub uint256_proof: Option<GuestCoprocProof>,
+    pub m31_mul8_proof: Option<GuestCoprocProof>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1299,6 +1303,7 @@ pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
         ntt_bfly8: r.read_bool(),
         blake3: r.read_bool(),
         uint256: r.read_bool(),
+        m31_mul8: r.read_bool(),
         hint: r.read_bool(),
     };
     let has_dma_ops = r.read_bool();
@@ -1400,6 +1405,7 @@ fn read_magnetar_precompiles(r: &mut WireReader<'_>) -> GuestMagnetarPrecompiles
         ntt_bfly8_proof: r.read_opt_coproc(),
         blake3_proof: r.read_opt_coproc(),
         uint256_proof: r.read_opt_coproc(),
+        m31_mul8_proof: r.read_opt_coproc(),
     }
 }
 
@@ -1444,6 +1450,7 @@ pub(crate) fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCom
             ntt_bfly8: r.read_bool(),
             blake3: r.read_bool(),
             uint256: r.read_bool(),
+            m31_mul8: r.read_bool(),
             hint: r.read_bool(),
         },
         uses_muldiv: r.read_bool(),

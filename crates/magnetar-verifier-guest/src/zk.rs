@@ -1190,6 +1190,7 @@ pub fn magnetar_mosaic_layout_zk(
         (coproc.ntt_bfly8_log_rows, GuestCoprocKind::NttBfly8.row_log_bits()),
         (coproc.blake3_log_rows, GuestCoprocKind::Blake3.row_log_bits()),
         (coproc.uint256_log_rows, GuestCoprocKind::Uint256.row_log_bits()),
+        (coproc.m31_mul8_log_rows, GuestCoprocKind::M31Mul8.row_log_bits()),
     ];
     for &(opt, row_bits) in &coproc_specs {
         if let Some(l) = opt {
@@ -3142,8 +3143,8 @@ fn verify_step_precompiles_zk(
         &mut cpu_out,
     )?;
 
-    let mut in_roots = [ZkLin::ZERO; 9];
-    let mut out_roots = [ZkLin::ZERO; 9];
+    let mut in_roots = [ZkLin::ZERO; 10];
+    let mut out_roots = [ZkLin::ZERO; 10];
     let mut nc = 0usize;
     for (opt_cp, opt_cid, kind) in [
         (&pre.sha256_proof, ids.sha256, GuestCoprocKind::Sha256),
@@ -3155,6 +3156,7 @@ fn verify_step_precompiles_zk(
         (&pre.ntt_bfly8_proof, ids.ntt_bfly8, GuestCoprocKind::NttBfly8),
         (&pre.blake3_proof, ids.blake3, GuestCoprocKind::Blake3),
         (&pre.uint256_proof, ids.uint256, GuestCoprocKind::Uint256),
+        (&pre.m31_mul8_proof, ids.m31_mul8, GuestCoprocKind::M31Mul8),
     ] {
         if let (Some(cp), Some(cid)) = (opt_cp.as_ref(), opt_cid) {
             #[cfg(feature = "verifier_core_only")]
@@ -3165,6 +3167,7 @@ fn verify_step_precompiles_zk(
                     | GuestCoprocKind::NttBfly8
                     | GuestCoprocKind::Blake3
                     | GuestCoprocKind::Uint256
+                    | GuestCoprocKind::M31Mul8
             ) {
                 return Err("coproc disabled in core-only verifier");
             }
@@ -3254,6 +3257,7 @@ fn check_zk_proof_config(
             || pre.ntt_bfly8_proof.is_some() != p_cfg.ntt_bfly8
             || pre.blake3_proof.is_some() != p_cfg.blake3
             || pre.uint256_proof.is_some() != p_cfg.uint256
+            || pre.m31_mul8_proof.is_some() != p_cfg.m31_mul8
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
@@ -3298,6 +3302,10 @@ fn check_zk_proof_config(
             .precompiles
             .as_ref()
             .and_then(|p| p.uint256_proof.as_ref().map(|c| c.log_rows)),
+        m31_mul8_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.m31_mul8_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     })
 }

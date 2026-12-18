@@ -287,6 +287,7 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
     w.write_bool(rom.precompile_cfg.ntt_bfly8);
     w.write_bool(rom.precompile_cfg.blake3);
     w.write_bool(rom.precompile_cfg.uint256);
+    w.write_bool(rom.precompile_cfg.m31_mul8);
     w.write_bool(rom.precompile_cfg.hint);
     let has_dma_ops = !rom.dma_ops.is_empty();
     w.write_bool(has_dma_ops);
@@ -413,6 +414,7 @@ fn write_magnetar_core(
         w.write_option(&pre.ntt_bfly8_proof, write_coproc);
         w.write_option(&pre.blake3_proof, write_coproc);
         w.write_option(&pre.uint256_proof, write_coproc);
+        w.write_option(&pre.m31_mul8_proof, write_coproc);
     });
 
     write_sumcheck(w, &bytecode_shout.read_proof);
@@ -476,6 +478,7 @@ fn write_committed_rom_header(w: &mut WireWriter, hdr: &CommittedRomHeader) {
     w.write_bool(hdr.precompile_cfg.ntt_bfly8);
     w.write_bool(hdr.precompile_cfg.blake3);
     w.write_bool(hdr.precompile_cfg.uint256);
+    w.write_bool(hdr.precompile_cfg.m31_mul8);
     w.write_bool(hdr.precompile_cfg.hint);
     w.write_bool(hdr.uses_muldiv);
     w.write_hash(&hdr.rom_commitment.root);

@@ -2074,3 +2074,87 @@ fn blake3_and_uint256_nonzk_and_zk_parity_and_tamper() {
     bad_zk.precompiles.as_mut().unwrap().uint256_proof.as_mut().unwrap().row_w_eval += Gf128::ONE;
     assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &to_guest_magnetar_zk(&bad_zk)).is_err());
 }
+
+#[test]
+fn m31_mul8_nonzk_and_zk_guest_parity() {
+    use magnetar_spec::syscall::SYS_M31_MUL8;
+    const P: u64 = 0x7FFF_FFFF;
+
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+
+    let mut init_pairs = Vec::new();
+    // a[0..8] at ram_base + 0..32, b[0..8] at ram_base + 32..64, out[0..8] at ram_base + 64..96
+    let a: [u32; 8] = [0, 1, 0x7FFF_FFFE, 0x7FFF_FFFF, 0x7FFF_FFFF, 123_456_789, 0x4000_0000, 42];
+    let b: [u32; 8] = [0x7FFF_FFFE, 0x7FFF_FFFF, 0x7FFF_FFFE, 0x7FFF_FFFF, 1, 987_654_321, 0x4000_0000, 999];
+    for k in 0..4usize {
+        init_pairs.push((k as u32, (a[2 * k] as u64) | ((a[2 * k + 1] as u64) << 32)));
+        init_pairs.push(((4 + k) as u32, (b[2 * k] as u64) | ((b[2 * k + 1] as u64) << 32)));
+    }
+    let init = SparseInitialRam::from_pairs(init_pairs);
+
+    let prog = vec![
+        enc(Op::Lui, 5, 0, 0, ram_base as i64, 0),
+        // SYS_M31_MUL8(a0=out=ram+64, a1=a=ram+0, a2=b=ram+32)
+        enc(Op::Addi, 10, 5, 0, 64, 0),
+        enc(Op::Addi, 11, 5, 0, 0, 0),
+        enc(Op::Addi, 12, 5, 0, 32, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_M31_MUL8 as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // Load out[0..4] words into x6..x9 to verify exact M31 values
+        enc(Op::Ld, 6, 5, 0, 64, 0),
+        enc(Op::Ld, 7, 5, 0, 72, 0),
+        enc(Op::Ld, 8, 5, 0, 80, 0),
+        enc(Op::Ld, 9, 5, 0, 88, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 512,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+    assert!(!rom.uses_muldiv(), "pure RV64I M31 guest must NOT activate muldiv");
+    assert!(rom.precompile_cfg.m31_mul8);
+
+    let trace = execute_compact_sparse(&rom, &init, 512).unwrap();
+    assert_eq!(trace.m31_mul8_events.len(), 1);
+    for k in 0..4usize {
+        let e0 = ((a[2 * k] as u64) * (b[2 * k] as u64)) % P;
+        let e1 = ((a[2 * k + 1] as u64) * (b[2 * k + 1] as u64)) % P;
+        assert_eq!(trace.final_regs[6 + k], e0 | (e1 << 32));
+    }
+
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+
+    // Non-ZK host + guest parity + tamper
+    let (proof, _) = prove_magnetar(&rom, trace.clone(), Some(&r1cs)).unwrap();
+    verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
+
+    let g_rom = decode_preprocessed_rom(&encode_preprocessed_rom(&rom)).unwrap();
+    let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+    let g_proof = decode_magnetar_proof(&encode_magnetar_proof(&proof)).unwrap();
+    verify_magnetar_guest(&g_rom, &g_ram, &g_proof)
+        .expect("guest Non-ZK verifier must accept SYS_M31_MUL8 proof");
+
+    let mut bad = proof.clone();
+    bad.precompiles.as_mut().unwrap().m31_mul8_proof.as_mut().unwrap().row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&bad)).unwrap()).is_err());
+
+    // 120-bit ZK host + guest parity + tamper
+    let mut rng = HostZkRng::from_seed([0x31u8; 32]);
+    let (zk_proof, _) = prove_magnetar_zk(&rom, trace, Some(&r1cs), &mut rng).unwrap();
+    verify_magnetar_zk(&rom, &init, &zk_proof, Some(&r1cs)).unwrap();
+
+    let g_zk_proof = to_guest_magnetar_zk(&zk_proof);
+    verify_magnetar_zk_guest(&g_rom, &g_ram, &g_zk_proof)
+        .expect("guest ZK verifier must accept SYS_M31_MUL8 proof");
+
+    let mut bad_zk = zk_proof.clone();
+    bad_zk.precompiles.as_mut().unwrap().m31_mul8_proof.as_mut().unwrap().row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &to_guest_magnetar_zk(&bad_zk)).is_err());
+}

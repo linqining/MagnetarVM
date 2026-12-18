@@ -1,8 +1,8 @@
 //! Safe wrappers around MagnetarVM hardware-accelerated cryptographic precompiles.
 
 use crate::syscall::{
-    sys_blake3_compress, sys_gf128_dot16, sys_gf128_mul, sys_keccak_permute, sys_mul32_8,
-    sys_ntt_bfly8, sys_sha256_compress, sys_uint256_modmul,
+    sys_blake3_compress, sys_gf128_dot16, sys_gf128_mul, sys_keccak_permute, sys_m31_mul8,
+    sys_m31_mul8_words, sys_mul32_8, sys_ntt_bfly8, sys_sha256_compress, sys_uint256_modmul,
 };
 
 const SHA256_IV: [u32; 8] = [
@@ -118,6 +118,18 @@ pub fn mul32_8(out: &mut [u64; 8], a: &[u32; 8], b: &[u32; 8]) {
 #[inline]
 pub fn ntt_bfly8(out: &mut [u64; 8], u: &[u32; 8], b: &[u32; 8], z_and_limb: &[u64; 5]) {
     sys_ntt_bfly8(out, u, b, z_and_limb);
+}
+
+/// Compute 8 Mersenne-31 (`P = 2^31 - 1`) modular products via `SYS_M31_MUL8`.
+#[inline]
+pub fn m31_mul8(out: &mut [u32; 8], a: &[u32; 8], b: &[u32; 8]) {
+    sys_m31_mul8(out, a, b);
+}
+
+/// Zero-copy word-packed 8-lane Mersenne-31 modular multiply via `SYS_M31_MUL8`.
+#[inline]
+pub fn m31_mul8_words(out: &mut [u64; 4], a: &[u64; 4], b: &[u64; 4]) {
+    sys_m31_mul8_words(out, a, b);
 }
 
 /// Compute 256-bit unsigned modular multiplication `(a * b) mod m` (4 x `u64` LE limbs)

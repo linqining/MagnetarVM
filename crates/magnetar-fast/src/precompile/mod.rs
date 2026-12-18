@@ -8,6 +8,7 @@
 pub mod blake3;
 pub mod gf128;
 pub mod keccak;
+pub mod m31_mul;
 pub mod mul32;
 pub mod ntt_bfly;
 pub mod sha256;
@@ -56,6 +57,8 @@ pub struct PrecompileConfig {
     #[serde(default)]
     pub uint256: bool,
     #[serde(default)]
+    pub m31_mul8: bool,
+    #[serde(default)]
     pub hint: bool,
 }
 
@@ -72,6 +75,7 @@ impl PrecompileConfig {
             ntt_bfly8: false,
             blake3: false,
             uint256: false,
+            m31_mul8: false,
             hint: false,
         }
     }
@@ -88,6 +92,7 @@ impl PrecompileConfig {
             ntt_bfly8: true,
             blake3: true,
             uint256: true,
+            m31_mul8: true,
             hint: true,
         }
     }
@@ -103,6 +108,7 @@ impl PrecompileConfig {
             || self.ntt_bfly8
             || self.blake3
             || self.uint256
+            || self.m31_mul8
             || self.hint
     }
 
@@ -117,6 +123,7 @@ impl PrecompileConfig {
             || self.ntt_bfly8
             || self.blake3
             || self.uint256
+            || self.m31_mul8
     }
 
     /// Detect precompile/syscall IDs (`0x0101..0x0104`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`,
@@ -172,6 +179,7 @@ impl PrecompileConfig {
             0x0107 => cfg.gf128_mul16 = true,
             0x0108 => cfg.blake3 = true,
             0x0109 => cfg.uint256 = true,
+            0x010B => cfg.m31_mul8 = true,
             63 | 64 | 1000 | 1001 | 1002 | 1003 | 1004 | 0x010A => cfg.hint = true,
             _ => {}
         };
@@ -265,6 +273,7 @@ impl PrecompileConfig {
             cfg.ntt_bfly8 |= seen_any_const_in_any_reg.ntt_bfly8;
             cfg.blake3 |= seen_any_const_in_any_reg.blake3;
             cfg.uint256 |= seen_any_const_in_any_reg.uint256;
+            cfg.m31_mul8 |= seen_any_const_in_any_reg.m31_mul8;
             cfg.hint |= seen_any_const_in_any_reg.hint;
         }
         cfg
@@ -283,6 +292,7 @@ pub enum PrecompileKind {
     Gf128Mul16 = 6,
     Blake3 = 7,
     Uint256 = 8,
+    M31Mul8 = 9,
 }
 
 /// Wide sparse R1CS row supporting `> 65,535` witness columns (e.g., `UINT256_MODMUL` `2^18` bits).
