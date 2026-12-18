@@ -1,0 +1,23 @@
+{
+  "name": "@magnetarvm/verifier-wasm",
+  "version": "0.1.0",
+  "description": "Zero-dependency post-quantum WebAssembly 120-bit ZK verifier for MagnetarVM (browsers & Node.js)",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "README.md"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

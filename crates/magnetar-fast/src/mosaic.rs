@@ -24,10 +24,10 @@ use crate::field::{
     ByteBitLut, Gf128,
 };
 use crate::ligerito::{
-    commit, commit_zk, open_multilinear, open_multilinear_zk, verify_multilinear,
-    verify_multilinear_zk, LigeritoCommitment, LigeritoConfig, LigeritoError, LigeritoProof,
-    LigeritoProverState, LigeritoZkProof, LIGERITO_MAX_LOG_SIZE, LIGERITO_ZK_BLIND_ROWS,
-    LIGERITO_ZK_MIN_LOG_SIZE,
+    commit, commit_zk, open_multilinear, open_multilinear_ref, open_multilinear_zk,
+    verify_multilinear, verify_multilinear_zk, LigeritoCommitment, LigeritoConfig, LigeritoError,
+    LigeritoProof, LigeritoProverState, LigeritoZkProof, LIGERITO_MAX_LOG_SIZE,
+    LIGERITO_ZK_BLIND_ROWS, LIGERITO_ZK_MIN_LOG_SIZE,
 };
 use crate::merkle::Hash;
 use crate::rng::ZkRng;
@@ -386,6 +386,522 @@ fn accumulate_128_bit_sums(words: &[Gf128], weights: &[Gf128], parallel: bool) -
     out
 }
 
+/// Threshold (`packed_len > 2^22` = 64 MiB) above which MosaicPCS Phase 1b and Phase 2
+/// fuse 2 sumcheck rounds on the fly, keeping peak extra RAM at `0.5 * packed` instead of
+/// `1.5 * packed` (saves 4 GiB at `2^25` and 8 GiB at `2^26`!).
+const MOSAIC_QUARTER_FUSION_LEN: usize = 1usize << 22;
+
+/// Compute `S[u] = sum_{v=0}^{4*Q-1} bit(packed[v], u) * f[v & 3] * eq_q[v >> 2]`
+/// using 4 L1-resident 8 KiB nibble-bucket tables (ZERO field multiplications in the inner loop!).
+fn accumulate_128_bit_sums_quad(
+    packed: &[Gf128],
+    eq_q: &[Gf128],
+    f: [Gf128; 4],
+) -> [Gf128; 128] {
+    debug_assert_eq!(packed.len(), eq_q.len() * 4);
+    let accum_quad = |buckets: &mut [[[Gf128; 16]; 32]; 4], p_slice: &[Gf128], e_slice: &[Gf128]| {
+        for (i, &e) in e_slice.iter().enumerate() {
+            let base = i * 4;
+            for lane in 0..4 {
+                let raw = p_slice[base + lane].0;
+                if raw == 0 {
+                    continue;
+                }
+                let b = &mut buckets[lane];
+                let lo = raw as u64;
+                if lo != 0 {
+                    for n in 0..16 {
+                        let nib = ((lo >> (n * 4)) & 0xf) as usize;
+                        if nib != 0 {
+                            b[n][nib] += e;
+                        }
+                    }
+                }
+                let hi = (raw >> 64) as u64;
+                if hi != 0 {
+                    for n in 0..16 {
+                        let nib = ((hi >> (n * 4)) & 0xf) as usize;
+                        if nib != 0 {
+                            b[16 + n][nib] += e;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let merged = if eq_q.len() >= 4096 {
+        let chunk_q = if eq_q.len() >= 65_536 { 4096 } else { 2048 };
+        packed
+            .par_chunks(chunk_q * 4)
+            .zip(eq_q.par_chunks(chunk_q))
+            .fold(
+                || Box::new([[[Gf128::ZERO; 16]; 32]; 4]),
+                |mut buckets, (ps, es)| {
+                    accum_quad(&mut buckets, ps, es);
+                    buckets
+                },
+            )
+            .reduce(
+                || Box::new([[[Gf128::ZERO; 16]; 32]; 4]),
+                |mut a, b| {
+                    for lane in 0..4 {
+                        for n in 0..32 {
+                            for v in 1..16 {
+                                a[lane][n][v] += b[lane][n][v];
+                            }
+                        }
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut buckets = Box::new([[[Gf128::ZERO; 16]; 32]; 4]);
+        accum_quad(&mut buckets, packed, eq_q);
+        buckets
+    };
+
+    let mut out = [Gf128::ZERO; 128];
+    for lane in 0..4 {
+        let fl = f[lane];
+        for n in 0..32 {
+            let tbl = &merged[lane][n];
+            for bit in 0..4usize {
+                let mask = 1usize << bit;
+                let mut acc = Gf128::ZERO;
+                for v in 1..16usize {
+                    if (v & mask) != 0 {
+                        acc += tbl[v];
+                    }
+                }
+                out[n * 4 + bit] += fl * acc;
+            }
+        }
+    }
+    out
+}
+
+/// Group per-component combined scales for a single `hi_pt` group.
+fn group_comp_scales(
+    group_claims: &[usize],
+    claim_cids: &[usize],
+    claim_lo_scales: &[Gf128],
+) -> Vec<(usize, Gf128)> {
+    let mut comp_scales: Vec<(usize, Gf128)> = Vec::new();
+    for &ci in group_claims {
+        let cid = claim_cids[ci];
+        let sc = claim_lo_scales[ci];
+        if let Some(entry) = comp_scales.iter_mut().find(|(c, _)| *c == cid) {
+            entry.1 += sc;
+        } else {
+            comp_scales.push((cid, sc));
+        }
+    }
+    comp_scales
+}
+
+/// Fused Round 7 `(c0, c2)` directly from `packed` + per-group `eq_hi` (ZERO `w_full` allocation!).
+fn mosaic_p1b_round7_c0_c2(
+    layout: &MosaicLayout,
+    packed: &[Gf128],
+    lut_g_lo: &ByteBitLut,
+    unique_hi_pts: &[&[Gf128]],
+    hi_groups: &[Vec<usize>],
+    cached_eq_hi: &[Option<Vec<Gf128>>],
+    claim_cids: &[usize],
+    claim_lo_scales: &[Gf128],
+) -> (Gf128, Gf128) {
+    let mut total_c0 = Gf128::ZERO;
+    let mut total_c2 = Gf128::ZERO;
+    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
+        let comp_scales = group_comp_scales(group_claims, claim_cids, claim_lo_scales);
+        if comp_scales.iter().all(|(_, s)| s.is_zero()) {
+            continue;
+        }
+        let owned_eq;
+        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+            Some(tbl) => tbl.as_slice(),
+            None => {
+                owned_eq = eq_table(hi_pt);
+                &owned_eq
+            }
+        };
+        for (cid, scale) in comp_scales {
+            if scale.is_zero() {
+                continue;
+            }
+            let spec = &layout.components[cid];
+            let off = spec.word_offset;
+            let wlen = spec.word_len();
+            if wlen >= 2 {
+                let pairs = wlen / 2;
+                let (s0, s2) = if pairs >= 2048 {
+                    (0..pairs)
+                        .into_par_iter()
+                        .chunks(2048)
+                        .map(|chunk| {
+                            let mut a0 = Gf128::ZERO;
+                            let mut a2 = Gf128::ZERO;
+                            for i in chunk {
+                                let g0 = lut_g_lo.eval_u128(packed[off + 2 * i].0);
+                                let g1 = lut_g_lo.eval_u128(packed[off + 2 * i + 1].0);
+                                let e0 = eq_hi[2 * i];
+                                let e1 = eq_hi[2 * i + 1];
+                                a0 += g0 * e0;
+                                a2 += (g0 + g1) * (e0 + e1);
+                            }
+                            (a0, a2)
+                        })
+                        .reduce(
+                            || (Gf128::ZERO, Gf128::ZERO),
+                            |(x0, x2), (y0, y2)| (x0 + y0, x2 + y2),
+                        )
+                } else {
+                    let mut a0 = Gf128::ZERO;
+                    let mut a2 = Gf128::ZERO;
+                    for i in 0..pairs {
+                        let g0 = lut_g_lo.eval_u128(packed[off + 2 * i].0);
+                        let g1 = lut_g_lo.eval_u128(packed[off + 2 * i + 1].0);
+                        let e0 = eq_hi[2 * i];
+                        let e1 = eq_hi[2 * i + 1];
+                        a0 += g0 * e0;
+                        a2 += (g0 + g1) * (e0 + e1);
+                    }
+                    (a0, a2)
+                };
+                total_c0 += scale * s0;
+                total_c2 += scale * s2;
+            } else {
+                let pair_base = off & !1;
+                let g0 = lut_g_lo.eval_u128(packed[pair_base].0);
+                let g1 = lut_g_lo.eval_u128(packed[pair_base + 1].0);
+                if (off & 1) == 0 {
+                    total_c0 += g0 * scale;
+                }
+                total_c2 += (g0 + g1) * scale;
+            }
+        }
+    }
+    (total_c0, total_c2)
+}
+
+/// Fused Round 8 `(c0, c2)` directly from `packed` + half-size `eq_table(&hi_pt[1..])`
+/// (ZERO `w_full` or `w_half` allocation!).
+fn mosaic_p1b_round8_c0_c2(
+    layout: &MosaicLayout,
+    packed: &[Gf128],
+    lut_g_lo: &ByteBitLut,
+    r7: Gf128,
+    unique_hi_pts: &[&[Gf128]],
+    hi_groups: &[Vec<usize>],
+    claim_cids: &[usize],
+    claim_lo_scales: &[Gf128],
+) -> (Gf128, Gf128) {
+    let mut total_c0 = Gf128::ZERO;
+    let mut total_c2 = Gf128::ZERO;
+    for (hi_pt, group_claims) in unique_hi_pts.iter().zip(hi_groups.iter()) {
+        let comp_scales = group_comp_scales(group_claims, claim_cids, claim_lo_scales);
+        if comp_scales.iter().all(|(_, s)| s.is_zero()) {
+            continue;
+        }
+        if hi_pt.len() >= 2 {
+            let fold7 = Gf128::ONE + hi_pt[0] + r7;
+            let eq_hi1 = eq_table(&hi_pt[1..]);
+            for (cid, scale) in comp_scales {
+                let eff = scale * fold7;
+                if eff.is_zero() {
+                    continue;
+                }
+                let spec = &layout.components[cid];
+                let off = spec.word_offset;
+                let quads = spec.word_len() / 4;
+                let (s0, s2) = if quads >= 1024 {
+                    (0..quads)
+                        .into_par_iter()
+                        .chunks(1024)
+                        .map(|chunk| {
+                            let mut a0 = Gf128::ZERO;
+                            let mut a2 = Gf128::ZERO;
+                            for q in chunk {
+                                let base = off + 4 * q;
+                                let g0 = lut_g_lo.eval_u128(packed[base].0);
+                                let g1 = lut_g_lo.eval_u128(packed[base + 1].0);
+                                let g2 = lut_g_lo.eval_u128(packed[base + 2].0);
+                                let g3 = lut_g_lo.eval_u128(packed[base + 3].0);
+                                let gh0 = g0 + r7 * (g1 + g0);
+                                let gh1 = g2 + r7 * (g3 + g2);
+                                let e0 = eq_hi1[2 * q];
+                                let e1 = eq_hi1[2 * q + 1];
+                                a0 += gh0 * e0;
+                                a2 += (gh0 + gh1) * (e0 + e1);
+                            }
+                            (a0, a2)
+                        })
+                        .reduce(
+                            || (Gf128::ZERO, Gf128::ZERO),
+                            |(x0, x2), (y0, y2)| (x0 + y0, x2 + y2),
+                        )
+                } else {
+                    let mut a0 = Gf128::ZERO;
+                    let mut a2 = Gf128::ZERO;
+                    for q in 0..quads {
+                        let base = off + 4 * q;
+                        let g0 = lut_g_lo.eval_u128(packed[base].0);
+                        let g1 = lut_g_lo.eval_u128(packed[base + 1].0);
+                        let g2 = lut_g_lo.eval_u128(packed[base + 2].0);
+                        let g3 = lut_g_lo.eval_u128(packed[base + 3].0);
+                        let gh0 = g0 + r7 * (g1 + g0);
+                        let gh1 = g2 + r7 * (g3 + g2);
+                        let e0 = eq_hi1[2 * q];
+                        let e1 = eq_hi1[2 * q + 1];
+                        a0 += gh0 * e0;
+                        a2 += (gh0 + gh1) * (e0 + e1);
+                    }
+                    (a0, a2)
+                };
+                total_c0 += eff * s0;
+                total_c2 += eff * s2;
+            }
+        } else {
+            for (cid, scale) in comp_scales {
+                if scale.is_zero() {
+                    continue;
+                }
+                let spec = &layout.components[cid];
+                let off = spec.word_offset;
+                let qb = off & !3;
+                let g0 = lut_g_lo.eval_u128(packed[qb].0);
+                let g1 = lut_g_lo.eval_u128(packed[qb + 1].0);
+                let g2 = lut_g_lo.eval_u128(packed[qb + 2].0);
+                let g3 = lut_g_lo.eval_u128(packed[qb + 3].0);
+                let gh0 = g0 + r7 * (g1 + g0);
+                let gh1 = g2 + r7 * (g3 + g2);
+                let w_val = if hi_pt.len() == 1 {
+                    scale * (Gf128::ONE + hi_pt[0] + r7)
+                } else if (off & 1) == 0 {
+                    scale * (Gf128::ONE + r7)
+                } else {
+                    scale * r7
+                };
+                if (off & 2) == 0 {
+                    total_c0 += gh0 * w_val;
+                }
+                total_c2 += (gh0 + gh1) * w_val;
+            }
+        }
+    }
+    (total_c0, total_c2)
+}
+
+/// Materialize quarter-size `(g_quarter, w_quarter)` after folding Rounds 7 and 8 (`r7, r8`).
+fn mosaic_p1b_build_quarter(
+    layout: &MosaicLayout,
+    packed: &[Gf128],
+    lut_g_lo: &ByteBitLut,
+    r7: Gf128,
+    r8: Gf128,
+    unique_hi_pts: &[&[Gf128]],
+    hi_groups: &[Vec<usize>],
+    claim_cids: &[usize],
+    claim_lo_scales: &[Gf128],
+) -> (Vec<Gf128>, Vec<Gf128>) {
+    let q_words = packed.len() / 4;
+    let mut w_quarter = vec![Gf128::ZERO; q_words];
+    for (hi_pt, group_claims) in unique_hi_pts.iter().zip(hi_groups.iter()) {
+        let comp_scales = group_comp_scales(group_claims, claim_cids, claim_lo_scales);
+        if comp_scales.iter().all(|(_, s)| s.is_zero()) {
+            continue;
+        }
+        if hi_pt.len() >= 2 {
+            let fold78 = (Gf128::ONE + hi_pt[0] + r7) * (Gf128::ONE + hi_pt[1] + r8);
+            let eq_q = eq_table(&hi_pt[2..]);
+            for (cid, scale) in comp_scales {
+                let eff = scale * fold78;
+                if eff.is_zero() {
+                    continue;
+                }
+                let spec = &layout.components[cid];
+                let dst = &mut w_quarter[spec.word_offset / 4..(spec.word_offset + spec.word_len()) / 4];
+                if dst.len() >= 8192 {
+                    dst.par_chunks_mut(4096)
+                        .zip(eq_q.par_chunks(4096))
+                        .for_each(|(d, e)| Gf128::axpy_slice(d, e, eff));
+                } else {
+                    Gf128::axpy_slice(dst, &eq_q, eff);
+                }
+            }
+        } else {
+            for (cid, scale) in comp_scales {
+                if scale.is_zero() {
+                    continue;
+                }
+                let spec = &layout.components[cid];
+                let off = spec.word_offset;
+                let f7 = if hi_pt.len() == 1 {
+                    Gf128::ONE + hi_pt[0] + r7
+                } else if (off & 1) == 0 {
+                    Gf128::ONE + r7
+                } else {
+                    r7
+                };
+                let f8 = if (off & 2) == 0 { Gf128::ONE + r8 } else { r8 };
+                w_quarter[off / 4] += scale * f7 * f8;
+            }
+        }
+    }
+
+    let mut g_quarter: Vec<Gf128> = Vec::with_capacity(q_words);
+    unsafe {
+        g_quarter.set_len(q_words);
+    }
+    g_quarter
+        .par_chunks_mut(4096)
+        .enumerate()
+        .for_each(|(ci, gc)| {
+            let base_q = ci * 4096;
+            for j in 0..gc.len() {
+                let idx = (base_q + j) * 4;
+                let g0 = lut_g_lo.eval_u128(packed[idx].0);
+                let g1 = lut_g_lo.eval_u128(packed[idx + 1].0);
+                let g2 = lut_g_lo.eval_u128(packed[idx + 2].0);
+                let g3 = lut_g_lo.eval_u128(packed[idx + 3].0);
+                let gh0 = g0 + r7 * (g1 + g0);
+                let gh1 = g2 + r7 * (g3 + g2);
+                gc[j] = gh0 + r8 * (gh1 + gh0);
+            }
+        });
+    (g_quarter, w_quarter)
+}
+
+/// Fused Ring-Switching Round 0 `(c0, c2)` directly from `packed` + quarter-size `eq_q`.
+fn mosaic_rs_round0_quad(
+    packed: &[Gf128],
+    eq_q: &[Gf128],
+    f: [Gf128; 4],
+    lut_l: &ByteBitLut,
+) -> (Gf128, Gf128) {
+    let q_words = eq_q.len();
+    debug_assert_eq!(packed.len(), q_words * 4);
+    let eval_chunk = |range: std::ops::Range<usize>| {
+        let mut s0 = Gf128::ZERO;
+        let mut s2 = Gf128::ZERO;
+        for q in range {
+            let e = eq_q[q];
+            let a0 = lut_l.eval_u128((f[0] * e).0);
+            let a1 = lut_l.eval_u128((f[1] * e).0);
+            let a2 = lut_l.eval_u128((f[2] * e).0);
+            let a3 = lut_l.eval_u128((f[3] * e).0);
+            let base = q * 4;
+            let p0 = packed[base];
+            let p1 = packed[base + 1];
+            let p2 = packed[base + 2];
+            let p3 = packed[base + 3];
+            s0 += p0 * a0 + p2 * a2;
+            s2 += (p0 + p1) * (a0 + a1) + (p2 + p3) * (a2 + a3);
+        }
+        (s0, s2)
+    };
+    if q_words >= 4096 {
+        (0..q_words)
+            .into_par_iter()
+            .chunks(2048)
+            .map(|c| eval_chunk(c[0]..c[c.len() - 1] + 1))
+            .reduce(
+                || (Gf128::ZERO, Gf128::ZERO),
+                |(x0, x2), (y0, y2)| (x0 + y0, x2 + y2),
+            )
+    } else {
+        eval_chunk(0..q_words)
+    }
+}
+
+/// Fused Ring-Switching Round 1 `(c0, c2)` directly from `packed` + quarter-size `eq_q` after `rs_r0`.
+fn mosaic_rs_round1_quad(
+    packed: &[Gf128],
+    eq_q: &[Gf128],
+    f: [Gf128; 4],
+    lut_l: &ByteBitLut,
+    rs_r0: Gf128,
+) -> (Gf128, Gf128) {
+    let q_words = eq_q.len();
+    debug_assert_eq!(packed.len(), q_words * 4);
+    let eval_chunk = |range: std::ops::Range<usize>| {
+        let mut s0 = Gf128::ZERO;
+        let mut s2 = Gf128::ZERO;
+        for q in range {
+            let e = eq_q[q];
+            let a0 = lut_l.eval_u128((f[0] * e).0);
+            let a1 = lut_l.eval_u128((f[1] * e).0);
+            let a2 = lut_l.eval_u128((f[2] * e).0);
+            let a3 = lut_l.eval_u128((f[3] * e).0);
+            let af0 = a0 + rs_r0 * (a1 + a0);
+            let af1 = a2 + rs_r0 * (a3 + a2);
+            let base = q * 4;
+            let p0 = packed[base];
+            let p1 = packed[base + 1];
+            let p2 = packed[base + 2];
+            let p3 = packed[base + 3];
+            let pf0 = p0 + rs_r0 * (p1 + p0);
+            let pf1 = p2 + rs_r0 * (p3 + p2);
+            s0 += pf0 * af0;
+            s2 += (pf0 + pf1) * (af0 + af1);
+        }
+        (s0, s2)
+    };
+    if q_words >= 4096 {
+        (0..q_words)
+            .into_par_iter()
+            .chunks(2048)
+            .map(|c| eval_chunk(c[0]..c[c.len() - 1] + 1))
+            .reduce(
+                || (Gf128::ZERO, Gf128::ZERO),
+                |(x0, x2), (y0, y2)| (x0 + y0, x2 + y2),
+            )
+    } else {
+        eval_chunk(0..q_words)
+    }
+}
+
+/// Fold `eq_q` (in-place -> `a_quarter`) and `packed` (into `p_q`) across `(rs_r0, rs_r1)`.
+fn mosaic_rs_fold_quad(
+    packed: &[Gf128],
+    eq_q: &mut [Gf128],
+    p_q: &mut [Gf128],
+    f: [Gf128; 4],
+    lut_l: &ByteBitLut,
+    rs_r0: Gf128,
+    rs_r1: Gf128,
+) {
+    let q_words = eq_q.len();
+    debug_assert_eq!(packed.len(), q_words * 4);
+    debug_assert_eq!(p_q.len(), q_words);
+    eq_q.par_chunks_mut(4096)
+        .zip(p_q.par_chunks_mut(4096))
+        .enumerate()
+        .for_each(|(ci, (ac, pc))| {
+            let base_q = ci * 4096;
+            for j in 0..ac.len() {
+                let e = ac[j];
+                let a0 = lut_l.eval_u128((f[0] * e).0);
+                let a1 = lut_l.eval_u128((f[1] * e).0);
+                let a2 = lut_l.eval_u128((f[2] * e).0);
+                let a3 = lut_l.eval_u128((f[3] * e).0);
+                let af0 = a0 + rs_r0 * (a1 + a0);
+                let af1 = a2 + rs_r0 * (a3 + a2);
+                ac[j] = af0 + rs_r1 * (af1 + af0);
+
+                let idx = (base_q + j) * 4;
+                let p0 = packed[idx];
+                let p1 = packed[idx + 1];
+                let p2 = packed[idx + 2];
+                let p3 = packed[idx + 3];
+                let pf0 = p0 + rs_r0 * (p1 + p0);
+                let pf1 = p2 + rs_r0 * (p3 + p2);
+                pc[j] = pf0 + rs_r1 * (pf1 + pf0);
+            }
+        });
+}
+
 /// Precomputed inverse of the 128x128 Moore matrix `M[j][k] = (X^j)^(2^k)` over `Gf128`.
 ///
 /// For any `F_2`-linear map `L: K -> K` specified by `w_j = L(X^j)` (`j in 0..128`),
@@ -476,6 +992,26 @@ pub fn open_mosaic(
     claims: &[BitClaim],
     transcript: &mut Transcript,
 ) -> Result<MosaicProof, MosaicError> {
+    open_mosaic_inner(Some(committed), None, claims, transcript)
+}
+
+/// Borrowed variant of [`open_mosaic`] for reusable commitments (e.g., `CommittedRom`),
+/// avoiding cloning the packed polynomial and Ligerito prover state!
+pub fn open_mosaic_ref(
+    committed: &MosaicCommitted,
+    claims: &[BitClaim],
+    transcript: &mut Transcript,
+) -> Result<MosaicProof, MosaicError> {
+    open_mosaic_inner(None, Some(committed), claims, transcript)
+}
+
+fn open_mosaic_inner(
+    owned_committed: Option<MosaicCommitted>,
+    ref_committed: Option<&MosaicCommitted>,
+    claims: &[BitClaim],
+    transcript: &mut Transcript,
+) -> Result<MosaicProof, MosaicError> {
+    let committed = owned_committed.as_ref().or(ref_committed).unwrap();
     assert!(!claims.is_empty(), "MosaicPCS requires at least one claim");
     let layout = &committed.layout;
     let total_log_bits = layout.total_log_bits;
@@ -644,57 +1180,47 @@ pub fn open_mosaic(
 
     let tm1 = std::time::Instant::now();
     // Sub-phase 1b: Word-level rounds `7 .. ell`!
-    // Stream unique `hi_pt` groups into `w_full` (reusing cached `eq_hi` for small traces!).
-    let mut w_full = vec![Gf128::ZERO; packed_len];
-    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
-        let owned_eq;
-        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
-            Some(tbl) => tbl.as_slice(),
-            None => {
-                owned_eq = eq_table(hi_pt);
-                &owned_eq
-            }
-        };
-        // Combine scales for claims hitting the SAME `comp_id` with this `hi_pt`!
-        let mut comp_scales: Vec<(usize, Gf128)> = Vec::new();
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            let sc = claim_lo_scales[ci];
-            if let Some(entry) = comp_scales.iter_mut().find(|(c, _)| *c == cid) {
-                entry.1 += sc;
-            } else {
-                comp_scales.push((cid, sc));
-            }
-        }
-        for (cid, scale) in comp_scales {
-            if scale.is_zero() {
-                continue;
-            }
-            let spec = &layout.components[cid];
-            let dst = &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()];
-            if dst.len() >= 8192 {
-                dst.par_chunks_mut(4096)
-                    .zip(eq_hi.par_chunks(4096))
-                    .for_each(|(d, e)| Gf128::axpy_slice(d, e, scale));
-            } else {
-                Gf128::axpy_slice(dst, eq_hi, scale);
-            }
-        }
-    }
-    cached_eq_hi.clear();
-    drop(cached_eq_hi);
-    let tm1_w = std::time::Instant::now();
-
     let eq_r_g_lo = eq_table(&r_g[..7]);
     let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
     let half_words = packed_len / 2;
+    let quarter_words = packed_len / 4;
+    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
+    let use_quarter_fusion = packed_len > MOSAIC_QUARTER_FUSION_LEN;
 
-    // Keep both large buffers (`w_full` and `g_buf`) alive across Phase 1b -> Phase 2!
-    // Because `fold_lsb_in_place` is zero-allocation in-place, both buffers retain their
-    // already-faulted physical pages so Phase 2 does ZERO `mmap`/`munmap` and ZERO page faults!
+    let tm1_w;
     let tm1_g;
-    let (v_g, mut p_half_buf) = if packed_len <= (1usize << 25) {
-        // Evaluate `g_full` ONCE into an uninit buffer (every element overwritten in parallel!).
+    let (v_g, mut p_work_buf, w_work_buf) = if !use_quarter_fusion {
+        let mut w_full = vec![Gf128::ZERO; packed_len];
+        for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate()
+        {
+            let owned_eq;
+            let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+                Some(tbl) => tbl.as_slice(),
+                None => {
+                    owned_eq = eq_table(hi_pt);
+                    &owned_eq
+                }
+            };
+            let comp_scales = group_comp_scales(group_claims, &claim_cids, &claim_lo_scales);
+            for (cid, scale) in comp_scales {
+                if scale.is_zero() {
+                    continue;
+                }
+                let spec = &layout.components[cid];
+                let dst = &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()];
+                if dst.len() >= 8192 {
+                    dst.par_chunks_mut(4096)
+                        .zip(eq_hi.par_chunks(4096))
+                        .for_each(|(d, e)| Gf128::axpy_slice(d, e, scale));
+                } else {
+                    Gf128::axpy_slice(dst, eq_hi, scale);
+                }
+            }
+        }
+        cached_eq_hi.clear();
+        drop(cached_eq_hi);
+        tm1_w = std::time::Instant::now();
+
         let mut g_full: Vec<Gf128> = Vec::with_capacity(packed_len);
         // SAFETY: Every element is written in the parallel loop immediately below before any read.
         unsafe {
@@ -714,61 +1240,66 @@ pub fn open_mosaic(
         let v_g = g_full[0];
         batch_rounds.extend(rest_rounds);
         r_g.extend(rest_chal);
-        (v_g, g_full)
+        (v_g, g_full, w_full)
     } else {
-        tm1_g = std::time::Instant::now();
-        // Huge trace (> 2^22 cycles): fuse Round 7 on the fly so `g_half` is half-size!
-        let (c0, c2) = (0..half_words)
-            .into_par_iter()
-            .chunks(2048)
-            .map(|chunk| {
-                let mut s0 = Gf128::ZERO;
-                let mut s2 = Gf128::ZERO;
-                for i in chunk {
-                    let g0 = lut_g_lo.eval_u128(committed.packed[2 * i].0);
-                    let g1 = lut_g_lo.eval_u128(committed.packed[2 * i + 1].0);
-                    let w0 = w_full[2 * i];
-                    let w1 = w_full[2 * i + 1];
-                    s0 += g0 * w0;
-                    s2 += (g0 + g1) * (w0 + w1);
-                }
-                (s0, s2)
-            })
-            .reduce(
-                || (Gf128::ZERO, Gf128::ZERO),
-                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
-            );
+        // Huge trace (> 2^22 packed words): fuse Rounds 7 & 8 on the fly -> peak extra RAM = 0.5 * packed!
+        let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            &unique_hi_pts,
+            &hi_groups,
+            &cached_eq_hi,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        cached_eq_hi.clear();
+        drop(cached_eq_hi);
         let rp7 = RoundPoly {
-            coeffs: vec![c0, c2],
+            coeffs: vec![c0_7, c2_7],
         };
         transcript.absorb_gf128_slice(b"sc-round", &rp7.coeffs);
         let r7 = transcript.challenge_gf128();
         batch_rounds.push(rp7);
         r_g.push(r7);
 
-        fold_lsb_in_place(&mut w_full, r7);
-        let mut g_half: Vec<Gf128> = Vec::with_capacity(half_words);
-        unsafe {
-            g_half.set_len(half_words);
-        }
-        g_half
-            .par_chunks_mut(4096)
-            .enumerate()
-            .for_each(|(ci, gc)| {
-                let base = ci * 4096;
-                for j in 0..gc.len() {
-                    let idx = (base + j) * 2;
-                    let g0 = lut_g_lo.eval_u128(committed.packed[idx].0);
-                    let g1 = lut_g_lo.eval_u128(committed.packed[idx + 1].0);
-                    gc[j] = g0 + r7 * (g1 + g0);
-                }
-            });
+        let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            r7,
+            &unique_hi_pts,
+            &hi_groups,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        let rp8 = RoundPoly {
+            coeffs: vec![c0_8, c2_8],
+        };
+        transcript.absorb_gf128_slice(b"sc-round", &rp8.coeffs);
+        let r8 = transcript.challenge_gf128();
+        batch_rounds.push(rp8);
+        r_g.push(r8);
+        tm1_w = std::time::Instant::now();
+
+        let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            r7,
+            r8,
+            &unique_hi_pts,
+            &hi_groups,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        tm1_g = std::time::Instant::now();
         let (rest_rounds, rest_chal) =
-            prove_product2_rounds(&mut g_half, &mut w_full, packed_log_len - 1, transcript);
-        let v_g = g_half[0];
+            prove_product2_rounds(&mut g_quarter, &mut w_quarter, packed_log_len - 2, transcript);
+        let v_g = g_quarter[0];
         batch_rounds.extend(rest_rounds);
         r_g.extend(rest_chal);
-        (v_g, g_half)
+        (v_g, g_quarter, w_quarter)
     };
 
     let batch_sumcheck = SumcheckProof {
@@ -780,83 +1311,145 @@ pub fn open_mosaic(
     // =========================================================================
     // Phase 2: Ring Switching [DP24] from `G_tilde(r_G) = v_G` to `P_G_tilde(r*) = v*`.
     // =========================================================================
-    // Reuse `w_full`'s already-faulted physical memory for `a_full` (ZERO mmap/page faults!).
     let r_g_hi = &r_g[7..];
-    let mut a_full = w_full;
-    eq_table_into(&mut a_full, r_g_hi);
+    let (rs_partials, rs_sumcheck, v_star, r_star) = if !use_quarter_fusion {
+        let mut a_full = w_work_buf;
+        eq_table_into(&mut a_full, r_g_hi);
 
-    // Compute the 128 partial sums `s_u = sum_v G(u, v) * eq(r_g_hi, v)`.
-    let rs_partials = accumulate_128_bit_sums(&committed.packed, &a_full, true).to_vec();
-    transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
-    let r_pp = transcript.challenge_vec(7);
+        let rs_partials = accumulate_128_bit_sums(&committed.packed, &a_full, true).to_vec();
+        transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
+        let r_pp = transcript.challenge_vec(7);
 
-    // Transform `a_full[v] = L_{r_pp}(eq(r_g_hi, v))` IN PLACE (single LUT pass, ZERO extra RAM!)
-    let eq_r_pp = eq_table(&r_pp);
-    let lut_l = ByteBitLut::from_weights(&eq_r_pp);
-    a_full.par_chunks_mut(8192).for_each(|chunk| {
-        for v in chunk.iter_mut() {
-            *v = lut_l.eval_u128(v.0);
+        let eq_r_pp = eq_table(&r_pp);
+        let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+        a_full.par_chunks_mut(8192).for_each(|chunk| {
+            for v in chunk.iter_mut() {
+                *v = lut_l.eval_u128(v.0);
+            }
+        });
+
+        let (rs_c0, rs_c2) = if half_words >= 8192 {
+            committed
+                .packed
+                .par_chunks(8192)
+                .zip(a_full.par_chunks(8192))
+                .map(|(pc, ac)| Gf128::product2_sum(pc, ac))
+                .reduce(
+                    || (Gf128::ZERO, Gf128::ZERO),
+                    |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+                )
+        } else {
+            Gf128::product2_sum(&committed.packed, &a_full)
+        };
+        let rs_rp0 = RoundPoly {
+            coeffs: vec![rs_c0, rs_c2],
+        };
+        transcript.absorb_gf128_slice(b"sc-round", &rs_rp0.coeffs);
+        let rs_r0 = transcript.challenge_gf128();
+
+        fold_lsb_in_place(&mut a_full, rs_r0);
+        p_work_buf.clear();
+        if p_work_buf.capacity() < half_words {
+            p_work_buf.reserve_exact(half_words);
         }
-    });
+        unsafe {
+            p_work_buf.set_len(half_words);
+        }
+        fold_lsb_from_slice(&committed.packed, &mut p_work_buf, rs_r0);
 
-    // Fused Round 0 of ring-switching sumcheck: `sum_v P_G[v] * a_full[v] = T_rs` (pure-NEON deferred!)
-    let (rs_c0, rs_c2) = if half_words >= 8192 {
-        committed
-            .packed
-            .par_chunks(8192)
-            .zip(a_full.par_chunks(8192))
-            .map(|(pc, ac)| Gf128::product2_sum(pc, ac))
-            .reduce(
-                || (Gf128::ZERO, Gf128::ZERO),
-                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
-            )
+        let (rs_rest_rounds, rs_rest_chal) =
+            prove_product2_rounds(&mut p_work_buf, &mut a_full, packed_log_len - 1, transcript);
+        let v_star = p_work_buf[0];
+        drop(p_work_buf);
+        drop(a_full);
+
+        let mut rs_rounds = Vec::with_capacity(packed_log_len);
+        rs_rounds.push(rs_rp0);
+        rs_rounds.extend(rs_rest_rounds);
+        let mut r_star = Vec::with_capacity(packed_log_len);
+        r_star.push(rs_r0);
+        r_star.extend(rs_rest_chal);
+        (rs_partials, SumcheckProof { rounds: rs_rounds }, v_star, r_star)
     } else {
-        Gf128::product2_sum(&committed.packed, &a_full)
+        // Reuse `w_work_buf` (capacity `quarter_words`) for `eq_q = eq_table(&r_g_hi[2..])`!
+        let mut eq_q = w_work_buf;
+        eq_table_into(&mut eq_q, &r_g_hi[2..]);
+        let f_vec = eq_table(&r_g_hi[..2]);
+        let f: [Gf128; 4] = [f_vec[0], f_vec[1], f_vec[2], f_vec[3]];
+
+        let rs_partials = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+        transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
+        let r_pp = transcript.challenge_vec(7);
+
+        let eq_r_pp = eq_table(&r_pp);
+        let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+
+        let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
+        let rs_rp0 = RoundPoly {
+            coeffs: vec![rs_c0_0, rs_c2_0],
+        };
+        transcript.absorb_gf128_slice(b"sc-round", &rs_rp0.coeffs);
+        let rs_r0 = transcript.challenge_gf128();
+
+        let (rs_c0_1, rs_c2_1) =
+            mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+        let rs_rp1 = RoundPoly {
+            coeffs: vec![rs_c0_1, rs_c2_1],
+        };
+        transcript.absorb_gf128_slice(b"sc-round", &rs_rp1.coeffs);
+        let rs_r1 = transcript.challenge_gf128();
+
+        p_work_buf.clear();
+        if p_work_buf.capacity() < quarter_words {
+            p_work_buf.reserve_exact(quarter_words);
+        }
+        unsafe {
+            p_work_buf.set_len(quarter_words);
+        }
+        mosaic_rs_fold_quad(
+            &committed.packed,
+            &mut eq_q,
+            &mut p_work_buf,
+            f,
+            &lut_l,
+            rs_r0,
+            rs_r1,
+        );
+        let (rs_rest_rounds, rs_rest_chal) =
+            prove_product2_rounds(&mut p_work_buf, &mut eq_q, packed_log_len - 2, transcript);
+        let v_star = p_work_buf[0];
+        drop(p_work_buf);
+        drop(eq_q);
+
+        let mut rs_rounds = Vec::with_capacity(packed_log_len);
+        rs_rounds.push(rs_rp0);
+        rs_rounds.push(rs_rp1);
+        rs_rounds.extend(rs_rest_rounds);
+        let mut r_star = Vec::with_capacity(packed_log_len);
+        r_star.push(rs_r0);
+        r_star.push(rs_r1);
+        r_star.extend(rs_rest_chal);
+        (rs_partials, SumcheckProof { rounds: rs_rounds }, v_star, r_star)
     };
-    let rs_rp0 = RoundPoly {
-        coeffs: vec![rs_c0, rs_c2],
-    };
-    transcript.absorb_gf128_slice(b"sc-round", &rs_rp0.coeffs);
-    let rs_r0 = transcript.challenge_gf128();
-
-    fold_lsb_in_place(&mut a_full, rs_r0);
-    // Reuse `p_half_buf`'s already-faulted physical memory with pure-NEON `fold_lsb_from_slice`!
-    p_half_buf.clear();
-    if p_half_buf.capacity() < half_words {
-        p_half_buf.reserve_exact(half_words);
-    }
-    unsafe {
-        p_half_buf.set_len(half_words);
-    }
-    fold_lsb_from_slice(&committed.packed, &mut p_half_buf, rs_r0);
-
-    let (rs_rest_rounds, rs_rest_chal) =
-        prove_product2_rounds(&mut p_half_buf, &mut a_full, packed_log_len - 1, transcript);
-    let v_star = p_half_buf[0];
-    drop(p_half_buf);
-    drop(a_full);
-
-    let mut rs_rounds = Vec::with_capacity(packed_log_len);
-    rs_rounds.push(rs_rp0);
-    rs_rounds.extend(rs_rest_rounds);
-    let mut r_star = Vec::with_capacity(packed_log_len);
-    r_star.push(rs_r0);
-    r_star.extend(rs_rest_chal);
-
-    let rs_sumcheck = SumcheckProof { rounds: rs_rounds };
     transcript.absorb_gf128(b"rs-vstar", v_star);
 
     let tm3 = std::time::Instant::now();
     // =========================================================================
     // Phase 3: Single Ligerito multilinear opening for `P_G(r*) = v*`.
     // =========================================================================
-    let ligerito_proof = open_multilinear(
-        committed.ligerito,
-        &committed.packed,
-        &r_star,
-        v_star,
-        transcript,
-    )?;
+    let ligerito_proof = match owned_committed {
+        Some(owned) => open_multilinear(
+            owned.ligerito,
+            &owned.packed,
+            &r_star,
+            v_star,
+            transcript,
+        )?,
+        None => {
+            let c = ref_committed.unwrap();
+            open_multilinear_ref(&c.ligerito, &c.packed, &r_star, v_star, transcript)?
+        }
+    };
     let tm4 = std::time::Instant::now();
     if prof {
         eprintln!(
@@ -1240,49 +1833,44 @@ pub fn open_mosaic_zk(
     drop(s_vecs);
 
     // Phase 1b: Word-level rounds 7..ell
-    let mut w_full = vec![Gf128::ZERO; packed_len];
-    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
-        let owned_eq;
-        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
-            Some(tbl) => tbl.as_slice(),
-            None => {
-                owned_eq = eq_table(hi_pt);
-                &owned_eq
-            }
-        };
-        let mut comp_scales: Vec<(usize, Gf128)> = Vec::new();
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            let sc = claim_lo_scales[ci];
-            if let Some(entry) = comp_scales.iter_mut().find(|(c, _)| *c == cid) {
-                entry.1 += sc;
-            } else {
-                comp_scales.push((cid, sc));
-            }
-        }
-        for (cid, scale) in comp_scales {
-            if scale.is_zero() {
-                continue;
-            }
-            let spec = &layout.components[cid];
-            let dst = &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()];
-            if dst.len() >= 8192 {
-                dst.par_chunks_mut(4096)
-                    .zip(eq_hi.par_chunks(4096))
-                    .for_each(|(d, e)| Gf128::axpy_slice(d, e, scale));
-            } else {
-                Gf128::axpy_slice(dst, eq_hi, scale);
-            }
-        }
-    }
-    cached_eq_hi.clear();
-    drop(cached_eq_hi);
-
     let eq_r_g_lo = eq_table(&r_g[..7]);
     let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
     let half_words = packed_len / 2;
+    let quarter_words = packed_len / 4;
+    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
+    let use_quarter_fusion = packed_len > MOSAIC_QUARTER_FUSION_LEN;
 
-    let (v_g, mut p_half_buf) = if packed_len <= (1usize << 25) {
+    let (v_g, mut p_work_buf, w_work_buf) = if !use_quarter_fusion {
+        let mut w_full = vec![Gf128::ZERO; packed_len];
+        for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate()
+        {
+            let owned_eq;
+            let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+                Some(tbl) => tbl.as_slice(),
+                None => {
+                    owned_eq = eq_table(hi_pt);
+                    &owned_eq
+                }
+            };
+            let comp_scales = group_comp_scales(group_claims, &claim_cids, &claim_lo_scales);
+            for (cid, scale) in comp_scales {
+                if scale.is_zero() {
+                    continue;
+                }
+                let spec = &layout.components[cid];
+                let dst = &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()];
+                if dst.len() >= 8192 {
+                    dst.par_chunks_mut(4096)
+                        .zip(eq_hi.par_chunks(4096))
+                        .for_each(|(d, e)| Gf128::axpy_slice(d, e, scale));
+                } else {
+                    Gf128::axpy_slice(dst, eq_hi, scale);
+                }
+            }
+        }
+        cached_eq_hi.clear();
+        drop(cached_eq_hi);
+
         let mut g_full: Vec<Gf128> = Vec::with_capacity(packed_len);
         unsafe {
             g_full.set_len(packed_len);
@@ -1307,31 +1895,23 @@ pub fn open_mosaic_zk(
             &mut r_g,
             transcript,
         );
-        (g_full[0], g_full)
+        (g_full[0], g_full, w_full)
     } else {
-        let (c0, c2) = (0..half_words)
-            .into_par_iter()
-            .chunks(2048)
-            .map(|chunk| {
-                let mut s0 = Gf128::ZERO;
-                let mut s2 = Gf128::ZERO;
-                for i in chunk {
-                    let g0 = lut_g_lo.eval_u128(committed.packed[2 * i].0);
-                    let g1 = lut_g_lo.eval_u128(committed.packed[2 * i + 1].0);
-                    let w0 = w_full[2 * i];
-                    let w1 = w_full[2 * i + 1];
-                    s0 += g0 * w0;
-                    s2 += (g0 + g1) * (w0 + w1);
-                }
-                (s0, s2)
-            })
-            .reduce(
-                || (Gf128::ZERO, Gf128::ZERO),
-                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
-            );
+        let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            &unique_hi_pts,
+            &hi_groups,
+            &cached_eq_hi,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        cached_eq_hi.clear();
+        drop(cached_eq_hi);
         let r7 = push_masked_product2_round(
-            c0,
-            c2,
+            c0_7,
+            c2_7,
             7,
             &batch_mask,
             rho_batch,
@@ -1340,27 +1920,42 @@ pub fn open_mosaic_zk(
             &mut r_g,
             transcript,
         );
-        fold_lsb_in_place(&mut w_full, r7);
-        let mut g_half: Vec<Gf128> = Vec::with_capacity(half_words);
-        unsafe {
-            g_half.set_len(half_words);
-        }
-        g_half
-            .par_chunks_mut(4096)
-            .enumerate()
-            .for_each(|(ci, gc)| {
-                let base = ci * 4096;
-                for j in 0..gc.len() {
-                    let idx = (base + j) * 2;
-                    let g0 = lut_g_lo.eval_u128(committed.packed[idx].0);
-                    let g1 = lut_g_lo.eval_u128(committed.packed[idx + 1].0);
-                    gc[j] = g0 + r7 * (g1 + g0);
-                }
-            });
-        prove_masked_product2_with_state(
-            &mut g_half,
-            &mut w_full,
+        let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            r7,
+            &unique_hi_pts,
+            &hi_groups,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        let r8 = push_masked_product2_round(
+            c0_8,
+            c2_8,
             8,
+            &batch_mask,
+            rho_batch,
+            &mut acc_batch_mask,
+            &mut batch_rounds,
+            &mut r_g,
+            transcript,
+        );
+        let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            r7,
+            r8,
+            &unique_hi_pts,
+            &hi_groups,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        prove_masked_product2_with_state(
+            &mut g_quarter,
+            &mut w_quarter,
+            9,
             total_log_bits,
             &batch_mask,
             rho_batch,
@@ -1369,7 +1964,7 @@ pub fn open_mosaic_zk(
             &mut r_g,
             transcript,
         );
-        (g_half[0], g_half)
+        (g_quarter[0], g_quarter, w_quarter)
     };
 
     let batch_mask_eval = acc_batch_mask;
@@ -1385,79 +1980,156 @@ pub fn open_mosaic_zk(
 
     // Phase 2: Ring Switching (blinded `rs_partials` + masked `rs_sumcheck`).
     let r_g_hi = &r_g[7..];
-    let mut a_full = w_full;
-    eq_table_into(&mut a_full, r_g_hi);
-
-    let rs_partials = accumulate_128_bit_sums(&committed.packed, &a_full, true).to_vec();
-    transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
-    let r_pp = transcript.challenge_vec(7);
-
-    let eq_r_pp = eq_table(&r_pp);
-    let lut_l = ByteBitLut::from_weights(&eq_r_pp);
-    a_full.par_chunks_mut(8192).for_each(|chunk| {
-        for v in chunk.iter_mut() {
-            *v = lut_l.eval_u128(v.0);
-        }
-    });
-
-    let rs_mask_sum = rs_mask.total_sum();
-    transcript.absorb_gf128(b"zk-sc-mask-sum", rs_mask_sum);
-    let rho_rs = transcript.challenge_nonzero();
-
-    let (rs_c0, rs_c2) = if half_words >= 8192 {
-        committed
-            .packed
-            .par_chunks(8192)
-            .zip(a_full.par_chunks(8192))
-            .map(|(pc, ac)| Gf128::product2_sum(pc, ac))
-            .reduce(
-                || (Gf128::ZERO, Gf128::ZERO),
-                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
-            )
-    } else {
-        Gf128::product2_sum(&committed.packed, &a_full)
-    };
-
     let mut rs_rounds = Vec::with_capacity(packed_log_len);
     let mut r_star = Vec::with_capacity(packed_log_len);
     let mut acc_rs_mask = Gf128::ZERO;
-    let rs_r0 = push_masked_product2_round(
-        rs_c0,
-        rs_c2,
-        0,
-        &rs_mask,
-        rho_rs,
-        &mut acc_rs_mask,
-        &mut rs_rounds,
-        &mut r_star,
-        transcript,
-    );
+    let (rs_partials, rs_mask_sum, v_star) = if !use_quarter_fusion {
+        let mut a_full = w_work_buf;
+        eq_table_into(&mut a_full, r_g_hi);
 
-    fold_lsb_in_place(&mut a_full, rs_r0);
-    p_half_buf.clear();
-    if p_half_buf.capacity() < half_words {
-        p_half_buf.reserve_exact(half_words);
-    }
-    unsafe {
-        p_half_buf.set_len(half_words);
-    }
-    fold_lsb_from_slice(&committed.packed, &mut p_half_buf, rs_r0);
+        let rs_partials = accumulate_128_bit_sums(&committed.packed, &a_full, true).to_vec();
+        transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
+        let r_pp = transcript.challenge_vec(7);
 
-    prove_masked_product2_with_state(
-        &mut p_half_buf,
-        &mut a_full,
-        1,
-        packed_log_len,
-        &rs_mask,
-        rho_rs,
-        &mut acc_rs_mask,
-        &mut rs_rounds,
-        &mut r_star,
-        transcript,
-    );
-    let v_star = p_half_buf[0];
-    drop(p_half_buf);
-    drop(a_full);
+        let eq_r_pp = eq_table(&r_pp);
+        let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+        a_full.par_chunks_mut(8192).for_each(|chunk| {
+            for v in chunk.iter_mut() {
+                *v = lut_l.eval_u128(v.0);
+            }
+        });
+
+        let rs_mask_sum = rs_mask.total_sum();
+        transcript.absorb_gf128(b"zk-sc-mask-sum", rs_mask_sum);
+        let rho_rs = transcript.challenge_nonzero();
+
+        let (rs_c0, rs_c2) = if half_words >= 8192 {
+            committed
+                .packed
+                .par_chunks(8192)
+                .zip(a_full.par_chunks(8192))
+                .map(|(pc, ac)| Gf128::product2_sum(pc, ac))
+                .reduce(
+                    || (Gf128::ZERO, Gf128::ZERO),
+                    |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+                )
+        } else {
+            Gf128::product2_sum(&committed.packed, &a_full)
+        };
+
+        let rs_r0 = push_masked_product2_round(
+            rs_c0,
+            rs_c2,
+            0,
+            &rs_mask,
+            rho_rs,
+            &mut acc_rs_mask,
+            &mut rs_rounds,
+            &mut r_star,
+            transcript,
+        );
+
+        fold_lsb_in_place(&mut a_full, rs_r0);
+        p_work_buf.clear();
+        if p_work_buf.capacity() < half_words {
+            p_work_buf.reserve_exact(half_words);
+        }
+        unsafe {
+            p_work_buf.set_len(half_words);
+        }
+        fold_lsb_from_slice(&committed.packed, &mut p_work_buf, rs_r0);
+
+        prove_masked_product2_with_state(
+            &mut p_work_buf,
+            &mut a_full,
+            1,
+            packed_log_len,
+            &rs_mask,
+            rho_rs,
+            &mut acc_rs_mask,
+            &mut rs_rounds,
+            &mut r_star,
+            transcript,
+        );
+        let v_star = p_work_buf[0];
+        drop(p_work_buf);
+        drop(a_full);
+        (rs_partials, rs_mask_sum, v_star)
+    } else {
+        let mut eq_q = w_work_buf;
+        eq_table_into(&mut eq_q, &r_g_hi[2..]);
+        let f_vec = eq_table(&r_g_hi[..2]);
+        let f: [Gf128; 4] = [f_vec[0], f_vec[1], f_vec[2], f_vec[3]];
+
+        let rs_partials = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+        transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
+        let r_pp = transcript.challenge_vec(7);
+
+        let eq_r_pp = eq_table(&r_pp);
+        let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+
+        let rs_mask_sum = rs_mask.total_sum();
+        transcript.absorb_gf128(b"zk-sc-mask-sum", rs_mask_sum);
+        let rho_rs = transcript.challenge_nonzero();
+
+        let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
+        let rs_r0 = push_masked_product2_round(
+            rs_c0_0,
+            rs_c2_0,
+            0,
+            &rs_mask,
+            rho_rs,
+            &mut acc_rs_mask,
+            &mut rs_rounds,
+            &mut r_star,
+            transcript,
+        );
+        let (rs_c0_1, rs_c2_1) =
+            mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+        let rs_r1 = push_masked_product2_round(
+            rs_c0_1,
+            rs_c2_1,
+            1,
+            &rs_mask,
+            rho_rs,
+            &mut acc_rs_mask,
+            &mut rs_rounds,
+            &mut r_star,
+            transcript,
+        );
+        p_work_buf.clear();
+        if p_work_buf.capacity() < quarter_words {
+            p_work_buf.reserve_exact(quarter_words);
+        }
+        unsafe {
+            p_work_buf.set_len(quarter_words);
+        }
+        mosaic_rs_fold_quad(
+            &committed.packed,
+            &mut eq_q,
+            &mut p_work_buf,
+            f,
+            &lut_l,
+            rs_r0,
+            rs_r1,
+        );
+        prove_masked_product2_with_state(
+            &mut p_work_buf,
+            &mut eq_q,
+            2,
+            packed_log_len,
+            &rs_mask,
+            rho_rs,
+            &mut acc_rs_mask,
+            &mut rs_rounds,
+            &mut r_star,
+            transcript,
+        );
+        let v_star = p_work_buf[0];
+        drop(p_work_buf);
+        drop(eq_q);
+        (rs_partials, rs_mask_sum, v_star)
+    };
 
     let rs_mask_eval = acc_rs_mask;
     transcript.absorb_gf128(b"zk-sc-mask-eval", rs_mask_eval);
@@ -1917,49 +2589,44 @@ pub fn open_mosaic_zk_with_ctx(
     let claim_lo_scales: Vec<Gf128> = e_vecs.into_iter().map(|v| v[0]).collect();
     drop(s_vecs);
 
-    let mut w_full = vec![Gf128::ZERO; packed_len];
-    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
-        let owned_eq;
-        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
-            Some(tbl) => tbl.as_slice(),
-            None => {
-                owned_eq = eq_table(hi_pt);
-                &owned_eq
-            }
-        };
-        let mut comp_scales: Vec<(usize, Gf128)> = Vec::new();
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            let sc = claim_lo_scales[ci];
-            if let Some(entry) = comp_scales.iter_mut().find(|(c, _)| *c == cid) {
-                entry.1 += sc;
-            } else {
-                comp_scales.push((cid, sc));
-            }
-        }
-        for (cid, scale) in comp_scales {
-            if scale.is_zero() {
-                continue;
-            }
-            let spec = &layout.components[cid];
-            let dst = &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()];
-            if dst.len() >= 8192 {
-                dst.par_chunks_mut(4096)
-                    .zip(eq_hi.par_chunks(4096))
-                    .for_each(|(d, e)| Gf128::axpy_slice(d, e, scale));
-            } else {
-                Gf128::axpy_slice(dst, eq_hi, scale);
-            }
-        }
-    }
-    cached_eq_hi.clear();
-    drop(cached_eq_hi);
-
     let eq_r_g_lo = eq_table(&r_g[..7]);
     let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
     let half_words = packed_len / 2;
+    let quarter_words = packed_len / 4;
+    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
+    let use_quarter_fusion = packed_len > MOSAIC_QUARTER_FUSION_LEN;
 
-    let (v_g, mut p_half_buf) = if packed_len <= (1usize << 25) {
+    let (v_g, w_at_rg, mut p_work_buf, w_work_buf) = if !use_quarter_fusion {
+        let mut w_full = vec![Gf128::ZERO; packed_len];
+        for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate()
+        {
+            let owned_eq;
+            let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+                Some(tbl) => tbl.as_slice(),
+                None => {
+                    owned_eq = eq_table(hi_pt);
+                    &owned_eq
+                }
+            };
+            let comp_scales = group_comp_scales(group_claims, &claim_cids, &claim_lo_scales);
+            for (cid, scale) in comp_scales {
+                if scale.is_zero() {
+                    continue;
+                }
+                let spec = &layout.components[cid];
+                let dst = &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()];
+                if dst.len() >= 8192 {
+                    dst.par_chunks_mut(4096)
+                        .zip(eq_hi.par_chunks(4096))
+                        .for_each(|(d, e)| Gf128::axpy_slice(d, e, scale));
+                } else {
+                    Gf128::axpy_slice(dst, eq_hi, scale);
+                }
+            }
+        }
+        cached_eq_hi.clear();
+        drop(cached_eq_hi);
+
         let mut g_full: Vec<Gf128> = Vec::with_capacity(packed_len);
         unsafe {
             g_full.set_len(packed_len);
@@ -1982,151 +2649,238 @@ pub fn open_mosaic_zk_with_ctx(
             &mut r_g,
             transcript,
         );
-        (g_full[0], g_full)
+        (g_full[0], w_full[0], g_full, w_full)
     } else {
-        let (c0, c2) = (0..half_words)
-            .into_par_iter()
-            .chunks(2048)
-            .map(|chunk| {
-                let mut s0 = Gf128::ZERO;
-                let mut s2 = Gf128::ZERO;
-                for i in chunk {
-                    let g0 = lut_g_lo.eval_u128(committed.packed[2 * i].0);
-                    let g1 = lut_g_lo.eval_u128(committed.packed[2 * i + 1].0);
-                    let w0 = w_full[2 * i];
-                    let w1 = w_full[2 * i + 1];
-                    s0 += g0 * w0;
-                    s2 += (g0 + g1) * (w0 + w1);
-                }
-                (s0, s2)
-            })
-            .reduce(
-                || (Gf128::ZERO, Gf128::ZERO),
-                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
-            );
+        let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            &unique_hi_pts,
+            &hi_groups,
+            &cached_eq_hi,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        cached_eq_hi.clear();
+        drop(cached_eq_hi);
         let plain_rp7 = RoundPoly {
-            coeffs: vec![c0, c2],
+            coeffs: vec![c0_7, c2_7],
         };
         let (sent_rp7, r7) = batch_masker.mask_and_absorb_round(7, &plain_rp7, transcript);
         batch_rounds.push(sent_rp7);
         r_g.push(r7);
-        fold_lsb_in_place(&mut w_full, r7);
-        let mut g_half: Vec<Gf128> = Vec::with_capacity(half_words);
-        unsafe {
-            g_half.set_len(half_words);
-        }
-        g_half
-            .par_chunks_mut(4096)
-            .enumerate()
-            .for_each(|(ci, gc)| {
-                let base = ci * 4096;
-                for j in 0..gc.len() {
-                    let idx = (base + j) * 2;
-                    let g0 = lut_g_lo.eval_u128(committed.packed[idx].0);
-                    let g1 = lut_g_lo.eval_u128(committed.packed[idx + 1].0);
-                    gc[j] = g0 + r7 * (g1 + g0);
-                }
-            });
+
+        let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            r7,
+            &unique_hi_pts,
+            &hi_groups,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        let plain_rp8 = RoundPoly {
+            coeffs: vec![c0_8, c2_8],
+        };
+        let (sent_rp8, r8) = batch_masker.mask_and_absorb_round(8, &plain_rp8, transcript);
+        batch_rounds.push(sent_rp8);
+        r_g.push(r8);
+
+        let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
+            layout,
+            &committed.packed,
+            &lut_g_lo,
+            r7,
+            r8,
+            &unique_hi_pts,
+            &hi_groups,
+            &claim_cids,
+            &claim_lo_scales,
+        );
         prove_product2_with_masker(
-            &mut g_half,
-            &mut w_full,
-            8,
+            &mut g_quarter,
+            &mut w_quarter,
+            9,
             total_log_bits,
             &mut batch_masker,
             &mut batch_rounds,
             &mut r_g,
             transcript,
         );
-        (g_half[0], g_half)
+        (g_quarter[0], w_quarter[0], g_quarter, w_quarter)
     };
 
-    let w_at_rg = w_full[0];
     let batch_final_zv = zk.finish_sumcheck(batch_masker, &r_g, v_g * w_at_rg);
     zk.assert_eq(&batch_final_zv.lin, &ZkLinear::public(v_g * w_at_rg));
     transcript.absorb_gf128(b"mosaic-vg", v_g);
 
     // Phase 2: Ring Switching
-    let mut a_full = w_full;
-    eq_table_into(&mut a_full, &r_g[7..]);
-
-    let rs_partials = accumulate_128_bit_sums(&committed.packed, &a_full, true).to_vec();
-    transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
-    let r_pp = transcript.challenge_vec(7);
-
-    let eq_r_pp = eq_table(&r_pp);
-    let lut_l = ByteBitLut::from_weights(&eq_r_pp);
-    a_full.par_chunks_mut(8192).for_each(|chunk| {
-        for v in chunk.iter_mut() {
-            *v = lut_l.eval_u128(v.0);
-        }
-    });
-
-    let mut t_vec = [Gf128::ZERO; 128];
-    for (u, &su) in rs_partials.iter().enumerate() {
-        let bit_u = 1u128 << u;
-        let mut raw = su.0;
-        while raw != 0 {
-            let j = raw.trailing_zeros() as usize;
-            t_vec[j].0 |= bit_u;
-            raw &= raw - 1;
-        }
-    }
-    let rs_target = Gf128::dot(&t_vec, &eq_r_pp);
-
-    let mut rs_masker = zk.begin_sumcheck(
-        packed_log_len,
-        2,
-        rs_target,
-        &ZkLinear::public(rs_target),
-        transcript,
-    );
-    let (rs_c0, rs_c2) = if half_words >= 8192 {
-        committed
-            .packed
-            .par_chunks(8192)
-            .zip(a_full.par_chunks(8192))
-            .map(|(pc, ac)| Gf128::product2_sum(pc, ac))
-            .reduce(
-                || (Gf128::ZERO, Gf128::ZERO),
-                |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
-            )
-    } else {
-        Gf128::product2_sum(&committed.packed, &a_full)
-    };
-
+    let r_g_hi = &r_g[7..];
     let mut rs_rounds = Vec::with_capacity(packed_log_len);
     let mut r_star = Vec::with_capacity(packed_log_len);
-    let plain_rs0 = RoundPoly {
-        coeffs: vec![rs_c0, rs_c2],
+    let (rs_partials, v_star, a_star, rs_masker) = if !use_quarter_fusion {
+        let mut a_full = w_work_buf;
+        eq_table_into(&mut a_full, r_g_hi);
+
+        let rs_partials = accumulate_128_bit_sums(&committed.packed, &a_full, true).to_vec();
+        transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
+        let r_pp = transcript.challenge_vec(7);
+
+        let eq_r_pp = eq_table(&r_pp);
+        let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+        a_full.par_chunks_mut(8192).for_each(|chunk| {
+            for v in chunk.iter_mut() {
+                *v = lut_l.eval_u128(v.0);
+            }
+        });
+
+        let mut t_vec = [Gf128::ZERO; 128];
+        for (u, &su) in rs_partials.iter().enumerate() {
+            let bit_u = 1u128 << u;
+            let mut raw = su.0;
+            while raw != 0 {
+                let j = raw.trailing_zeros() as usize;
+                t_vec[j].0 |= bit_u;
+                raw &= raw - 1;
+            }
+        }
+        let rs_target = Gf128::dot(&t_vec, &eq_r_pp);
+
+        let mut rs_masker = zk.begin_sumcheck(
+            packed_log_len,
+            2,
+            rs_target,
+            &ZkLinear::public(rs_target),
+            transcript,
+        );
+        let (rs_c0, rs_c2) = if half_words >= 8192 {
+            committed
+                .packed
+                .par_chunks(8192)
+                .zip(a_full.par_chunks(8192))
+                .map(|(pc, ac)| Gf128::product2_sum(pc, ac))
+                .reduce(
+                    || (Gf128::ZERO, Gf128::ZERO),
+                    |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+                )
+        } else {
+            Gf128::product2_sum(&committed.packed, &a_full)
+        };
+
+        let plain_rs0 = RoundPoly {
+            coeffs: vec![rs_c0, rs_c2],
+        };
+        let (sent_rs0, rs_r0) = rs_masker.mask_and_absorb_round(0, &plain_rs0, transcript);
+        rs_rounds.push(sent_rs0);
+        r_star.push(rs_r0);
+
+        fold_lsb_in_place(&mut a_full, rs_r0);
+        p_work_buf.clear();
+        if p_work_buf.capacity() < half_words {
+            p_work_buf.reserve_exact(half_words);
+        }
+        unsafe {
+            p_work_buf.set_len(half_words);
+        }
+        fold_lsb_from_slice(&committed.packed, &mut p_work_buf, rs_r0);
+
+        prove_product2_with_masker(
+            &mut p_work_buf,
+            &mut a_full,
+            1,
+            packed_log_len,
+            &mut rs_masker,
+            &mut rs_rounds,
+            &mut r_star,
+            transcript,
+        );
+        let v_star = p_work_buf[0];
+        let a_star = a_full[0];
+        drop(p_work_buf);
+        drop(a_full);
+        (rs_partials, v_star, a_star, rs_masker)
+    } else {
+        let mut eq_q = w_work_buf;
+        eq_table_into(&mut eq_q, &r_g_hi[2..]);
+        let f_vec = eq_table(&r_g_hi[..2]);
+        let f: [Gf128; 4] = [f_vec[0], f_vec[1], f_vec[2], f_vec[3]];
+
+        let rs_partials = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+        transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
+        let r_pp = transcript.challenge_vec(7);
+
+        let eq_r_pp = eq_table(&r_pp);
+        let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+
+        let mut t_vec = [Gf128::ZERO; 128];
+        for (u, &su) in rs_partials.iter().enumerate() {
+            let bit_u = 1u128 << u;
+            let mut raw = su.0;
+            while raw != 0 {
+                let j = raw.trailing_zeros() as usize;
+                t_vec[j].0 |= bit_u;
+                raw &= raw - 1;
+            }
+        }
+        let rs_target = Gf128::dot(&t_vec, &eq_r_pp);
+
+        let mut rs_masker = zk.begin_sumcheck(
+            packed_log_len,
+            2,
+            rs_target,
+            &ZkLinear::public(rs_target),
+            transcript,
+        );
+        let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
+        let plain_rs0 = RoundPoly {
+            coeffs: vec![rs_c0_0, rs_c2_0],
+        };
+        let (sent_rs0, rs_r0) = rs_masker.mask_and_absorb_round(0, &plain_rs0, transcript);
+        rs_rounds.push(sent_rs0);
+        r_star.push(rs_r0);
+
+        let (rs_c0_1, rs_c2_1) =
+            mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+        let plain_rs1 = RoundPoly {
+            coeffs: vec![rs_c0_1, rs_c2_1],
+        };
+        let (sent_rs1, rs_r1) = rs_masker.mask_and_absorb_round(1, &plain_rs1, transcript);
+        rs_rounds.push(sent_rs1);
+        r_star.push(rs_r1);
+
+        p_work_buf.clear();
+        if p_work_buf.capacity() < quarter_words {
+            p_work_buf.reserve_exact(quarter_words);
+        }
+        unsafe {
+            p_work_buf.set_len(quarter_words);
+        }
+        mosaic_rs_fold_quad(
+            &committed.packed,
+            &mut eq_q,
+            &mut p_work_buf,
+            f,
+            &lut_l,
+            rs_r0,
+            rs_r1,
+        );
+        prove_product2_with_masker(
+            &mut p_work_buf,
+            &mut eq_q,
+            2,
+            packed_log_len,
+            &mut rs_masker,
+            &mut rs_rounds,
+            &mut r_star,
+            transcript,
+        );
+        let v_star = p_work_buf[0];
+        let a_star = eq_q[0];
+        drop(p_work_buf);
+        drop(eq_q);
+        (rs_partials, v_star, a_star, rs_masker)
     };
-    let (sent_rs0, rs_r0) = rs_masker.mask_and_absorb_round(0, &plain_rs0, transcript);
-    rs_rounds.push(sent_rs0);
-    r_star.push(rs_r0);
-
-    fold_lsb_in_place(&mut a_full, rs_r0);
-    p_half_buf.clear();
-    if p_half_buf.capacity() < half_words {
-        p_half_buf.reserve_exact(half_words);
-    }
-    unsafe {
-        p_half_buf.set_len(half_words);
-    }
-    fold_lsb_from_slice(&committed.packed, &mut p_half_buf, rs_r0);
-
-    prove_product2_with_masker(
-        &mut p_half_buf,
-        &mut a_full,
-        1,
-        packed_log_len,
-        &mut rs_masker,
-        &mut rs_rounds,
-        &mut r_star,
-        transcript,
-    );
-    let v_star = p_half_buf[0];
-    let a_star = a_full[0];
-    drop(p_half_buf);
-    drop(a_full);
 
     let rs_final_zv = zk.finish_sumcheck(rs_masker, &r_star, v_star * a_star);
     zk.assert_eq(&rs_final_zv.lin, &ZkLinear::public(v_star * a_star));
@@ -2526,5 +3280,169 @@ mod tests {
             MosaicLayout::from_log_bits_zk(&[LIGERITO_MAX_LOG_SIZE + 7]),
             Err(MosaicError::LayoutTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn quarter_fusion_helpers_match_materialized_bit_for_bit() {
+        // Include components of word_len 1 (lb=7), 2 (lb=8), 4 (lb=9), 16 (lb=11), 64 (lb=13)
+        // to exercise every single branch in `mosaic_p1b_*` and `mosaic_rs_*`!
+        let log_bits = [13usize, 11, 9, 8, 7, 7, 8];
+        let layout = MosaicLayout::from_log_bits(&log_bits).unwrap();
+        let packed_len = layout.packed_len();
+        let mut packed = vec![Gf128::ZERO; packed_len];
+        for (cid, spec) in layout.components.iter().enumerate() {
+            for w in 0..spec.word_len() {
+                let v = ((cid as u128 + 3) << 96)
+                    ^ ((w as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                packed[spec.word_offset + w] = Gf128(v);
+            }
+        }
+        let mut claims = Vec::new();
+        for (cid, &lb) in log_bits.iter().enumerate() {
+            let point: Vec<Gf128> = (0..lb)
+                .map(|i| Gf128(((cid as u128 + 1) << 24) ^ (i as u128 * 0x1337 + 5)))
+                .collect();
+            let spec = &layout.components[cid];
+            let val = eval_bit_component(
+                &packed[spec.word_offset..spec.word_offset + spec.word_len()],
+                &point,
+            );
+            claims.push(BitClaim {
+                comp_id: cid,
+                point,
+                value: val,
+            });
+        }
+        let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
+        let claim_lo_scales: Vec<Gf128> = (0..claims.len())
+            .map(|i| Gf128((i as u128 + 1) * 0xdead_beef_cafe_0001))
+            .collect();
+        let mut unique_hi_pts: Vec<&[Gf128]> = Vec::new();
+        let mut hi_groups: Vec<Vec<usize>> = Vec::new();
+        for (ci, c) in claims.iter().enumerate() {
+            let hi_pt = &c.point[7..];
+            if let Some(pos) = unique_hi_pts.iter().position(|&p| p == hi_pt) {
+                hi_groups[pos].push(ci);
+            } else {
+                unique_hi_pts.push(hi_pt);
+                hi_groups.push(vec![ci]);
+            }
+        }
+        let cached_eq_hi: Vec<Option<Vec<Gf128>>> = unique_hi_pts
+            .iter()
+            .map(|p| Some(eq_table(p)))
+            .collect();
+
+        let r_g_lo: Vec<Gf128> = (0..7).map(|i| Gf128(0x1111 * (i as u128 + 1))).collect();
+        let eq_r_g_lo = eq_table(&r_g_lo);
+        let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
+
+        // Build materialized reference `w_full` and `g_full`.
+        let mut w_full = vec![Gf128::ZERO; packed_len];
+        for (g_idx, (_, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
+            let eq_hi = cached_eq_hi[g_idx].as_ref().unwrap();
+            for (cid, sc) in group_comp_scales(group_claims, &claim_cids, &claim_lo_scales) {
+                let spec = &layout.components[cid];
+                Gf128::axpy_slice(
+                    &mut w_full[spec.word_offset..spec.word_offset + spec.word_len()],
+                    eq_hi,
+                    sc,
+                );
+            }
+        }
+        let mut g_full: Vec<Gf128> = packed
+            .iter()
+            .map(|&p| lut_g_lo.eval_u128(p.0))
+            .collect();
+
+        // Check Round 7
+        let ref_r7 = Gf128::product2_sum(&g_full, &w_full);
+        let fused_r7 = mosaic_p1b_round7_c0_c2(
+            &layout,
+            &packed,
+            &lut_g_lo,
+            &unique_hi_pts,
+            &hi_groups,
+            &cached_eq_hi,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        assert_eq!(fused_r7, ref_r7, "Round 7 quarter fusion mismatch");
+
+        let r7 = Gf128(0x1234_5678_9abc_def0);
+        fold_lsb_in_place(&mut g_full, r7);
+        fold_lsb_in_place(&mut w_full, r7);
+
+        // Check Round 8
+        let ref_r8 = Gf128::product2_sum(&g_full, &w_full);
+        let fused_r8 = mosaic_p1b_round8_c0_c2(
+            &layout,
+            &packed,
+            &lut_g_lo,
+            r7,
+            &unique_hi_pts,
+            &hi_groups,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        assert_eq!(fused_r8, ref_r8, "Round 8 quarter fusion mismatch");
+
+        let r8 = Gf128(0xfedc_ba98_7654_3210);
+        fold_lsb_in_place(&mut g_full, r8);
+        fold_lsb_in_place(&mut w_full, r8);
+        let (gq, wq) = mosaic_p1b_build_quarter(
+            &layout,
+            &packed,
+            &lut_g_lo,
+            r7,
+            r8,
+            &unique_hi_pts,
+            &hi_groups,
+            &claim_cids,
+            &claim_lo_scales,
+        );
+        assert_eq!(gq, g_full, "g_quarter mismatch");
+        assert_eq!(wq, w_full, "w_quarter mismatch");
+
+        // Check Phase 2 Ring-Switching quad helpers!
+        let r_g_hi: Vec<Gf128> = (0..layout.packed_log_len)
+            .map(|i| Gf128(0x2222 * (i as u128 + 1) + 7))
+            .collect();
+        let mut a_full = eq_table(&r_g_hi);
+        let ref_partials = accumulate_128_bit_sums(&packed, &a_full, true);
+
+        let mut eq_q = eq_table(&r_g_hi[2..]);
+        let fv = eq_table(&r_g_hi[..2]);
+        let f = [fv[0], fv[1], fv[2], fv[3]];
+        let quad_partials = accumulate_128_bit_sums_quad(&packed, &eq_q, f);
+        assert_eq!(quad_partials, ref_partials, "rs_partials quad mismatch");
+
+        let r_pp: Vec<Gf128> = (0..7).map(|i| Gf128(0x3333 * (i as u128 + 1))).collect();
+        let eq_r_pp = eq_table(&r_pp);
+        let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+        for v in &mut a_full {
+            *v = lut_l.eval_u128(v.0);
+        }
+        let mut p_ref = packed.clone();
+        assert_eq!(
+            mosaic_rs_round0_quad(&packed, &eq_q, f, &lut_l),
+            Gf128::product2_sum(&p_ref, &a_full),
+            "RS Round 0 quad mismatch"
+        );
+        let rs_r0 = Gf128(0xaaaa_bbbb_cccc_dddd);
+        fold_lsb_in_place(&mut p_ref, rs_r0);
+        fold_lsb_in_place(&mut a_full, rs_r0);
+        assert_eq!(
+            mosaic_rs_round1_quad(&packed, &eq_q, f, &lut_l, rs_r0),
+            Gf128::product2_sum(&p_ref, &a_full),
+            "RS Round 1 quad mismatch"
+        );
+        let rs_r1 = Gf128(0x5555_6666_7777_8888);
+        fold_lsb_in_place(&mut p_ref, rs_r1);
+        fold_lsb_in_place(&mut a_full, rs_r1);
+        let mut p_q = vec![Gf128::ZERO; packed_len / 4];
+        mosaic_rs_fold_quad(&packed, &mut eq_q, &mut p_q, f, &lut_l, rs_r0, rs_r1);
+        assert_eq!(eq_q, a_full, "RS folded a_quarter mismatch");
+        assert_eq!(p_q, p_ref, "RS folded p_quarter mismatch");
     }
 }

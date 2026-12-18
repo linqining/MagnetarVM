@@ -89,7 +89,7 @@ pub enum MemContError {
 }
 
 /// Global challenges derived via Fiat–Shamir AFTER Pass-1 commitments of all segments & scrub.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemContChallenges {
     pub gamma: Gf128,
     pub beta: [Gf128; 4],
@@ -396,6 +396,8 @@ pub fn build_mem_table_spec(ram_addr_bits: usize, ts_bound: u16) -> CoprocSpec {
         s2_log_rows: 0,
         s1_rows,
         s2_rows: Vec::new(),
+        s1_wide: Vec::new(),
+        s2_wide: Vec::new(),
         in_log_beats: 0,
         in_beat_valid: Vec::new(),
         in_beat_word_cols: Vec::new(),

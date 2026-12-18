@@ -1,0 +1,25 @@
+# Reproducible RISC-V (RV64IMAC) Guest ELF Builder for MagnetarVM
+#
+# Guarantees bit-identical guest ELF binaries (and therefore identical VerifyingKey
+# rom_digest values) across macOS, Linux, x86_64, and arm64 hosts.
+#
+# Usage:
+#   docker build -f Dockerfile.reproducible -t magnetar-reproducible-builder .
+#   docker run --rm -v "$PWD":/workspace -w /workspace magnetar-reproducible-builder \
+#       cargo magnetar build --manifest-path guest/Cargo.toml --reproducible
+
+FROM rust:1.86.0-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    SOURCE_DATE_EPOCH=0 \
+    TZ=UTC \
+    LC_ALL=C \
+    CARGO_INCREMENTAL=0 \
+    RUSTC_BOOTSTRAP=1
+
+RUN rustup component add rust-src llvm-tools-preview && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates git && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace

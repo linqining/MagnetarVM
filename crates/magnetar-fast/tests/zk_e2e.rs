@@ -229,9 +229,11 @@ fn zk_e2e_sys_hint_privacy_and_hvzk_indistinguishability() {
     let bnd = SegmentBoundary {
         seg_idx: 0,
         log_cycles: 5,
+        active_cycles: 32,
         start_mpc: rom.entry_mpc,
         final_mpc: rom.halt_mpc,
         next_mpc: rom.halt_mpc,
+        next_arch_first_u32: 0,
         start_regs: [0u64; NUM_VIRTUAL_REGS],
         end_regs: [77u64; NUM_VIRTUAL_REGS],
     };

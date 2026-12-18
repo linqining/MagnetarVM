@@ -21,14 +21,14 @@
 //!   16-bit claims to bit-level MLE claims for free via the rank-1 `R_PACK16` identity!
 
 use crate::field::{
-    eq_eval, eq_eval_bool, eq_table, fold_lsb_in_place, inc_eval, mle_u16_bits,
-    pack16_point_and_scale, ByteBitLut, Gf128,
+    eq_eval, eq_eval_bool, eq_table, fold_lsb_in_place, inc_eval, mle_u32_bits,
+    pack32_point_and_scale, ByteBitLut, Gf128,
 };
 use crate::rv64i::{
     build_dual_cpu_r1cs, eval_s1_cycle_bits, eval_s2_a_mask_and_c, eval_s2_cycle_u64, CompactTrace,
     DualCpuR1cs, PreprocessedRom, COL_CONST_ONE, F_BR_GES, F_BR_NOT_CARRY, F_CIN, F_IS_JAL,
-    F_IS_JALR, S1_LOG_ROWS, S1_NUM_ROWS, S2_C_ROWS, S2_LIVE_ROWS, S2_LOG_ROWS, S2_NUM_ROWS,
-    TOTAL_WITNESS_BITS,
+    F_IS_JALR, ROM_PAGE_BITS, S1_LOG_ROWS, S1_NUM_ROWS, S2_C_ROWS, S2_LIVE_ROWS, S2_LOG_ROWS,
+    S2_NUM_ROWS,
 };
 use crate::sumcheck::{gruen_deg3_round, verify_sumcheck, RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
@@ -55,7 +55,7 @@ pub struct VirtualSpartanProof {
     pub cyc_evals: [Gf128; 5],
     /// 6-round degree-2 inner sum-check over `r_bit[0..6]`.
     pub inner_bit_proof: SumcheckProof,
-    /// Segment evaluations `Seg_0..Seg_14` at `(r_bit[0..6], r_cyc)`.
+    /// Segment evaluations `Seg_0..Seg_14` at `(r_bit[0..6], r_cyc)` (`Seg_14 = bc_meta_lo`).
     pub seg_evals: [Gf128; 15],
     /// `bc_flags(r_bit[0..5], r_cyc)`.
     pub bc_flags_eval: Gf128,
@@ -63,6 +63,8 @@ pub struct VirtualSpartanProof {
     pub ram_addr_eval: Gf128,
     /// Optional `bus_aux(r_bit[0..6], r_cyc)` (`seg 16`, present iff coprocessor active).
     pub bus_aux_eval: Option<Gf128>,
+    /// `bc_meta_hi(r_bit[0..6], r_cyc)` (`seg 17 = branch_mpc | (arch_first_u32 << 32)`).
+    pub bc_meta_hi_eval: Gf128,
     /// `n`-round degree-3 cross-step PC continuity sum-check.
     pub pc_cont_proof: SumcheckProof,
     /// `[v_is_jalr, v_next_mpc, v_jalr_tgt, v_sh_mpc, v_sh_af]` at `r_pc`.
@@ -88,7 +90,8 @@ pub struct VirtualSpartanClaims {
     pub ram_old: Gf128,
     pub shift_out: Gf128,
     pub bc_imm: Gf128,
-    pub bc_meta: Gf128,
+    pub bc_meta_lo: Gf128,
+    pub bc_meta_hi: Gf128,
     /// `bc_flags` at `(r_bit[0..5], r_cyc)` -> Bytecode Shout.
     pub bc_flags: Gf128,
     /// `ram_addr` at `(r_bit[0..5], r_cyc)` -> RAM Twist addr-bit check (up to 28-bit active).
@@ -97,22 +100,25 @@ pub struct VirtualSpartanClaims {
     pub bus_aux: Option<Gf128>,
     /// Cross-step PC claims on `seg 7` (`ctrl_pc`) and `bc_flags` at `r_pc`.
     pub r_pc: Vec<Gf128>,
-    /// Claim on `Seg_7([R_PACK16, 0, 0], r_pc)` -> MosaicPCS.
+    /// Claim on `Seg_7([R_PACK32, 0], r_pc)` -> MosaicPCS.
     pub ctrl_next_mpc_claim: Gf128,
-    /// Claim on `Seg_7([R_PACK16, 1, 0], r_pc)` -> MosaicPCS.
+    /// Claim on `Seg_7([R_PACK32, 1], r_pc)` -> MosaicPCS.
     pub ctrl_jalr_tgt_claim: Gf128,
     /// Claim on `bc_flags(bits5(F_IS_JALR), r_pc)` -> Bytecode Shout.
     pub pc_is_jalr_claim: Gf128,
-    /// Shifted PC claims on `bc_meta` at `r_sh`.
+    /// Shifted PC claims on `bc_meta_lo` and `bc_meta_hi` at `r_sh`.
     pub r_sh: Vec<Gf128>,
-    /// Claim on `bc_meta([R_PACK16, 0, 0], r_sh)` -> Bytecode Shout.
+    /// Claim on `bc_meta_lo([R_PACK32, 0], r_sh)` -> Bytecode Shout.
     pub sh_micro_pc_claim: Gf128,
-    /// Claim on `bc_meta([R_PACK16, 1, 1], r_sh)` -> Bytecode Shout.
+    /// Claim on `bc_meta_hi([R_PACK32, 1], r_sh)` -> Bytecode Shout.
     pub sh_arch_first_claim: Gf128,
-    /// Boundary PC claims on `bc_meta` at `j = 0` and `j = T - 1` -> Bytecode Shout.
+    /// Boundary PC claims on `bc_meta_lo[0..32]` at `j = 0`, `j = final_mpc_cycle`,
+    /// and optional `j = active_cycles` (`halt_mpc` tail padding) -> Bytecode Shout.
     pub r_boundary_bit: Vec<Gf128>,
     pub init_mpc_claim: Gf128,
+    pub final_mpc_cycle: usize,
     pub final_mpc_claim: Gf128,
+    pub pad_mpc_claim: Option<(usize, Gf128)>,
 }
 
 /// Symbolic ZK-mode evaluation claims emitted by Virtual Spartan + PC Continuity.
@@ -127,7 +133,8 @@ pub struct VirtualSpartanZkClaims {
     pub ram_old: ZkLinear,
     pub shift_out: ZkLinear,
     pub bc_imm: ZkLinear,
-    pub bc_meta: ZkLinear,
+    pub bc_meta_lo: ZkLinear,
+    pub bc_meta_hi: ZkLinear,
     pub bc_flags: ZkLinear,
     pub ram_addr: ZkLinear,
     pub bus_aux: Option<ZkLinear>,
@@ -140,18 +147,21 @@ pub struct VirtualSpartanZkClaims {
     pub sh_arch_first_claim: ZkLinear,
     pub r_boundary_bit: Vec<Gf128>,
     pub init_mpc_claim: ZkLinear,
+    pub final_mpc_cycle: usize,
     pub final_mpc_claim: ZkLinear,
+    pub pad_mpc_claim: Option<(usize, ZkLinear)>,
 }
 
-/// Reconstruct the 16 64-bit witness words for cycle `cyc` directly from the
+/// Reconstruct the 18 64-bit witness words for cycle `cyc` directly from the
 /// already-committed 8 direct segments + compact trace + ROM (ZERO adder recomputation!).
+/// Note: `w[16]` (`bus_aux`) is populated separately by callers when active.
 #[inline(always)]
 fn load_cycle_words(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
     cyc: usize,
-) -> [u64; 16] {
+) -> [u64; 18] {
     let e = &rom.entries[trace.mpc[cyc] as usize];
     let alu_a = direct_segs[0][cyc];
     [
@@ -169,8 +179,10 @@ fn load_cycle_words(
         trace.ram_old[cyc],
         e.shift_op.apply(alu_a, e.shift_amt),
         e.imm,
-        e.meta_word(),
+        e.meta_lo_word(),
         (e.flags as u64) | ((trace.ram_addr[cyc] as u64) << 32),
+        0,
+        e.meta_hi_word(),
     ]
 }
 
@@ -329,7 +341,6 @@ struct S2B2Combiner {
     w24: Gf128,
     w25: Gf128,
     w26: Gf128,
-    w26_hi63: Gf128,
     w27: Gf128,
     w28: Gf128,
     w40: Gf128,
@@ -356,7 +367,7 @@ impl S2B2Combiner {
             + w[11].mul_u64(ram_base >> 3)
             + w[21]
             + w[32]
-            + w[26].mul_u64((rom_base >> 17) << 16);
+            + w[26].mul_u64((rom_base >> ROM_PAGE_BITS) << 23);
         let mut w_rd = w[57];
         for r in 27..44 {
             if r != 35 {
@@ -416,7 +427,6 @@ impl S2B2Combiner {
             w24: w[24],
             w25: w[25],
             w26: w[26],
-            w26_hi63: w[26].mul_u64(1u64 << 63),
             w27: w[27],
             w28: w[28],
             w40: w[40],
@@ -434,7 +444,7 @@ impl S2B2Combiner {
     }
 
     #[inline]
-    fn eval(&self, w: &[u64; 16], bus_aux: u64) -> Gf128 {
+    fn eval(&self, w: &[u64; 18], bus_aux: u64) -> Gf128 {
         let alu_a = w[0];
         let alu_b = w[1];
         let carries = w[2];
@@ -449,8 +459,9 @@ impl S2B2Combiner {
         let ram_old = w[11];
         let shift_out = w[12];
         let imm = w[13];
-        let bc_meta = w[14];
+        let bc_meta_lo = w[14];
         let bc_fl_ram = w[15];
+        let bc_meta_hi = w[17];
 
         let f = bc_fl_ram as u32;
         let cin = ((f >> F_CIN) & 1) as u64;
@@ -512,7 +523,7 @@ impl S2B2Combiner {
             acc += self.w_csb;
         }
         if !self.w_csm.is_zero() {
-            let csm = (ctrl_pc >> 32) & 0x3f;
+            let csm = (ctrl_pc >> 55) & 0x3f;
             if csm != 0 {
                 acc += self.w_csm.mul_u64(csm);
             }
@@ -578,18 +589,15 @@ impl S2B2Combiner {
             acc += self.w24;
         }
         if !self.w25.is_zero() {
-            let v = ((bc_meta >> 16) ^ (bc_meta >> 32)) & 0xffff;
+            let v = (bc_meta_lo >> 32) ^ (bc_meta_hi & 0xffff_ffff);
             if v != 0 {
                 acc += self.w25.mul_u64(v);
             }
         }
         if !self.w26.is_zero() {
-            let v = (adder_sum >> 1) ^ (((ctrl_pc >> 16) & 0x7fff) << 1);
+            let v = (adder_sum >> 1) ^ ((ctrl_pc >> 32) & 0x7f_ffff);
             if v != 0 {
                 acc += self.w26.mul_u64(v);
-            }
-            if ((ctrl_pc >> 31) & 1) != 0 {
-                acc += self.w26_hi63;
             }
         }
         if !self.w27.is_zero() && adder_sum != 0 {
@@ -611,7 +619,7 @@ impl S2B2Combiner {
             acc += self.w42.mul_u64(w8);
         }
         if !self.w44.is_zero() {
-            let v = (bc_meta >> 32) & 0x3f;
+            let v = bc_meta_hi & 0x3f;
             if v != 0 {
                 acc += self.w44.mul_u64(v);
             }
@@ -624,13 +632,13 @@ impl S2B2Combiner {
             }
         }
         if !self.w_align_mask.is_zero() {
-            let am = (ctrl_pc >> 38) & 0x7;
+            let am = (ctrl_pc >> 61) & 0x7;
             if am != 0 {
                 acc += self.w_align_mask.mul_u64(am);
             }
         }
         if !self.w52.is_zero() {
-            let bm = (bc_meta >> 32) & 0x7;
+            let bm = bc_meta_hi & 0x7;
             if bm != 0 {
                 acc += self.w52.mul_u64(bm);
             }
@@ -1653,7 +1661,7 @@ fn prove_combined_cycle_rounds(
     )
 }
 
-/// Evaluate the combined base matrix vector `m_comb[0..1024]` and constant scalar `c_const`
+/// Evaluate the combined base matrix vector `m_comb[0..2048]` and constant scalar `c_const`
 /// for the Dual SIMD R1CS at `(r_row_1, r_row_2, alpha[0..5], gamma)` (~15 us!).
 pub fn eval_combined_base_matrices(
     r1cs: &DualCpuR1cs,
@@ -1661,11 +1669,11 @@ pub fn eval_combined_base_matrices(
     r_row_2: &[Gf128],
     alpha: &[Gf128; 5],
     gamma: Gf128,
-    with_bus_aux: bool,
+    _with_bus_aux: bool,
 ) -> (Vec<Gf128>, Gf128) {
     let eq_r1 = eq_table(r_row_1);
     let eq_r2 = eq_table(r_row_2);
-    let out_len = if with_bus_aux { 2048 } else { TOTAL_WITNESS_BITS };
+    let out_len = 2048usize;
     let mut m_comb = vec![Gf128::ZERO; out_len];
     let mut c_const = Gf128::ZERO;
 
@@ -1705,7 +1713,7 @@ pub fn eval_combined_base_matrices(
     (m_comb, c_const)
 }
 
-/// Fold ALL 1,024 witness bit columns at `r_cyc` via L1/L2 nibble buckets (ZERO `Gf128` muls!).
+/// Fold ALL 18 witness segments (1,152 active bits, padded to 2,048) at `r_cyc` via L1/L2 nibble buckets (ZERO `Gf128` muls!).
 fn fold_witness_at_r_cyc(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
@@ -1715,18 +1723,21 @@ fn fold_witness_at_r_cyc(
 ) -> Vec<Gf128> {
     let t = trace.num_cycles;
     let eq_r = eq_table(r_cyc);
-    let n_segs = if bus_aux.is_some() { 17 } else { 16 };
+    let n_segs = 18usize;
     let bucket_words = n_segs * 16;
 
-    // 16 (or 17) segments * 16 nibbles * 16 values * 16 B (~64 KiB per thread!)
+    // 18 segments * 16 nibbles * 16 values * 16 B (~72 KiB per thread!)
     let buckets = (0..t)
         .into_par_iter()
         .fold(
             || vec![[Gf128::ZERO; 16]; bucket_words],
             |mut acc, cyc| {
-                let w = load_cycle_words(rom, trace, direct_segs, cyc);
+                let mut w = load_cycle_words(rom, trace, direct_segs, cyc);
+                if let Some(ba) = bus_aux {
+                    w[16] = ba[cyc];
+                }
                 let ew = eq_r[cyc];
-                for seg in 0..16 {
+                for seg in 0..18 {
                     let word = w[seg];
                     if word == 0 {
                         continue;
@@ -1751,30 +1762,6 @@ fn fold_witness_at_r_cyc(
                         }
                     }
                 }
-                if let Some(ba) = bus_aux {
-                    let word = ba[cyc];
-                    if word != 0 {
-                        let base = 16 * 16;
-                        let lo = word as u32;
-                        if lo != 0 {
-                            for n in 0..8 {
-                                let nib = ((lo >> (n * 4)) & 0xf) as usize;
-                                if nib != 0 {
-                                    acc[base + n][nib] += ew;
-                                }
-                            }
-                        }
-                        let hi = (word >> 32) as u32;
-                        if hi != 0 {
-                            for n in 0..8 {
-                                let nib = ((hi >> (n * 4)) & 0xf) as usize;
-                                if nib != 0 {
-                                    acc[base + 8 + n][nib] += ew;
-                                }
-                            }
-                        }
-                    }
-                }
                 acc
             },
         )
@@ -1790,8 +1777,7 @@ fn fold_witness_at_r_cyc(
             },
         );
 
-    let out_len = if bus_aux.is_some() { 2048 } else { TOTAL_WITNESS_BITS };
-    let mut w_eval = vec![Gf128::ZERO; out_len];
+    let mut w_eval = vec![Gf128::ZERO; 2048];
     for seg in 0..n_segs {
         let b_seg: &[[Gf128; 16]; 16] = buckets[seg * 16..(seg + 1) * 16].try_into().unwrap();
         unpack_nibble_buckets_64(b_seg, &mut w_eval[seg * 64..(seg + 1) * 64]);
@@ -1804,12 +1790,16 @@ fn fold_witness_at_r_cyc(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualSpartanBoundaries {
     /// Expected `micro_pc` at `j = 0`.
-    pub init_mpc: u16,
-    /// Expected `micro_pc` at `j = T - 1`.
-    pub final_mpc: u16,
-    /// Optional `(next_micro_pc, arch_first_u16)` constraining the transition OUT of `j = T - 1`
-    /// (`meta_word()` bits `0..16` and `48..64` of the next segment's `start_mpc`).
-    pub next_after_end: Option<(u16, u16)>,
+    pub init_mpc: u32,
+    /// Expected `micro_pc` at `j = active_cycles - 1` (`j = T - 1` when `active_pad` is `None`).
+    pub final_mpc: u32,
+    /// Optional `(next_micro_pc, arch_first_u32)` constraining the transition OUT of the
+    /// final active cycle (`j = active_cycles - 1` if `active_pad.is_some()`, else `j = T - 1`).
+    pub next_after_end: Option<(u32, u32)>,
+    /// Optional auto-aligned tail padding `(active_cycles, halt_mpc)` where `1 <= active_cycles < T`
+    /// and cycles `active_cycles..T` are deterministically padded with self-looping `halt_mpc`.
+    /// Requires `next_after_end.is_some()`.
+    pub active_pad: Option<(usize, u32)>,
 }
 
 /// Phase 4: Cross-step PC Continuity (`n`-round deg-3 + `n`-round deg-2 shift sum-check).
@@ -1818,7 +1808,8 @@ fn prove_pc_continuity(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
-    next_after_end: Option<(u16, u16)>,
+    next_after_end: Option<(u32, u32)>,
+    active_pad: Option<(usize, u32)>,
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
 ) -> (
@@ -1836,6 +1827,12 @@ fn prove_pc_continuity(
     let n = trace.log_cycles;
     let t = trace.num_cycles;
     let half0 = t / 2;
+    if let Some((a, _)) = active_pad {
+        assert!(
+            a >= 1 && a < t && next_after_end.is_some(),
+            "active_pad requires 1 <= active_cycles < T and next_after_end.is_some()"
+        );
+    }
 
     let tau_pc = transcript.challenge_vec(n);
     let mut pc_masker = zk
@@ -1849,31 +1846,44 @@ fn prove_pc_continuity(
     }
 
     let ctrl_pc = direct_segs[7];
-    // Precompute tiny L1-resident ROM table: `(is_jalr, mpc_v, af_v)` to avoid `meta_word()` per cycle!
-    let rom_meta: Vec<(u8, u16, u16)> = rom
+    // Precompute compact ROM table: `(is_jalr, mpc_v, af_v)` to avoid recomputing per cycle.
+    let rom_meta: Vec<(u8, u32, u32)> = rom
         .entries
         .iter()
         .map(|e| {
             let is_jalr = ((e.flags >> F_IS_JALR) & 1) as u8;
-            let m = e.meta_word();
-            (is_jalr, (m & 0xffff) as u16, ((m >> 48) & 0xffff) as u16)
+            (is_jalr, e.micro_pc, e.arch_first_u32())
         })
         .collect();
 
     let (end_sm, end_sa) = next_after_end.unwrap_or((0, 0));
-    let get_pc_quad = |cyc: usize| -> (u64, u64, u64) {
-        let is_jalr = rom_meta[trace.mpc[cyc] as usize].0 as u64;
-        let cp = ctrl_pc[cyc];
-        let next_mpc = cp & 0xffff;
-        let jalr_tgt = (cp >> 16) & 0xffff; // bit 15 is constrained to 0 when is_jalr=1
-        let (sh_mpc, sh_af) = if cyc + 1 < t {
+    let target_next = |cyc: usize| -> (u64, u64) {
+        if let Some((a, halt_mpc)) = active_pad {
+            if cyc + 1 == a {
+                return (end_sm as u64, end_sa as u64);
+            }
+            if cyc + 1 == t {
+                return (halt_mpc as u64, 0);
+            }
+            let (_, sm, sa) = rom_meta[trace.mpc[cyc + 1] as usize];
+            (sm as u64, sa as u64)
+        } else if cyc + 1 < t {
             let (_, sm, sa) = rom_meta[trace.mpc[cyc + 1] as usize];
             (sm as u64, sa as u64)
         } else {
             (end_sm as u64, end_sa as u64)
-        };
+        }
+    };
+    let get_pc_quad = |cyc: usize| -> (u64, u64, u64) {
+        let is_jalr = rom_meta[trace.mpc[cyc] as usize].0 as u64;
+        let cp = ctrl_pc[cyc];
+        let next_mpc = cp & 0xffff_ffff;
+        // Upper 32 bits of `ctrl_pc`: when `is_jalr == 1`, R1CS rows 45 & 53 force
+        // `ctrl_pc[55..64] == 0`, so `jalr_word == jalr_target[0..23]`!
+        let jalr_word = cp >> 32;
+        let (sh_mpc, sh_af) = target_next(cyc);
         let d0 = next_mpc ^ sh_mpc;
-        let d1 = jalr_tgt ^ (1u64 << 15) ^ sh_af;
+        let d1 = jalr_word ^ (1u64 << 31) ^ sh_af;
         (is_jalr, d0, d0 ^ d1)
     };
 
@@ -1893,14 +1903,10 @@ fn prove_pc_continuity(
                 let c1_idx = c0_idx + 1;
                 let f0 = rom_meta[trace.mpc[c0_idx] as usize].0 as u64;
                 let f1 = rom_meta[trace.mpc[c1_idx] as usize].0 as u64;
-                let sh0_mpc = rom_meta[trace.mpc[c1_idx] as usize].1 as u64;
-                let sh1_mpc = if c1_idx + 1 < t {
-                    rom_meta[trace.mpc[c1_idx + 1] as usize].1 as u64
-                } else {
-                    end_sm as u64
-                };
-                let d0_0 = (ctrl_pc[c0_idx] & 0xffff) ^ sh0_mpc;
-                let d0_1 = (ctrl_pc[c1_idx] & 0xffff) ^ sh1_mpc;
+                let (sh0_mpc, sh0_af) = target_next(c0_idx);
+                let (sh1_mpc, sh1_af) = target_next(c1_idx);
+                let d0_0 = (ctrl_pc[c0_idx] & 0xffff_ffff) ^ sh0_mpc;
+                let d0_1 = (ctrl_pc[c1_idx] & 0xffff_ffff) ^ sh1_mpc;
                 if (f0 | f1 | d0_0 | d0_1) == 0 {
                     continue;
                 }
@@ -1917,14 +1923,8 @@ fn prove_pc_continuity(
                     }
                     continue;
                 }
-                let sh0_af = rom_meta[trace.mpc[c1_idx] as usize].2 as u64;
-                let sh1_af = if c1_idx + 1 < t {
-                    rom_meta[trace.mpc[c1_idx + 1] as usize].2 as u64
-                } else {
-                    end_sa as u64
-                };
-                let g0 = d0_0 ^ ((ctrl_pc[c0_idx] >> 16) & 0xffff) ^ (1u64 << 15) ^ sh0_af;
-                let g1 = d0_1 ^ ((ctrl_pc[c1_idx] >> 16) & 0xffff) ^ (1u64 << 15) ^ sh1_af;
+                let g0 = d0_0 ^ (ctrl_pc[c0_idx] >> 32) ^ (1u64 << 31) ^ sh0_af;
+                let g1 = d0_1 ^ (ctrl_pc[c1_idx] >> 32) ^ (1u64 << 31) ^ sh1_af;
                 let df = f0 ^ f1;
                 let dd0 = d0_0 ^ d0_1;
                 let dg = g0 ^ g1;
@@ -2087,8 +2087,8 @@ fn prove_pc_continuity(
                     v_jalr += ew;
                 }
                 let cp = ctrl_pc[cyc];
-                let nm = cp & 0xffff;
-                let jt = (cp >> 16) & 0xffff;
+                let nm = cp & 0xffff_ffff;
+                let jt = cp >> 32;
                 if nm != 0 {
                     v_next += ew.mul_u64(nm);
                 }
@@ -2121,11 +2121,20 @@ fn prove_pc_continuity(
         let (sent_v, zvs) = z.blind_wires(&pc_cont_evals, b"pc-cont-evals", transcript);
         let (w_pc_eval, end_sm_term, end_sa_term) = if let Some((esm, esa)) = next_after_end {
             let eq_last = eq_eval_bool(&r_pc, t - 1);
-            (
-                eq_eval(&tau_pc, &r_pc),
-                eq_last.mul_u64(esm as u64),
-                eq_last.mul_u64(esa as u64),
-            )
+            if let Some((a, halt_mpc)) = active_pad {
+                let eq_cut = eq_eval_bool(&r_pc, a - 1);
+                (
+                    eq_eval(&tau_pc, &r_pc),
+                    eq_cut.mul_u64((esm ^ halt_mpc) as u64) + eq_last.mul_u64(halt_mpc as u64),
+                    eq_cut.mul_u64(esa as u64),
+                )
+            } else {
+                (
+                    eq_eval(&tau_pc, &r_pc),
+                    eq_last.mul_u64(esm as u64),
+                    eq_last.mul_u64(esa as u64),
+                )
+            }
         } else {
             (
                 eq_eval(&tau_pc, &r_pc)
@@ -2135,7 +2144,7 @@ fn prove_pc_continuity(
             )
         };
         let d0_zv = zvs[1].add(&zvs[3]).add_public(end_sm_term);
-        let d1_zv = zvs[2].add(&zvs[4]).add_public(Gf128(1u128 << 15) + end_sa_term);
+        let d1_zv = zvs[2].add(&zvs[4]).add_public(Gf128(1u128 << 31) + end_sa_term);
         let d_sum_zv = d0_zv.add(&d1_zv);
         let prod_zv = z.prove_product(&zvs[0], &d_sum_zv, transcript);
         let pc_rhs = d0_zv.lin.add(&prod_zv.lin).scale(w_pc_eval);
@@ -2351,6 +2360,7 @@ pub fn prove_virtual_spartan(
             init_mpc: rom.entry_mpc,
             final_mpc: rom.halt_mpc,
             next_after_end: None,
+            active_pad: None,
         },
         r1cs,
         transcript,
@@ -2544,21 +2554,24 @@ fn prove_virtual_spartan_with_boundaries_inner(
     };
 
     // Extract the 15 full 64-bit segment evals + split `seg 15` into `bc_flags` (32b) & `ram_addr` (32b)
-    // + optional `bus_aux` (`seg 16`, 64b) at `w_eval[16]`.
+    // + optional `bus_aux` (`seg 16`, 64b) at `w_eval[16]` + `bc_meta_hi` (`seg 17`, 64b) at `w_eval[17]`.
     let seg_evals: [Gf128; 15] = w_eval[0..15].try_into().unwrap();
     let bc_flags_eval = crate::field::mle_eval(&seg15_bits[0..32], &r_bit[0..5]);
     let ram_addr_eval = crate::field::mle_eval(&seg15_bits[32..64], &r_bit[0..5]);
     let bus_aux_eval = if with_bus_aux { Some(w_eval[16]) } else { None };
+    let bc_meta_hi_eval = w_eval[17];
 
     let (
         seg_evals_sent,
         bc_flags_sent,
         ram_addr_sent,
         bus_aux_sent,
+        bc_meta_hi_sent,
         seg_zvs,
         bc_flags_zv,
         ram_addr_zv,
         bus_aux_zv,
+        bc_meta_hi_zv,
     ) = if let Some(z) = zk.as_deref_mut() {
         let (s_sent, s_zvs) = z.blind_wires(&seg_evals, b"vs-seg-evals", transcript);
         let (bf_sent, bf_zv) = z.blind_wire(bc_flags_eval, b"vs-bc-flags", transcript);
@@ -2569,6 +2582,7 @@ fn prove_virtual_spartan_with_boundaries_inner(
         } else {
             (None, None)
         };
+        let (mh_sent, mh_zv) = z.blind_wire(bc_meta_hi_eval, b"vs-bc-meta-hi", transcript);
         let mut expected_inner = s_zvs[0].lin.scale(m_comb[0]);
         for s in 1..15 {
             expected_inner.add_scaled_in_place(&s_zvs[s].lin, m_comb[s]);
@@ -2581,6 +2595,7 @@ fn prove_virtual_spartan_with_boundaries_inner(
         if let Some(ref baz) = ba_zv {
             expected_inner.add_scaled_in_place(&baz.lin, m_comb[16]);
         }
+        expected_inner.add_scaled_in_place(&mh_zv.lin, m_comb[17]);
         expected_inner.simplify();
         z.assert_eq(&inner_final_zv.unwrap().lin, &expected_inner);
         (
@@ -2588,10 +2603,12 @@ fn prove_virtual_spartan_with_boundaries_inner(
             bf_sent,
             ra_sent,
             ba_sent,
+            mh_sent,
             Some(s_zvs),
             Some(bf_zv),
             Some(ra_zv),
             ba_zv,
+            Some(mh_zv),
         )
     } else {
         transcript.absorb_gf128_slice(b"vs-seg-evals", &seg_evals);
@@ -2600,11 +2617,14 @@ fn prove_virtual_spartan_with_boundaries_inner(
         if let Some(ba) = bus_aux_eval {
             transcript.absorb_gf128(b"vs-bus-aux", ba);
         }
+        transcript.absorb_gf128(b"vs-bc-meta-hi", bc_meta_hi_eval);
         (
             seg_evals,
             bc_flags_eval,
             ram_addr_eval,
             bus_aux_eval,
+            bc_meta_hi_eval,
+            None,
             None,
             None,
             None,
@@ -2630,10 +2650,11 @@ fn prove_virtual_spartan_with_boundaries_inner(
         trace,
         direct_segs,
         boundaries.next_after_end,
+        boundaries.active_pad,
         zk.as_deref_mut(),
         transcript,
     );
-    let r_boundary_bit = transcript.challenge_vec(4);
+    let r_boundary_bit = transcript.challenge_vec(5);
     let t6 = std::time::Instant::now();
     if prof {
         eprintln!(
@@ -2647,11 +2668,17 @@ fn prove_virtual_spartan_with_boundaries_inner(
         );
     }
 
-    let (_, c16) = pack16_point_and_scale();
-    let c16_inv = c16.inv().unwrap();
+    let (_, c32) = pack32_point_and_scale();
+    let c32_inv = c32.inv().unwrap();
 
-    let init_mpc_pub = mle_u16_bits(boundaries.init_mpc, &r_boundary_bit);
-    let final_mpc_pub = mle_u16_bits(boundaries.final_mpc, &r_boundary_bit);
+    let init_mpc_pub = mle_u32_bits(boundaries.init_mpc, &r_boundary_bit);
+    let final_mpc_pub = mle_u32_bits(boundaries.final_mpc, &r_boundary_bit);
+    let final_mpc_cycle = boundaries
+        .active_pad
+        .map_or(trace.num_cycles - 1, |(a, _)| a - 1);
+    let pad_mpc_pub = boundaries
+        .active_pad
+        .map(|(a, hm)| (a, mle_u32_bits(hm, &r_boundary_bit)));
 
     let zk_claims = if let Some(s_zvs) = seg_zvs {
         let pc_c = pc_cont_zvs.unwrap();
@@ -2666,20 +2693,23 @@ fn prove_virtual_spartan_with_boundaries_inner(
             ram_old: s_zvs[11].lin.clone(),
             shift_out: s_zvs[12].lin.clone(),
             bc_imm: s_zvs[13].lin.clone(),
-            bc_meta: s_zvs[14].lin.clone(),
+            bc_meta_lo: s_zvs[14].lin.clone(),
+            bc_meta_hi: bc_meta_hi_zv.unwrap().lin,
             bc_flags: bc_flags_zv.unwrap().lin,
             ram_addr: ram_addr_zv.unwrap().lin,
             bus_aux: bus_aux_zv.map(|v| v.lin),
             r_pc: r_pc.clone(),
-            ctrl_next_mpc_claim: pc_c[1].lin.scale(c16_inv),
-            ctrl_jalr_tgt_claim: pc_c[2].lin.scale(c16_inv),
+            ctrl_next_mpc_claim: pc_c[1].lin.scale(c32_inv),
+            ctrl_jalr_tgt_claim: pc_c[2].lin.scale(c32_inv),
             pc_is_jalr_claim: pc_c[0].lin.clone(),
             r_sh: r_sh.clone(),
-            sh_micro_pc_claim: pc_s[0].lin.scale(c16_inv),
-            sh_arch_first_claim: pc_s[1].lin.scale(c16_inv),
+            sh_micro_pc_claim: pc_s[0].lin.scale(c32_inv),
+            sh_arch_first_claim: pc_s[1].lin.scale(c32_inv),
             r_boundary_bit: r_boundary_bit.clone(),
             init_mpc_claim: ZkLinear::public(init_mpc_pub),
+            final_mpc_cycle,
             final_mpc_claim: ZkLinear::public(final_mpc_pub),
+            pad_mpc_claim: pad_mpc_pub.map(|(a, v)| (a, ZkLinear::public(v))),
         })
     } else {
         None
@@ -2695,19 +2725,22 @@ fn prove_virtual_spartan_with_boundaries_inner(
         ram_old: seg_evals[11],
         shift_out: seg_evals[12],
         bc_imm: seg_evals[13],
-        bc_meta: seg_evals[14],
+        bc_meta_lo: seg_evals[14],
+        bc_meta_hi: bc_meta_hi_eval,
         bc_flags: bc_flags_eval,
         ram_addr: ram_addr_eval,
         bus_aux: bus_aux_eval,
         r_pc,
-        ctrl_next_mpc_claim: pc_cont_evals[1] * c16_inv,
-        ctrl_jalr_tgt_claim: pc_cont_evals[2] * c16_inv,
+        ctrl_next_mpc_claim: pc_cont_evals[1] * c32_inv,
+        ctrl_jalr_tgt_claim: pc_cont_evals[2] * c32_inv,
         pc_is_jalr_claim: pc_cont_evals[0],
         r_sh,
-        sh_micro_pc_claim: pc_shift_evals[0] * c16_inv,
-        sh_arch_first_claim: pc_shift_evals[1] * c16_inv,
+        sh_micro_pc_claim: pc_shift_evals[0] * c32_inv,
+        sh_arch_first_claim: pc_shift_evals[1] * c32_inv,
         init_mpc_claim: init_mpc_pub,
+        final_mpc_cycle,
         final_mpc_claim: final_mpc_pub,
+        pad_mpc_claim: pad_mpc_pub,
         r_boundary_bit,
     };
 
@@ -2721,6 +2754,7 @@ fn prove_virtual_spartan_with_boundaries_inner(
         bc_flags_eval: bc_flags_sent,
         ram_addr_eval: ram_addr_sent,
         bus_aux_eval: bus_aux_sent,
+        bc_meta_hi_eval: bc_meta_hi_sent,
         pc_cont_proof,
         pc_cont_evals: pc_cont_sent,
         pc_shift_proof,
@@ -2734,8 +2768,8 @@ fn prove_virtual_spartan_with_boundaries_inner(
 pub fn verify_virtual_spartan(
     rom_base: u64,
     ram_base: u64,
-    entry_mpc: u16,
-    halt_mpc: u16,
+    entry_mpc: u32,
+    halt_mpc: u32,
     log_cycles: usize,
     expect_bus_aux: bool,
     r1cs: Option<&DualCpuR1cs>,
@@ -2749,6 +2783,7 @@ pub fn verify_virtual_spartan(
             init_mpc: entry_mpc,
             final_mpc: halt_mpc,
             next_after_end: None,
+            active_pad: None,
         },
         log_cycles,
         expect_bus_aux,
@@ -2847,6 +2882,13 @@ fn verify_virtual_spartan_with_boundaries_inner(
 
     let n = log_cycles;
     let t = 1usize << n;
+    if let Some((a, _)) = boundaries.active_pad {
+        if a == 0 || a >= t || boundaries.next_after_end.is_none() {
+            return Err(VirtualSpartanError::Verify(
+                "invalid active_pad boundary parameters",
+            ));
+        }
+    }
     let tau_cyc = transcript.challenge_vec(n);
     let tau_row_1 = transcript.challenge_vec(S1_LOG_ROWS);
     let tau_row_2 = transcript.challenge_vec(S2_LOG_ROWS);
@@ -2954,7 +2996,7 @@ fn verify_virtual_spartan_with_boundaries_inner(
     let (mut m_comb, c_const) =
         eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma, expect_bus_aux);
 
-    let (r_bit, seg_lins, bf_lin, ra_lin, ba_lin) = if let Some(z) = zk.as_deref_mut() {
+    let (r_bit, seg_lins, bf_lin, ra_lin, ba_lin, mh_lin) = if let Some(z) = zk.as_deref_mut() {
         let clins = cyc_lins.unwrap();
         let mut inner_lin = ZkLinear::public(c_const);
         for i in 0..5 {
@@ -2981,6 +3023,9 @@ fn verify_virtual_spartan_with_boundaries_inner(
             .map(|v| z.unblind_wire(v, b"vs-bus-aux", transcript))
             .transpose()
             .map_err(VirtualSpartanError::Verify)?;
+        let mh = z
+            .unblind_wire(proof.bc_meta_hi_eval, b"vs-bc-meta-hi", transcript)
+            .map_err(VirtualSpartanError::Verify)?;
 
         let mut expected_lin = slins[0].scale(m_comb[0]);
         for s in 1..15 {
@@ -2991,9 +3036,10 @@ fn verify_virtual_spartan_with_boundaries_inner(
         if let Some(ref b) = ba {
             expected_lin.add_scaled_in_place(b, m_comb[16]);
         }
+        expected_lin.add_scaled_in_place(&mh, m_comb[17]);
         expected_lin.simplify();
         z.assert_eq(&inner_final_lin, &expected_lin);
-        (rb, Some(slins), Some(bf), Some(ra), ba)
+        (rb, Some(slins), Some(bf), Some(ra), ba, Some(mh))
     } else {
         let mut inner_claim = c_const;
         for i in 0..5 {
@@ -3014,6 +3060,7 @@ fn verify_virtual_spartan_with_boundaries_inner(
         if let Some(ba) = proof.bus_aux_eval {
             expected_inner += m_comb[16] * ba;
         }
+        expected_inner += m_comb[17] * proof.bc_meta_hi_eval;
         if inner_final != expected_inner {
             return Err(VirtualSpartanError::Verify(
                 "inner bit sumcheck final mismatch",
@@ -3025,7 +3072,8 @@ fn verify_virtual_spartan_with_boundaries_inner(
         if let Some(ba) = proof.bus_aux_eval {
             transcript.absorb_gf128(b"vs-bus-aux", ba);
         }
-        (rb, None, None, None, None)
+        transcript.absorb_gf128(b"vs-bc-meta-hi", proof.bc_meta_hi_eval);
+        (rb, None, None, None, None, None)
     };
 
     // Phase 4: Cross-step PC continuity + shift sum-check
@@ -3033,11 +3081,20 @@ fn verify_virtual_spartan_with_boundaries_inner(
     let compute_pc_weights = |r_pc: &[Gf128]| {
         if let Some((end_sm, end_sa)) = boundaries.next_after_end {
             let eq_last = eq_eval_bool(r_pc, t - 1);
-            (
-                eq_eval(&tau_pc, r_pc),
-                eq_last.mul_u64(end_sm as u64),
-                eq_last.mul_u64(end_sa as u64),
-            )
+            if let Some((a, halt_mpc)) = boundaries.active_pad {
+                let eq_cut = eq_eval_bool(r_pc, a - 1);
+                (
+                    eq_eval(&tau_pc, r_pc),
+                    eq_cut.mul_u64((end_sm ^ halt_mpc) as u64) + eq_last.mul_u64(halt_mpc as u64),
+                    eq_cut.mul_u64(end_sa as u64),
+                )
+            } else {
+                (
+                    eq_eval(&tau_pc, r_pc),
+                    eq_last.mul_u64(end_sm as u64),
+                    eq_last.mul_u64(end_sa as u64),
+                )
+            }
         } else {
             (
                 eq_eval(&tau_pc, r_pc)
@@ -3059,7 +3116,7 @@ fn verify_virtual_spartan_with_boundaries_inner(
         let d0_lin = pclins[1].add(&pclins[3]).add_public(end_sm_term);
         let d1_lin = pclins[2]
             .add(&pclins[4])
-            .add_public(Gf128(1u128 << 15) + end_sa_term);
+            .add_public(Gf128(1u128 << 31) + end_sa_term);
         let d_sum_lin = d0_lin.add(&d1_lin);
         let mul_lin = z
             .verify_product(&pclins[0], &d_sum_lin, transcript)
@@ -3086,7 +3143,7 @@ fn verify_virtual_spartan_with_boundaries_inner(
         let [v_is_jalr, v_next_mpc, v_jalr_tgt, v_sh_mpc, v_sh_af] = proof.pc_cont_evals;
         let (w_pc_eval, end_sm_term, end_sa_term) = compute_pc_weights(&rpc);
         let d0_eval = v_next_mpc + v_sh_mpc + end_sm_term;
-        let d1_eval = v_jalr_tgt + Gf128(1u128 << 15) + v_sh_af + end_sa_term;
+        let d1_eval = v_jalr_tgt + Gf128(1u128 << 31) + v_sh_af + end_sa_term;
         let expected_pc = w_pc_eval * (d0_eval + v_is_jalr * (d0_eval + d1_eval));
         if pc_final != expected_pc {
             return Err(VirtualSpartanError::Verify(
@@ -3109,11 +3166,15 @@ fn verify_virtual_spartan_with_boundaries_inner(
         (rpc, None, rsh, None)
     };
 
-    let r_boundary_bit = transcript.challenge_vec(4);
-    let (_, c16) = pack16_point_and_scale();
-    let c16_inv = c16.inv().unwrap();
-    let init_mpc_pub = mle_u16_bits(boundaries.init_mpc, &r_boundary_bit);
-    let final_mpc_pub = mle_u16_bits(boundaries.final_mpc, &r_boundary_bit);
+    let r_boundary_bit = transcript.challenge_vec(5);
+    let (_, c32) = pack32_point_and_scale();
+    let c32_inv = c32.inv().unwrap();
+    let init_mpc_pub = mle_u32_bits(boundaries.init_mpc, &r_boundary_bit);
+    let final_mpc_pub = mle_u32_bits(boundaries.final_mpc, &r_boundary_bit);
+    let final_mpc_cycle = boundaries.active_pad.map_or(t - 1, |(a, _)| a - 1);
+    let pad_mpc_pub = boundaries
+        .active_pad
+        .map(|(a, hm)| (a, mle_u32_bits(hm, &r_boundary_bit)));
 
     if let Some(slins) = seg_lins {
         let pclins = pc_cont_lins.unwrap();
@@ -3128,20 +3189,23 @@ fn verify_virtual_spartan_with_boundaries_inner(
             ram_old: slins[11].clone(),
             shift_out: slins[12].clone(),
             bc_imm: slins[13].clone(),
-            bc_meta: slins[14].clone(),
+            bc_meta_lo: slins[14].clone(),
+            bc_meta_hi: mh_lin.unwrap(),
             bc_flags: bf_lin.unwrap(),
             ram_addr: ra_lin.unwrap(),
             bus_aux: ba_lin,
             r_pc,
-            ctrl_next_mpc_claim: pclins[1].scale(c16_inv),
-            ctrl_jalr_tgt_claim: pclins[2].scale(c16_inv),
+            ctrl_next_mpc_claim: pclins[1].scale(c32_inv),
+            ctrl_jalr_tgt_claim: pclins[2].scale(c32_inv),
             pc_is_jalr_claim: pclins[0].clone(),
             r_sh,
-            sh_micro_pc_claim: pslins[0].scale(c16_inv),
-            sh_arch_first_claim: pslins[1].scale(c16_inv),
+            sh_micro_pc_claim: pslins[0].scale(c32_inv),
+            sh_arch_first_claim: pslins[1].scale(c32_inv),
             r_boundary_bit,
             init_mpc_claim: ZkLinear::public(init_mpc_pub),
+            final_mpc_cycle,
             final_mpc_claim: ZkLinear::public(final_mpc_pub),
+            pad_mpc_claim: pad_mpc_pub.map(|(a, v)| (a, ZkLinear::public(v))),
         };
         Ok((None, Some(zk_claims)))
     } else {
@@ -3155,19 +3219,22 @@ fn verify_virtual_spartan_with_boundaries_inner(
             ram_old: proof.seg_evals[11],
             shift_out: proof.seg_evals[12],
             bc_imm: proof.seg_evals[13],
-            bc_meta: proof.seg_evals[14],
+            bc_meta_lo: proof.seg_evals[14],
+            bc_meta_hi: proof.bc_meta_hi_eval,
             bc_flags: proof.bc_flags_eval,
             ram_addr: proof.ram_addr_eval,
             bus_aux: proof.bus_aux_eval,
             r_pc,
-            ctrl_next_mpc_claim: proof.pc_cont_evals[1] * c16_inv,
-            ctrl_jalr_tgt_claim: proof.pc_cont_evals[2] * c16_inv,
+            ctrl_next_mpc_claim: proof.pc_cont_evals[1] * c32_inv,
+            ctrl_jalr_tgt_claim: proof.pc_cont_evals[2] * c32_inv,
             pc_is_jalr_claim: proof.pc_cont_evals[0],
             r_sh,
-            sh_micro_pc_claim: proof.pc_shift_evals[0] * c16_inv,
-            sh_arch_first_claim: proof.pc_shift_evals[1] * c16_inv,
+            sh_micro_pc_claim: proof.pc_shift_evals[0] * c32_inv,
+            sh_arch_first_claim: proof.pc_shift_evals[1] * c32_inv,
             init_mpc_claim: init_mpc_pub,
+            final_mpc_cycle,
             final_mpc_claim: final_mpc_pub,
+            pad_mpc_claim: pad_mpc_pub,
             r_boundary_bit,
         };
         Ok((Some(claims), None))
@@ -3309,37 +3376,45 @@ mod tests {
             eval_bit_array(&ram_addr_u64, &v_claims.r_bit[0..5], &v_claims.r_cyc)
         );
 
-        // Verify R_PACK16 bit-level claims on `seg 7` (`ctrl_pc`) and `bc_meta`!
-        let (r_p16, _) = pack16_point_and_scale();
-        let mut pt_next = r_p16.to_vec();
-        pt_next.push(Gf128::ZERO);
-        pt_next.push(Gf128::ZERO);
+        // Verify R_PACK32 bit-level claims on `seg 7` (`ctrl_pc`), `bc_meta_lo`, and `bc_meta_hi`!
+        let (r_p32, _) = pack32_point_and_scale();
+        let mut pt_lo = r_p32.to_vec();
+        pt_lo.push(Gf128::ZERO);
         assert_eq!(
             v_claims.ctrl_next_mpc_claim,
-            eval_bit_array(direct_refs[7], &pt_next, &v_claims.r_pc)
+            eval_bit_array(direct_refs[7], &pt_lo, &v_claims.r_pc)
         );
-        let mut pt_jalr = r_p16.to_vec();
-        pt_jalr.push(Gf128::ONE);
-        pt_jalr.push(Gf128::ZERO);
+        let mut pt_hi = r_p32.to_vec();
+        pt_hi.push(Gf128::ONE);
         assert_eq!(
             v_claims.ctrl_jalr_tgt_claim,
-            eval_bit_array(direct_refs[7], &pt_jalr, &v_claims.r_pc)
+            eval_bit_array(direct_refs[7], &pt_hi, &v_claims.r_pc)
         );
-        let bc_meta_words: Vec<u64> = trace
+        let bc_meta_lo_words: Vec<u64> = trace
             .mpc
             .iter()
-            .map(|&m| rom.entries[m as usize].meta_word())
+            .map(|&m| rom.entries[m as usize].meta_lo_word())
+            .collect();
+        let bc_meta_hi_words: Vec<u64> = trace
+            .mpc
+            .iter()
+            .map(|&m| rom.entries[m as usize].meta_hi_word())
             .collect();
         assert_eq!(
-            v_claims.sh_micro_pc_claim,
-            eval_bit_array(&bc_meta_words, &pt_next, &v_claims.r_sh)
+            v_claims.bc_meta_lo,
+            eval_bit_array(&bc_meta_lo_words, &v_claims.r_bit, &v_claims.r_cyc)
         );
-        let mut pt_af = r_p16.to_vec();
-        pt_af.push(Gf128::ONE);
-        pt_af.push(Gf128::ONE);
+        assert_eq!(
+            v_claims.bc_meta_hi,
+            eval_bit_array(&bc_meta_hi_words, &v_claims.r_bit, &v_claims.r_cyc)
+        );
+        assert_eq!(
+            v_claims.sh_micro_pc_claim,
+            eval_bit_array(&bc_meta_lo_words, &pt_lo, &v_claims.r_sh)
+        );
         assert_eq!(
             v_claims.sh_arch_first_claim,
-            eval_bit_array(&bc_meta_words, &pt_af, &v_claims.r_sh)
+            eval_bit_array(&bc_meta_hi_words, &pt_hi, &v_claims.r_sh)
         );
 
         // 3. Tamper tests: corrupting s1, s2, or PC continuity MUST FAIL!
@@ -3556,6 +3631,7 @@ mod tests {
             init_mpc: rom.entry_mpc,
             final_mpc: rom.halt_mpc,
             next_after_end: None,
+            active_pad: None,
         };
         let mut pt = Transcript::new(b"vs-zk");
         let (proof, raw_claims, p_zk_claims) = prove_virtual_spartan_with_boundaries_zk(

@@ -1,0 +1,15 @@
+[package]
+name = "tiny-keccak"
+version = "2.0.2"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Drop-in MagnetarVM [patch.crates-io] tiny-keccak accelerated by SYS_KECCAK_PERMUTE"
+
+[features]
+default = ["keccak", "sha3", "shake"]
+keccak = []
+sha3 = []
+shake = []
+
+[dependencies]
+magnetar-guest = { path = "../../crates/magnetar-guest", default-features = false }

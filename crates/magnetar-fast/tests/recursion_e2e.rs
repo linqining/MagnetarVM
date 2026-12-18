@@ -123,8 +123,8 @@ fn committed_proof_roundtrip_and_tamper() {
     let v_rom = loaded.preprocess().expect("ELF ROM must preprocess cleanly");
     let v_ram = loaded.to_sparse_initial_ram().unwrap();
     assert!(
-        v_rom.rom_addr_bits <= 16,
-        "verifier rom_addr_bits={} exceeds 16",
+        v_rom.rom_addr_bits <= 24,
+        "verifier rom_addr_bits={} exceeds 24",
         v_rom.rom_addr_bits
     );
     eprintln!(
@@ -438,8 +438,8 @@ fn real_riscv_zk_elf_wrap_leaf_exec_and_tamper() {
     let loaded = load_elf64_riscv(&zk_elf, 20).expect("ZK ELF must load cleanly as RV64IM");
     let v_rom = loaded.preprocess().expect("ZK ELF ROM must preprocess cleanly");
     assert!(
-        v_rom.rom_addr_bits <= 16,
-        "ZK verifier rom_addr_bits={} exceeds 16",
+        v_rom.rom_addr_bits <= 24,
+        "ZK verifier rom_addr_bits={} exceeds 24",
         v_rom.rom_addr_bits
     );
 

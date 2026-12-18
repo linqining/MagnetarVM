@@ -4011,7 +4011,7 @@ pub struct BinaryShoutProof {
 
 /// Prove batched BinaryShout across `groups`, returning `(proof, claims, lams, r_k)`.
 pub fn prove_binary_shout_ext(
-    mpc: &[u16],
+    mpc: &[u32],
     comp_digits: &[&[u8]],
     rom_addr_bits: usize,
     c_bits: usize,
@@ -4039,7 +4039,7 @@ pub fn prove_binary_shout_ext(
 /// binds `read_final` via `RomOpening` instead.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn prove_binary_shout_ext_inner(
-    mpc: &[u16],
+    mpc: &[u32],
     comp_digits: &[&[u8]],
     rom_addr_bits: usize,
     c_bits: usize,
@@ -4066,21 +4066,27 @@ pub(crate) fn prove_binary_shout_ext_inner(
     let lams = transcript.challenge_vec(g_cnt);
 
     // Build `H_g[k] = sum_j eq(r_j^(g), j) * [mpc[j] == k]` for each group (ZERO muls!).
-    let mut h_tables: Vec<Vec<Gf128>> = groups
-        .iter()
-        .map(|grp| {
-            // Fast path for boundary points `0^n` and `1^n`!
-            if grp.r_j.iter().all(|&x| x == Gf128::ZERO) {
-                let mut h = vec![Gf128::ZERO; k_size];
-                h[mpc[0] as usize] = Gf128::ONE;
-                return h;
+    // Fast path for ANY boolean cycle point (`j = 0`, `j = T - 1`, `j = active_cycles - 1`, `j = active_cycles`)!
+    let build_h_group = |grp: &ShoutGroup| -> Vec<Gf128> {
+        let mut is_bool = true;
+        let mut bool_idx = 0usize;
+        for (bit, &x) in grp.r_j.iter().enumerate() {
+            if x == Gf128::ZERO {
+                // bit = 0
+            } else if x == Gf128::ONE {
+                bool_idx |= 1usize << bit;
+            } else {
+                is_bool = false;
+                break;
             }
-            if grp.r_j.iter().all(|&x| x == Gf128::ONE) {
-                let mut h = vec![Gf128::ZERO; k_size];
-                h[mpc[t - 1] as usize] = Gf128::ONE;
-                return h;
-            }
-            let eq_g = eq_table(&grp.r_j);
+        }
+        if is_bool {
+            let mut h = vec![Gf128::ZERO; k_size];
+            h[mpc[bool_idx] as usize] = Gf128::ONE;
+            return h;
+        }
+        let eq_g = eq_table(&grp.r_j);
+        if k_size <= 65536 {
             (0..t)
                 .into_par_iter()
                 .fold(
@@ -4099,8 +4105,20 @@ pub(crate) fn prove_binary_shout_ext_inner(
                         a
                     },
                 )
-        })
-        .collect();
+        } else {
+            // Avoid 12x thread-local copies of `k_size` for large ROMs (`> 64K` uops).
+            let mut h = vec![Gf128::ZERO; k_size];
+            for j in 0..t {
+                h[mpc[j] as usize] += eq_g[j];
+            }
+            h
+        }
+    };
+    let mut h_tables: Vec<Vec<Gf128>> = if k_size > 65536 {
+        groups.par_iter().map(build_h_group).collect()
+    } else {
+        groups.iter().map(build_h_group).collect()
+    };
 
     let mut v_tables: Vec<Vec<Gf128>> = groups
         .iter()
@@ -4239,7 +4257,7 @@ pub(crate) fn prove_binary_shout_ext_inner(
 
 /// Prove batched BinaryShout across `groups` sharing ONE committed fetch address `mpc[0..T]`.
 pub fn prove_binary_shout(
-    mpc: &[u16],
+    mpc: &[u32],
     comp_digits: &[&[u8]],
     rom_addr_bits: usize,
     c_bits: usize,
@@ -4886,8 +4904,8 @@ mod tests {
 
         let rom_col_a: Vec<Gf128> = (0..k_size).map(|k| Gf128((k as u128) * 13 + 7)).collect();
         let rom_col_b: Vec<Gf128> = (0..k_size).map(|k| Gf128((k as u128) * 29 ^ 0xabc)).collect();
-        let mpc: Vec<u16> = (0..t).map(|j| ((j * 11 + 3) & 0xff) as u16).collect();
-        let digits = split_addr_digits(&mpc, 2, 4);
+        let mpc: Vec<u32> = (0..t).map(|j| ((j * 11 + 3) & 0xff) as u32).collect();
+        let digits = split_addr_digits_u32(&mpc, 2, 4);
         let drefs: Vec<&[u8]> = digits.iter().map(|v| v.as_slice()).collect();
 
         let rj0: Vec<Gf128> = (0..n).map(|i| Gf128(0x10 + i as u128)).collect();
@@ -5076,8 +5094,8 @@ mod tests {
         let sp_init = SparseInitialRam::default();
 
         // Shout trace (1 group)
-        let mpc: Vec<u16> = (0..t).map(|j| ((j * 3 + 1) & 0x3f) as u16).collect();
-        let rom_digits = split_addr_digits(&mpc, 2, 3);
+        let mpc: Vec<u32> = (0..t).map(|j| ((j * 3 + 1) & 0x3f) as u32).collect();
+        let rom_digits = split_addr_digits_u32(&mpc, 2, 3);
         let rom_digit_refs: Vec<&[u8]> = rom_digits.iter().map(|v| v.as_slice()).collect();
         let val_table: Vec<Gf128> = (0..64).map(|k| Gf128(k as u128 * 17 + 5)).collect();
 

@@ -5,11 +5,13 @@
 //! - [`sha256`] (`SYS_SHA256_COMPRESS = 0x0101`): SHA-256 compression (`32,768` bits/call, CSA)
 //! - [`keccak`] (`SYS_KECCAK_PERMUTE = 0x0102`): Keccak-f[1600] permutation (`65,536` bits/call)
 
+pub mod blake3;
 pub mod gf128;
 pub mod keccak;
 pub mod mul32;
 pub mod ntt_bfly;
 pub mod sha256;
+pub mod uint256;
 
 use crate::bus::{
     prove_bus_leaf_inner, prove_grand_product_inner, verify_bus_leaf, verify_bus_leaf_inner,
@@ -50,6 +52,10 @@ pub struct PrecompileConfig {
     #[serde(default)]
     pub ntt_bfly8: bool,
     #[serde(default)]
+    pub blake3: bool,
+    #[serde(default)]
+    pub uint256: bool,
+    #[serde(default)]
     pub hint: bool,
 }
 
@@ -64,6 +70,8 @@ impl PrecompileConfig {
             gf128_mul16: false,
             mul32_8: false,
             ntt_bfly8: false,
+            blake3: false,
+            uint256: false,
             hint: false,
         }
     }
@@ -78,6 +86,8 @@ impl PrecompileConfig {
             gf128_mul16: true,
             mul32_8: true,
             ntt_bfly8: true,
+            blake3: true,
+            uint256: true,
             hint: true,
         }
     }
@@ -91,6 +101,8 @@ impl PrecompileConfig {
             || self.gf128_mul16
             || self.mul32_8
             || self.ntt_bfly8
+            || self.blake3
+            || self.uint256
             || self.hint
     }
 
@@ -103,6 +115,8 @@ impl PrecompileConfig {
             || self.gf128_mul16
             || self.mul32_8
             || self.ntt_bfly8
+            || self.blake3
+            || self.uint256
     }
 
     /// Detect precompile/syscall IDs (`0x0101..0x0104`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`,
@@ -112,29 +126,40 @@ impl PrecompileConfig {
     /// register moves) across decoded instructions. If any `ecall` observes a dynamically
     /// computed `a7`, falls back to constants loaded into any register across ROM.
     pub fn auto(program: &ProgramImage) -> Self {
-        let mut decoded = Vec::with_capacity(program.rom.len());
-        let mut is_branch_target = vec![false; program.rom.len()];
-        for (idx, &word) in program.rom.iter().enumerate() {
-            let Ok(instr) = magnetar_spec::decode(word) else {
-                continue;
+        let halfs = program.code_halfwords();
+        let mut decoded = Vec::with_capacity(halfs.len() / 2 + 1);
+        let mut is_branch_target = vec![false; halfs.len()];
+        let mut pos = 0usize;
+        while pos < halfs.len() {
+            let lo = halfs[pos];
+            let (step, instr_opt) = if (lo & 0x3) != 0x3 {
+                (1usize, magnetar_spec::decode_compressed(lo).ok())
+            } else if pos + 1 < halfs.len() {
+                let word = (lo as u32) | ((halfs[pos + 1] as u32) << 16);
+                (2usize, magnetar_spec::decode(word).ok())
+            } else {
+                break;
             };
-            let target_off = match instr.op {
-                magnetar_spec::Op::Jal
-                | magnetar_spec::Op::Beq
-                | magnetar_spec::Op::Bne
-                | magnetar_spec::Op::Blt
-                | magnetar_spec::Op::Bge
-                | magnetar_spec::Op::Bltu
-                | magnetar_spec::Op::Bgeu => Some(instr.imm),
-                _ => None,
-            };
-            if let Some(off) = target_off {
-                let dst = (idx as i64).saturating_add(off / 4);
-                if dst >= 0 && (dst as usize) < is_branch_target.len() {
-                    is_branch_target[dst as usize] = true;
+            if let Some(instr) = instr_opt {
+                let target_off = match instr.op {
+                    magnetar_spec::Op::Jal
+                    | magnetar_spec::Op::Beq
+                    | magnetar_spec::Op::Bne
+                    | magnetar_spec::Op::Blt
+                    | magnetar_spec::Op::Bge
+                    | magnetar_spec::Op::Bltu
+                    | magnetar_spec::Op::Bgeu => Some(instr.imm),
+                    _ => None,
+                };
+                if let Some(off) = target_off {
+                    let dst = (pos as i64).saturating_add(off / 2);
+                    if dst >= 0 && (dst as usize) < is_branch_target.len() {
+                        is_branch_target[dst as usize] = true;
+                    }
                 }
+                decoded.push((pos, step, instr));
             }
-            decoded.push((idx, instr));
+            pos += step;
         }
 
         let apply_id = |cfg: &mut Self, id: u64| match id {
@@ -145,7 +170,9 @@ impl PrecompileConfig {
             0x0105 => cfg.mul32_8 = true,
             0x0106 => cfg.ntt_bfly8 = true,
             0x0107 => cfg.gf128_mul16 = true,
-            63 | 64 | 1000 | 1001 | 1002 | 1003 | 1004 => cfg.hint = true,
+            0x0108 => cfg.blake3 = true,
+            0x0109 => cfg.uint256 = true,
+            63 | 64 | 1000 | 1001 | 1002 | 1003 | 1004 | 0x010A => cfg.hint = true,
             _ => {}
         };
 
@@ -153,14 +180,14 @@ impl PrecompileConfig {
         let mut regs = [Some(0u64); 32];
         let mut seen_any_const_in_any_reg = Self::none();
         let mut has_dynamic_ecall = false;
-        let mut prev_idx = 0usize;
+        let mut expected_next_pos = 0usize;
 
-        for (idx, instr) in decoded {
-            if idx != prev_idx || is_branch_target[idx] {
+        for (idx, step, instr) in decoded {
+            if idx != expected_next_pos || is_branch_target[idx] {
                 regs = [None; 32];
                 regs[0] = Some(0);
             }
-            prev_idx = idx + 1;
+            expected_next_pos = idx + step;
 
             let rd = instr.rd as usize;
             let rs1 = instr.rs1 as usize;
@@ -236,6 +263,8 @@ impl PrecompileConfig {
             cfg.gf128_mul16 |= seen_any_const_in_any_reg.gf128_mul16;
             cfg.mul32_8 |= seen_any_const_in_any_reg.mul32_8;
             cfg.ntt_bfly8 |= seen_any_const_in_any_reg.ntt_bfly8;
+            cfg.blake3 |= seen_any_const_in_any_reg.blake3;
+            cfg.uint256 |= seen_any_const_in_any_reg.uint256;
             cfg.hint |= seen_any_const_in_any_reg.hint;
         }
         cfg
@@ -252,6 +281,16 @@ pub enum PrecompileKind {
     Mul32x8 = 4,
     NttBfly8 = 5,
     Gf128Mul16 = 6,
+    Blake3 = 7,
+    Uint256 = 8,
+}
+
+/// Wide sparse R1CS row supporting `> 65,535` witness columns (e.g., `UINT256_MODMUL` `2^18` bits).
+#[derive(Clone, Debug)]
+pub struct WideSparseRow {
+    pub a: Vec<(u32, Gf128)>,
+    pub b: Vec<(u32, Gf128)>,
+    pub c: Vec<(u32, Gf128)>,
 }
 
 #[derive(Debug, Error)]
@@ -273,6 +312,8 @@ pub struct CoprocSpec {
     pub s2_log_rows: usize,
     pub s1_rows: Vec<SparseRow>,
     pub s2_rows: Vec<SparseRow>,
+    pub s1_wide: Vec<WideSparseRow>,
+    pub s2_wide: Vec<WideSparseRow>,
     pub in_log_beats: usize,
     pub in_beat_valid: Vec<u8>,
     pub in_beat_word_cols: Vec<Option<usize>>,
@@ -295,6 +336,16 @@ impl CoprocSpec {
     #[inline]
     pub fn col_const_one(&self) -> usize {
         self.row_bits()
+    }
+
+    #[inline]
+    pub fn has_s1(&self) -> bool {
+        !self.s1_rows.is_empty() || !self.s1_wide.is_empty()
+    }
+
+    #[inline]
+    pub fn has_s2(&self) -> bool {
+        !self.s2_rows.is_empty() || !self.s2_wide.is_empty()
     }
 }
 
@@ -361,8 +412,8 @@ pub(crate) fn prove_coproc_r1cs_inner(
     let c1 = spec.col_const_one();
     assert_eq!(flat_rows.len(), t_m * row_words);
 
-    let has_s1 = !spec.s1_rows.is_empty();
-    let has_s2 = !spec.s2_rows.is_empty();
+    let has_s1 = spec.has_s1();
+    let has_s2 = spec.has_s2();
     assert!(has_s1 || has_s2);
 
     let tau_cyc = transcript.challenge_vec(log_rows);
@@ -380,13 +431,25 @@ pub(crate) fn prove_coproc_r1cs_inner(
                 let w = &flat_rows[j * row_words..(j + 1) * row_words];
                 let mut ab = vec![0u8; s1_bytes];
                 let mut bb = vec![0u8; s1_bytes];
-                for (r, row) in spec.s1_rows.iter().enumerate() {
-                    let (a, b, _) = eval_s1_bit_row(row, w, c1);
-                    if a != 0 {
-                        ab[r >> 3] |= 1u8 << (r & 7);
+                if !spec.s1_wide.is_empty() {
+                    for (r, row) in spec.s1_wide.iter().enumerate() {
+                        let (a, b, _) = eval_s1_wide_bit_row(row, w, c1);
+                        if a != 0 {
+                            ab[r >> 3] |= 1u8 << (r & 7);
+                        }
+                        if b != 0 {
+                            bb[r >> 3] |= 1u8 << (r & 7);
+                        }
                     }
-                    if b != 0 {
-                        bb[r >> 3] |= 1u8 << (r & 7);
+                } else {
+                    for (r, row) in spec.s1_rows.iter().enumerate() {
+                        let (a, b, _) = eval_s1_bit_row(row, w, c1);
+                        if a != 0 {
+                            ab[r >> 3] |= 1u8 << (r & 7);
+                        }
+                        if b != 0 {
+                            bb[r >> 3] |= 1u8 << (r & 7);
+                        }
                     }
                 }
                 (ab, bb)
@@ -400,10 +463,19 @@ pub(crate) fn prove_coproc_r1cs_inner(
                 |mut cc, j| {
                     let w_cyc = eq_cyc[j];
                     let w = &flat_rows[j * row_words..(j + 1) * row_words];
-                    for (r, row) in spec.s1_rows.iter().enumerate() {
-                        let (_, _, cb) = eval_s1_bit_row(row, w, c1);
-                        if cb != 0 {
-                            cc[r] += w_cyc;
+                    if !spec.s1_wide.is_empty() {
+                        for (r, row) in spec.s1_wide.iter().enumerate() {
+                            let (_, _, cb) = eval_s1_wide_bit_row(row, w, c1);
+                            if cb != 0 {
+                                cc[r] += w_cyc;
+                            }
+                        }
+                    } else {
+                        for (r, row) in spec.s1_rows.iter().enumerate() {
+                            let (_, _, cb) = eval_s1_bit_row(row, w, c1);
+                            if cb != 0 {
+                                cc[r] += w_cyc;
+                            }
                         }
                     }
                     cc
@@ -600,10 +672,18 @@ pub(crate) fn prove_coproc_r1cs_inner(
                 let w = &flat_rows[j * row_words..(j + 1) * row_words];
                 let mut aa = vec![Gf128::ZERO; s2_rows_padded];
                 let mut bb = vec![Gf128::ZERO; s2_rows_padded];
-                for (r, row) in spec.s2_rows.iter().enumerate() {
-                    let (sa, sb, _) = eval_sparse_row(row, w, c1);
-                    aa[r] = sa;
-                    bb[r] = sb;
+                if !spec.s2_wide.is_empty() {
+                    for (r, row) in spec.s2_wide.iter().enumerate() {
+                        let (sa, sb, _) = eval_wide_sparse_row(row, w, c1);
+                        aa[r] = sa;
+                        bb[r] = sb;
+                    }
+                } else {
+                    for (r, row) in spec.s2_rows.iter().enumerate() {
+                        let (sa, sb, _) = eval_sparse_row(row, w, c1);
+                        aa[r] = sa;
+                        bb[r] = sb;
+                    }
                 }
                 (aa, bb)
             })
@@ -615,10 +695,19 @@ pub(crate) fn prove_coproc_r1cs_inner(
                 |mut cc, j| {
                     let w_cyc = eq_cyc[j];
                     let w = &flat_rows[j * row_words..(j + 1) * row_words];
-                    for (r, row) in spec.s2_rows.iter().enumerate() {
-                        let (_, _, sc) = eval_sparse_row(row, w, c1);
-                        if !sc.is_zero() {
-                            cc[r] += w_cyc * sc;
+                    if !spec.s2_wide.is_empty() {
+                        for (r, row) in spec.s2_wide.iter().enumerate() {
+                            let (_, _, sc) = eval_wide_sparse_row(row, w, c1);
+                            if !sc.is_zero() {
+                                cc[r] += w_cyc * sc;
+                            }
+                        }
+                    } else {
+                        for (r, row) in spec.s2_rows.iter().enumerate() {
+                            let (_, _, sc) = eval_sparse_row(row, w, c1);
+                            if !sc.is_zero() {
+                                cc[r] += w_cyc * sc;
+                            }
                         }
                     }
                     cc
@@ -748,17 +837,33 @@ pub(crate) fn prove_coproc_r1cs_inner(
             let mut vb1 = Gf128::ZERO;
             let mut vc1 = Gf128::ZERO;
             if has_s1 {
-                for (r, row) in spec.s1_rows.iter().enumerate() {
-                    let er = eq_r1[r];
-                    let (ab, bb, cb) = eval_s1_bit_row(row, w, c1);
-                    if ab != 0 {
-                        va1 += er;
+                if !spec.s1_wide.is_empty() {
+                    for (r, row) in spec.s1_wide.iter().enumerate() {
+                        let er = eq_r1[r];
+                        let (ab, bb, cb) = eval_s1_wide_bit_row(row, w, c1);
+                        if ab != 0 {
+                            va1 += er;
+                        }
+                        if bb != 0 {
+                            vb1 += er;
+                        }
+                        if cb != 0 {
+                            vc1 += er;
+                        }
                     }
-                    if bb != 0 {
-                        vb1 += er;
-                    }
-                    if cb != 0 {
-                        vc1 += er;
+                } else {
+                    for (r, row) in spec.s1_rows.iter().enumerate() {
+                        let er = eq_r1[r];
+                        let (ab, bb, cb) = eval_s1_bit_row(row, w, c1);
+                        if ab != 0 {
+                            va1 += er;
+                        }
+                        if bb != 0 {
+                            vb1 += er;
+                        }
+                        if cb != 0 {
+                            vc1 += er;
+                        }
                     }
                 }
             }
@@ -766,12 +871,22 @@ pub(crate) fn prove_coproc_r1cs_inner(
             let mut vb2 = Gf128::ZERO;
             let mut vc2 = Gf128::ZERO;
             if has_s2 {
-                for (r, row) in spec.s2_rows.iter().enumerate() {
-                    let er = eq_r2[r];
-                    let (sa, sb, sc) = eval_sparse_row(row, w, c1);
-                    va2 += er * sa;
-                    vb2 += er * sb;
-                    vc2 += er * sc;
+                if !spec.s2_wide.is_empty() {
+                    for (r, row) in spec.s2_wide.iter().enumerate() {
+                        let er = eq_r2[r];
+                        let (sa, sb, sc) = eval_wide_sparse_row(row, w, c1);
+                        va2 += er * sa;
+                        vb2 += er * sb;
+                        vc2 += er * sc;
+                    }
+                } else {
+                    for (r, row) in spec.s2_rows.iter().enumerate() {
+                        let er = eq_r2[r];
+                        let (sa, sb, sc) = eval_sparse_row(row, w, c1);
+                        va2 += er * sa;
+                        vb2 += er * sb;
+                        vc2 += er * sc;
+                    }
                 }
             }
             (va1, vb1, va2, vb2, vc1 + gamma_sc * vc2)
@@ -956,8 +1071,8 @@ pub(crate) fn verify_coproc_r1cs_inner(
     if n == 0 || n > 28 {
         return Err(PrecompileError::Verify("coproc log_rows out of range"));
     }
-    let has_s1 = !spec.s1_rows.is_empty();
-    let has_s2 = !spec.s2_rows.is_empty();
+    let has_s1 = spec.has_s1();
+    let has_s2 = spec.has_s2();
     if proof.s1_row_proof.is_some() != has_s1 || proof.s2_row_proof.is_some() != has_s2 {
         return Err(PrecompileError::Verify("s1/s2 subproof presence mismatch"));
     }
@@ -1177,6 +1292,44 @@ fn eval_sparse_row(row: &SparseRow, w: &[u64], c1: usize) -> (Gf128, Gf128, Gf12
     (eval_vec(&row.a), eval_vec(&row.b), eval_vec(&row.c))
 }
 
+#[inline(always)]
+fn eval_s1_wide_bit_row(row: &WideSparseRow, w: &[u64], c1: usize) -> (u8, u8, u8) {
+    let parity = |terms: &[(u32, Gf128)]| -> u8 {
+        let mut p = 0u64;
+        for &(col, _) in terms {
+            let c = col as usize;
+            let b = if c == c1 {
+                1u64
+            } else {
+                (w[c >> 6] >> (c & 63)) & 1
+            };
+            p ^= b;
+        }
+        (p & 1) as u8
+    };
+    (parity(&row.a), parity(&row.b), parity(&row.c))
+}
+
+#[inline(always)]
+fn eval_wide_sparse_row(row: &WideSparseRow, w: &[u64], c1: usize) -> (Gf128, Gf128, Gf128) {
+    let eval_vec = |terms: &[(u32, Gf128)]| -> Gf128 {
+        let mut acc = Gf128::ZERO;
+        for &(col, coeff) in terms {
+            let c = col as usize;
+            let bit = if c == c1 {
+                1u64
+            } else {
+                (w[c >> 6] >> (c & 63)) & 1
+            };
+            if bit != 0 {
+                acc += coeff;
+            }
+        }
+        acc
+    };
+    (eval_vec(&row.a), eval_vec(&row.b), eval_vec(&row.c))
+}
+
 /// Check every R1CS constraint of `spec` across all packed rows (used by unit tests).
 pub fn check_coproc_r1cs(spec: &CoprocSpec, flat_rows: &[u64]) -> Result<(), String> {
     let w_words = spec.row_u64_words();
@@ -1193,11 +1346,29 @@ pub fn check_coproc_r1cs(spec: &CoprocSpec, flat_rows: &[u64]) -> Result<(), Str
                 ));
             }
         }
+        for (r, row) in spec.s1_wide.iter().enumerate() {
+            let (a, b, c) = eval_s1_wide_bit_row(row, w, c1);
+            if (a & b) != c {
+                return Err(format!(
+                    "{:?} s1_wide row {r} failed at instance {idx}/{n_rows}: a={a} b={b} c={c}",
+                    spec.kind
+                ));
+            }
+        }
         for (r, row) in spec.s2_rows.iter().enumerate() {
             let (a, b, c) = eval_sparse_row(row, w, c1);
             if a * b != c {
                 return Err(format!(
                     "{:?} s2 row {r} failed at instance {idx}/{n_rows}",
+                    spec.kind
+                ));
+            }
+        }
+        for (r, row) in spec.s2_wide.iter().enumerate() {
+            let (a, b, c) = eval_wide_sparse_row(row, w, c1);
+            if a * b != c {
+                return Err(format!(
+                    "{:?} s2_wide row {r} failed at instance {idx}/{n_rows}",
                     spec.kind
                 ));
             }
@@ -1228,12 +1399,12 @@ fn eval_combined_coproc_matrices(
     alpha: &[Gf128; 5],
     gamma: Gf128,
 ) -> (Vec<Gf128>, Gf128) {
-    let eq_r1 = if spec.s1_rows.is_empty() {
+    let eq_r1 = if !spec.has_s1() {
         Vec::new()
     } else {
         eq_table(r_row_1)
     };
-    let eq_r2 = if spec.s2_rows.is_empty() {
+    let eq_r2 = if !spec.has_s2() {
         Vec::new()
     } else {
         eq_table(r_row_2)
@@ -1273,6 +1444,37 @@ fn eval_combined_coproc_matrices(
         acc_terms(&row.a, alpha[2] * er);
         acc_terms(&row.b, alpha[3] * er);
         acc_terms(&row.c, a4g * er);
+    }
+
+    let mut acc_wide_terms = |terms: &[(u32, Gf128)], scale: Gf128| {
+        if scale.is_zero() {
+            return;
+        }
+        for &(col, coeff) in terms {
+            let v = if coeff == Gf128::ONE {
+                scale
+            } else {
+                scale * coeff
+            };
+            let c = col as usize;
+            if c == c1 {
+                c_const += v;
+            } else {
+                m_comb[c] += v;
+            }
+        }
+    };
+    for (r, row) in spec.s1_wide.iter().enumerate() {
+        let er = eq_r1[r];
+        acc_wide_terms(&row.a, alpha[0] * er);
+        acc_wide_terms(&row.b, alpha[1] * er);
+        acc_wide_terms(&row.c, alpha[4] * er);
+    }
+    for (r, row) in spec.s2_wide.iter().enumerate() {
+        let er = eq_r2[r];
+        acc_wide_terms(&row.a, alpha[2] * er);
+        acc_wide_terms(&row.b, alpha[3] * er);
+        acc_wide_terms(&row.c, a4g * er);
     }
 
     (m_comb, c_const)

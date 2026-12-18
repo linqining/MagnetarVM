@@ -17,6 +17,9 @@ exclude = [
     "examples/apps/zk-credential/host",
     "examples/apps/rollup-batch/guest",
     "examples/apps/rollup-batch/host",
+    "patches/sha2",
+    "patches/tiny-keccak",
+    "patches/blake3",
 ]
 
 [workspace.package]

@@ -699,6 +699,8 @@ pub fn ntt_bfly8_coproc_spec() -> CoprocSpec {
         s2_log_rows,
         s1_rows,
         s2_rows,
+        s1_wide: Vec::new(),
+        s2_wide: Vec::new(),
         in_log_beats: 4,
         in_beat_valid,
         in_beat_word_cols,

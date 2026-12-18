@@ -53,13 +53,13 @@ pub enum ElfError {
     InvalidSectionHeaders,
     #[error("no executable PT_LOAD segment found")]
     NoCodeSegment,
-    #[error("PT_TLS thread-local storage segments are unsupported")]
+    #[error("multiple PT_TLS segments are unsupported")]
     TlsUnsupported,
     #[error("dynamic linking / unrelocated ET_DYN ELF binaries are unsupported (build a static RV64IM executable)")]
     DynamicRelocationsUnsupported,
     #[error("executable PT_LOAD segment at {vaddr:#x} has uninitialized tail (memsz={memsz} > filesz={filesz}); move .bss to a writable data segment")]
     ExecutableBssUnsupported { vaddr: u64, filesz: u64, memsz: u64 },
-    #[error("executable segment at {vaddr:#x} (filesz={filesz}) is not 4-byte aligned")]
+    #[error("executable segment at {vaddr:#x} (filesz={filesz}) is not 2-byte aligned")]
     UnalignedCodeSegment { vaddr: u64, filesz: u64 },
     #[error("segment overflow or invalid address range at {vaddr:#x} (memsz={memsz})")]
     SegmentOverflow { vaddr: u64, memsz: u64 },
@@ -98,11 +98,25 @@ pub struct ElfSymbol {
     pub end_pc: u64,
 }
 
+/// Single-thread ELF64 `PT_TLS` template metadata (RISC-V Local-Exec Variant I).
+///
+/// The guest `_start` routine loads `tp` (`x4`) with `__tls_base` (`vaddr`), and
+/// `.tdata` (`filesz` bytes) + zeroed `.tbss` (`memsz - filesz` bytes) are mapped into
+/// initial guest RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElfTlsSegment {
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+    pub align: u64,
+}
+
 /// Result of parsing an RV64 ELF64 binary.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoadedElf {
     pub program: ProgramImage,
     pub data_segments: Vec<ElfDataSegment>,
+    pub tls: Option<ElfTlsSegment>,
     pub symbols: Vec<ElfSymbol>,
     pub config: MachineConfig,
     pub ram_addr_bits: usize,
@@ -262,12 +276,59 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
     }
     let mut code_segs: Vec<CodeSeg<'_>> = Vec::new();
     let mut data_segments: Vec<ElfDataSegment> = Vec::new();
+    let mut tls: Option<ElfTlsSegment> = None;
+    let mut tls_data_pending: Option<ElfDataSegment> = None;
 
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
         let p_type = read_u32(bytes, off).ok_or(ElfError::InvalidProgramHeaders)?;
         match p_type {
-            PT_TLS => return Err(ElfError::TlsUnsupported),
+            PT_TLS => {
+                if tls.is_some() {
+                    return Err(ElfError::TlsUnsupported);
+                }
+                let p_offset = read_u64(bytes, off + 8).ok_or(ElfError::InvalidProgramHeaders)?;
+                let p_vaddr = read_u64(bytes, off + 16).ok_or(ElfError::InvalidProgramHeaders)?;
+                let p_filesz = read_u64(bytes, off + 32).ok_or(ElfError::InvalidProgramHeaders)?;
+                let p_memsz = read_u64(bytes, off + 40).ok_or(ElfError::InvalidProgramHeaders)?;
+                let p_align = read_u64(bytes, off + 48).ok_or(ElfError::InvalidProgramHeaders)?;
+                if p_filesz > p_memsz {
+                    return Err(ElfError::SegmentOverflow {
+                        vaddr: p_vaddr,
+                        memsz: p_memsz,
+                    });
+                }
+                p_vaddr
+                    .checked_add(p_memsz)
+                    .ok_or(ElfError::SegmentOverflow {
+                        vaddr: p_vaddr,
+                        memsz: p_memsz,
+                    })?;
+                let foff =
+                    usize::try_from(p_offset).map_err(|_| ElfError::InvalidProgramHeaders)?;
+                let fsz =
+                    usize::try_from(p_filesz).map_err(|_| ElfError::InvalidProgramHeaders)?;
+                let fend = foff
+                    .checked_add(fsz)
+                    .ok_or(ElfError::InvalidProgramHeaders)?;
+                if fend > bytes.len() {
+                    return Err(ElfError::InvalidProgramHeaders);
+                }
+                tls = Some(ElfTlsSegment {
+                    vaddr: p_vaddr,
+                    filesz: p_filesz,
+                    memsz: p_memsz,
+                    align: p_align.max(1),
+                });
+                if p_memsz > 0 {
+                    tls_data_pending = Some(ElfDataSegment {
+                        vaddr: p_vaddr,
+                        memsz: p_memsz,
+                        data: bytes[foff..fend].to_vec(),
+                    });
+                }
+                continue;
+            }
             PT_DYNAMIC | PT_INTERP if e_type == ET_DYN => {
                 return Err(ElfError::DynamicRelocationsUnsupported);
             }
@@ -317,7 +378,7 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
             if (p_flags & PF_W) != 0 {
                 return Err(ElfError::WritableCodeSegment { vaddr: p_vaddr });
             }
-            if p_vaddr % 4 != 0 || p_filesz % 4 != 0 {
+            if p_vaddr % 2 != 0 || p_filesz % 2 != 0 {
                 return Err(ElfError::UnalignedCodeSegment {
                     vaddr: p_vaddr,
                     filesz: p_filesz,
@@ -347,7 +408,7 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
         .map(|s| s.vaddr + s.data.len() as u64)
         .max()
         .unwrap();
-    if e_entry < rom_base || e_entry >= rom_end || (e_entry - rom_base) % 4 != 0 {
+    if e_entry < rom_base || e_entry >= rom_end || (e_entry - rom_base) % 2 != 0 {
         return Err(ElfError::EntryOutOfRom {
             entry: e_entry,
             rom_base,
@@ -355,19 +416,31 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
         });
     }
 
-    let total_rom_words = usize::try_from((rom_end - rom_base) / 4).map_err(|_| {
+    let total_rom_halfwords = usize::try_from((rom_end - rom_base) / 2).map_err(|_| {
         ElfError::SegmentOverflow {
             vaddr: rom_base,
             memsz: rom_end - rom_base,
         }
     })?;
-    // Fill any gaps between multiple PF_X segments with EBREAK (traps unprovably).
-    const EBREAK_WORD: u32 = 0x0010_0073;
-    let mut rom = vec![EBREAK_WORD; total_rom_words];
+    // Fill any gaps between multiple PF_X segments with C.EBREAK (0x9002, traps unprovably).
+    const C_EBREAK_HALF: u16 = 0x9002;
+    let mut rom_halfs = vec![C_EBREAK_HALF; total_rom_halfwords];
     for seg in &code_segs {
-        let base_word = ((seg.vaddr - rom_base) / 4) as usize;
-        for (i, chunk) in seg.data.chunks_exact(4).enumerate() {
-            rom[base_word + i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let base_half = ((seg.vaddr - rom_base) / 2) as usize;
+        for (i, chunk) in seg.data.chunks_exact(2).enumerate() {
+            rom_halfs[base_half + i] = u16::from_le_bytes([chunk[0], chunk[1]]);
+        }
+    }
+
+    // If a standalone PT_TLS segment wasn't already covered by a PT_LOAD data segment,
+    // map its initialized `.tdata` + zeroed `.tbss` into initial RAM as well.
+    if let Some(tls_seg) = tls_data_pending {
+        let tls_end = tls_seg.vaddr + tls_seg.memsz;
+        let already_covered = data_segments
+            .iter()
+            .any(|s| s.vaddr <= tls_seg.vaddr && s.vaddr + s.memsz >= tls_end);
+        if !already_covered {
+            data_segments.push(tls_seg);
         }
     }
 
@@ -496,8 +569,9 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
     };
 
     Ok(LoadedElf {
-        program: ProgramImage::new(e_entry, rom),
+        program: ProgramImage::from_halfwords(e_entry, rom_halfs),
         data_segments,
+        tls,
         symbols,
         config,
         ram_addr_bits,
@@ -693,21 +767,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn elf64_rejects_tls_dynamic_and_executable_bss() {
+    fn elf64_rejects_dynamic_and_executable_bss() {
         let text_base = 0x1000u64;
         let text = vec![enc(Op::Ecall, 0, 0, 0, 0, 0)];
         let base_elf = build_test_elf64(text_base, text_base, &text, None, &[]);
+        let e_phoff = read_u64(&base_elf, 32).unwrap() as usize;
 
-        // 1. PT_TLS rejected
-        let mut tls_elf = base_elf.clone();
-        let e_phoff = read_u64(&tls_elf, 32).unwrap() as usize;
-        tls_elf[e_phoff..e_phoff + 4].copy_from_slice(&PT_TLS.to_le_bytes());
-        assert!(matches!(
-            load_elf64_riscv(&tls_elf, 16),
-            Err(ElfError::TlsUnsupported)
-        ));
-
-        // 2. ET_DYN with PT_DYNAMIC rejected
+        // 1. ET_DYN with PT_DYNAMIC rejected
         let mut dyn_elf = base_elf.clone();
         dyn_elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
         dyn_elf[e_phoff..e_phoff + 4].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
@@ -716,7 +782,7 @@ pub(crate) mod tests {
             Err(ElfError::DynamicRelocationsUnsupported)
         ));
 
-        // 3. PF_X segment with memsz > filesz rejected
+        // 2. PF_X segment with memsz > filesz rejected
         let mut xbss_elf = base_elf;
         let memsz = 16u64;
         xbss_elf[e_phoff + 40..e_phoff + 48].copy_from_slice(&memsz.to_le_bytes());
@@ -724,5 +790,48 @@ pub(crate) mod tests {
             load_elf64_riscv(&xbss_elf, 16),
             Err(ElfError::ExecutableBssUnsupported { .. })
         ));
+    }
+
+    #[test]
+    fn elf64_loads_and_executes_single_thread_pt_tls() {
+        let text_base = 0x1000u64;
+        let tls_vaddr = 0x1000_0100u64;
+        // _start initializes tp (x4) = tls_vaddr, reads .tdata u64 at 0(tp) into x1,
+        // verifies .tbss u64 at 8(tp) is 0 (x2), stores x1 + 7 to 8(tp), reloads into x3, halts.
+        let text = vec![
+            enc(Op::Lui, 4, 0, 0, 0x1000_0000, 0),
+            enc(Op::Addi, 4, 4, 0, 0x100, 0),
+            enc(Op::Ld, 1, 4, 0, 0, 0),
+            enc(Op::Ld, 2, 4, 0, 8, 0),
+            enc(Op::Addi, 5, 1, 0, 7, 0),
+            enc(Op::Sd, 0, 4, 5, 8, 0),
+            enc(Op::Ld, 3, 4, 0, 8, 0),
+            enc(Op::Ecall, 0, 0, 0, 0, 0),
+        ];
+        let tdata = 0x1122_3344_5566_7788u64.to_le_bytes();
+        // Build ELF with PT_LOAD(.text) + PT_TLS(.tdata + .tbss)
+        let mut elf = build_test_elf64(
+            text_base,
+            text_base,
+            &text,
+            Some((tls_vaddr, &tdata, 32)),
+            &[("_start", text_base, 32)],
+        );
+        // Convert the 2nd phdr from PT_LOAD to PT_TLS to verify standalone PT_TLS loading!
+        let e_phoff = read_u64(&elf, 32).unwrap() as usize;
+        elf[e_phoff + 56..e_phoff + 60].copy_from_slice(&PT_TLS.to_le_bytes());
+
+        let loaded = load_elf64_riscv(&elf, 16).expect("PT_TLS ELF must load cleanly");
+        let tls = loaded.tls.expect("PT_TLS metadata must be present");
+        assert_eq!(tls.vaddr, tls_vaddr);
+        assert_eq!(tls.filesz, 8);
+        assert_eq!(tls.memsz, 32);
+
+        let rom = loaded.preprocess().unwrap();
+        let init_ram = loaded.to_sparse_initial_ram().unwrap();
+        let trace = crate::rv64i::execute_compact_sparse(&rom, &init_ram, 32).unwrap();
+        assert_eq!(trace.final_regs[1], 0x1122_3344_5566_7788);
+        assert_eq!(trace.final_regs[2], 0);
+        assert_eq!(trace.final_regs[3], 0x1122_3344_5566_7788 + 7);
     }
 }

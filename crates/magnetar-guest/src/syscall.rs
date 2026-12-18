@@ -1,5 +1,6 @@
 //! Low-level MagnetarVM RISC-V syscall bindings with host reference fallbacks.
 
+pub const SYS_WRITE: usize = 64;
 pub const SYS_EXIT: usize = 93;
 pub const SYS_HINT: usize = 1000;
 pub const SYS_HINT_LEN: usize = 1002;
@@ -11,6 +12,9 @@ pub const SYS_GF128_MUL: usize = 0x0103;
 pub const SYS_GF128_DOT16: usize = 0x0104;
 pub const SYS_MUL32_8: usize = 0x0105;
 pub const SYS_NTT_BFLY8: usize = 0x0106;
+pub const SYS_BLAKE3_COMPRESS: usize = 0x0108;
+pub const SYS_UINT256_MODMUL: usize = 0x0109;
+pub const SYS_VERIFY_DEFERRED: usize = 0x010A;
 
 #[cfg(target_arch = "riscv64")]
 #[repr(C, align(8))]
@@ -40,6 +44,68 @@ pub fn sys_exit(code: usize) -> ! {
     {
         let _ = code;
         panic!("sys_exit called on host target");
+    }
+}
+
+/// Write `buf` to file descriptor `fd` (`1` = stdout, `2` = stderr) via `SYS_WRITE`.
+///
+/// The MagnetarVM host captures `fd = 1` (stdout) and `fd = 2` (stderr) into the
+/// execution report without adding any R1CS constraints to the guest proof.
+#[inline]
+pub fn sys_write(fd: usize, buf: &[u8]) -> usize {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let written: usize;
+        core::arch::asm!(
+            "ecall",
+            inlateout("a0") fd => written,
+            in("a1") buf.as_ptr(),
+            in("a2") buf.len(),
+            in("a7") SYS_WRITE,
+            options(nostack),
+        );
+        written
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = fd;
+        buf.len()
+    }
+}
+
+/// Notify the host prover of a deferred inner proof claim `(vk_digest, pub_io_digest)`
+/// via `SYS_VERIFY_DEFERRED = 0x010A`.
+///
+/// Callers should use [`crate::io::verify_deferred`] which ALSO updates the cryptographically
+/// verified SHA-256 deferred-verification accumulator committed via `SYS_COMMIT`.
+#[inline]
+pub fn sys_verify_deferred(vk_digest: &[u8; 32], pub_io_digest: &[u8; 32]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        if ((vk_digest.as_ptr() as usize) & 7) == 0 && ((pub_io_digest.as_ptr() as usize) & 7) == 0
+        {
+            core::arch::asm!(
+                "ecall",
+                in("a0") vk_digest.as_ptr(),
+                in("a1") pub_io_digest.as_ptr(),
+                in("a7") SYS_VERIFY_DEFERRED,
+                options(nostack),
+            );
+        } else {
+            let a_vk = Aligned32(*vk_digest);
+            let a_io = Aligned32(*pub_io_digest);
+            core::arch::asm!(
+                "ecall",
+                in("a0") a_vk.0.as_ptr(),
+                in("a1") a_io.0.as_ptr(),
+                in("a7") SYS_VERIFY_DEFERRED,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = (vk_digest, pub_io_digest);
     }
 }
 
@@ -312,6 +378,69 @@ pub fn sys_ntt_bfly8(
     }
 }
 
+/// Hardware-accelerated 7-round BLAKE3 compression (`SYS_BLAKE3_COMPRESS = 0x0108`).
+///
+/// - `state`: 16-word initial BLAKE3 state `[cv[0..8], IV[0..4], counter_lo, counter_hi, block_len, flags]`;
+///   overwritten in-place with the 16-word full BLAKE3 compression output (`out[0..8]` = chaining value,
+///   `out[0..16]` = full XOF output block).
+/// - `block`: 16-word little-endian message block.
+#[inline]
+pub fn sys_blake3_compress(state: &mut [u32; 16], block: &[u32; 16]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        #[repr(C, align(8))]
+        struct Aligned16U32([u32; 16]);
+        if ((state.as_ptr() as usize) & 7) == 0 && ((block.as_ptr() as usize) & 7) == 0 {
+            core::arch::asm!(
+                "ecall",
+                in("a0") state.as_mut_ptr(),
+                in("a1") block.as_ptr(),
+                in("a7") SYS_BLAKE3_COMPRESS,
+                options(nostack),
+            );
+        } else {
+            let mut st = Aligned16U32(*state);
+            let blk = Aligned16U32(*block);
+            core::arch::asm!(
+                "ecall",
+                in("a0") st.0.as_mut_ptr(),
+                in("a1") blk.0.as_ptr(),
+                in("a7") SYS_BLAKE3_COMPRESS,
+                options(nostack),
+            );
+            *state = st.0;
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        host_blake3_compress(state, block);
+    }
+}
+
+/// Hardware-accelerated 256-bit unsigned modular multiplication (`SYS_UINT256_MODMUL = 0x0109`).
+///
+/// Computes `*a = (*a * *b) mod *m` where `a, b, m` are 256-bit unsigned integers in
+/// 4 x `u64` little-endian limb representation. Requires `m > 0` and quotient `< 2^256`
+/// (always satisfied when `a < m` or `b < m`).
+#[inline]
+pub fn sys_uint256_modmul(a: &mut [u64; 4], b: &[u64; 4], m: &[u64; 4]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a0") a.as_mut_ptr(),
+            in("a1") b.as_ptr(),
+            in("a2") m.as_ptr(),
+            in("a7") SYS_UINT256_MODMUL,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        *a = host_uint256_modmul(*a, *b, *m);
+    }
+}
+
 #[cfg(not(target_arch = "riscv64"))]
 fn host_gf128_mul(mut a: u128, mut b: u128) -> u128 {
     let mut res = 0u128;
@@ -432,4 +561,102 @@ fn host_keccak_permute(state: &mut [u64; 25]) {
         }
         state[0] ^= rc;
     }
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn host_blake3_compress(state: &mut [u32; 16], block: &[u32; 16]) {
+    const MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    #[inline]
+    fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
+        s[d] = (s[d] ^ s[a]).rotate_right(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(12);
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
+        s[d] = (s[d] ^ s[a]).rotate_right(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(7);
+    }
+    let init = *state;
+    let mut s = init;
+    let mut m = *block;
+    for r in 0..7 {
+        g(&mut s, 0, 4, 8, 12, m[0], m[1]);
+        g(&mut s, 1, 5, 9, 13, m[2], m[3]);
+        g(&mut s, 2, 6, 10, 14, m[4], m[5]);
+        g(&mut s, 3, 7, 11, 15, m[6], m[7]);
+        g(&mut s, 0, 5, 10, 15, m[8], m[9]);
+        g(&mut s, 1, 6, 11, 12, m[10], m[11]);
+        g(&mut s, 2, 7, 8, 13, m[12], m[13]);
+        g(&mut s, 3, 4, 9, 14, m[14], m[15]);
+        if r < 6 {
+            let mut next = [0u32; 16];
+            for i in 0..16 {
+                next[i] = m[MSG_PERM[i]];
+            }
+            m = next;
+        }
+    }
+    for i in 0..8 {
+        state[i] = s[i] ^ s[i + 8];
+        state[i + 8] = s[i + 8] ^ init[i];
+    }
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn host_uint256_modmul(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    assert!(m != [0u64; 4], "uint256_modmul: modulus must be non-zero");
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let v = (a[i] as u128) * (b[j] as u128) + (prod[i + j] as u128) + carry;
+            prod[i + j] = v as u64;
+            carry = v >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+    let mut rem = [0u64; 4];
+    let mut q_hi_nonzero = false;
+    for bit in (0..512).rev() {
+        let top_out = (rem[3] >> 63) != 0;
+        rem[3] = (rem[3] << 1) | (rem[2] >> 63);
+        rem[2] = (rem[2] << 1) | (rem[1] >> 63);
+        rem[1] = (rem[1] << 1) | (rem[0] >> 63);
+        rem[0] = (rem[0] << 1) | ((prod[bit >> 6] >> (bit & 63)) & 1);
+        let ge = if top_out {
+            true
+        } else {
+            let mut res = true;
+            for i in (0..4).rev() {
+                if rem[i] != m[i] {
+                    res = rem[i] > m[i];
+                    break;
+                }
+            }
+            res
+        };
+        if ge {
+            let mut borrow = 0u128;
+            for i in 0..4 {
+                let lhs = rem[i] as u128;
+                let rhs = (m[i] as u128) + borrow;
+                if lhs >= rhs {
+                    rem[i] = (lhs - rhs) as u64;
+                    borrow = 0;
+                } else {
+                    rem[i] = ((1u128 << 64) + lhs - rhs) as u64;
+                    borrow = 1;
+                }
+            }
+            if bit >= 256 {
+                q_hi_nonzero = true;
+            }
+        }
+    }
+    assert!(
+        !q_hi_nonzero,
+        "uint256_modmul: quotient >= 2^256 (ensure a < m or b < m)"
+    );
+    rem
 }

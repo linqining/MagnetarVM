@@ -16,7 +16,8 @@
 
 use crate::field::{eq_eval, eq_table, Gf128};
 use crate::merkle::{
-    hash_leaf_batch, hash_leaf_bytes, verify_pruned, Hash, MerkleTree, PrunedMerkleProof,
+    hash_leaf_batch, hash_leaf_bytes, sha256_stream_finalize_batch, sha256_stream_init,
+    sha256_stream_update_batch, verify_pruned, Hash, MerkleTree, PrunedMerkleProof,
 };
 use crate::ntt::BinaryRsCode;
 use crate::rng::ZkRng;
@@ -233,18 +234,26 @@ pub struct LigeritoCommitment {
     pub log_size: usize,
 }
 
+/// Codeword size threshold (in `Gf128` elements) above which Level 0 uses streaming
+/// column-group NTT + incremental SHA-256 leaf hashing and drops the 4x codeword buffer
+/// immediately after committing (`1 << 20` = 16 MiB codeword -> saves 8-16 GiB at 2^25-2^26!).
+const LIGERITO_STREAMING_THRESHOLD_ELEMS: usize = 1usize << 20;
+
 /// Prover state retained between Step 1 (Commit) and Step 7 (Open).
 ///
-/// Stores the Level-0 encoded codeword column-major (`n_0` columns of length
-/// `4 * m_0`) and its Merkle tree so Step 7 opening requires ZERO re-encoding!
+/// For small polynomials (`<= 16 MiB` codeword), retains the Level-0 encoded codeword
+/// column-major (`cols = Some(...)`). For large polynomials (`> 16 MiB`), `cols` is
+/// `None` (saving 4x polynomial size in peak & retained RAM!) and the `Q` queried rows
+/// are recomputed directly from `poly` in parallel during Step 7 opening.
 #[derive(Clone)]
 pub struct LigeritoProverState {
     pub config: LigeritoConfig,
     pub rs0: BinaryRsCode,
-    /// Column-major encoded codeword: `n_0` columns of `4 * m_0` elements.
-    cols: Vec<Gf128>,
+    /// Optional column-major encoded codeword: `n_0` columns of `4 * m_0` elements.
+    cols: Option<Vec<Gf128>>,
     num_rows: usize,
     num_cols: usize,
+    flip_rows: bool,
     tree: MerkleTree,
 }
 
@@ -257,15 +266,229 @@ impl LigeritoProverState {
         }
     }
 
-    #[inline]
-    fn row(&self, q: usize) -> Vec<Gf128> {
-        let mut out = Vec::with_capacity(self.num_cols);
-        for c in 0..self.num_cols {
-            out.push(self.cols[c * self.num_rows + q]);
+    fn extract_rows(&self, poly: &[Gf128], queries: &[usize]) -> Vec<Vec<Gf128>> {
+        if let Some(ref cols) = self.cols {
+            return queries
+                .iter()
+                .map(|&q| {
+                    let mut out = Vec::with_capacity(self.num_cols);
+                    for c in 0..self.num_cols {
+                        out.push(cols[c * self.num_rows + q]);
+                    }
+                    out
+                })
+                .collect();
         }
-        out
+        extract_queried_rows_streaming(
+            poly,
+            self.rs0.msg_len(),
+            self.num_cols,
+            &self.rs0,
+            self.flip_rows,
+            queries,
+        )
     }
 }
+
+/// Recompute ONLY the `queries.len()` queried codeword rows from `poly` (`m x n` row-major)
+/// without materializing the `4 * m * n` encoded codeword in RAM!
+///
+/// Uses tiled sequential column-group transposes (`G = 4`, all `num_cosets` in parallel = 16
+/// parallel NTTs) to avoid strided cache/TLB thrashing while keeping transient RAM at `<= 0.25 * poly`.
+fn extract_queried_rows_streaming(
+    poly: &[Gf128],
+    m: usize,
+    n: usize,
+    rs: &BinaryRsCode,
+    flip_rows: bool,
+    queries: &[usize],
+) -> Vec<Vec<Gf128>> {
+    let block = rs.block_len();
+    let num_cosets = block / m;
+    let row_mask = if flip_rows { m - 1 } else { 0 };
+    let num_q = queries.len();
+
+    let group_cols = if n % 4 == 0 { 4 } else { n };
+    let mut work_buf: Vec<Gf128> = Vec::with_capacity(group_cols * block);
+    unsafe {
+        work_buf.set_len(group_cols * block);
+    }
+
+    struct BufPtr(*mut Gf128);
+    unsafe impl Send for BufPtr {}
+    unsafe impl Sync for BufPtr {}
+
+    let mut rows = vec![vec![Gf128::ZERO; n]; num_q];
+    for c0 in (0..n).step_by(group_cols) {
+        // 1. Tiled sequential transpose of `poly[r, c0..c0+group_cols]` into coset 0.
+        const TILE_ROWS: usize = 1024;
+        let dst_ptr = BufPtr(work_buf.as_mut_ptr());
+        poly.par_chunks(TILE_ROWS * n)
+            .enumerate()
+            .for_each(|(tile_idx, tile)| {
+                let r0 = tile_idx * TILE_ROWS;
+                let base_ptr = (&dst_ptr).0;
+                for (i, row) in tile.chunks_exact(n).enumerate() {
+                    let dst_row = (r0 + i) ^ row_mask;
+                    let src = &row[c0..c0 + group_cols];
+                    for (g, &v) in src.iter().enumerate() {
+                        // SAFETY: unique index `g * block + dst_row` per (tile, i, g).
+                        unsafe {
+                            *base_ptr.add(g * block + dst_row) = v;
+                        }
+                    }
+                }
+            });
+
+        // 2. Replicate coset 0 into cosets 1..num_cosets in parallel per column.
+        work_buf.par_chunks_mut(block).for_each(|col| {
+            for coset in 1..num_cosets {
+                col.copy_within(0..m, coset * m);
+            }
+        });
+
+        // 3. Encode all `group_cols * num_cosets` (16) cosets in parallel!
+        work_buf
+            .par_chunks_mut(m)
+            .enumerate()
+            .for_each(|(idx, coset_buf)| {
+                rs.ntt_coset_slice(coset_buf, idx % num_cosets);
+            });
+
+        // 4. Extract queried codeword rows for columns `c0..c0+group_cols`.
+        for (qi, &q) in queries.iter().enumerate() {
+            for g in 0..group_cols {
+                rows[qi][c0 + g] = work_buf[g * block + q];
+            }
+        }
+    }
+    rows
+}
+
+/// Streaming low-RAM Level-0 commit: processes `group_cols = 4` columns across all 4 cosets
+/// simultaneously (`4 * 4 = 16` parallel NTTs saturating multi-core CPUs!) and feeds each
+/// 64-byte column chunk into each leaf's incremental SHA-256 state directly inside `MerkleTree`.
+///
+/// Peak extra RAM: `4 * block * 16 B` (`0.25 * poly` for `n = 64`), and `0 B` retained!
+fn commit_matrix_streaming(
+    poly: &[Gf128],
+    m: usize,
+    n: usize,
+    rs: &BinaryRsCode,
+    flip_rows: bool,
+) -> MerkleTree {
+    let block = rs.block_len();
+    let num_cosets = block / m;
+    debug_assert_eq!(poly.len(), m * n);
+    debug_assert_eq!(rs.msg_len(), m);
+    debug_assert!(n >= 4 && n % 4 == 0);
+
+    let t0 = std::time::Instant::now();
+    let row_mask = if flip_rows { m - 1 } else { 0 };
+    const GROUP_COLS: usize = 4;
+    let chunk_bytes = GROUP_COLS * 16; // 64 bytes = exact 1 SHA-256 block!
+    let total_row_bytes = n * 16;
+
+    struct BufPtr(*mut Gf128);
+    unsafe impl Send for BufPtr {}
+    unsafe impl Sync for BufPtr {}
+
+    MerkleTree::build_with_leaf_buf(block, |all_leaves| {
+        all_leaves
+            .par_chunks_mut(4096)
+            .for_each(sha256_stream_init);
+
+        let mut work_buf: Vec<Gf128> = Vec::with_capacity(GROUP_COLS * block);
+        unsafe {
+            work_buf.set_len(GROUP_COLS * block);
+        }
+
+        for c0 in (0..n).step_by(GROUP_COLS) {
+            // 1. Tiled sequential transpose of `poly[r, c0..c0+4]` into coset 0 of `work_buf`.
+            const TILE_ROWS: usize = 1024;
+            let dst_ptr = BufPtr(work_buf.as_mut_ptr());
+            poly.par_chunks(TILE_ROWS * n)
+                .enumerate()
+                .for_each(|(tile_idx, tile)| {
+                    let r0 = tile_idx * TILE_ROWS;
+                    let base_ptr = (&dst_ptr).0;
+                    for (i, row) in tile.chunks_exact(n).enumerate() {
+                        let dst_row = (r0 + i) ^ row_mask;
+                        let src = &row[c0..c0 + GROUP_COLS];
+                        unsafe {
+                            *base_ptr.add(0 * block + dst_row) = src[0];
+                            *base_ptr.add(1 * block + dst_row) = src[1];
+                            *base_ptr.add(2 * block + dst_row) = src[2];
+                            *base_ptr.add(3 * block + dst_row) = src[3];
+                        }
+                    }
+                });
+
+            // 2. Replicate coset 0 into cosets 1..num_cosets in parallel per column.
+            work_buf.par_chunks_mut(block).for_each(|col| {
+                for coset in 1..num_cosets {
+                    col.copy_within(0..m, coset * m);
+                }
+            });
+
+            // 3. Encode ALL `GROUP_COLS * num_cosets` (16) cosets in parallel!
+            work_buf
+                .par_chunks_mut(m)
+                .enumerate()
+                .for_each(|(idx, coset_buf)| {
+                    rs.ntt_coset_slice(coset_buf, idx % num_cosets);
+                });
+
+            // 4. Stream-compress 64 bytes per leaf across ALL `block` leaves in stack-buffered tiles!
+            const TILE_H: usize = 256;
+            all_leaves
+                .par_chunks_mut(TILE_H)
+                .enumerate()
+                .for_each(|(ti, st_chunk)| {
+                    let r0 = ti * TILE_H;
+                    let rows = st_chunk.len();
+                    let mut row_tile = [Gf128::ZERO; TILE_H * GROUP_COLS];
+                    let s0 = &work_buf[0 * block + r0..0 * block + r0 + rows];
+                    let s1 = &work_buf[1 * block + r0..1 * block + r0 + rows];
+                    let s2 = &work_buf[2 * block + r0..2 * block + r0 + rows];
+                    let s3 = &work_buf[3 * block + r0..3 * block + r0 + rows];
+                    for i in 0..rows {
+                        row_tile[i * 4] = s0[i];
+                        row_tile[i * 4 + 1] = s1[i];
+                        row_tile[i * 4 + 2] = s2[i];
+                        row_tile[i * 4 + 3] = s3[i];
+                    }
+                    sha256_stream_update_batch(
+                        st_chunk,
+                        bytemuck::cast_slice(&row_tile[..rows * GROUP_COLS]),
+                        chunk_bytes,
+                    );
+                });
+        }
+
+        // 5. Finalize SHA-256 padding block in-place for all `block` leaves.
+        all_leaves
+            .par_chunks_mut(2048)
+            .for_each(|st_chunk| sha256_stream_finalize_batch(st_chunk, total_row_bytes));
+
+        drop(work_buf);
+    })
+    .tap_profile(m, n, GROUP_COLS * num_cosets, t0)
+}
+
+trait MerkleProfileExt: Sized {
+    fn tap_profile(self, m: usize, n: usize, group_cols: usize, t0: std::time::Instant) -> Self {
+        if std::env::var_os("MAGNETAR_PROFILE_LIGERITO").is_some() && m >= 16384 {
+            eprintln!(
+                "  ligerito streaming commit ({m}x{n}, buf={} MiB): {:.1}ms",
+                (group_cols * m * 16) / (1024 * 1024),
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        self
+    }
+}
+impl MerkleProfileExt for MerkleTree {}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LevelProof {
@@ -416,13 +639,20 @@ pub fn commit_with_config(
     let m0 = 1usize << config.initial_log_m;
     let n0 = 1usize << config.initial_k;
     let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
-    let (cols, num_rows, tree) = commit_matrix(poly, m0, n0, &rs0);
+    let block0 = rs0.block_len();
+    let (cols, tree) = if n0 * block0 > LIGERITO_STREAMING_THRESHOLD_ELEMS && n0 >= 4 && n0 % 4 == 0 {
+        (None, commit_matrix_streaming(poly, m0, n0, &rs0, false))
+    } else {
+        let (c, _, t) = commit_matrix(poly, m0, n0, &rs0);
+        (Some(c), t)
+    };
     Ok(LigeritoProverState {
         config,
         rs0,
         cols,
-        num_rows,
+        num_rows: block0,
         num_cols: n0,
+        flip_rows: false,
         tree,
     })
 }
@@ -510,7 +740,7 @@ fn tensor_1_a(a: &[Gf128], scale: Gf128) -> Vec<Gf128> {
 /// Open a committed polynomial `poly` at an arbitrary multilinear point `point`
 /// (`point[0]` is LSB, matching `mle_eval`).
 ///
-/// Consumes `state` so the large Level-0 codeword is freed immediately after
+/// Consumes `state` so the Level-0 Merkle tree/codeword is freed immediately after
 /// Level-0 queries are extracted!
 pub fn open_multilinear(
     state: LigeritoProverState,
@@ -519,7 +749,31 @@ pub fn open_multilinear(
     value: Gf128,
     transcript: &mut Transcript,
 ) -> Result<LigeritoProof, LigeritoError> {
-    let cfg = state.config.clone();
+    open_multilinear_inner(Some(state), None, poly, point, value, transcript)
+}
+
+/// Borrowed variant of [`open_multilinear`] for reusable commitments (e.g., `CommittedRom`),
+/// avoiding cloning `LigeritoProverState`!
+pub fn open_multilinear_ref(
+    state: &LigeritoProverState,
+    poly: &[Gf128],
+    point: &[Gf128],
+    value: Gf128,
+    transcript: &mut Transcript,
+) -> Result<LigeritoProof, LigeritoError> {
+    open_multilinear_inner(None, Some(state), poly, point, value, transcript)
+}
+
+fn open_multilinear_inner(
+    mut owned_state: Option<LigeritoProverState>,
+    ref_state: Option<&LigeritoProverState>,
+    poly: &[Gf128],
+    point: &[Gf128],
+    value: Gf128,
+    transcript: &mut Transcript,
+) -> Result<LigeritoProof, LigeritoError> {
+    let state_ref = owned_state.as_ref().or(ref_state).unwrap();
+    let cfg = state_ref.config.clone();
     if poly.len() != 1usize << cfg.log_size {
         return Err(LigeritoError::LengthMismatch {
             actual: poly.len(),
@@ -539,7 +793,7 @@ pub fn open_multilinear(
 
     // Absorb config, commitment, point, and claimed value into transcript.
     cfg.absorb_into(transcript);
-    let cm0 = state.tree.root();
+    let cm0 = state_ref.tree.root();
     transcript.absorb_hash(b"ligerito-cm0", &cm0);
     transcript.absorb_gf128_slice(b"ligerito-point", point);
     transcript.absorb_gf128(b"ligerito-value", value);
@@ -573,15 +827,15 @@ pub fn open_multilinear(
     let mut recursive_commitments = vec![cm1];
     transcript.absorb_hash(b"ligerito-cm", &cm1);
 
-    // Step 3: Level-0 Ligero queries + induce `b_0` and `s_0`, then DROP Level-0 codeword!
-    let queries0 = transcript.challenge_distinct_queries(state.num_rows, cfg.num_queries);
+    // Step 3: Level-0 Ligero queries + induce `b_0` and `s_0`, then DROP Level-0 state!
+    let queries0 = transcript.challenge_distinct_queries(state_ref.num_rows, cfg.num_queries);
     let alphas0 = transcript.challenge_vec(queries0.len());
-    let opened_rows0: Vec<Vec<Gf128>> = queries0.iter().map(|&q| state.row(q)).collect();
-    let merkle_proof0 = state.tree.prove(&queries0);
+    let opened_rows0 = state_ref.extract_rows(poly, &queries0);
+    let merkle_proof0 = state_ref.tree.prove(&queries0);
     let (b0, initial_s) =
-        induce_sumcheck_poly(&state.rs0, &opened_rows0, &rho_0, &queries0, &alphas0);
-    // Free the large Level-0 codeword and Merkle tree right away!
-    drop(state);
+        induce_sumcheck_poly(&state_ref.rs0, &opened_rows0, &rho_0, &queries0, &alphas0);
+    // Free owned Level-0 codeword and Merkle tree right away!
+    drop(owned_state.take());
 
     transcript.absorb_gf128(b"ligerito-s0", initial_s);
     let initial_proof = LevelProof {
@@ -1059,14 +1313,21 @@ pub fn commit_zk(poly: &[Gf128]) -> Result<LigeritoProverState, LigeritoError> {
     let m0 = 1usize << config.initial_log_m;
     let n0 = 1usize << config.initial_k;
     let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
+    let block0 = rs0.block_len();
     // Flip rows so tail random rows `m0 - 256 .. m0` sit at low-degree basis rows `0 .. 256`!
-    let (cols, num_rows, tree) = commit_matrix_opt(poly, m0, n0, &rs0, true);
+    let (cols, tree) = if n0 * block0 > LIGERITO_STREAMING_THRESHOLD_ELEMS && n0 >= 4 && n0 % 4 == 0 {
+        (None, commit_matrix_streaming(poly, m0, n0, &rs0, true))
+    } else {
+        let (c, _, t) = commit_matrix_opt(poly, m0, n0, &rs0, true);
+        (Some(c), t)
+    };
     Ok(LigeritoProverState {
         config,
         rs0,
         cols,
-        num_rows,
+        num_rows: block0,
         num_cols: n0,
+        flip_rows: true,
         tree,
     })
 }
@@ -1223,10 +1484,10 @@ pub fn open_multilinear_zk(
     let mut recursive_commitments = vec![cm1];
     transcript.absorb_hash(b"ligerito-cm", &cm1);
 
-    // Step 3: Level-0 queries + induce `(b0, initial_s)`, then DROP Level-0 codeword!
+    // Step 3: Level-0 queries + induce `(b0, initial_s)`, then DROP Level-0 state!
     let queries0 = transcript.challenge_distinct_queries(state.num_rows, cfg.num_queries);
     let alphas0 = transcript.challenge_vec(queries0.len());
-    let opened_rows0: Vec<Vec<Gf128>> = queries0.iter().map(|&q| state.row(q)).collect();
+    let opened_rows0 = state.extract_rows(poly, &queries0);
     let merkle_proof0 = state.tree.prove(&queries0);
     let (b0, initial_s) =
         induce_sumcheck_poly(&state.rs0, &opened_rows0, &rho_0, &queries0, &alphas0);
@@ -1856,5 +2117,68 @@ mod tests {
                 proof.initial_proof.opened_rows[0]
             );
         }
+    }
+
+    #[test]
+    fn streaming_commit_and_open_matches_materialized_bit_for_bit() {
+        // Test both non-flipped (non-ZK) and flipped (ZK) across `log_size = 14` (direct comparison)
+        // and `log_size = 19` (automatically triggers streaming path > LIGERITO_STREAMING_THRESHOLD_ELEMS).
+        for flip_rows in [false, true] {
+            let log_size = 14usize;
+            let cfg = if flip_rows {
+                LigeritoConfig::for_log_size_zk(log_size)
+            } else {
+                LigeritoConfig::for_log_size(log_size)
+            };
+            let m0 = 1usize << cfg.initial_log_m;
+            let n0 = 1usize << cfg.initial_k;
+            let rs0 = BinaryRsCode::new(cfg.initial_log_m, cfg.initial_log_m + LIGERITO_LOG_INV_RATE);
+            let poly: Vec<Gf128> = (0..(1usize << log_size))
+                .map(|i| Gf128(((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x1357_2468))
+                .collect();
+
+            let (cols, block, tree_mat) = commit_matrix_opt(&poly, m0, n0, &rs0, flip_rows);
+            let tree_stream = commit_matrix_streaming(&poly, m0, n0, &rs0, flip_rows);
+            assert_eq!(
+                tree_mat.root(),
+                tree_stream.root(),
+                "streaming Merkle root MUST equal materialized root (flip_rows={flip_rows})"
+            );
+
+            let queries = vec![0, 1, 7, m0 - 1, m0, m0 + 5, 2 * m0 + 3, block - 1];
+            let rows_stream =
+                extract_queried_rows_streaming(&poly, m0, n0, &rs0, flip_rows, &queries);
+            for (qi, &q) in queries.iter().enumerate() {
+                let row_mat: Vec<Gf128> = (0..n0).map(|c| cols[c * block + q]).collect();
+                assert_eq!(rows_stream[qi], row_mat, "row mismatch at query {q}");
+            }
+        }
+
+        // Full E2E streaming non-ZK + ZK roundtrip at `log_size = 19` (`2^19 * 4 = 2^21 > threshold`)
+        let log_size = 19usize;
+        let poly: Vec<Gf128> = (0..(1usize << log_size))
+            .map(|i| Gf128(((i as u128).wrapping_mul(0x517c_c1b7_2722_0a95)) ^ 0xabcd_ef01))
+            .collect();
+        let point: Vec<Gf128> = (0..log_size)
+            .map(|i| Gf128(0x2468_0001 + (i as u128) * 0x10103))
+            .collect();
+        let val = mle_eval(&poly, &point);
+
+        let st = commit(&poly).unwrap();
+        assert!(st.cols.is_none(), "expected streaming zero-codeword state at log_size=19");
+        let cm = st.commitment();
+        let mut pt = Transcript::new(b"stream-nonzk");
+        let proof = open_multilinear_ref(&st, &poly, &point, val, &mut pt).unwrap();
+        let mut vt = Transcript::new(b"stream-nonzk");
+        verify_multilinear(&cm, &point, val, &proof, &mut vt).unwrap();
+
+        let st_zk = commit_zk(&poly).unwrap();
+        assert!(st_zk.cols.is_none(), "expected streaming ZK state at log_size=19");
+        let cm_zk = st_zk.commitment();
+        let mut rng = ZkRng::from_seed([0x33u8; 32]);
+        let mut pt_zk = Transcript::new(b"stream-zk");
+        let proof_zk = open_multilinear_zk(st_zk, &poly, &point, val, &mut rng, &mut pt_zk).unwrap();
+        let mut vt_zk = Transcript::new(b"stream-zk");
+        verify_multilinear_zk(&cm_zk, &point, val, &proof_zk, &mut vt_zk).unwrap();
     }
 }

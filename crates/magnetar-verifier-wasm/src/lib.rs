@@ -589,5 +589,25 @@ mod tests {
             &cont_proof_bytes,
         )
         .is_err());
+
+        // Optional fixture export for real Node.js WASM E2E verification (`js/test_node.mjs`)
+        if let Ok(dir) = std::env::var("MAGNETAR_WASM_FIXTURE_DIR") {
+            let p = std::path::Path::new(&dir);
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(p.join("inline_expected_digest.bin"), digest).unwrap();
+            std::fs::write(p.join("inline_rom.bin"), &rom_bytes).unwrap();
+            std::fs::write(p.join("init_ram.bin"), &ram_bytes).unwrap();
+            std::fs::write(p.join("inline_zk_proof.bin"), &proof_bytes).unwrap();
+            std::fs::write(p.join("committed_rom_hdr.bin"), &rom_hdr_bytes).unwrap();
+            std::fs::write(p.join("committed_rom_expected_digest.bin"), stmt_digest).unwrap();
+            std::fs::write(p.join("committed_rom_zk_proof.bin"), &c_proof_bytes).unwrap();
+            std::fs::write(p.join("rec_stmt.bin"), &stmt_bytes).unwrap();
+            std::fs::write(p.join("rec_expected_folded.bin"), stmt.folded_io_digest).unwrap();
+            std::fs::write(p.join("cont_leaf_rom_d.bin"), leaf_rom_d).unwrap();
+            std::fs::write(p.join("cont_leaf_ram_d.bin"), leaf_ram_d).unwrap();
+            std::fs::write(p.join("cont_stmt.bin"), &cstmt_bytes).unwrap();
+            std::fs::write(p.join("cont_zk_proof.bin"), &cont_proof_bytes).unwrap();
+            std::fs::write(p.join("cont_expected_io.bin"), cstmt.pub_io_digest).unwrap();
+        }
     }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "sha2"
+version = "0.10.9"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Drop-in MagnetarVM [patch.crates-io] SHA-256 accelerated by SYS_SHA256_COMPRESS"
+
+[features]
+default = []
+std = []
+compress = []
+oid = []
+asm = []
+
+[dependencies]
+magnetar-guest = { path = "../../crates/magnetar-guest", default-features = false }

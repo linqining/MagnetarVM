@@ -317,14 +317,14 @@ fn summarize_trace_hotspots(
     symbols: &[ElfSymbol],
     trace: &CompactTrace,
 ) {
-    let pc_hi = rom.rom_base & !0x1_ffffu64;
+    let pc_hi = rom.rom_base & !0xff_ffffu64;
     let mut fn_cycles: HashMap<&str, usize> = HashMap::new();
     let mut sorted_syms: Vec<&ElfSymbol> = symbols.iter().collect();
     sorted_syms.sort_by_key(|s| s.start_pc);
 
     for &mpc in &trace.mpc[..trace.executed_cycles] {
         let e = &rom.entries[mpc as usize];
-        let pc = pc_hi | ((e.arch_pc_word as u64) << 2);
+        let pc = pc_hi | ((e.arch_pc_half as u64) << 1);
         let name = match sorted_syms.binary_search_by(|s| {
             if pc < s.start_pc {
                 std::cmp::Ordering::Greater
@@ -391,6 +391,96 @@ fn main() {
     }
 
     println!("=== MagnetarVM Phase 9 Recursion, Precompile & ZK Wrapping Benchmark ===");
+
+    if mode == "rss-cont" {
+        warm_up_ring_switch();
+        let cont_prover = ContinuationRecursiveProver::from_elf_bytes(
+            &cont_elf_bytes("magnetar-recursion-cont-lift-guest"),
+            &cont_elf_bytes("magnetar-recursion-cont-join-guest"),
+            1 << 26,
+        )
+        .unwrap();
+        let ram_base = 0x1000_0000u64;
+        let rom_base = 0x1000u64;
+        let ram_addr_bits = 12usize;
+        let build_loop = |iters: i64| {
+            let prog = vec![
+                enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 5, 10, 0, 0, 0),
+                enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+                enc(Op::Sd, 0, 10, 5, 64, 0),
+                enc(Op::Addi, 8, 0, 0, iters, 0),
+                enc(Op::Ld, 7, 10, 0, 64, 0),
+                enc(Op::Addi, 7, 7, 0, 1, 0),
+                enc(Op::Sd, 0, 10, 7, 64, 0),
+                enc(Op::Addi, 8, 8, 0, -1, 0),
+                enc(Op::Bne, 0, 8, 0, -16, 0),
+                enc(Op::Ld, 7, 10, 0, 64, 0),
+                enc(Op::Sd, 0, 10, 7, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+                enc(Op::Ecall, 0, 0, 0, 0, 0),
+            ];
+            let cfg = MachineConfig {
+                entry: rom_base,
+                rom_base,
+                ram_base,
+                ram_size: 1 << (ram_addr_bits + 3),
+                stack_top: ram_base + (1 << (ram_addr_bits + 3)),
+                max_cycles: 4096,
+            };
+            preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, ram_addr_bits).unwrap()
+        };
+        let init_ram = SparseInitialRam::from_pairs(vec![(8, 0x1111_2222)]);
+
+        // 1. S=1 FinalizeCont (2^25 cycles)
+        let rom_s1 = build_loop(10);
+        let mut h_s1 = HintTape::new(vec![42]);
+        let (seg_s1, _) = prove_segmented_with_hints_tree(&rom_s1, &init_ram, &mut h_s1, 8, 8).unwrap();
+        assert_eq!(seg_s1.segments.len(), 1);
+        let t1 = Instant::now();
+        let (stmt1, proof1) = cont_prover
+            .compress_continuation_with_concurrency(&rom_s1, &init_ram, &seg_s1, 1, 1)
+            .unwrap();
+        let s1_s = t1.elapsed().as_secs_f64();
+        let tv1 = Instant::now();
+        cont_prover.verify_continuation_root(&stmt1, &proof1).unwrap();
+        let v1_ms = tv1.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "  [Milestone 3 RSS] S=1 FinalizeCont (2^{}): prove={:.2}s | verify={:.2}ms | root={:.1} KiB | peak RSS={:.2} GiB",
+            proof1.proof.log_cycles,
+            s1_s,
+            v1_ms,
+            bincode::serialized_size(&proof1).unwrap() as f64 / 1024.0,
+            peak_rss_gib(),
+        );
+
+        // 2. S=2 Full MergeCont (2^26 cycles) + FinalizeCont (2^25 cycles)!
+        let rom_s2 = build_loop(60);
+        let mut h_s2 = HintTape::new(vec![42]);
+        let (seg_s2, _) = prove_segmented_with_hints_tree(&rom_s2, &init_ram, &mut h_s2, 8, 8).unwrap();
+        assert_eq!(seg_s2.segments.len(), 2);
+        let t2 = Instant::now();
+        let (stmt2, proof2) = cont_prover
+            .compress_continuation_with_concurrency(&rom_s2, &init_ram, &seg_s2, 1, 1)
+            .unwrap();
+        let s2_s = t2.elapsed().as_secs_f64();
+        let tv2 = Instant::now();
+        cont_prover.verify_continuation_root(&stmt2, &proof2).unwrap();
+        let v2_ms = tv2.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "  [Milestone 3 RSS] S=2 Full MergeCont(2^26)+FinalizeCont(2^{}): prove={:.2}s | verify={:.2}ms | root={:.1} KiB | peak RSS={:.2} GiB",
+            proof2.proof.log_cycles,
+            s2_s,
+            v2_ms,
+            bincode::serialized_size(&proof2).unwrap() as f64 / 1024.0,
+            peak_rss_gib(),
+        );
+        return;
+    }
 
     if mode == "baseline-p0p1" {
         println!("\n=== [Baseline P0-1] Large-ROM App Leaf via Inline ROM ===");

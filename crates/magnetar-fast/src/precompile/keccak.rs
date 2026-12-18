@@ -243,6 +243,8 @@ pub fn keccak_coproc_spec() -> CoprocSpec {
         s2_log_rows: 0,
         s1_rows,
         s2_rows: Vec::new(),
+        s1_wide: Vec::new(),
+        s2_wide: Vec::new(),
         in_log_beats: 5,
         in_beat_valid,
         in_beat_word_cols,

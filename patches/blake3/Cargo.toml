@@ -1,0 +1,19 @@
+[package]
+name = "blake3"
+version = "1.5.5"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Drop-in MagnetarVM [patch.crates-io] blake3 accelerated by SYS_BLAKE3_COMPRESS"
+
+[features]
+default = []
+std = []
+no_avx2 = []
+no_avx512 = []
+no_neon = []
+no_sse2 = []
+no_sse41 = []
+pure = []
+
+[dependencies]
+magnetar-guest = { path = "../../crates/magnetar-guest", default-features = false }

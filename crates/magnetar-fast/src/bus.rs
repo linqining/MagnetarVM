@@ -23,6 +23,8 @@ pub const TAG_GF128_DOT: u64 = 7;
 pub const TAG_MUL32_8: u64 = 8;
 pub const TAG_NTT_BFLY8: u64 = 9;
 pub const TAG_GF128_MUL16: u64 = 10;
+pub const TAG_BLAKE3: u64 = 11;
+pub const TAG_UINT256: u64 = 12;
 
 #[derive(Debug, Error)]
 pub enum BusError {
@@ -119,14 +121,38 @@ pub(crate) fn prove_grand_product_inner(
     let mut layers = Vec::with_capacity(n.saturating_sub(1));
 
     for k in 1..n {
-        let child = &tree[k + 1];
+        // Drop previous layer immediately and take ownership of `tree[k + 1]` so we never
+        // retain the full `2 * N` GKR tree alongside `left` and `right` at the leaf layer!
+        tree[k] = Vec::new();
+        let child = std::mem::take(&mut tree[k + 1]);
         let num_pairs = 1usize << k;
-        let mut left = Vec::with_capacity(num_pairs);
-        let mut right = Vec::with_capacity(num_pairs);
-        for i in 0..num_pairs {
-            left.push(child[2 * i]);
-            right.push(child[2 * i + 1]);
-        }
+        let (mut left, mut right) = if num_pairs >= 8192 {
+            let mut l: Vec<Gf128> = Vec::with_capacity(num_pairs);
+            let mut r: Vec<Gf128> = Vec::with_capacity(num_pairs);
+            unsafe {
+                l.set_len(num_pairs);
+                r.set_len(num_pairs);
+            }
+            l.par_chunks_mut(4096)
+                .zip(r.par_chunks_mut(4096))
+                .zip(child.par_chunks(8192))
+                .for_each(|((lc, rc), cc)| {
+                    for i in 0..lc.len() {
+                        lc[i] = cc[2 * i];
+                        rc[i] = cc[2 * i + 1];
+                    }
+                });
+            (l, r)
+        } else {
+            let mut l = Vec::with_capacity(num_pairs);
+            let mut r = Vec::with_capacity(num_pairs);
+            for i in 0..num_pairs {
+                l.push(child[2 * i]);
+                r.push(child[2 * i + 1]);
+            }
+            (l, r)
+        };
+        drop(child);
 
         let mut claim = v_k;
         let mut eq_prefix = Gf128::ONE;

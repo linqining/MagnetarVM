@@ -21,6 +21,7 @@ extern crate alloc;
 
 #[cfg(all(target_arch = "riscv64", feature = "rt"))]
 pub mod alloc_rt;
+pub mod ec;
 pub mod io;
 pub mod precompile;
 pub mod syscall;

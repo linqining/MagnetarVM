@@ -306,6 +306,8 @@ pub fn mul32_8_coproc_spec() -> CoprocSpec {
         s2_log_rows: 8,  // 256 == 256
         s1_rows: tb.s1,
         s2_rows: tb.s2,
+        s1_wide: Vec::new(),
+        s2_wide: Vec::new(),
         in_log_beats: 3, // 8 input words: a[0..4], b[0..4]
         in_beat_valid: vec![1; 8],
         in_beat_word_cols: (W_A_BASE..W_C_BASE).map(Some).collect(),

@@ -189,17 +189,17 @@ fn truncate_name(name: &str, max: usize) -> String {
 }
 
 fn classify_rom(rom: &PreprocessedRom) -> Vec<CycleCategory> {
-    // Count how many active micro-ops share each `arch_pc_word`.
-    let mut arch_counts: HashMap<u16, usize> = HashMap::new();
-    for &start_mpc in &rom.arch_to_mpc {
-        let e0 = &rom.entries[start_mpc as usize];
-        *arch_counts.entry(e0.arch_pc_word).or_insert(0) += 1;
-    }
-    // Better: compute exact span from sorted `arch_to_mpc`
+    // Compute exact micro-op span for each valid instruction from `arch_to_mpc` (skipping `u32::MAX` gaps).
+    let valid_starts: Vec<u32> = rom
+        .arch_to_mpc
+        .iter()
+        .copied()
+        .filter(|&m| m != u32::MAX)
+        .collect();
     let mut is_reg_shift_mpc = vec![false; rom.entries.len()];
-    for (i, &start_mpc) in rom.arch_to_mpc.iter().enumerate() {
-        let end_mpc = if i + 1 < rom.arch_to_mpc.len() {
-            rom.arch_to_mpc[i + 1] as usize
+    for (i, &start_mpc) in valid_starts.iter().enumerate() {
+        let end_mpc = if i + 1 < valid_starts.len() {
+            valid_starts[i + 1] as usize
         } else {
             rom.halt_mpc as usize
         };
@@ -218,7 +218,7 @@ fn classify_rom(rom: &PreprocessedRom) -> Vec<CycleCategory> {
             let f = e.flags;
             if mpc == rom.halt_mpc as usize || mpc == rom.trap_mpc as usize {
                 CycleCategory::System
-            } else if rom.dma_op(mpc as u16) != 0 {
+            } else if rom.dma_op(mpc as u32) != 0 {
                 CycleCategory::Precompile
             } else if is_reg_shift_mpc[mpc] {
                 CycleCategory::RegShift {
@@ -292,7 +292,7 @@ pub fn profile_execution_sparse(
     }
 
     let cats = classify_rom(rom);
-    let pc_hi = rom.rom_base & !0x1_ffffu64;
+    let pc_hi = rom.rom_base & !0xff_ffffu64;
 
     let mut regs = [0u64; NUM_VIRTUAL_REGS];
     let mut cur_mpc = rom.entry_mpc;
@@ -338,7 +338,7 @@ pub fn profile_execution_sparse(
         }
 
         if !symbols.is_empty() {
-            let pc = pc_hi | ((e.arch_pc_word as u64) << 2);
+            let pc = pc_hi | ((e.arch_pc_half as u64) << 1);
             let sym_key = find_symbol(symbols, pc).map(|(i, _)| i).unwrap_or(usize::MAX);
             let entry = fn_counts.entry(sym_key).or_insert((0, 0));
             if e.is_first_uop {
@@ -570,12 +570,17 @@ pub fn profile_execution_sparse(
             let rel = tgt
                 .checked_sub(rom.rom_base)
                 .ok_or(Rv64Error::InvalidTarget(tgt))?;
-            if rel % 4 != 0 {
+            if rel % 2 != 0 {
                 return Err(Rv64Error::InvalidTarget(tgt));
             }
-            *rom.arch_to_mpc
-                .get((rel / 4) as usize)
-                .ok_or(Rv64Error::InvalidTarget(tgt))?
+            let m = *rom
+                .arch_to_mpc
+                .get((rel / 2) as usize)
+                .ok_or(Rv64Error::InvalidTarget(tgt))?;
+            if m == u32::MAX {
+                return Err(Rv64Error::InvalidTarget(tgt));
+            }
+            m
         } else if branch_taken {
             e.branch_mpc
         } else {

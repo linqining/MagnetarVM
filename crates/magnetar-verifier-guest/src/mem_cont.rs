@@ -24,10 +24,11 @@ use crate::proof_types::{
 #[cfg(feature = "cont_lift")]
 use crate::proof_types::{
     read_addr_virt, read_delta_link_from, read_rom_from, GuestAddrVirtProof, GuestDeltaLinkProof,
-    GuestPreprocessedRom,
 };
+#[cfg(any(feature = "cont_lift", feature = "cont_join"))]
+use crate::proof_types::read_committed_rom_header_from;
 #[cfg(feature = "cont_join")]
-use crate::proof_types::{read_committed_rom_header_from, read_sparse_ram_from};
+use crate::proof_types::read_sparse_ram_from;
 #[cfg(all(feature = "nonzk", feature = "cont_join"))]
 use crate::proof_types::{read_committed_proof_from, read_mosaic_proof, GuestCommittedProof};
 #[cfg(all(feature = "nonzk", feature = "cont_lift"))]
@@ -38,7 +39,7 @@ use crate::transcript::GuestSumcheckProof;
 #[cfg(feature = "nonzk")]
 use crate::transcript::verify_sumcheck;
 #[cfg(feature = "cont_lift")]
-use crate::vm_verify::{eval_reg_array_mle, hash_end_regs, rom_digest, GuestVirtualSpartanBoundaries};
+use crate::vm_verify::{eval_reg_array_mle, hash_end_regs, GuestVirtualSpartanBoundaries};
 #[cfg(feature = "cont_join")]
 use crate::vm_verify::{committed_rom_digest, eval_sparse_initial_ram_mle, sparse_initial_ram_digest};
 use crate::vm_verify::{GuestRomOracle, MEM_CONT_MIN_LOG_ROWS, MEM_CONT_ROW_LOG_BITS};
@@ -129,9 +130,11 @@ impl<T> Drop for GuestNoDrop<T> {
 pub struct GuestSegmentBoundary {
     pub seg_idx: u64,
     pub log_cycles: usize,
-    pub start_mpc: u16,
-    pub final_mpc: u16,
-    pub next_mpc: u16,
+    pub active_cycles: usize,
+    pub start_mpc: u32,
+    pub final_mpc: u32,
+    pub next_mpc: u32,
+    pub next_arch_first_u32: u32,
     pub start_regs: [u64; 64],
     pub end_regs: [u64; 64],
 }
@@ -140,12 +143,14 @@ impl GuestSegmentBoundary {
     #[inline(never)]
     pub fn digest(&self) -> Hash {
         let mut h = GuestSha256::new();
-        h.update(b"magnetar-seg-boundary-v1");
+        h.update(b"magnetar-seg-boundary-v2");
         h.update(&self.seg_idx.to_le_bytes());
         h.update(&(self.log_cycles as u64).to_le_bytes());
+        h.update(&(self.active_cycles as u64).to_le_bytes());
         h.update(&self.start_mpc.to_le_bytes());
         h.update(&self.final_mpc.to_le_bytes());
         h.update(&self.next_mpc.to_le_bytes());
+        h.update(&self.next_arch_first_u32.to_le_bytes());
         for &r in &self.start_regs {
             h.update(&r.to_le_bytes());
         }
@@ -214,9 +219,9 @@ pub struct ContinuationStatement {
     pub total_segments: u64,
     pub start_seg_idx: u64,
     pub end_seg_idx: u64,
-    pub start_mpc: u16,
-    pub final_mpc: u16,
-    pub next_mpc: u16,
+    pub start_mpc: u32,
+    pub final_mpc: u32,
+    pub next_mpc: u32,
     pub is_finalized: u8,
     pub start_regs_digest: Hash,
     pub end_regs_digest: Hash,
@@ -255,7 +260,7 @@ impl ContinuationStatement {
     #[inline(never)]
     pub fn digest(&self) -> Hash {
         let mut h = GuestSha256::new();
-        h.update(b"magnetar-cont-stmt-v1");
+        h.update(b"magnetar-cont-stmt-v2");
         h.update(&self.leaf_verifier_rom_digest);
         h.update(&self.leaf_verifier_init_ram_digest);
         h.update(&self.verifier_rom_digest);
@@ -441,9 +446,11 @@ pub struct GuestMemScrubZkProof {
 fn read_segment_boundary(r: &mut WireReader<'_>) -> GuestSegmentBoundary {
     let seg_idx = r.read_u64();
     let log_cycles = r.read_usize();
-    let start_mpc = r.read_u16();
-    let final_mpc = r.read_u16();
-    let next_mpc = r.read_u16();
+    let active_cycles = r.read_u64() as usize;
+    let start_mpc = r.read_u32();
+    let final_mpc = r.read_u32();
+    let next_mpc = r.read_u32();
+    let next_arch_first_u32 = r.read_u32();
     let mut start_regs = [0u64; 64];
     for slot in &mut start_regs {
         *slot = r.read_u64();
@@ -455,9 +462,11 @@ fn read_segment_boundary(r: &mut WireReader<'_>) -> GuestSegmentBoundary {
     GuestSegmentBoundary {
         seg_idx,
         log_cycles,
+        active_cycles,
         start_mpc,
         final_mpc,
         next_mpc,
+        next_arch_first_u32,
         start_regs,
         end_regs,
     }
@@ -489,9 +498,9 @@ pub(crate) fn read_continuation_stmt(r: &mut WireReader<'_>) -> ContinuationStat
         total_segments: r.read_u64(),
         start_seg_idx: r.read_u64(),
         end_seg_idx: r.read_u64(),
-        start_mpc: r.read_u16(),
-        final_mpc: r.read_u16(),
-        next_mpc: r.read_u16(),
+        start_mpc: r.read_u32(),
+        final_mpc: r.read_u32(),
+        next_mpc: r.read_u32(),
         is_finalized: r.read_u8(),
         start_regs_digest: r.read_hash(),
         end_regs_digest: r.read_hash(),
@@ -885,7 +894,7 @@ fn eval_mem_table_matrices_comb(
 #[cfg(feature = "cont_lift")]
 #[inline(never)]
 fn validate_segment_boundary(
-    app_rom: &GuestPreprocessedRom,
+    app_rom: GuestRomOracle<'_>,
     b: &GuestSegmentBoundary,
     window_log_cycles: u64,
     total_segments: u64,
@@ -902,30 +911,48 @@ fn validate_segment_boundary(
     {
         return Err("segment index or log_cycles mismatch");
     }
+    let seg_len = 1usize << b.log_cycles;
+    if b.active_cycles == 0 || b.active_cycles > seg_len {
+        return Err("invalid segment active_cycles");
+    }
     if b.start_regs[0] != 0 || b.end_regs[0] != 0 {
         return Err("register x0 must remain zero");
     }
-    if (b.start_mpc as usize) >= app_rom.entries.len()
-        || (b.final_mpc as usize) >= app_rom.entries.len()
-        || (b.next_mpc as usize) >= app_rom.entries.len()
+    let rom_len = match app_rom {
+        GuestRomOracle::Inline(r) => r.entries.len(),
+        #[cfg(not(feature = "inline_rom_only"))]
+        GuestRomOracle::Committed(h) => 1usize << h.rom_addr_bits,
+    };
+    if (b.start_mpc as usize) >= rom_len
+        || (b.final_mpc as usize) >= rom_len
+        || (b.next_mpc as usize) >= rom_len
     {
         return Err("boundary micro-PC out of ROM range");
     }
+    if let GuestRomOracle::Inline(r) = app_rom {
+        if b.next_arch_first_u32 != r.rom_entry_padded(b.next_mpc as usize).arch_first_u32() {
+            return Err("boundary next_arch_first_u32 mismatch");
+        }
+    }
     if b.seg_idx == 0 {
-        if b.start_mpc != app_rom.entry_mpc {
+        if b.start_mpc != app_rom.entry_mpc() {
             return Err("segment 0 start_mpc != entry_mpc");
         }
         if b.start_regs.iter().any(|&v| v != 0) {
             return Err("segment 0 start_regs must be zero");
         }
     }
+    let halt_mpc = app_rom.halt_mpc();
     let mut pub_io_digest = [0u8; 32];
     if b.seg_idx + 1 < total_segments {
         if !has_reg_end_link {
             return Err("missing reg_end_link on non-final segment");
         }
     } else {
-        if b.final_mpc != app_rom.halt_mpc || b.next_mpc != app_rom.halt_mpc {
+        if b.active_cycles != seg_len {
+            return Err("final segment active_cycles != 2^log_cycles");
+        }
+        if b.final_mpc != halt_mpc || b.next_mpc != halt_mpc || b.next_arch_first_u32 != 0 {
             return Err("final segment did not halt at halt_mpc");
         }
         if has_reg_end_link {
@@ -937,12 +964,15 @@ fn validate_segment_boundary(
         }
     }
 
-    let e_next = app_rom.rom_entry_padded(b.next_mpc as usize);
-    let meta = e_next.meta_word();
     let bounds = GuestVirtualSpartanBoundaries {
         init_mpc: b.start_mpc,
         final_mpc: b.final_mpc,
-        next_after_end: Some(((meta & 0xffff) as u16, ((meta >> 48) & 0xffff) as u16)),
+        next_after_end: Some((b.next_mpc, b.next_arch_first_u32)),
+        active_pad: if b.active_cycles < seg_len {
+            Some((b.active_cycles, halt_mpc))
+        } else {
+            None
+        },
     };
     Ok((bounds, pub_io_digest))
 }
@@ -1591,7 +1621,7 @@ fn exec_wrap_cont_seg_nonzk(
     leaf_verifier_init_ram_digest: Hash,
     verifier_rom_digest: Hash,
     verifier_init_ram_digest: Hash,
-    app_rom: &GuestPreprocessedRom,
+    app_rom: GuestRomOracle<'_>,
     app_init_ram_digest: Hash,
     window_log_cycles: u64,
     total_segments: u64,
@@ -1608,7 +1638,8 @@ fn exec_wrap_cont_seg_nonzk(
         seg.proof.log_cycles,
         seg.reg_end_link.is_some(),
     )?;
-    let app_rom_d = rom_digest(app_rom);
+    let app_rom_d = app_rom.digest();
+    let ram_addr_bits = app_rom.ram_addr_bits();
     let ctx = b.digest();
     let start_regs_sparse = regs_to_sparse(&b.start_regs);
 
@@ -1623,7 +1654,7 @@ fn exec_wrap_cont_seg_nonzk(
     };
 
     let mut prep = verify_magnetar_guest_before_open_with_rom_digest(
-        GuestRomOracle::Inline(app_rom),
+        app_rom,
         &app_rom_d,
         &app_init_ram_digest,
         None,
@@ -1640,7 +1671,7 @@ fn exec_wrap_cont_seg_nonzk(
     let (read_prod, write_prod) = verify_mem_cont_segment_guest(
         b.seg_idx,
         b.log_cycles,
-        app_rom.ram_addr_bits,
+        ram_addr_bits,
         cw,
         coh,
         &captured_r_bit,
@@ -2388,7 +2419,7 @@ pub fn verify_mem_scrub_guest_zk(
 #[allow(clippy::too_many_arguments)]
 fn exec_wrap_cont_seg_zk(
     out: &mut ContinuationStatement,
-    app_rom: &GuestPreprocessedRom,
+    app_rom: GuestRomOracle<'_>,
     global_ch: &GuestMemContChallenges,
     seg: &GuestSegmentZkProof,
 ) -> Result<(), &'static str> {
@@ -2405,7 +2436,8 @@ fn exec_wrap_cont_seg_zk(
         seg.proof.log_cycles,
         seg.reg_end_link.is_some(),
     )?;
-    let app_rom_d = rom_digest(app_rom);
+    let app_rom_d = app_rom.digest();
+    let ram_addr_bits = app_rom.ram_addr_bits();
     let ctx = seg.boundary_commitment;
     let start_regs_sparse = GuestNoDrop::new(regs_to_sparse(&b.start_regs));
     let mut read_prod = GuestGf128::ZERO;
@@ -2423,7 +2455,7 @@ fn exec_wrap_cont_seg_zk(
         let (rp, wp) = verify_mem_cont_segment_guest_zk(
             b.seg_idx,
             b.log_cycles,
-            app_rom.ram_addr_bits,
+            ram_addr_bits,
             cw,
             coh,
             ram_r_bit,
@@ -2463,7 +2495,7 @@ fn exec_wrap_cont_seg_zk(
     };
 
     verify_magnetar_zk_with_hook(
-        GuestRomOracle::Inline(app_rom),
+        app_rom,
         &app_rom_d,
         None,
         Some(seg.mem_cont.m_init_eval),
@@ -2588,7 +2620,33 @@ pub fn execute_cont_recursion_nonzk_from_reader(
                 leaf_v_ram_d,
                 join_v_rom_d,
                 join_v_ram_d,
-                &app_rom,
+                GuestRomOracle::Inline(&app_rom),
+                app_ram_d,
+                window_log_cycles,
+                total_segments,
+                &global_ch,
+                &seg,
+            )
+        }
+        #[cfg(all(feature = "cont_lift", not(feature = "inline_rom_only")))]
+        6 => {
+            let leaf_v_rom_d = r.read_hash();
+            let leaf_v_ram_d = r.read_hash();
+            let join_v_rom_d = r.read_hash();
+            let join_v_ram_d = r.read_hash();
+            let app_rom_hdr = read_committed_rom_header_from(r);
+            let app_ram_d = r.read_hash();
+            let window_log_cycles = r.read_u64();
+            let total_segments = r.read_u64();
+            let global_ch = read_mem_cont_challenges(r);
+            let seg = GuestNoDrop::new(read_segment_proof(r));
+            r.finish()?;
+            exec_wrap_cont_seg_nonzk(
+                leaf_v_rom_d,
+                leaf_v_ram_d,
+                join_v_rom_d,
+                join_v_ram_d,
+                GuestRomOracle::Committed(&app_rom_hdr),
                 app_ram_d,
                 window_log_cycles,
                 total_segments,
@@ -2780,7 +2838,24 @@ pub fn execute_cont_recursion_zk_from_reader(
             let global_ch = read_mem_cont_challenges(r);
             let seg = GuestNoDrop::new(read_segment_zk_proof(r));
             r.finish()?;
-            exec_wrap_cont_seg_zk(&mut out, &app_rom, &global_ch, &seg)?;
+            exec_wrap_cont_seg_zk(&mut out, GuestRomOracle::Inline(&app_rom), &global_ch, &seg)?;
+            Ok(out)
+        }
+        #[cfg(all(feature = "cont_lift", not(feature = "inline_rom_only")))]
+        7 => {
+            let mut out = ContinuationStatement::ZERO;
+            out.leaf_verifier_rom_digest = r.read_hash();
+            out.leaf_verifier_init_ram_digest = r.read_hash();
+            out.verifier_rom_digest = r.read_hash();
+            out.verifier_init_ram_digest = r.read_hash();
+            let app_rom_hdr = read_committed_rom_header_from(r);
+            out.app_init_ram_digest = r.read_hash();
+            out.window_log_cycles = r.read_u64();
+            out.total_segments = r.read_u64();
+            let global_ch = read_mem_cont_challenges(r);
+            let seg = GuestNoDrop::new(read_segment_zk_proof(r));
+            r.finish()?;
+            exec_wrap_cont_seg_zk(&mut out, GuestRomOracle::Committed(&app_rom_hdr), &global_ch, &seg)?;
             Ok(out)
         }
         #[cfg(feature = "cont_join")]

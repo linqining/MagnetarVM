@@ -15,7 +15,7 @@ use crate::field::{eq_table, eval_u64_with_eq6};
 #[cfg(feature = "nonzk")]
 use crate::field::{
     eq_eval, eq_eval_bool, fold_lsb_in_place, frobenius_r_prime_and_c, inc_eval, lt_eval,
-    mle_eval, mle_u16_bits, pack16_point_and_scale,
+    mle_eval, mle_u32_bits, pack32_point_and_scale,
 };
 #[cfg(feature = "nonzk")]
 use crate::ligerito::LIGERITO_MIN_LOG_SIZE;
@@ -40,6 +40,8 @@ use crate::r1cs::{
     MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS, MULDIV_S2_LOG_ROWS, REG_ADDR_BITS, S1_LOG_ROWS,
     S2_LOG_ROWS, W_COPROC_CID,
 };
+#[cfg(all(feature = "nonzk", not(feature = "verifier_core_only")))]
+use crate::r1cs::{eval_blake3_at, eval_uint256_at};
 use crate::r1cs::{decode_dma_op, F_IS_JALR, F_RD_MULDIV};
 #[cfg(feature = "nonzk")]
 use crate::transcript::verify_sumcheck;
@@ -66,14 +68,17 @@ pub struct GuestCoprocLayout {
     pub gf128_mul16_log_rows: Option<usize>,
     pub mul32_8_log_rows: Option<usize>,
     pub ntt_bfly8_log_rows: Option<usize>,
+    pub blake3_log_rows: Option<usize>,
+    pub uint256_log_rows: Option<usize>,
     pub mem_cont_log_rows: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestVirtualSpartanBoundaries {
-    pub init_mpc: u16,
-    pub final_mpc: u16,
-    pub next_after_end: Option<(u16, u16)>,
+    pub init_mpc: u32,
+    pub final_mpc: u32,
+    pub next_after_end: Option<(u32, u32)>,
+    pub active_pad: Option<(usize, u32)>,
 }
 
 #[cfg(feature = "nonzk")]
@@ -94,7 +99,7 @@ pub fn rom_digest(rom: &GuestPreprocessedRom) -> [u8; 32] {
     let mut h = GuestSha256::new();
     let full_len = 1usize << rom.rom_addr_bits;
 
-    h.update(b"magnetar-rom-v1");
+    h.update(b"magnetar-rom-v2");
     h.update(&rom.rom_base.to_le_bytes());
     h.update(&rom.ram_base.to_le_bytes());
     h.update(&(rom.ram_addr_bits as u64).to_le_bytes());
@@ -105,21 +110,22 @@ pub fn rom_digest(rom: &GuestPreprocessedRom) -> [u8; 32] {
 
     for k in 0..full_len {
         let e = rom.rom_entry_padded(k);
-        let mut rec = [0u8; 26];
-        rec[0..8].copy_from_slice(&e.meta_word().to_le_bytes());
-        rec[8..16].copy_from_slice(&e.imm.to_le_bytes());
-        rec[16..20].copy_from_slice(&e.flags.to_le_bytes());
-        rec[20] = e.rs1;
-        rec[21] = e.rs2;
-        rec[22] = e.rd;
-        rec[23] = e.shift_op as u8;
-        rec[24] = e.shift_amt;
-        rec[25] = e.store_kind as u8;
+        let mut rec = [0u8; 34];
+        rec[0..8].copy_from_slice(&e.meta_lo_word().to_le_bytes());
+        rec[8..16].copy_from_slice(&e.meta_hi_word().to_le_bytes());
+        rec[16..24].copy_from_slice(&e.imm.to_le_bytes());
+        rec[24..28].copy_from_slice(&e.flags.to_le_bytes());
+        rec[28] = e.rs1;
+        rec[29] = e.rs2;
+        rec[30] = e.rd;
+        rec[31] = e.shift_op as u8;
+        rec[32] = e.shift_amt;
+        rec[33] = e.store_kind as u8;
         h.update(&rec);
     }
     if rom.has_dma_ops {
         for k in 0..full_len {
-            h.update(&rom.dma_op(k as u16).to_le_bytes());
+            h.update(&rom.dma_op(k as u32).to_le_bytes());
         }
     }
     let cfg_bytes = [
@@ -139,10 +145,16 @@ pub fn rom_digest(rom: &GuestPreprocessedRom) -> [u8; 32] {
     if rom.precompile_cfg.ntt_bfly8 {
         h.update(b"ext-ntt-bfly8");
     }
+    if rom.precompile_cfg.blake3 {
+        h.update(b"ext-blake3");
+    }
+    if rom.precompile_cfg.uint256 {
+        h.update(b"ext-uint256");
+    }
     h.finalize()
 }
 
-pub const ROM_ROW_LOG_BITS: usize = 8;
+pub const ROM_ROW_LOG_BITS: usize = 9;
 
 #[derive(Clone, Copy)]
 pub enum GuestRomOracle<'a> {
@@ -189,7 +201,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    pub(crate) fn entry_mpc(self) -> u16 {
+    pub(crate) fn entry_mpc(self) -> u32 {
         match self {
             Self::Inline(rom) => rom.entry_mpc,
             #[cfg(not(feature = "inline_rom_only"))]
@@ -198,7 +210,7 @@ impl<'a> GuestRomOracle<'a> {
     }
 
     #[inline]
-    pub(crate) fn halt_mpc(self) -> u16 {
+    pub(crate) fn halt_mpc(self) -> u32 {
         match self {
             Self::Inline(rom) => rom.halt_mpc,
             #[cfg(not(feature = "inline_rom_only"))]
@@ -281,7 +293,7 @@ impl OwnedGuestRom {
 #[inline(never)]
 pub fn committed_rom_digest(hdr: &GuestCommittedRomHeader) -> [u8; 32] {
     let mut h = GuestSha256::new();
-    h.update(b"magnetar-committed-rom-v1");
+    h.update(b"magnetar-committed-rom-v2");
     h.update(&hdr.rom_base.to_le_bytes());
     h.update(&hdr.ram_base.to_le_bytes());
     h.update(&(hdr.ram_addr_bits as u64).to_le_bytes());
@@ -304,6 +316,12 @@ pub fn committed_rom_digest(hdr: &GuestCommittedRomHeader) -> [u8; 32] {
     }
     if hdr.precompile_cfg.ntt_bfly8 {
         h.update(b"ext-ntt-bfly8");
+    }
+    if hdr.precompile_cfg.blake3 {
+        h.update(b"ext-blake3");
+    }
+    if hdr.precompile_cfg.uint256 {
+        h.update(b"ext-uint256");
     }
     h.update(&[hdr.uses_muldiv as u8]);
     h.update(&(hdr.rom_commitment.log_size as u64).to_le_bytes());
@@ -367,8 +385,8 @@ pub fn magnetar_mosaic_layout(
     if ram_addr_bits == 0 || ram_addr_bits > 28 || ram_addr_bits % 4 != 0 {
         return Err("ram_addr_bits must be a multiple of 4 in 4..=28");
     }
-    if bc_addr_bits == 0 || bc_addr_bits > 16 || bc_addr_bits % 4 != 0 {
-        return Err("bc_addr_bits must be a multiple of 4 in 4..=16");
+    if bc_addr_bits == 0 || bc_addr_bits > 24 || bc_addr_bits % 4 != 0 {
+        return Err("bc_addr_bits must be a multiple of 4 in 4..=24");
     }
     for opt in [
         coproc.muldiv_log_rows,
@@ -379,6 +397,8 @@ pub fn magnetar_mosaic_layout(
         coproc.gf128_mul16_log_rows,
         coproc.mul32_8_log_rows,
         coproc.ntt_bfly8_log_rows,
+        coproc.blake3_log_rows,
+        coproc.uint256_log_rows,
     ] {
         if let Some(l) = opt {
             if l < 4 || l > MAX_LOG_CYCLES {
@@ -434,6 +454,12 @@ pub fn magnetar_mosaic_layout(
     if let Some(l) = coproc.ntt_bfly8_log_rows {
         log_bits.push(l + GuestCoprocKind::NttBfly8.row_log_bits());
     }
+    if let Some(l) = coproc.blake3_log_rows {
+        log_bits.push(l + GuestCoprocKind::Blake3.row_log_bits());
+    }
+    if let Some(l) = coproc.uint256_log_rows {
+        log_bits.push(l + GuestCoprocKind::Uint256.row_log_bits());
+    }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
         for _ in 0..ram_d {
@@ -458,6 +484,8 @@ pub(crate) struct CompIds {
     pub(crate) gf128_mul16: Option<usize>,
     pub(crate) mul32_8: Option<usize>,
     pub(crate) ntt_bfly8: Option<usize>,
+    pub(crate) blake3: Option<usize>,
+    pub(crate) uint256: Option<usize>,
     pub(crate) mem_words: Option<usize>,
     pub(crate) mem_oh_base: Option<usize>,
 }
@@ -479,6 +507,8 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
     let gf128_mul16 = coproc.gf128_mul16_log_rows.map(|_| alloc());
     let mul32_8 = coproc.mul32_8_log_rows.map(|_| alloc());
     let ntt_bfly8 = coproc.ntt_bfly8_log_rows.map(|_| alloc());
+    let blake3 = coproc.blake3_log_rows.map(|_| alloc());
+    let uint256 = coproc.uint256_log_rows.map(|_| alloc());
     let mem_words = coproc.mem_cont_log_rows.map(|_| alloc());
     let mem_oh_base = coproc.mem_cont_log_rows.map(|_| {
         let base = next;
@@ -495,6 +525,8 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
         gf128_mul16,
         mul32_8,
         ntt_bfly8,
+        blake3,
+        uint256,
         mem_words,
         mem_oh_base,
     }
@@ -523,6 +555,8 @@ pub(crate) fn init_magnetar_transcript(
         (b"gf128-mul16-log-rows".as_slice(), coproc.gf128_mul16_log_rows, false),
         (b"mul32-8-log-rows".as_slice(), coproc.mul32_8_log_rows, false),
         (b"ntt-bfly8-log-rows".as_slice(), coproc.ntt_bfly8_log_rows, false),
+        (b"blake3-log-rows".as_slice(), coproc.blake3_log_rows, false),
+        (b"uint256-log-rows".as_slice(), coproc.uint256_log_rows, false),
         (b"mem-cont-log-rows".as_slice(), coproc.mem_cont_log_rows, true),
     ] {
         if let Some(v) = opt {
@@ -599,7 +633,8 @@ struct VirtualSpartanClaims {
     ram_old: GuestGf128,
     shift_out: GuestGf128,
     bc_imm: GuestGf128,
-    bc_meta: GuestGf128,
+    bc_meta_lo: GuestGf128,
+    bc_meta_hi: GuestGf128,
     bc_flags: GuestGf128,
     ram_addr: GuestGf128,
     bus_aux: Option<GuestGf128>,
@@ -612,7 +647,9 @@ struct VirtualSpartanClaims {
     sh_arch_first_claim: GuestGf128,
     r_boundary_bit: Vec<GuestGf128>,
     init_mpc_claim: GuestGf128,
+    final_mpc_cycle: usize,
     final_mpc_claim: GuestGf128,
+    pad_mpc_claim: Option<(usize, GuestGf128)>,
 }
 
 #[cfg(feature = "nonzk")]
@@ -635,6 +672,11 @@ fn verify_virtual_spartan_with_boundaries(
 
     let n = log_cycles;
     let t = 1usize << n;
+    if let Some((a, _)) = boundaries.active_pad {
+        if a == 0 || a >= t || boundaries.next_after_end.is_none() {
+            return Err("invalid active_pad boundary parameters");
+        }
+    }
     let tau_cyc = transcript.challenge_vec(n);
     let tau_row_1 = transcript.challenge_vec(S1_LOG_ROWS);
     let tau_row_2 = transcript.challenge_vec(S2_LOG_ROWS);
@@ -698,6 +740,7 @@ fn verify_virtual_spartan_with_boundaries(
     if let Some(ba) = proof.bus_aux_eval {
         expected_inner += m_comb[16] * ba;
     }
+    expected_inner += m_comb[17] * proof.bc_meta_hi_eval;
     if inner_final != expected_inner {
         return Err("inner bit sumcheck final mismatch");
     }
@@ -708,6 +751,7 @@ fn verify_virtual_spartan_with_boundaries(
     if let Some(ba) = proof.bus_aux_eval {
         transcript.absorb_gf128(b"vs-bus-aux", ba);
     }
+    transcript.absorb_gf128(b"vs-bc-meta-hi", proof.bc_meta_hi_eval);
 
     let tau_pc = transcript.challenge_vec(n);
     let (r_pc, pc_final) =
@@ -717,11 +761,20 @@ fn verify_virtual_spartan_with_boundaries(
     let (w_pc_eval, end_sm_term, end_sa_term) =
         if let Some((end_sm, end_sa)) = boundaries.next_after_end {
             let eq_last = eq_eval_bool(&r_pc, t - 1);
-            (
-                eq_eval(&tau_pc, &r_pc),
-                eq_last.mul_u64(end_sm as u64),
-                eq_last.mul_u64(end_sa as u64),
-            )
+            if let Some((a, halt_mpc)) = boundaries.active_pad {
+                let eq_cut = eq_eval_bool(&r_pc, a - 1);
+                (
+                    eq_eval(&tau_pc, &r_pc),
+                    eq_cut.mul_u64((end_sm ^ halt_mpc) as u64) + eq_last.mul_u64(halt_mpc as u64),
+                    eq_cut.mul_u64(end_sa as u64),
+                )
+            } else {
+                (
+                    eq_eval(&tau_pc, &r_pc),
+                    eq_last.mul_u64(end_sm as u64),
+                    eq_last.mul_u64(end_sa as u64),
+                )
+            }
         } else {
             (
                 eq_eval(&tau_pc, &r_pc)
@@ -731,7 +784,7 @@ fn verify_virtual_spartan_with_boundaries(
             )
         };
     let d0_eval = v_next_mpc + v_sh_mpc + end_sm_term;
-    let d1_eval = v_jalr_tgt + GuestGf128::from_u128(1u128 << 15) + v_sh_af + end_sa_term;
+    let d1_eval = v_jalr_tgt + GuestGf128::from_u128(1u128 << 31) + v_sh_af + end_sa_term;
     let expected_pc = w_pc_eval * (d0_eval + v_is_jalr * (d0_eval + d1_eval));
     if pc_final != expected_pc {
         return Err("pc continuity final check failed");
@@ -750,9 +803,13 @@ fn verify_virtual_spartan_with_boundaries(
     }
     transcript.absorb_gf128_slice(b"pc-shift-evals", &proof.pc_shift_evals);
 
-    let r_boundary_bit = transcript.challenge_vec(4);
-    let (_, c16) = pack16_point_and_scale();
-    let c16_inv = c16.inv().unwrap();
+    let r_boundary_bit = transcript.challenge_vec(5);
+    let (_, c32) = pack32_point_and_scale();
+    let c32_inv = c32.inv().unwrap();
+    let final_mpc_cycle = boundaries.active_pad.map_or(t - 1, |(a, _)| a - 1);
+    let pad_mpc_claim = boundaries
+        .active_pad
+        .map(|(a, hm)| (a, mle_u32_bits(hm, &r_boundary_bit)));
 
     Ok(VirtualSpartanClaims {
         r_bit,
@@ -773,19 +830,22 @@ fn verify_virtual_spartan_with_boundaries(
         ram_old: proof.seg_evals[11],
         shift_out: proof.seg_evals[12],
         bc_imm: proof.seg_evals[13],
-        bc_meta: proof.seg_evals[14],
+        bc_meta_lo: proof.seg_evals[14],
+        bc_meta_hi: proof.bc_meta_hi_eval,
         bc_flags: proof.bc_flags_eval,
         ram_addr: proof.ram_addr_eval,
         bus_aux: proof.bus_aux_eval,
         r_pc,
-        ctrl_next_mpc_claim: v_next_mpc * c16_inv,
-        ctrl_jalr_tgt_claim: v_jalr_tgt * c16_inv,
+        ctrl_next_mpc_claim: v_next_mpc * c32_inv,
+        ctrl_jalr_tgt_claim: v_jalr_tgt * c32_inv,
         pc_is_jalr_claim: v_is_jalr,
         r_sh,
-        sh_micro_pc_claim: v_micro_pc_sh * c16_inv,
-        sh_arch_first_claim: v_arch_first_sh * c16_inv,
-        init_mpc_claim: mle_u16_bits(boundaries.init_mpc, &r_boundary_bit),
-        final_mpc_claim: mle_u16_bits(boundaries.final_mpc, &r_boundary_bit),
+        sh_micro_pc_claim: v_micro_pc_sh * c32_inv,
+        sh_arch_first_claim: v_arch_first_sh * c32_inv,
+        init_mpc_claim: mle_u32_bits(boundaries.init_mpc, &r_boundary_bit),
+        final_mpc_cycle,
+        final_mpc_claim: mle_u32_bits(boundaries.final_mpc, &r_boundary_bit),
+        pad_mpc_claim,
         r_boundary_bit,
     })
 }
@@ -1647,6 +1707,10 @@ fn verify_coproc_bus(
     let eval_mode = kind.eval_combined_matrices_comb(&r_row_1, &r_row_2, &alpha, gamma_sc);
     let c_const = match &eval_mode {
         CoprocMatrixEval::Sha256 { c_const } => *c_const,
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Blake3 { c_const } => *c_const,
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Uint256 { c_const } => *c_const,
         CoprocMatrixEval::Comb(comb) => comb.c_const,
     };
     let mut inner_claim = c_const;
@@ -1659,6 +1723,10 @@ fn verify_coproc_bus(
             .ok_or("coproc inner col sumcheck failed")?;
     let m_eval = match eval_mode {
         CoprocMatrixEval::Sha256 { .. } => eval_sha256_at(&r_row_1, &r_row_2, &r_col, &alpha),
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Blake3 { .. } => eval_blake3_at(&r_row_1, &r_row_2, &r_col, &alpha),
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Uint256 { .. } => eval_uint256_at(&r_row_1, &r_row_2, &r_col, &alpha),
         CoprocMatrixEval::Comb(comb) => comb.eval_at(&r_col),
     };
     if inner_final != m_eval * proof.row_w_eval {
@@ -1714,31 +1782,39 @@ fn verify_coproc_bus(
 // Step 7: Bytecode BinaryShout (Inline ROM + Succinct CommittedRom)
 // ============================================================================
 
-pub(crate) fn pack_rom_row_bits(e: &GuestBytecodeEntry, raw_dma: u16) -> [u64; 4] {
-    let lo = (e.imm as u128) | ((e.meta_word() as u128) << 64);
-    let mut hi = e.flags as u128;
-    hi |= ((e.rs1 & 0x3f) as u128) << 32;
-    hi |= ((e.rs2 & 0x3f) as u128) << 38;
-    hi |= ((e.rd & 0x3f) as u128) << 44;
-    if let Some((lo_s, hi_s)) = e.shift_op.to_routing_pair(e.shift_amt) {
-        hi |= 1u128 << (50 + lo_s as usize);
-        hi |= 1u128 << (66 + hi_s as usize);
-    }
+pub(crate) fn pack_rom_row_bits(e: &GuestBytecodeEntry, raw_dma: u16) -> [u64; 6] {
+    let w0 = (e.imm as u128) | ((e.meta_lo_word() as u128) << 64);
+    let mut w1 = (e.meta_hi_word() as u128) | ((e.flags as u128) << 64);
+    w1 |= ((e.rs1 & 0x3f) as u128) << 96;
+    w1 |= ((e.rs2 & 0x3f) as u128) << 102;
+    w1 |= ((e.rd & 0x3f) as u128) << 108;
     if let Some(h) = e.store_kind.active_idx() {
-        hi |= 1u128 << (98 + h as usize);
+        w1 |= 1u128 << (114 + h as usize);
     }
     if (e.flags & (1u32 << F_RD_MULDIV)) != 0 && raw_dma == 0 {
-        hi |= 1u128 << 102;
+        w1 |= 1u128 << 118;
+    }
+    let mut w2 = 0u128;
+    if let Some((lo_s, hi_s)) = e.shift_op.to_routing_pair(e.shift_amt) {
+        w2 |= 1u128 << (lo_s as usize);
+        w2 |= 1u128 << (16 + hi_s as usize);
     }
     if let Some((tag, is_out, beat)) = decode_dma_op(raw_dma) {
-        if tag != TAG_HINT && tag < 16 {
-            let base = if !is_out { 103usize } else { 115usize };
-            hi |= 1u128 << base;
-            hi |= (tag as u128) << (base + 1);
-            hi |= ((beat & 0x7f) as u128) << (base + 5);
+        if tag != TAG_HINT && tag < 32 {
+            let base = if !is_out { 48usize } else { 61usize };
+            w2 |= 1u128 << base;
+            w2 |= (tag as u128) << (base + 1);
+            w2 |= ((beat & 0x7f) as u128) << (base + 6);
         }
     }
-    [lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64]
+    [
+        w0 as u64,
+        (w0 >> 64) as u64,
+        w1 as u64,
+        (w1 >> 64) as u64,
+        w2 as u64,
+        (w2 >> 64) as u64,
+    ]
 }
 
 #[inline(never)]
@@ -1756,6 +1832,7 @@ fn acc_pow2_slice(dst: &mut [GuestGf128], scale: GuestGf128) {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_rom_col_weights_into(
     w: &mut [GuestGf128],
     c: &[GuestGf128],
@@ -1765,10 +1842,11 @@ pub(crate) fn build_rom_col_weights_into(
     g6: GuestGf128,
     g8_opt: Option<GuestGf128>,
     pc_g_opt: Option<(GuestGf128, GuestGf128)>,
+    has_pad_mpc: bool,
     eq6: &[GuestGf128],
     eq5: &[GuestGf128],
     eq3: &[GuestGf128],
-    eq_p16: &[GuestGf128],
+    eq_p32: &[GuestGf128],
     eq_bnd: &[GuestGf128],
     eq_hlo: &[GuestGf128],
     eq_hhi: &[GuestGf128],
@@ -1776,42 +1854,50 @@ pub(crate) fn build_rom_col_weights_into(
 ) {
     w.fill(GuestGf128::ZERO);
     let c0 = c[0];
+    let g0_2 = g0.square();
+    let g0_3 = g0_2 * g0;
     acc_scaled_slice(&mut w[0..64], eq6, c0);
     acc_scaled_slice(&mut w[64..128], eq6, c0 * g0);
-    acc_scaled_slice(&mut w[128..160], eq5, c0 * g0.square());
+    acc_scaled_slice(&mut w[128..192], eq6, c0 * g0_2);
+    acc_scaled_slice(&mut w[192..224], eq5, c0 * g0_3);
 
-    w[128 + F_IS_JALR] += c[1];
+    w[192 + F_IS_JALR] += c[1];
 
-    acc_scaled_slice(&mut w[64..80], eq_p16, c[2]);
-    acc_scaled_slice(&mut w[112..128], eq_p16, c[2] * g2);
-    acc_scaled_slice(&mut w[64..80], eq_bnd, c[3] + c[4]);
+    acc_scaled_slice(&mut w[64..96], eq_p32, c[2]);
+    acc_scaled_slice(&mut w[160..192], eq_p32, c[2] * g2);
+    let mut c_bnd = c[3] + c[4];
 
     let c5 = c[5];
-    acc_scaled_slice(&mut w[160..166], eq3, c5);
-    acc_scaled_slice(&mut w[166..172], eq3, c5 * g5);
-    acc_scaled_slice(&mut w[172..178], eq3, c5 * g5.square());
+    acc_scaled_slice(&mut w[224..230], eq3, c5);
+    acc_scaled_slice(&mut w[230..236], eq3, c5 * g5);
+    acc_scaled_slice(&mut w[236..242], eq3, c5 * g5.square());
 
-    acc_scaled_slice(&mut w[178..194], eq_hlo, c[6]);
-    acc_scaled_slice(&mut w[194..226], eq_hhi, c[6] * g6);
-    acc_scaled_slice(&mut w[226..230], eq_hst, c[7]);
+    acc_scaled_slice(&mut w[256..272], eq_hlo, c[6]);
+    acc_scaled_slice(&mut w[272..304], eq_hhi, c[6] * g6);
+    acc_scaled_slice(&mut w[242..246], eq_hst, c[7]);
 
     let mut next_g = 8usize;
     if let Some(g8) = g8_opt {
         let c8 = c[next_g];
         next_g += 1;
-        w[230] += c8;
-        acc_pow2_slice(&mut w[96..100], c8 * g8);
+        w[246] += c8;
+        acc_pow2_slice(&mut w[128..132], c8 * g8);
     }
     if let Some((g_in, g_out)) = pc_g_opt {
         for (base, cp, g) in [
-            (231usize, c[next_g], g_in),
-            (243usize, c[next_g + 1], g_out),
+            (304usize, c[next_g], g_in),
+            (317usize, c[next_g + 1], g_out),
         ] {
             w[base] += cp;
-            acc_pow2_slice(&mut w[base + 1..base + 5], cp * g);
-            acc_pow2_slice(&mut w[base + 5..base + 12], cp * g.square());
+            acc_pow2_slice(&mut w[base + 1..base + 6], cp * g);
+            acc_pow2_slice(&mut w[base + 6..base + 13], cp * g.square());
         }
+        next_g += 2;
     }
+    if has_pad_mpc {
+        c_bnd += c[next_g];
+    }
+    acc_scaled_slice(&mut w[64..96], eq_bnd, c_bnd);
 }
 
 #[cfg(feature = "nonzk")]
@@ -1824,19 +1910,35 @@ pub(crate) fn build_rom_col_weights(
     g6: GuestGf128,
     g8_opt: Option<GuestGf128>,
     pc_g_opt: Option<(GuestGf128, GuestGf128)>,
+    has_pad_mpc: bool,
     eq6: &[GuestGf128],
     eq5: &[GuestGf128],
     eq3: &[GuestGf128],
-    eq_p16: &[GuestGf128],
+    eq_p32: &[GuestGf128],
     eq_bnd: &[GuestGf128],
     eq_hlo: &[GuestGf128],
     eq_hhi: &[GuestGf128],
     eq_hst: &[GuestGf128],
 ) -> Vec<GuestGf128> {
-    let mut w = vec![GuestGf128::ZERO; 256];
+    let mut w = vec![GuestGf128::ZERO; 1usize << ROM_ROW_LOG_BITS];
     build_rom_col_weights_into(
-        &mut w, c, g0, g2, g5, g6, g8_opt, pc_g_opt, eq6, eq5, eq3, eq_p16, eq_bnd, eq_hlo,
-        eq_hhi, eq_hst,
+        &mut w,
+        c,
+        g0,
+        g2,
+        g5,
+        g6,
+        g8_opt,
+        pc_g_opt,
+        has_pad_mpc,
+        eq6,
+        eq5,
+        eq3,
+        eq_p32,
+        eq_bnd,
+        eq_hlo,
+        eq_hhi,
+        eq_hst,
     );
     w
 }
@@ -1846,15 +1948,15 @@ pub(crate) fn acc_inline_rom_bits(
     inline_rom: &GuestPreprocessedRom,
     k_rom: usize,
     eq_k: &[GuestGf128],
-) -> [GuestGf128; 256] {
-    let mut bit_acc = [GuestGf128::ZERO; 256];
+) -> alloc::vec::Vec<GuestGf128> {
+    let mut bit_acc = alloc::vec![GuestGf128::ZERO; 1usize << ROM_ROW_LOG_BITS];
     for k in 0..k_rom {
         let ek = eq_k[k];
         if ek.is_zero() {
             continue;
         }
         let e = inline_rom.rom_entry_padded(k);
-        let words = pack_rom_row_bits(&e, inline_rom.dma_op(k as u16));
+        let words = pack_rom_row_bits(&e, inline_rom.dma_op(k as u32));
         for (chunk, &bits) in words.iter().enumerate() {
             let mut m = bits;
             let mut base = chunk << 6;
@@ -1882,6 +1984,42 @@ pub(crate) fn acc_inline_rom_bits(
     bit_acc
 }
 
+#[inline]
+pub(crate) fn cycle_bits_vec(idx: usize, log_cycles: usize) -> alloc::vec::Vec<GuestGf128> {
+    (0..log_cycles)
+        .map(|b| GuestGf128::from_bool(((idx >> b) & 1) != 0))
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn append_next_arch_first_rom_claim(
+    claims: &mut alloc::vec::Vec<crate::mosaic::GuestBitClaim>,
+    bc_addr_bits: usize,
+    next_after_end: Option<(u32, u32)>,
+    transcript: &mut GuestTranscript,
+) {
+    if let Some((next_mpc, next_arch_first_u32)) = next_after_end {
+        let mut r_next = [GuestGf128::ZERO; 5];
+        transcript.challenge_fill(&mut r_next);
+        let mut pt = alloc::vec::Vec::with_capacity(ROM_ROW_LOG_BITS + bc_addr_bits);
+        pt.extend_from_slice(&r_next);
+        // `arch_first_u32` sits at bits 160..192 = 0b0101_00000 inside each 512-bit ROM row.
+        pt.push(GuestGf128::ONE);
+        pt.push(GuestGf128::ZERO);
+        pt.push(GuestGf128::ONE);
+        pt.push(GuestGf128::ZERO);
+        for i in 0..bc_addr_bits {
+            pt.push(GuestGf128::from_bool(((next_mpc >> i) & 1) != 0));
+        }
+        let val = crate::field::mle_u32_bits(next_arch_first_u32, &r_next);
+        claims.push(crate::mosaic::GuestBitClaim {
+            comp_id: 0,
+            point: pt,
+            value: val,
+        });
+    }
+}
+
 #[cfg(feature = "nonzk")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1907,6 +2045,7 @@ fn verify_binary_shout(
         GuestGf128,
         GuestGf128,
     )>,
+    next_after_end: Option<(u32, u32)>,
     proof: &GuestBinaryShoutProof,
     rom_opening: Option<&GuestRomOpeningProof>,
     transcript: &mut GuestTranscript,
@@ -1922,10 +2061,11 @@ fn verify_binary_shout(
     let g5 = transcript.challenge_gf128();
     let g6 = transcript.challenge_gf128();
     let g0_2 = g0.square();
+    let g0_3 = g0_2 * g0;
     let g5_2 = g5.square();
 
     let mut group_claims = vec![
-        vs.bc_imm + g0 * vs.bc_meta + g0_2 * vs.bc_flags,
+        vs.bc_imm + g0 * vs.bc_meta_lo + g0_2 * vs.bc_meta_hi + g0_3 * vs.bc_flags,
         vs.pc_is_jalr_claim,
         vs.sh_micro_pc_claim + g2 * vs.sh_arch_first_claim,
         vs.init_mpc_claim,
@@ -1939,7 +2079,7 @@ fn verify_binary_shout(
         vs.r_pc.clone(),
         vs.r_sh.clone(),
         vec![GuestGf128::ZERO; log_cycles],
-        vec![GuestGf128::ONE; log_cycles],
+        cycle_bits_vec(vs.final_mpc_cycle, log_cycles),
         r_reg_idx_cyc.to_vec(),
         sh.r_shift_cyc.clone(),
         st.r_st_cyc_out.clone(),
@@ -1964,6 +2104,13 @@ fn verify_binary_shout(
             (g_in, g_out)
         },
     );
+    let has_pad_mpc = if let Some((pad_cyc, pad_claim)) = vs.pad_mpc_claim {
+        group_claims.push(pad_claim);
+        r_js.push(cycle_bits_vec(pad_cyc, log_cycles));
+        true
+    } else {
+        false
+    };
 
     let g_cnt = group_claims.len();
     if proof.group_fetch_evals.len() != g_cnt {
@@ -1992,8 +2139,8 @@ fn verify_binary_shout(
     let eq6 = eq_table(&vs.r_bit);
     let eq5 = eq_table(&vs.r_bit[0..5]);
     let eq3 = eq_table(r_reg_idx_bit);
-    let (r_p16, _) = pack16_point_and_scale();
-    let eq_p16 = eq_table(&r_p16);
+    let (r_p32, _) = pack32_point_and_scale();
+    let eq_p32 = eq_table(&r_p32);
     let eq_bnd = eq_table(&vs.r_boundary_bit);
     let eq_hlo = eq_table(&sh.r_hlo);
     let eq_hhi = eq_table(&sh.r_hhi);
@@ -2007,10 +2154,11 @@ fn verify_binary_shout(
         g6,
         g8_opt,
         pc_g_opt,
+        has_pad_mpc,
         &eq6,
         &eq5,
         &eq3,
-        &eq_p16,
+        &eq_p32,
         &eq_bnd,
         &eq_hlo,
         &eq_hhi,
@@ -2069,14 +2217,21 @@ fn verify_binary_shout(
         let mut point = Vec::with_capacity(ROM_ROW_LOG_BITS + bc_addr_bits);
         point.extend_from_slice(&r_b);
         point.extend_from_slice(&r_k);
+        let mut rom_claims = vec![GuestBitClaim {
+            comp_id: 0,
+            point,
+            value: rom_open.rom_point_eval,
+        }];
+        append_next_arch_first_rom_claim(
+            &mut rom_claims,
+            bc_addr_bits,
+            next_after_end,
+            transcript,
+        );
         verify_mosaic(
             &rom_layout,
             &hdr.rom_commitment,
-            &[GuestBitClaim {
-                comp_id: 0,
-                point,
-                value: rom_open.rom_point_eval,
-            }],
+            &rom_claims,
             &rom_open.mosaic_proof,
             transcript,
         )?;
@@ -2230,12 +2385,18 @@ fn verify_cpu_precompile_step(
         (GuestCoprocKind::Gf128Mul16, &pre.gf128_mul16_proof, ids.gf128_mul16),
         (GuestCoprocKind::Mul32x8, &pre.mul32_8_proof, ids.mul32_8),
         (GuestCoprocKind::NttBfly8, &pre.ntt_bfly8_proof, ids.ntt_bfly8),
+        (GuestCoprocKind::Blake3, &pre.blake3_proof, ids.blake3),
+        (GuestCoprocKind::Uint256, &pre.uint256_proof, ids.uint256),
     ] {
         if let (Some(ref cp), Some(cid)) = (cp_opt.as_ref(), cid_opt) {
             #[cfg(feature = "verifier_core_only")]
             if matches!(
                 kind,
-                GuestCoprocKind::Keccak | GuestCoprocKind::Mul32x8 | GuestCoprocKind::NttBfly8
+                GuestCoprocKind::Keccak
+                    | GuestCoprocKind::Mul32x8
+                    | GuestCoprocKind::NttBfly8
+                    | GuestCoprocKind::Blake3
+                    | GuestCoprocKind::Uint256
             ) {
                 return Err("coproc disabled in core-only verifier");
             }
@@ -2359,6 +2520,8 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
             || pre.gf128_mul16_proof.is_some() != p_cfg.gf128_mul16
             || pre.mul32_8_proof.is_some() != p_cfg.mul32_8
             || pre.ntt_bfly8_proof.is_some() != p_cfg.ntt_bfly8
+            || pre.blake3_proof.is_some() != p_cfg.blake3
+            || pre.uint256_proof.is_some() != p_cfg.uint256
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
@@ -2395,6 +2558,14 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
             .precompiles
             .as_ref()
             .and_then(|p| p.ntt_bfly8_proof.as_ref().map(|c| c.log_rows)),
+        blake3_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.blake3_proof.as_ref().map(|c| c.log_rows)),
+        uint256_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.uint256_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -2443,9 +2614,8 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
             vs_claims.direct_seg_evals[s],
         );
     }
-    let (r_p16, _) = pack16_point_and_scale();
-    let mut pt_next_mpc = r_p16.to_vec();
-    pt_next_mpc.push(GuestGf128::ZERO);
+    let (r_p32, _) = pack32_point_and_scale();
+    let mut pt_next_mpc = r_p32.to_vec();
     pt_next_mpc.push(GuestGf128::ZERO);
     push_word_claim(
         &mut mosaic_claims,
@@ -2454,9 +2624,8 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
         &vs_claims.r_pc,
         vs_claims.ctrl_next_mpc_claim,
     );
-    let mut pt_jalr_tgt = r_p16.to_vec();
+    let mut pt_jalr_tgt = r_p32.to_vec();
     pt_jalr_tgt.push(GuestGf128::ONE);
-    pt_jalr_tgt.push(GuestGf128::ZERO);
     push_word_claim(
         &mut mosaic_claims,
         7,
@@ -2642,6 +2811,7 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
         &store_claims,
         md_shout_ref,
         pc_shout_ref,
+        vs_boundaries.next_after_end,
         &proof.bytecode_shout,
         proof.rom_opening.as_ref(),
         &mut transcript,
@@ -2670,6 +2840,7 @@ pub fn verify_magnetar_guest(
         init_mpc: rom.entry_mpc,
         final_mpc: rom.halt_mpc,
         next_after_end: None,
+        active_pad: None,
     };
     let mut prep = verify_magnetar_guest_before_open(
         rom,
@@ -2707,6 +2878,7 @@ pub fn verify_magnetar_guest_committed_rom(
         init_mpc: rom_hdr.entry_mpc,
         final_mpc: rom_hdr.halt_mpc,
         next_after_end: None,
+        active_pad: None,
     };
     let mut prep = verify_magnetar_guest_before_open_with_rom_digest(
         GuestRomOracle::Committed(rom_hdr),
@@ -2811,6 +2983,7 @@ pub(crate) fn verify_committed_magnetar_guest_with_digests(
         init_mpc: rom.entry_mpc(),
         final_mpc: rom.halt_mpc(),
         next_after_end: None,
+        active_pad: None,
     };
     let end_regs_hash = hash_end_regs(&committed.end_regs);
     let mut prep = verify_magnetar_guest_before_open_with_rom_digest(

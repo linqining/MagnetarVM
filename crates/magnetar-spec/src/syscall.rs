@@ -17,3 +17,6 @@ pub const SYS_GF128_DOT16: u64 = 0x0104;
 pub const SYS_MUL32_8: u64 = 0x0105;
 pub const SYS_NTT_BFLY8: u64 = 0x0106;
 pub const SYS_GF128_MUL16: u64 = 0x0107;
+pub const SYS_BLAKE3_COMPRESS: u64 = 0x0108;
+pub const SYS_UINT256_MODMUL: u64 = 0x0109;
+pub const SYS_VERIFY_DEFERRED: u64 = 0x010A;

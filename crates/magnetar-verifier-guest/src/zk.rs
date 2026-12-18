@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use crate::bus::{TAG_MULDIV};
 use crate::field::{
     dot, eq_eval, eq_eval_bool, eq_table, eval_u64_with_eq6, fold_lsb_in_place,
-    frobenius_r_prime_and_c, inc_eval, lt_eval, mle_u16_bits, pack16_point_and_scale,
+    frobenius_r_prime_and_c, inc_eval, lt_eval, mle_u32_bits, pack32_point_and_scale,
 };
 use crate::ligerito::{
     GuestLigeritoCommitment,
@@ -28,6 +28,8 @@ use crate::r1cs::{
     MULDIV_BIT_EN, MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS, MULDIV_S2_LOG_ROWS, REG_ADDR_BITS,
     S1_LOG_ROWS, S2_LOG_ROWS, W_COPROC_CID,
 };
+#[cfg(not(feature = "verifier_core_only"))]
+use crate::r1cs::{eval_blake3_at, eval_uint256_at};
 use crate::proof_types::{
     GuestAddrBitsProof, GuestAddrVirtProof, GuestBinaryShoutProof, GuestBinaryTwistProof,
     GuestCommittedRomHeader, GuestCommittedZkProof, GuestCoprocBusHalfProof, GuestCoprocProof,
@@ -1174,8 +1176,8 @@ pub fn magnetar_mosaic_layout_zk(
     if ram_addr_bits == 0 || ram_addr_bits > 28 || ram_addr_bits % 4 != 0 {
         return Err("ram_addr_bits must be a multiple of 4 in 4..=28");
     }
-    if bc_addr_bits == 0 || bc_addr_bits > 16 || bc_addr_bits % 4 != 0 {
-        return Err("bc_addr_bits must be a multiple of 4 in 4..=16");
+    if bc_addr_bits == 0 || bc_addr_bits > 24 || bc_addr_bits % 4 != 0 {
+        return Err("bc_addr_bits must be a multiple of 4 in 4..=24");
     }
     let coproc_specs = [
         (coproc.muldiv_log_rows, MULDIV_ROW_LOG_BITS),
@@ -1186,6 +1188,8 @@ pub fn magnetar_mosaic_layout_zk(
         (coproc.gf128_mul16_log_rows, GuestCoprocKind::Gf128Mul16.row_log_bits()),
         (coproc.mul32_8_log_rows, GuestCoprocKind::Mul32x8.row_log_bits()),
         (coproc.ntt_bfly8_log_rows, GuestCoprocKind::NttBfly8.row_log_bits()),
+        (coproc.blake3_log_rows, GuestCoprocKind::Blake3.row_log_bits()),
+        (coproc.uint256_log_rows, GuestCoprocKind::Uint256.row_log_bits()),
     ];
     for &(opt, row_bits) in &coproc_specs {
         if let Some(l) = opt {
@@ -1240,7 +1244,8 @@ struct VirtualSpartanZkClaims {
     ram_old: ZkLin,
     shift_out: ZkLin,
     bc_imm: ZkLin,
-    bc_meta: ZkLin,
+    bc_meta_lo: ZkLin,
+    bc_meta_hi: ZkLin,
     bc_flags: ZkLin,
     ram_addr: ZkLin,
     bus_aux: Option<ZkLin>,
@@ -1251,9 +1256,11 @@ struct VirtualSpartanZkClaims {
     r_sh: Vec<GuestGf128>,
     sh_micro_pc_claim: ZkLin,
     sh_arch_first_claim: ZkLin,
-    r_boundary_bit: [GuestGf128; 4],
+    r_boundary_bit: [GuestGf128; 5],
     init_mpc_claim: GuestGf128,
+    final_mpc_cycle: usize,
     final_mpc_claim: GuestGf128,
+    pad_mpc_claim: Option<(usize, GuestGf128)>,
 }
 
 #[derive(Default)]
@@ -1375,7 +1382,7 @@ fn verify_vs_pc_zk(
     n: usize,
     t: usize,
     boundaries: GuestVirtualSpartanBoundaries,
-    c16_inv: GuestGf128,
+    c32_inv: GuestGf128,
     proof: &GuestVirtualSpartanProof,
     zk: &mut GuestZkVerifierCtx<'_>,
     transcript: &mut GuestTranscript,
@@ -1394,11 +1401,20 @@ fn verify_vs_pc_zk(
     let (w_pc_eval, end_sm_term, end_sa_term) =
         if let Some((end_sm, end_sa)) = boundaries.next_after_end {
             let eq_last = eq_eval_bool(&out.r_pc, t - 1);
-            (
-                eq_eval(&tau_pc, &out.r_pc),
-                eq_last.mul_u64(end_sm as u64),
-                eq_last.mul_u64(end_sa as u64),
-            )
+            if let Some((a, halt_mpc)) = boundaries.active_pad {
+                let eq_cut = eq_eval_bool(&out.r_pc, a - 1);
+                (
+                    eq_eval(&tau_pc, &out.r_pc),
+                    eq_cut.mul_u64((end_sm ^ halt_mpc) as u64) + eq_last.mul_u64(halt_mpc as u64),
+                    eq_cut.mul_u64(end_sa as u64),
+                )
+            } else {
+                (
+                    eq_eval(&tau_pc, &out.r_pc),
+                    eq_last.mul_u64(end_sm as u64),
+                    eq_last.mul_u64(end_sa as u64),
+                )
+            }
         } else {
             (
                 eq_eval(&tau_pc, &out.r_pc)
@@ -1408,7 +1424,7 @@ fn verify_vs_pc_zk(
             )
         };
     let d_sum_lin = zk.lin_sum(
-        end_sm_term + end_sa_term + GuestGf128::from_u128(1u128 << 15),
+        end_sm_term + end_sa_term + GuestGf128::from_u128(1u128 << 31),
         &[pc_lins[1], pc_lins[3], pc_lins[2], pc_lins[4]],
     );
     let mux_prod = zk.verify_product(pc_lins[0], d_sum_lin, transcript)?;
@@ -1436,11 +1452,11 @@ fn verify_vs_pc_zk(
     );
     zk.assert_eq_scaled(shift_final_lin, rhs_sh, inc_eval(&out.r_pc, &out.r_sh));
 
-    out.ctrl_next_mpc_claim = zk.lin_scale(pc_lins[1], c16_inv);
-    out.ctrl_jalr_tgt_claim = zk.lin_scale(pc_lins[2], c16_inv);
+    out.ctrl_next_mpc_claim = zk.lin_scale(pc_lins[1], c32_inv);
+    out.ctrl_jalr_tgt_claim = zk.lin_scale(pc_lins[2], c32_inv);
     out.pc_is_jalr_claim = pc_lins[0];
-    out.sh_micro_pc_claim = zk.lin_scale(sh_lins[0], c16_inv);
-    out.sh_arch_first_claim = zk.lin_scale(sh_lins[1], c16_inv);
+    out.sh_micro_pc_claim = zk.lin_scale(sh_lins[0], c32_inv);
+    out.sh_arch_first_claim = zk.lin_scale(sh_lins[1], c32_inv);
     Ok(())
 }
 
@@ -1465,6 +1481,11 @@ fn verify_virtual_spartan_with_boundaries_zk(
     }
     let n = log_cycles;
     let t = 1usize << n;
+    if let Some((a, _)) = boundaries.active_pad {
+        if a == 0 || a >= t || boundaries.next_after_end.is_none() {
+            return Err("invalid active_pad boundary parameters");
+        }
+    }
     let mut outer = SpartanOuterZkResult::default();
     verify_spartan_outer_zk(
         n,
@@ -1511,8 +1532,9 @@ fn verify_virtual_spartan_with_boundaries_zk(
         .bus_aux_eval
         .map(|v| zk.unblind_wire(v, b"vs-bus-aux", transcript))
         .transpose()?;
+    let bc_meta_hi_lin = zk.unblind_wire(proof.bc_meta_hi_eval, b"vs-bc-meta-hi", transcript)?;
 
-    let mut rhs_pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 18];
+    let mut rhs_pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 19];
     for s in 0..15 {
         rhs_pairs[s] = (seg_lins[s], m_comb[s]);
     }
@@ -1520,15 +1542,17 @@ fn verify_virtual_spartan_with_boundaries_zk(
     rhs_pairs[16] = (ram_addr_lin, m_comb[15] * out.r_bit[5]);
     let mut nrhs = 17usize;
     if let Some(ba_lin) = bus_aux_lin {
-        rhs_pairs[17] = (ba_lin, m_comb[16]);
-        nrhs = 18;
+        rhs_pairs[nrhs] = (ba_lin, m_comb[16]);
+        nrhs += 1;
     }
+    rhs_pairs[nrhs] = (bc_meta_hi_lin, m_comb[17]);
+    nrhs += 1;
     let rhs_lin = zk.lin_comb(GuestGf128::ZERO, &rhs_pairs[..nrhs]);
     zk.assert_eq(inner_final_lin, rhs_lin);
 
-    let (_, c16) = pack16_point_and_scale();
-    let c16_inv = c16.inv().unwrap();
-    verify_vs_pc_zk(n, t, boundaries, c16_inv, proof, zk, transcript, out)?;
+    let (_, c32) = pack32_point_and_scale();
+    let c32_inv = c32.inv().unwrap();
+    verify_vs_pc_zk(n, t, boundaries, c32_inv, proof, zk, transcript, out)?;
 
     transcript.challenge_fill(&mut out.r_boundary_bit);
     out.r_cyc = outer.r_cyc;
@@ -1539,12 +1563,17 @@ fn verify_virtual_spartan_with_boundaries_zk(
     out.ram_old = seg_lins[11];
     out.shift_out = seg_lins[12];
     out.bc_imm = seg_lins[13];
-    out.bc_meta = seg_lins[14];
+    out.bc_meta_lo = seg_lins[14];
+    out.bc_meta_hi = bc_meta_hi_lin;
     out.bc_flags = bc_flags_lin;
     out.ram_addr = ram_addr_lin;
     out.bus_aux = bus_aux_lin;
-    out.init_mpc_claim = mle_u16_bits(boundaries.init_mpc, &out.r_boundary_bit);
-    out.final_mpc_claim = mle_u16_bits(boundaries.final_mpc, &out.r_boundary_bit);
+    out.init_mpc_claim = mle_u32_bits(boundaries.init_mpc, &out.r_boundary_bit);
+    out.final_mpc_cycle = boundaries.active_pad.map_or(t - 1, |(a, _)| a - 1);
+    out.final_mpc_claim = mle_u32_bits(boundaries.final_mpc, &out.r_boundary_bit);
+    out.pad_mpc_claim = boundaries
+        .active_pad
+        .map(|(a, hm)| (a, mle_u32_bits(hm, &out.r_boundary_bit)));
     Ok(())
 }
 
@@ -2353,7 +2382,7 @@ fn verify_coproc_half_bus_zk(
 
     let bus_init_lin = leaf_h_lin.add_pub(const_term);
     let bus_col_bits = kind.bus_col_log_bits();
-    let mut r_col_bus = [GuestGf128::ZERO; 16];
+    let mut r_col_bus = [GuestGf128::ZERO; 24];
     let bus_flin = zk.verify_sumcheck_slice(
         &half.bus_col_proof,
         bus_init_lin,
@@ -2376,7 +2405,7 @@ fn verify_coproc_half_bus_zk(
     zk.assert_eq_scaled(bus_flin, bus_col_lin, w_col_eval);
 
     let row_log_bits = kind.row_log_bits();
-    let mut pad_bus = [GuestGf128::ZERO; 16];
+    let mut pad_bus = [GuestGf128::ZERO; 24];
     claims.push_pair(comp_id, &pad_bus[..row_log_bits], r_row, en_row_lin);
     pad_bus[..bus_col_bits].copy_from_slice(&r_col_bus[..bus_col_bits]);
     claims.push_pair(comp_id, &pad_bus[..row_log_bits], r_row, bus_col_lin);
@@ -2431,6 +2460,10 @@ fn verify_coproc_bus_zk(
     );
     let c_const = match &eval_mode {
         CoprocMatrixEval::Sha256 { c_const } => *c_const,
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Blake3 { c_const } => *c_const,
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Uint256 { c_const } => *c_const,
         CoprocMatrixEval::Comb(comb) => comb.c_const,
     };
     let row_log_bits = kind.row_log_bits();
@@ -2446,6 +2479,14 @@ fn verify_coproc_bus_zk(
     let m_eval = match eval_mode {
         CoprocMatrixEval::Sha256 { .. } => {
             eval_sha256_at(&outer.r_row_1, &outer.r_row_2, &r_col, &outer.alpha)
+        }
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Blake3 { .. } => {
+            eval_blake3_at(&outer.r_row_1, &outer.r_row_2, &r_col, &outer.alpha)
+        }
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Uint256 { .. } => {
+            eval_uint256_at(&outer.r_row_1, &outer.r_row_2, &r_col, &outer.alpha)
         }
         CoprocMatrixEval::Comb(comb) => comb.eval_at(&r_col),
     };
@@ -2501,6 +2542,7 @@ struct ShoutWeightsCtx {
     g6: GuestGf128,
     g8_opt: Option<GuestGf128>,
     pc_g_opt: Option<(GuestGf128, GuestGf128)>,
+    has_pad_mpc: bool,
     eq_buf: Vec<GuestGf128>,
 }
 
@@ -2519,15 +2561,16 @@ impl ShoutWeightsCtx {
         g6: GuestGf128,
         g8_opt: Option<GuestGf128>,
         pc_g_opt: Option<(GuestGf128, GuestGf128)>,
+        has_pad_mpc: bool,
     ) -> Self {
-        let (r_p16, _) = pack16_point_and_scale();
-        let mut eq_buf = vec![GuestGf128::ZERO; 188];
+        let (r_p32, _) = pack32_point_and_scale();
+        let mut eq_buf = vec![GuestGf128::ZERO; 220];
         let mut off = 0usize;
         for r in [
             &vs.r_bit[..],
             &vs.r_bit[0..5],
             r_reg_idx_bit,
-            &r_p16[..],
+            &r_p32[..],
             &vs.r_boundary_bit[..],
             &sh.r_hlo[..],
             &sh.r_hhi[..],
@@ -2545,13 +2588,14 @@ impl ShoutWeightsCtx {
             g6,
             g8_opt,
             pc_g_opt,
+            has_pad_mpc,
             eq_buf,
         }
     }
 
     #[inline(never)]
     fn fill_unit(&self, w: &mut [GuestGf128], g: usize, lam_g: GuestGf128) {
-        let mut c_vec = [GuestGf128::ZERO; 11];
+        let mut c_vec = [GuestGf128::ZERO; 12];
         c_vec[g] = lam_g;
         let b = &self.eq_buf;
         crate::vm_verify::build_rom_col_weights_into(
@@ -2563,14 +2607,15 @@ impl ShoutWeightsCtx {
             self.g6,
             self.g8_opt,
             self.pc_g_opt,
+            self.has_pad_mpc,
             &b[0..64],
             &b[64..96],
             &b[96..104],
-            &b[104..120],
-            &b[120..136],
-            &b[136..152],
-            &b[152..184],
-            &b[184..188],
+            &b[104..136],
+            &b[136..168],
+            &b[168..184],
+            &b[184..216],
+            &b[216..220],
         );
     }
 }
@@ -2589,10 +2634,9 @@ fn verify_shout_inline_zk(
     let g_cnt = wctx.g_cnt;
     let eq_k = eq_table(r_k);
     let bit_acc = crate::vm_verify::acc_inline_rom_bits(inline_rom, k_rom, &eq_k);
-    let mut wg = [GuestGf128::ZERO; 256];
-    let mut pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 11];
+    let mut wg = vec![GuestGf128::ZERO; 1usize << ROM_ROW_LOG_BITS];
+    let mut pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 12];
     for g in 0..g_cnt {
-        wg.fill(GuestGf128::ZERO);
         wctx.fill_unit(&mut wg, g, lams[g]);
         pairs[g] = (fetch_lins[g], crate::field::dot(&bit_acc, &wg));
     }
@@ -2607,6 +2651,7 @@ fn verify_shout_committed_zk(
     hdr: &crate::proof_types::GuestCommittedRomHeader,
     rom_open: &GuestRomOpeningProof,
     bc_addr_bits: usize,
+    next_after_end: Option<(u32, u32)>,
     r_k: &[GuestGf128],
     lams: &[GuestGf128],
     fetch_lins: &[ZkLin],
@@ -2626,8 +2671,8 @@ fn verify_shout_committed_zk(
         transcript,
     )?;
     let eq_rb = eq_table(&r_b);
-    let mut wg = vec![GuestGf128::ZERO; 256];
-    let mut pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 11];
+    let mut wg = vec![GuestGf128::ZERO; 1usize << ROM_ROW_LOG_BITS];
+    let mut pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 12];
     for g in 0..g_cnt {
         wctx.fill_unit(&mut wg, g, lams[g]);
         pairs[g] = (fetch_lins[g], dot(&wg, &eq_rb));
@@ -2639,14 +2684,21 @@ fn verify_shout_committed_zk(
     let mut point = Vec::with_capacity(ROM_ROW_LOG_BITS + bc_addr_bits);
     point.extend_from_slice(&r_b);
     point.extend_from_slice(r_k);
+    let mut rom_claims = vec![GuestBitClaim {
+        comp_id: 0,
+        point,
+        value: rom_open.rom_point_eval,
+    }];
+    crate::vm_verify::append_next_arch_first_rom_claim(
+        &mut rom_claims,
+        bc_addr_bits,
+        next_after_end,
+        transcript,
+    );
     verify_mosaic(
         &rom_layout,
         &hdr.rom_commitment,
-        &[GuestBitClaim {
-            comp_id: 0,
-            point,
-            value: rom_open.rom_point_eval,
-        }],
+        &rom_claims,
         &rom_open.mosaic_proof,
         transcript,
     )
@@ -2677,6 +2729,7 @@ fn verify_binary_shout_zk(
         ZkLin,
         ZkLin,
     )>,
+    next_after_end: Option<(u32, u32)>,
     proof: &GuestBinaryShoutProof,
     rom_opening: Option<&GuestRomOpeningProof>,
     zk: &mut GuestZkVerifierCtx<'_>,
@@ -2694,12 +2747,12 @@ fn verify_binary_shout_zk(
     let g5 = transcript.challenge_gf128();
     let g6 = transcript.challenge_gf128();
 
-    let g0_lin = comb_pow_lins(zk, &[vs.bc_imm, vs.bc_meta, vs.bc_flags], g0);
+    let g0_lin = comb_pow_lins(zk, &[vs.bc_imm, vs.bc_meta_lo, vs.bc_meta_hi, vs.bc_flags], g0);
     let g2_lin = comb_pow_lins(zk, &[vs.sh_micro_pc_claim, vs.sh_arch_first_claim], g2);
     let g5_lin = comb_pow_lins(zk, reg_idx_lins, g5);
     let g6_lin = comb_pow_lins(zk, &[sh.q_lo_lin, sh.q_hi_lin], g6);
 
-    let mut group_lins = [(ZkLin::ZERO); 11];
+    let mut group_lins = [(ZkLin::ZERO); 12];
     group_lins[..8].copy_from_slice(&[
         g0_lin,
         vs.pc_is_jalr_claim,
@@ -2710,18 +2763,21 @@ fn verify_binary_shout_zk(
         g6_lin,
         st.q_st_lin,
     ]);
-    let mut const_cycs = vec![GuestGf128::ZERO; 2 * log_cycles];
-    const_cycs[log_cycles..].fill(GuestGf128::ONE);
-    let (zero_cyc, one_cyc) = const_cycs.split_at(log_cycles);
-    let mut r_js: [&[GuestGf128]; 11] = [
+    let zero_cyc = vec![GuestGf128::ZERO; log_cycles];
+    let final_cyc = crate::vm_verify::cycle_bits_vec(vs.final_mpc_cycle, log_cycles);
+    let pad_cyc_opt = vs
+        .pad_mpc_claim
+        .map(|(a, _)| crate::vm_verify::cycle_bits_vec(a, log_cycles));
+    let mut r_js: [&[GuestGf128]; 12] = [
         &vs.r_cyc,
         &vs.r_pc,
         &vs.r_sh,
-        zero_cyc,
-        one_cyc,
+        &zero_cyc,
+        &final_cyc,
         r_reg_idx_cyc,
         &sh.r_shift_cyc,
         &st.r_st_cyc_out,
+        &[],
         &[],
         &[],
         &[],
@@ -2748,13 +2804,21 @@ fn verify_binary_shout_zk(
             (g_in, g_out)
         },
     );
+    let has_pad_mpc = if let (Some((_, pad_claim)), Some(ref pad_cyc)) = (vs.pad_mpc_claim, &pad_cyc_opt) {
+        group_lins[g_cnt] = ZkLin::public(pad_claim);
+        r_js[g_cnt] = pad_cyc.as_slice();
+        g_cnt += 1;
+        true
+    } else {
+        false
+    };
 
     if proof.group_fetch_evals.len() != g_cnt {
         return Err("shout group count mismatch");
     }
-    let mut lams = [GuestGf128::ZERO; 11];
+    let mut lams = [GuestGf128::ZERO; 12];
     transcript.challenge_fill(&mut lams[..g_cnt]);
-    let mut pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 11];
+    let mut pairs = [(ZkLin::ZERO, GuestGf128::ZERO); 12];
     for g in 0..g_cnt {
         pairs[g] = (group_lins[g], lams[g]);
     }
@@ -2768,7 +2832,7 @@ fn verify_binary_shout_zk(
         &mut r_k,
         transcript,
     )?;
-    let mut fetch_lins = [ZkLin::ZERO; 11];
+    let mut fetch_lins = [ZkLin::ZERO; 12];
     zk.unblind_into(&mut fetch_lins[..g_cnt], &proof.group_fetch_evals, b"shout-fetch-evals", transcript)?;
 
     let wctx = ShoutWeightsCtx::new(
@@ -2783,6 +2847,7 @@ fn verify_binary_shout_zk(
         g6,
         g8_opt,
         pc_g_opt,
+        has_pad_mpc,
     );
 
     if let GuestRomOracle::Inline(inline_rom) = rom {
@@ -2801,7 +2866,7 @@ fn verify_binary_shout_zk(
         );
     }
 
-    let mut mus = [GuestGf128::ZERO; 11];
+    let mut mus = [GuestGf128::ZERO; 12];
     transcript.challenge_fill(&mut mus[..g_cnt]);
     for g in 0..g_cnt {
         pairs[g] = (fetch_lins[g], mus[g]);
@@ -2838,6 +2903,7 @@ fn verify_binary_shout_zk(
             hdr,
             rom_open,
             bc_addr_bits,
+            next_after_end,
             &r_k,
             &lams,
             &fetch_lins,
@@ -3076,8 +3142,8 @@ fn verify_step_precompiles_zk(
         &mut cpu_out,
     )?;
 
-    let mut in_roots = [ZkLin::ZERO; 7];
-    let mut out_roots = [ZkLin::ZERO; 7];
+    let mut in_roots = [ZkLin::ZERO; 9];
+    let mut out_roots = [ZkLin::ZERO; 9];
     let mut nc = 0usize;
     for (opt_cp, opt_cid, kind) in [
         (&pre.sha256_proof, ids.sha256, GuestCoprocKind::Sha256),
@@ -3087,12 +3153,18 @@ fn verify_step_precompiles_zk(
         (&pre.gf128_mul16_proof, ids.gf128_mul16, GuestCoprocKind::Gf128Mul16),
         (&pre.mul32_8_proof, ids.mul32_8, GuestCoprocKind::Mul32x8),
         (&pre.ntt_bfly8_proof, ids.ntt_bfly8, GuestCoprocKind::NttBfly8),
+        (&pre.blake3_proof, ids.blake3, GuestCoprocKind::Blake3),
+        (&pre.uint256_proof, ids.uint256, GuestCoprocKind::Uint256),
     ] {
         if let (Some(cp), Some(cid)) = (opt_cp.as_ref(), opt_cid) {
             #[cfg(feature = "verifier_core_only")]
             if matches!(
                 kind,
-                GuestCoprocKind::Keccak | GuestCoprocKind::Mul32x8 | GuestCoprocKind::NttBfly8
+                GuestCoprocKind::Keccak
+                    | GuestCoprocKind::Mul32x8
+                    | GuestCoprocKind::NttBfly8
+                    | GuestCoprocKind::Blake3
+                    | GuestCoprocKind::Uint256
             ) {
                 return Err("coproc disabled in core-only verifier");
             }
@@ -3180,6 +3252,8 @@ fn check_zk_proof_config(
             || pre.gf128_mul16_proof.is_some() != p_cfg.gf128_mul16
             || pre.mul32_8_proof.is_some() != p_cfg.mul32_8
             || pre.ntt_bfly8_proof.is_some() != p_cfg.ntt_bfly8
+            || pre.blake3_proof.is_some() != p_cfg.blake3
+            || pre.uint256_proof.is_some() != p_cfg.uint256
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
@@ -3216,6 +3290,14 @@ fn check_zk_proof_config(
             .precompiles
             .as_ref()
             .and_then(|p| p.ntt_bfly8_proof.as_ref().map(|c| c.log_rows)),
+        blake3_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.blake3_proof.as_ref().map(|c| c.log_rows)),
+        uint256_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.uint256_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     })
 }
@@ -3311,10 +3393,10 @@ pub(crate) fn verify_magnetar_zk_with_hook(
         for s in 0..8 {
             mosaic_claims.push_pair(s, &vs_zk.r_bit, &vs_zk.r_cyc, vs_zk.direct_seg_lins[s]);
         }
-        let (r_p16, _) = pack16_point_and_scale();
-        let pt_next_mpc = [r_p16[0], r_p16[1], r_p16[2], r_p16[3], GuestGf128::ZERO, GuestGf128::ZERO];
+        let (r_p32, _) = pack32_point_and_scale();
+        let pt_next_mpc = [r_p32[0], r_p32[1], r_p32[2], r_p32[3], r_p32[4], GuestGf128::ZERO];
         mosaic_claims.push_pair(7, &pt_next_mpc, &vs_zk.r_pc, vs_zk.ctrl_next_mpc_claim);
-        let pt_jalr_tgt = [r_p16[0], r_p16[1], r_p16[2], r_p16[3], GuestGf128::ONE, GuestGf128::ZERO];
+        let pt_jalr_tgt = [r_p32[0], r_p32[1], r_p32[2], r_p32[3], r_p32[4], GuestGf128::ONE];
         mosaic_claims.push_pair(7, &pt_jalr_tgt, &vs_zk.r_pc, vs_zk.ctrl_jalr_tgt_claim);
 
         let mut r_reg_idx_bit = [GuestGf128::ZERO; 3];
@@ -3348,6 +3430,7 @@ pub(crate) fn verify_magnetar_zk_with_hook(
             &r_reg_idx_bit,
             &r_reg_idx_cyc,
             &reg_idx_lins,
+            vs_boundaries.next_after_end,
             proof,
             &mut zk,
             &mut mosaic_claims,
@@ -3565,6 +3648,7 @@ fn verify_routers_coprocs_shout_zk(
     r_reg_idx_bit: &[GuestGf128],
     r_reg_idx_cyc: &[GuestGf128],
     reg_idx_lins: &[ZkLin; 3],
+    next_after_end: Option<(u32, u32)>,
     proof: &GuestMagnetarZkProof,
     zk: &mut GuestZkVerifierCtx<'_>,
     mosaic_claims: &mut ZkMosaicClaims,
@@ -3649,6 +3733,7 @@ fn verify_routers_coprocs_shout_zk(
             pre_shout.out_tag,
             pre_shout.out_beat,
         )),
+        next_after_end,
         &proof.bytecode_shout,
         proof.rom_opening.as_ref(),
         zk,
@@ -3672,6 +3757,7 @@ pub fn verify_magnetar_zk_guest(
         init_mpc: rom.entry_mpc,
         final_mpc: rom.halt_mpc,
         next_after_end: None,
+        active_pad: None,
     };
     verify_magnetar_zk_with_digests(
         GuestRomOracle::Inline(rom),
@@ -3815,6 +3901,7 @@ pub(crate) fn verify_committed_magnetar_zk_guest_with_digests(
         init_mpc: rom.entry_mpc(),
         final_mpc: rom.halt_mpc(),
         next_after_end: None,
+        active_pad: None,
     };
     let pub_out_hash = hash_pub_out_words(&committed.pub_out_words);
     verify_magnetar_zk_with_digests(
@@ -3866,6 +3953,7 @@ pub fn verify_magnetar_zk_guest_committed_rom(
         init_mpc: rom_hdr.entry_mpc,
         final_mpc: rom_hdr.halt_mpc,
         next_after_end: None,
+        active_pad: None,
     };
     verify_magnetar_zk_with_digests(
         GuestRomOracle::Committed(rom_hdr),

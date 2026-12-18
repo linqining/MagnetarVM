@@ -21,6 +21,7 @@
 //! client.verify(&vk, &bundle).unwrap();
 //! ```
 
+pub mod distributed;
 pub mod evm;
 
 use magnetar_fast::continuation::{
@@ -224,6 +225,12 @@ impl ProvingKey {
         self.initial_ram_digest
     }
 
+    /// Canonical 32-byte verifying-key digest (`SHA256("magnetar-vk-v1" || rom_digest || initial_ram_digest)`)
+    /// used to identify this program inside deferred proof composition (`SYS_VERIFY_DEFERRED`).
+    pub fn vk_digest(&self) -> [u8; 32] {
+        compute_vk_digest(&self.rom_digest, &self.initial_ram_digest)
+    }
+
     /// Access the underlying `PreprocessedRom`.
     pub fn rom(&self) -> &PreprocessedRom {
         &self.rom
@@ -270,6 +277,12 @@ impl VerifyingKey {
     /// 32-byte SHA-256 digest of the sparse initial RAM.
     pub fn initial_ram_digest(&self) -> [u8; 32] {
         self.initial_ram_digest
+    }
+
+    /// Canonical 32-byte verifying-key digest (`SHA256("magnetar-vk-v1" || rom_digest || initial_ram_digest)`)
+    /// used to identify this program inside deferred proof composition (`SYS_VERIFY_DEFERRED`).
+    pub fn vk_digest(&self) -> [u8; 32] {
+        compute_vk_digest(&self.rom_digest, &self.initial_ram_digest)
     }
 
     /// Access the underlying `PreprocessedRom`.
@@ -453,6 +466,94 @@ pub struct ExecutionSummary {
     pub public_outputs: PublicOutputs,
     pub executed_cycles: usize,
     pub log_cycles: usize,
+    /// Captured guest stdout (`SYS_WRITE` to `fd = 1`).
+    pub stdout: Vec<u8>,
+    /// Captured guest stderr (`SYS_WRITE` to `fd = 2`).
+    pub stderr: Vec<u8>,
+    /// Ordered `(vk_digest, pub_io_digest)` deferred verification claims emitted via `SYS_VERIFY_DEFERRED`.
+    pub deferred_claims: Vec<([u8; 32], [u8; 32])>,
+}
+
+impl ExecutionSummary {
+    /// Lossy UTF-8 view of captured guest stdout (`fd = 1`).
+    pub fn stdout_str(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// Lossy UTF-8 view of captured guest stderr (`fd = 2`).
+    pub fn stderr_str(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+/// Domain separator for canonical verifying-key digests.
+pub const VK_DIGEST_DOMAIN: &[u8] = b"magnetar-vk-v1";
+/// Domain separator for chaining deferred inner proof claims (`magnetar_guest::io::verify_deferred`).
+pub const DEFERRED_CHAIN_DOMAIN: &[u8] = b"magnetar-deferred-v1";
+/// Domain separator for binding `(user_public_outputs, deferred_acc)` into outer `SYS_COMMIT`.
+pub const COMPOSED_IO_DOMAIN: &[u8] = b"magnetar-composed-io-v1";
+
+/// Compute canonical 32-byte VK digest `SHA256("magnetar-vk-v1" || rom_digest || initial_ram_digest)`.
+pub fn compute_vk_digest(rom_digest_bytes: &[u8; 32], initial_ram_digest: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(VK_DIGEST_DOMAIN);
+    h.update(rom_digest_bytes);
+    h.update(initial_ram_digest);
+    h.finalize().into()
+}
+
+/// Recompute the exact SHA-256 deferred-verification accumulator matching `magnetar_guest::io::verify_deferred`.
+pub fn compute_deferred_accumulator(claims: &[([u8; 32], [u8; 32])]) -> [u8; 32] {
+    let mut acc = [0u8; 32];
+    for (vk_d, io_d) in claims {
+        let mut h = Sha256::new();
+        h.update(DEFERRED_CHAIN_DOMAIN);
+        h.update(acc);
+        h.update(vk_d);
+        h.update(io_d);
+        acc = h.finalize().into();
+    }
+    acc
+}
+
+/// Recompute the exact outer `SYS_COMMIT` digest matching `magnetar_guest::io::commit_composed`.
+pub fn compute_composed_io_digest(
+    user_public_io_digest: &[u8; 32],
+    deferred_acc: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(COMPOSED_IO_DOMAIN);
+    h.update(user_public_io_digest);
+    h.update(deferred_acc);
+    h.finalize().into()
+}
+
+/// One verified inner proof bundled into a [`ComposedProof`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ComposedInnerProof {
+    pub vk: VerifyingKey,
+    pub proof: ProofBundle,
+}
+
+/// Composed MagnetarVM proof binding an outer guest proof that invokes `verify_deferred` /
+/// `commit_composed` together with all referenced inner proofs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ComposedProof {
+    pub outer_proof: ProofBundle,
+    pub user_public_outputs: PublicOutputs,
+    pub inner_proofs: Vec<ComposedInnerProof>,
+}
+
+impl ComposedProof {
+    /// Serialize this composed proof bundle to bytes (`bincode`).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SdkError> {
+        Ok(bincode::serialize(self)?)
+    }
+
+    /// Deserialize a composed proof bundle from bytes (`bincode`).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SdkError> {
+        Ok(bincode::deserialize(bytes)?)
+    }
 }
 
 /// Underlying cryptographic proof variant inside a [`ProofBundle`].
@@ -675,7 +776,87 @@ impl ProverClient {
             public_outputs: PublicOutputs::from_u64s(pub_words),
             executed_cycles: seg.trace.executed_cycles,
             log_cycles,
+            stdout: seg.trace.stdout,
+            stderr: seg.trace.stderr,
+            deferred_claims: seg.trace.deferred_claims,
         })
+    }
+
+    /// Execute and prove an outer guest that defers verification of `inner_proofs` via
+    /// `SYS_VERIFY_DEFERRED` (`magnetar_guest::io::verify_deferred`) and commits
+    /// `commit_composed(user_public_outputs)`.
+    ///
+    /// Verifies every inner proof, confirms that the outer guest's emitted `deferred_claims`
+    /// match `inner_proofs` in exact order, confirms the outer guest's `SYS_COMMIT` matches
+    /// `compute_composed_io_digest(user_public_outputs, deferred_acc)`, and proves the outer guest.
+    pub fn prove_composed(
+        &self,
+        outer_pk: &ProvingKey,
+        outer_stdin: &StdinBuilder,
+        user_public_outputs: PublicOutputs,
+        inner_proofs: Vec<ComposedInnerProof>,
+        zk: bool,
+        seed: Option<[u8; 32]>,
+    ) -> Result<ComposedProof, SdkError> {
+        let mut expected_claims = Vec::with_capacity(inner_proofs.len());
+        for inner in &inner_proofs {
+            self.verify(&inner.vk, &inner.proof)?;
+            expected_claims.push((inner.vk.vk_digest(), *inner.proof.public_outputs.as_bytes()));
+        }
+
+        let exec = self.execute(outer_pk, outer_stdin)?;
+        if exec.deferred_claims != expected_claims {
+            return Err(SdkError::Verify(
+                "outer guest SYS_VERIFY_DEFERRED claims do not match supplied inner_proofs",
+            ));
+        }
+        let acc = compute_deferred_accumulator(&expected_claims);
+        let expected_commit = compute_composed_io_digest(user_public_outputs.as_bytes(), &acc);
+        if exec.public_outputs.as_bytes() != &expected_commit {
+            return Err(SdkError::Verify(
+                "outer guest SYS_COMMIT does not match composed_io_digest(user_public_outputs, deferred_acc)",
+            ));
+        }
+
+        let mut builder = self.prove(outer_pk, outer_stdin);
+        if zk {
+            builder = builder.zk();
+        }
+        if let Some(s) = seed {
+            builder = builder.seed(s);
+        }
+        let outer_proof = builder.run()?;
+        Ok(ComposedProof {
+            outer_proof,
+            user_public_outputs,
+            inner_proofs,
+        })
+    }
+
+    /// Verify a [`ComposedProof`] end-to-end:
+    /// 1. Verify every inner proof against its [`VerifyingKey`].
+    /// 2. Recompute the exact `deferred_acc` SHA-256 chain from the verified `(vk_digest, pub_io)` pairs.
+    /// 3. Verify that `outer_proof.public_outputs == compute_composed_io_digest(user_public_outputs, deferred_acc)`.
+    /// 4. Verify `outer_proof` against `outer_vk`.
+    pub fn verify_composed(
+        &self,
+        outer_vk: &VerifyingKey,
+        composed: &ComposedProof,
+    ) -> Result<(), SdkError> {
+        let mut claims = Vec::with_capacity(composed.inner_proofs.len());
+        for inner in &composed.inner_proofs {
+            self.verify(&inner.vk, &inner.proof)?;
+            claims.push((inner.vk.vk_digest(), *inner.proof.public_outputs.as_bytes()));
+        }
+        let deferred_acc = compute_deferred_accumulator(&claims);
+        let expected_outer_commit =
+            compute_composed_io_digest(composed.user_public_outputs.as_bytes(), &deferred_acc);
+        if composed.outer_proof.public_outputs.as_bytes() != &expected_outer_commit {
+            return Err(SdkError::Verify(
+                "composed outer proof SYS_COMMIT digest mismatch against verified inner claims",
+            ));
+        }
+        self.verify(outer_vk, &composed.outer_proof)
     }
 
     /// Profile virtual cycles by instruction category and ELF `.symtab` function symbol.
@@ -1948,5 +2129,219 @@ mod tests {
                 .expect("cvk restore");
         assert_eq!(cvk.leaf_verifier_rom_digest(), cvk_restored.leaf_verifier_rom_digest());
         assert_eq!(cvk.join_verifier_rom_digest(), cvk_restored.join_verifier_rom_digest());
+    }
+
+    #[test]
+    fn sdk_in_guest_proof_composition_two_inner_proofs_and_tamper() {
+        use magnetar_spec::syscall::{SYS_COMMIT, SYS_EXIT, SYS_HINT, SYS_SHA256_COMPRESS, SYS_VERIFY_DEFERRED};
+        use magnetar_spec::{Instruction, Op};
+
+        let enc = |op: Op, rd: u8, rs1: u8, rs2: u8, imm: i64| -> u32 {
+            Instruction { op, rd, rs1, rs2, imm, shamt: 0 }.encode()
+        };
+
+        let client = ProverClient::new();
+
+        // Inner program A: reads 1 hint word x, commits [x, x+1, 0, 0]
+        let mk_inner = |delta: i64| -> (ProvingKey, VerifyingKey) {
+            let rom_base = 0x1000u64;
+            let ram_base = 0x1000_0000u64;
+            let prog = vec![
+                enc(Op::Lui, 5, 0, 0, ram_base as i64),
+                enc(Op::Addi, 17, 0, 0, SYS_HINT as i64),
+                enc(Op::Ecall, 0, 0, 0, 0),
+                enc(Op::Sd, 0, 5, 10, 0),
+                enc(Op::Addi, 11, 10, 0, delta),
+                enc(Op::Sd, 0, 5, 11, 8),
+                enc(Op::Add, 10, 5, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64),
+                enc(Op::Ecall, 0, 0, 0, 0),
+                enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64),
+                enc(Op::Ecall, 0, 0, 0, 0),
+            ];
+            let cfg = MachineConfig {
+                entry: rom_base,
+                rom_base,
+                ram_base,
+                ram_size: 1 << 11,
+                stack_top: ram_base + (1 << 11),
+                max_cycles: 512,
+            };
+            client
+                .setup_program(&ProgramImage::new(rom_base, prog), &cfg, 8, SparseInitialRam::new())
+                .unwrap()
+        };
+
+        let (pk_a, vk_a) = mk_inner(1);
+        let (pk_b, vk_b) = mk_inner(7);
+        assert_ne!(vk_a.vk_digest(), vk_b.vk_digest());
+
+        let mut in_a = StdinBuilder::new();
+        in_a.write_u64(100);
+        let proof_a = client.prove(&pk_a, &in_a).zk().seed([0xA1; 32]).run().unwrap();
+
+        let mut in_b = StdinBuilder::new();
+        in_b.write_u64(200);
+        let proof_b = client.prove(&pk_b, &in_b).zk().seed([0xB2; 32]).run().unwrap();
+
+        // Outer guest:
+        // Initial RAM holds:
+        //   offset 0..32:   vk_a.vk_digest()
+        //   offset 32..64:  proof_a.public_outputs
+        //   offset 64..96:  vk_b.vk_digest()
+        //   offset 96..128: proof_b.public_outputs
+        //   offset 128..160: SHA-256 initial IV (big-endian u32 words) for in-guest hash!
+        //   offset 192..256: padded SHA-256 block 1 (for acc1), etc.
+        // We prove inside the outer RV64IM guest that it emits SYS_VERIFY_DEFERRED for both
+        // inner proofs AND compresses the final composed digest via SYS_SHA256_COMPRESS + SYS_COMMIT!
+        let vka_d = vk_a.vk_digest();
+        let ioa_d = *proof_a.public_outputs.as_bytes();
+        let vkb_d = vk_b.vk_digest();
+        let iob_d = *proof_b.public_outputs.as_bytes();
+        let user_pub = PublicOutputs::from_digest(Sha256::digest(b"aggregated-user-result").into());
+
+        // Build exact SHA-256 blocks for `SHA256(COMPOSED_IO_DOMAIN || user_pub || acc2)`
+        // (87 bytes = 2 SHA-256 blocks) AND verify inside guest via SYS_SHA256_COMPRESS!
+        let acc2 = compute_deferred_accumulator(&[(vka_d, ioa_d), (vkb_d, iob_d)]);
+        let mut msg = Vec::new();
+        msg.extend_from_slice(COMPOSED_IO_DOMAIN);
+        msg.extend_from_slice(user_pub.as_bytes());
+        msg.extend_from_slice(&acc2);
+        let bit_len = (msg.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        assert_eq!(msg.len(), 128);
+
+        const SHA_IV: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let mut outer_ram_bytes = vec![0u8; 512];
+        outer_ram_bytes[0..32].copy_from_slice(&vka_d);
+        outer_ram_bytes[32..64].copy_from_slice(&ioa_d);
+        outer_ram_bytes[64..96].copy_from_slice(&vkb_d);
+        outer_ram_bytes[96..128].copy_from_slice(&iob_d);
+        for (i, &w) in SHA_IV.iter().enumerate() {
+            outer_ram_bytes[128 + 4 * i..128 + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        outer_ram_bytes[192..320].copy_from_slice(&msg);
+        let outer_init_ram = SparseInitialRam::from_dense_bytes(&outer_ram_bytes, 8);
+
+        // Outer program:
+        // 1. SYS_VERIFY_DEFERRED(ram+0, ram+32)
+        // 2. SYS_VERIFY_DEFERRED(ram+64, ram+96)
+        // 3. SYS_SHA256_COMPRESS(ram+128, ram+192)
+        // 4. SYS_SHA256_COMPRESS(ram+128, ram+256)
+        // 5. Byte-swap the 8 big-endian SHA-256 u32 words at ram+128 into bytes at ram+320 (or commit via hint check)
+        // Wait: SYS_SHA256_COMPRESS writes state words in LE u32, while Sha256::finalize outputs BE bytes per u32.
+        // Compute expected final digest on host and byte-swap in RV64I, or let's swap all 8 u32s cleanly!
+        let mut outer_prog = vec![
+            enc(Op::Lui, 5, 0, 0, 0x1000_0000),
+            // verify_deferred(vk_a, io_a)
+            enc(Op::Addi, 10, 5, 0, 0),
+            enc(Op::Addi, 11, 5, 0, 32),
+            enc(Op::Addi, 17, 0, 0, SYS_VERIFY_DEFERRED as i64),
+            enc(Op::Ecall, 0, 0, 0, 0),
+            // verify_deferred(vk_b, io_b)
+            enc(Op::Addi, 10, 5, 0, 64),
+            enc(Op::Addi, 11, 5, 0, 96),
+            enc(Op::Addi, 17, 0, 0, SYS_VERIFY_DEFERRED as i64),
+            enc(Op::Ecall, 0, 0, 0, 0),
+            // SHA-256 compress block 0 & block 1
+            enc(Op::Addi, 10, 5, 0, 128),
+            enc(Op::Addi, 11, 5, 0, 192),
+            enc(Op::Addi, 17, 0, 0, SYS_SHA256_COMPRESS as i64),
+            enc(Op::Ecall, 0, 0, 0, 0),
+            enc(Op::Addi, 10, 5, 0, 128),
+            enc(Op::Addi, 11, 5, 0, 256),
+            enc(Op::Addi, 17, 0, 0, SYS_SHA256_COMPRESS as i64),
+            enc(Op::Ecall, 0, 0, 0, 0),
+        ];
+        // Byte-swap each of the 8 u32 words at ram+128+4*i into ram+320+4*i (BE bytes)
+        for i in 0..8i64 {
+            let src_off = 128 + 4 * i;
+            let dst_off = 320 + 4 * i;
+            outer_prog.push(enc(Op::Lbu, 6, 5, 0, src_off));
+            outer_prog.push(enc(Op::Sb, 0, 5, 6, dst_off + 3));
+            outer_prog.push(enc(Op::Lbu, 6, 5, 0, src_off + 1));
+            outer_prog.push(enc(Op::Sb, 0, 5, 6, dst_off + 2));
+            outer_prog.push(enc(Op::Lbu, 6, 5, 0, src_off + 2));
+            outer_prog.push(enc(Op::Sb, 0, 5, 6, dst_off + 1));
+            outer_prog.push(enc(Op::Lbu, 6, 5, 0, src_off + 3));
+            outer_prog.push(enc(Op::Sb, 0, 5, 6, dst_off));
+        }
+        outer_prog.extend_from_slice(&[
+            enc(Op::Addi, 10, 5, 0, 320),
+            enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64),
+            enc(Op::Ecall, 0, 0, 0, 0),
+            enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64),
+            enc(Op::Ecall, 0, 0, 0, 0),
+        ]);
+
+        let outer_cfg = MachineConfig {
+            entry: 0x1000,
+            rom_base: 0x1000,
+            ram_base: 0x1000_0000,
+            ram_size: 1 << 11,
+            stack_top: 0x1000_0000 + (1 << 11),
+            max_cycles: 2048,
+        };
+        let (outer_pk, outer_vk) = client
+            .setup_program(
+                &ProgramImage::new(0x1000, outer_prog),
+                &outer_cfg,
+                8,
+                outer_init_ram,
+            )
+            .unwrap();
+
+        let composed = client
+            .prove_composed(
+                &outer_pk,
+                &StdinBuilder::new(),
+                user_pub,
+                vec![
+                    ComposedInnerProof { vk: vk_a.clone(), proof: proof_a.clone() },
+                    ComposedInnerProof { vk: vk_b.clone(), proof: proof_b.clone() },
+                ],
+                true,
+                Some([0xC3; 32]),
+            )
+            .expect("prove_composed (2 inner ZK proofs + outer ZK proof) must succeed");
+
+        let roundtripped = ComposedProof::from_bytes(&composed.to_bytes().unwrap()).unwrap();
+        client
+            .verify_composed(&outer_vk, &roundtripped)
+            .expect("verify_composed must accept valid composed proof");
+
+        // Adversarial tamper 1: wrong user_public_outputs
+        let mut bad1 = roundtripped.clone();
+        let mut d = *bad1.user_public_outputs.as_bytes();
+        d[0] ^= 1;
+        bad1.user_public_outputs = PublicOutputs::from_digest(d);
+        assert!(client.verify_composed(&outer_vk, &bad1).is_err());
+
+        // Adversarial tamper 2: reordered inner proofs [B, A]
+        let mut bad2 = roundtripped.clone();
+        bad2.inner_proofs.reverse();
+        assert!(client.verify_composed(&outer_vk, &bad2).is_err());
+
+        // Adversarial tamper 3: dropped second inner proof
+        let mut bad3 = roundtripped.clone();
+        bad3.inner_proofs.pop();
+        assert!(client.verify_composed(&outer_vk, &bad3).is_err());
+
+        // Adversarial tamper 4: wrong VK on inner proof 0
+        let mut bad4 = roundtripped.clone();
+        bad4.inner_proofs[0].vk = vk_b.clone();
+        assert!(client.verify_composed(&outer_vk, &bad4).is_err());
+
+        // Adversarial tamper 5: tampered inner proof public outputs
+        let mut bad5 = roundtripped.clone();
+        bad5.inner_proofs[0].proof.public_outputs = PublicOutputs::from_u64s([0; 4]);
+        assert!(client.verify_composed(&outer_vk, &bad5).is_err());
     }
 }

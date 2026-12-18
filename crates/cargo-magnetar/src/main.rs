@@ -8,6 +8,7 @@ use magnetar_sdk::{
     ProofBundle, ProverClient, StdinBuilder, VerifyingKey, DEFAULT_MAX_CYCLES,
     DEFAULT_RAM_ADDR_BITS,
 };
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,8 +25,11 @@ COMMANDS:
     new <DIR> [--name <PKG>]
         Scaffold a ready-to-run host + guest starter project in <DIR>.
 
-    build [--manifest-path <PATH>] [--offline]
-        Build a guest crate for pure uncompressed RV64IM (uses -Z build-std=core,alloc).
+    build [--manifest-path <PATH>] [--offline] [--reproducible] [--docker] [--locked]
+        Build a guest crate for RV64IMAC (uses -Z build-std=core,alloc).
+        --reproducible  Strip absolute paths/timestamps, set SOURCE_DATE_EPOCH=0,
+                        disable build-id, and print the SHA-256 of the output ELF.
+        --docker        Run the reproducible build inside Dockerfile.reproducible.
 
     prove --elf <PATH> [OPTIONS]
         Execute and prove an RV64IM ELF binary.
@@ -202,7 +206,7 @@ ENTRY(_start)
 
 MEMORY
 {
-    ROM (rx)  : ORIGIN = 0x00020000, LENGTH = 128K
+    ROM (rx)  : ORIGIN = 0x00020000, LENGTH = 4M
     RAM (rw)  : ORIGIN = 0x10000000, LENGTH = 8M
 }
 
@@ -233,6 +237,19 @@ SECTIONS
         PROVIDE(__global_pointer$ = . + 0x800);
         *(.sdata .sdata.*)
         *(.data .data.*)
+        . = ALIGN(16);
+    } > RAM :data
+
+    .tdata : ALIGN(16)
+    {
+        PROVIDE(__tls_base = .);
+        *(.tdata .tdata.*)
+        . = ALIGN(16);
+    } > RAM :data
+
+    .tbss (NOLOAD) : ALIGN(16)
+    {
+        *(.tbss .tbss.*)
         . = ALIGN(16);
     } > RAM :data
 
@@ -362,9 +379,125 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path host/Cargo.
     Ok(())
 }
 
+/// Deterministic build flags and environment variables for `cargo magnetar build`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReproBuildSpec {
+    pub env_vars: Vec<(String, String)>,
+    pub rustflags: Vec<String>,
+    pub cargo_args: Vec<String>,
+}
+
+/// Construct deterministic Cargo arguments and environment variables for guest ELF builds.
+pub fn build_command_spec(
+    guest_dir: &Path,
+    sysroot: Option<&str>,
+    cargo_home: Option<&str>,
+    reproducible: bool,
+    locked: bool,
+    offline: bool,
+) -> ReproBuildSpec {
+    let mut env_vars = vec![("RUSTC_BOOTSTRAP".to_string(), "1".to_string())];
+    let mut rustflags = Vec::new();
+    let mut cargo_args = vec![
+        "build".to_string(),
+        "-Z".to_string(),
+        "build-std=core,alloc".to_string(),
+        "-Z".to_string(),
+        "json-target-spec".to_string(),
+        "--release".to_string(),
+    ];
+
+    if reproducible {
+        env_vars.push(("SOURCE_DATE_EPOCH".into(), "0".into()));
+        env_vars.push(("TZ".into(), "UTC".into()));
+        env_vars.push(("LC_ALL".into(), "C".into()));
+        env_vars.push(("CARGO_INCREMENTAL".into(), "0".into()));
+
+        let canonical_guest = guest_dir
+            .canonicalize()
+            .unwrap_or_else(|_| guest_dir.to_path_buf());
+        rustflags.push(format!(
+            "--remap-path-prefix={}=/magnetar-src",
+            canonical_guest.display()
+        ));
+        if let Some(sr) = sysroot {
+            rustflags.push(format!("--remap-path-prefix={sr}=/rustc-sysroot"));
+        }
+        if let Some(ch) = cargo_home {
+            rustflags.push(format!("--remap-path-prefix={ch}=/cargo-home"));
+        }
+        rustflags.push("-C".into());
+        rustflags.push("symbol-mangling-version=v0".into());
+        rustflags.push("-C".into());
+        rustflags.push("link-arg=--build-id=none".into());
+    }
+
+    if locked || (reproducible && guest_dir.join("Cargo.lock").exists()) {
+        cargo_args.push("--locked".into());
+    }
+
+    if offline {
+        if let Some(sr) = sysroot {
+            let vendor_dir = PathBuf::from(sr).join("lib/rustlib/src/rust/library/vendor");
+            if vendor_dir.exists() {
+                cargo_args.push("--config".into());
+                cargo_args.push("source.crates-io.replace-with=\"vendored-sources\"".into());
+                cargo_args.push("--config".into());
+                cargo_args.push(format!(
+                    "source.vendored-sources.directory=\"{}\"",
+                    vendor_dir.display()
+                ));
+            }
+        }
+        cargo_args.push("--offline".into());
+    }
+
+    ReproBuildSpec {
+        env_vars,
+        rustflags,
+        cargo_args,
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    Ok(Sha256::digest(&bytes).into())
+}
+
+fn find_built_elfs(guest_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let target_dir = guest_dir.join("target");
+    let Ok(entries) = fs::read_dir(&target_dir) else {
+        return out;
+    };
+    for ent in entries.flatten() {
+        let rel_dir = ent.path().join("release");
+        let Ok(bins) = fs::read_dir(&rel_dir) else {
+            continue;
+        };
+        for bin in bins.flatten() {
+            let p = bin.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(head) = fs::read(&p) {
+                if head.len() >= 4 && &head[0..4] == b"\x7fELF" {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn cmd_build(args: &[&str]) -> Result<(), String> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut offline = false;
+    let mut reproducible = false;
+    let mut docker = false;
+    let mut locked = false;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -375,6 +508,12 @@ fn cmd_build(args: &[&str]) -> Result<(), String> {
                 ));
             }
             "--offline" => offline = true,
+            "--reproducible" => reproducible = true,
+            "--docker" => {
+                docker = true;
+                reproducible = true;
+            }
+            "--locked" => locked = true,
             other => return Err(format!("unexpected argument `{other}`")),
         }
         i += 1;
@@ -389,37 +528,81 @@ fn cmd_build(args: &[&str]) -> Result<(), String> {
         None => PathBuf::from("."),
     };
 
+    if docker {
+        let cwd = env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
+        let rel_manifest = manifest_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Cargo.toml".to_string());
+        let mut dcmd = Command::new("docker");
+        dcmd.args([
+            "run",
+            "--rm",
+            "-v",
+            &format!("{}:/workspace", cwd.display()),
+            "-w",
+            "/workspace",
+            "magnetar-reproducible-builder",
+            "cargo",
+            "magnetar",
+            "build",
+            "--manifest-path",
+            &rel_manifest,
+            "--reproducible",
+        ]);
+        if locked {
+            dcmd.arg("--locked");
+        }
+        if offline {
+            dcmd.arg("--offline");
+        }
+        let status = dcmd
+            .status()
+            .map_err(|e| format!("failed to invoke docker (build image first with `docker build -f Dockerfile.reproducible -t magnetar-reproducible-builder .`): {e}"))?;
+        if !status.success() {
+            return Err(format!("reproducible Docker guest build failed (exit {status})"));
+        }
+        return Ok(());
+    }
+
+    let sysroot = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            } else {
+                None
+            }
+        });
+    let cargo_home = env::var("CARGO_HOME").ok().or_else(|| {
+        env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".cargo").display().to_string())
+    });
+
+    let spec = build_command_spec(
+        &guest_dir,
+        sysroot.as_deref(),
+        cargo_home.as_deref(),
+        reproducible,
+        locked,
+        offline,
+    );
+
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&guest_dir)
         .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env("RUSTC_BOOTSTRAP", "1")
-        .arg("build")
-        .arg("-Z")
-        .arg("build-std=core,alloc")
-        .arg("-Z")
-        .arg("json-target-spec")
-        .arg("--release");
-
-    if offline {
-        let sysroot_out = Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .output()
-            .map_err(|e| format!("failed to query rustc sysroot: {e}"))?;
-        let sysroot = String::from_utf8_lossy(&sysroot_out.stdout)
-            .trim()
-            .to_string();
-        let vendor_dir = PathBuf::from(sysroot).join("lib/rustlib/src/rust/library/vendor");
-        if vendor_dir.exists() {
-            cmd.arg("--config")
-                .arg("source.crates-io.replace-with=\"vendored-sources\"")
-                .arg("--config")
-                .arg(format!(
-                    "source.vendored-sources.directory=\"{}\"",
-                    vendor_dir.display()
-                ));
-        }
-        cmd.arg("--offline");
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    for (k, v) in &spec.env_vars {
+        cmd.env(k, v);
+    }
+    if !spec.rustflags.is_empty() {
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", spec.rustflags.join("\x1f"));
+    }
+    for a in &spec.cargo_args {
+        cmd.arg(a);
     }
 
     let status = cmd
@@ -429,6 +612,17 @@ fn cmd_build(args: &[&str]) -> Result<(), String> {
         return Err(format!(
             "guest build failed (exit {status}). Ensure `rust-src` is installed via `rustup component add rust-src`."
         ));
+    }
+
+    if reproducible {
+        for elf in find_built_elfs(&guest_dir) {
+            let digest = sha256_file(&elf)?;
+            println!(
+                "Reproducible ELF: {}  sha256={}",
+                elf.display(),
+                encode_hex(&digest)
+            );
+        }
     }
     Ok(())
 }
@@ -704,5 +898,40 @@ mod tests {
             "help".to_string(),
         ];
         run(&args).expect("help");
+    }
+
+    #[test]
+    fn reproducible_build_spec_sets_deterministic_env_and_remap_flags() {
+        let spec = build_command_spec(
+            Path::new("/tmp/my-guest"),
+            Some("/opt/rust/sysroot"),
+            Some("/home/user/.cargo"),
+            true,
+            true,
+            true,
+        );
+        assert!(spec
+            .env_vars
+            .iter()
+            .any(|(k, v)| k == "SOURCE_DATE_EPOCH" && v == "0"));
+        assert!(spec
+            .env_vars
+            .iter()
+            .any(|(k, v)| k == "CARGO_INCREMENTAL" && v == "0"));
+        assert!(spec
+            .rustflags
+            .iter()
+            .any(|f| f.starts_with("--remap-path-prefix=") && f.ends_with("=/magnetar-src")));
+        assert!(spec
+            .rustflags
+            .iter()
+            .any(|f| f == "--remap-path-prefix=/opt/rust/sysroot=/rustc-sysroot"));
+        assert!(spec
+            .rustflags
+            .iter()
+            .any(|f| f == "--remap-path-prefix=/home/user/.cargo=/cargo-home"));
+        assert!(spec.rustflags.iter().any(|f| f == "link-arg=--build-id=none"));
+        assert!(spec.cargo_args.iter().any(|a| a == "--locked"));
+        assert!(spec.cargo_args.iter().any(|a| a == "--offline"));
     }
 }

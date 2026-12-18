@@ -337,6 +337,35 @@ pub fn mle_u16_bits(v: u16, r: &[GuestGf128]) -> GuestGf128 {
     acc
 }
 
+/// Rank-1 5-variable evaluation point `R_PACK32` and scale `C_PACK32` such that
+/// `sum_{b=0}^{31} X^b * f(b) == C_PACK32 * mle(f, R_PACK32)`.
+pub fn pack32_point_and_scale() -> ([GuestGf128; 5], GuestGf128) {
+    let mut pts = [GuestGf128::ZERO; 5];
+    let mut scale = GuestGf128::ONE;
+    for k in 0..5 {
+        let xk = GuestGf128::from_u128(1u128 << (1usize << k));
+        let denom = GuestGf128::ONE + xk;
+        pts[k] = xk * denom.inv().unwrap();
+        scale *= denom;
+    }
+    (pts, scale)
+}
+
+/// Evaluate the 5-variable MLE of a 32-bit integer `v` (bit `b` at index `b`) at `r` (len 5).
+pub fn mle_u32_bits(v: u32, r: &[GuestGf128]) -> GuestGf128 {
+    debug_assert_eq!(r.len(), 5);
+    let mut eq = [GuestGf128::ZERO; 32];
+    eq_table_into(r, &mut eq);
+    let mut acc = GuestGf128::ZERO;
+    let mut m = v;
+    while m != 0 {
+        let b = m.trailing_zeros() as usize;
+        m &= m - 1;
+        acc += eq[b];
+    }
+    acc
+}
+
 /// Given `r[0..c]` with `1 + r_t + r_t^2 != 0`, compute `(r', C(r))` such that
 /// `eq(r, u)^3 == C(r) * eq(r', u)`.
 pub fn frobenius_r_prime_and_c(r: &[GuestGf128]) -> Option<(Vec<GuestGf128>, GuestGf128)> {

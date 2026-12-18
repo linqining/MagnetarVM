@@ -1463,6 +1463,34 @@ pub fn mle_u16_bits(v: u16, r: &[Gf128]) -> Gf128 {
     acc
 }
 
+/// Rank-1 5-variable evaluation point `R_PACK32` and scale `C_PACK32` such that
+/// `sum_{b=0}^{31} X^b * f(b) == C_PACK32 * mle(f, R_PACK32)` for ANY 32-bit function `f`!
+pub fn pack32_point_and_scale() -> ([Gf128; 5], Gf128) {
+    let mut pts = [Gf128::ZERO; 5];
+    let mut scale = Gf128::ONE;
+    for k in 0..5 {
+        let xk = Gf128(1u128 << (1usize << k));
+        let denom = Gf128::ONE + xk;
+        pts[k] = xk * denom.inv().unwrap();
+        scale *= denom;
+    }
+    (pts, scale)
+}
+
+/// Evaluate the 5-variable MLE of a 32-bit integer `v` (bit `b` at index `b`) at `r` (len 5).
+pub fn mle_u32_bits(v: u32, r: &[Gf128]) -> Gf128 {
+    debug_assert_eq!(r.len(), 5);
+    let eq = eq_table(r);
+    let mut acc = Gf128::ZERO;
+    let mut m = v;
+    while m != 0 {
+        let b = m.trailing_zeros() as usize;
+        m &= m - 1;
+        acc += eq[b];
+    }
+    acc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

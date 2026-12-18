@@ -156,7 +156,7 @@ pub fn eval_shift_table_at(
 /// Prove Shift BinaryRouter for Virtual Spartan's `shift_out(r_bit, r_cyc)` claim!
 pub fn prove_shift_router(
     rom: &PreprocessedRom,
-    mpc: &[u16],
+    mpc: &[u32],
     alu_a: &[u64],
     r_bit: &[Gf128],
     r_cyc: &[Gf128],
@@ -180,7 +180,7 @@ pub fn prove_shift_router(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_shift_router_inner(
     rom: &PreprocessedRom,
-    mpc: &[u16],
+    mpc: &[u32],
     alu_a: &[u64],
     r_bit: &[Gf128],
     r_cyc: &[Gf128],
@@ -826,7 +826,7 @@ pub struct StoreRouterVerifyZkClaims {
 /// Prove Sub-Word Store BinaryRouter binding `Inc_ram` to `(mem_old_copy, rs2_copy, low_addr, Q_st)`!
 pub fn prove_store_router(
     rom: &PreprocessedRom,
-    mpc: &[u16],
+    mpc: &[u32],
     ram_inc: &[u64],
     mem_old_copy: &[u64],
     rs2_copy: &[u64],
@@ -850,7 +850,7 @@ pub fn prove_store_router(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_store_router_inner(
     rom: &PreprocessedRom,
-    mpc: &[u16],
+    mpc: &[u32],
     ram_inc: &[u64],
     mem_old_copy: &[u64],
     rs2_copy: &[u64],

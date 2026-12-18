@@ -24,6 +24,8 @@ pub struct GuestPrecompileConfig {
     pub gf128_mul16: bool,
     pub mul32_8: bool,
     pub ntt_bfly8: bool,
+    pub blake3: bool,
+    pub uint256: bool,
     pub hint: bool,
 }
 
@@ -37,6 +39,8 @@ impl GuestPrecompileConfig {
             || self.gf128_mul16
             || self.mul32_8
             || self.ntt_bfly8
+            || self.blake3
+            || self.uint256
             || self.hint
     }
 
@@ -49,15 +53,17 @@ impl GuestPrecompileConfig {
             || self.gf128_mul16
             || self.mul32_8
             || self.ntt_bfly8
+            || self.blake3
+            || self.uint256
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestBytecodeEntry {
-    pub micro_pc: u16,
-    pub fallthrough_mpc: u16,
-    pub branch_mpc: u16,
-    pub arch_pc_word: u16,
+    pub micro_pc: u32,
+    pub fallthrough_mpc: u32,
+    pub branch_mpc: u32,
+    pub arch_pc_half: u32,
     pub is_first_uop: bool,
     pub rs1: u8,
     pub rs2: u8,
@@ -71,12 +77,18 @@ pub struct GuestBytecodeEntry {
 
 impl GuestBytecodeEntry {
     #[inline]
-    pub fn meta_word(&self) -> u64 {
-        (self.micro_pc as u64)
-            | ((self.fallthrough_mpc as u64) << 16)
-            | ((self.branch_mpc as u64) << 32)
-            | (((self.arch_pc_word & 0x7fff) as u64) << 48)
-            | ((self.is_first_uop as u64) << 63)
+    pub fn arch_first_u32(&self) -> u32 {
+        (self.arch_pc_half & 0x7f_ffff) | ((self.is_first_uop as u32) << 31)
+    }
+
+    #[inline]
+    pub fn meta_lo_word(&self) -> u64 {
+        (self.micro_pc as u64) | ((self.fallthrough_mpc as u64) << 32)
+    }
+
+    #[inline]
+    pub fn meta_hi_word(&self) -> u64 {
+        (self.branch_mpc as u64) | ((self.arch_first_u32() as u64) << 32)
     }
 }
 
@@ -85,14 +97,14 @@ pub struct GuestPreprocessedRom {
     pub rom_base: u64,
     pub ram_base: u64,
     pub ram_addr_bits: usize,
-    pub entry_mpc: u16,
-    pub halt_mpc: u16,
-    pub trap_mpc: u16,
+    pub entry_mpc: u32,
+    pub halt_mpc: u32,
+    pub trap_mpc: u32,
     pub entries: Vec<GuestBytecodeEntry>,
     pub rom_addr_bits: usize,
     pub precompile_cfg: GuestPrecompileConfig,
     pub has_dma_ops: bool,
-    pub dma_ops: Vec<(u16, u16)>,
+    pub dma_ops: Vec<(u32, u16)>,
 }
 
 impl GuestPreprocessedRom {
@@ -100,8 +112,8 @@ impl GuestPreprocessedRom {
         if self.ram_addr_bits == 0 || self.ram_addr_bits > 28 || self.ram_addr_bits % 4 != 0 {
             return Err("ram_addr_bits must be a multiple of 4 in 4..=28");
         }
-        if self.rom_addr_bits < 4 || self.rom_addr_bits > 16 {
-            return Err("rom_addr_bits must be in 4..=16");
+        if self.rom_addr_bits < 4 || self.rom_addr_bits > 24 {
+            return Err("rom_addr_bits must be in 4..=24");
         }
         let full_len = 1usize << self.rom_addr_bits;
         if self.entries.len() > full_len {
@@ -110,7 +122,7 @@ impl GuestPreprocessedRom {
         if !self.has_dma_ops && !self.dma_ops.is_empty() {
             return Err("unexpected dma_ops when has_dma_ops is false");
         }
-        let mut prev_idx: Option<u16> = None;
+        let mut prev_idx: Option<u32> = None;
         for &(idx, op) in &self.dma_ops {
             if (idx as usize) >= full_len || op == 0 {
                 return Err("invalid sparse dma_ops entry");
@@ -122,8 +134,8 @@ impl GuestPreprocessedRom {
             }
             prev_idx = Some(idx);
         }
-        if self.rom_base % 4 != 0 {
-            return Err("rom_base must be 4-byte aligned");
+        if self.rom_base % 2 != 0 {
+            return Err("rom_base must be 2-byte aligned");
         }
         let ram_bytes = 1u64 << (self.ram_addr_bits + 3);
         if self.ram_base & (ram_bytes - 1) != 0 {
@@ -142,7 +154,7 @@ impl GuestPreprocessedRom {
     }
 
     #[inline]
-    pub fn dma_op(&self, mpc: u16) -> u16 {
+    pub fn dma_op(&self, mpc: u32) -> u16 {
         self.dma_ops
             .binary_search_by_key(&mpc, |&(k, _)| k)
             .map_or(0, |i| self.dma_ops[i].1)
@@ -154,7 +166,7 @@ impl GuestPreprocessedRom {
         self.entries
             .iter()
             .enumerate()
-            .any(|(i, e)| (e.flags & mask) != 0 && self.dma_op(i as u16) == 0)
+            .any(|(i, e)| (e.flags & mask) != 0 && self.dma_op(i as u32) == 0)
     }
 
     #[inline]
@@ -173,10 +185,10 @@ impl GuestPreprocessedRom {
             self.entries[k]
         } else {
             GuestBytecodeEntry {
-                micro_pc: k as u16,
+                micro_pc: k as u32,
                 fallthrough_mpc: self.trap_mpc,
                 branch_mpc: 0,
-                arch_pc_word: 0,
+                arch_pc_half: 0,
                 is_first_uop: false,
                 rs1: 0,
                 rs2: 0,
@@ -239,6 +251,7 @@ pub struct GuestVirtualSpartanProof {
     pub bc_flags_eval: GuestGf128,
     pub ram_addr_eval: GuestGf128,
     pub bus_aux_eval: Option<GuestGf128>,
+    pub bc_meta_hi_eval: GuestGf128,
     pub pc_cont_proof: GuestSumcheckProof,
     pub pc_cont_evals: [GuestGf128; 5],
     pub pc_shift_proof: GuestSumcheckProof,
@@ -371,6 +384,8 @@ pub struct GuestMagnetarPrecompilesProof {
     pub gf128_mul16_proof: Option<GuestCoprocProof>,
     pub mul32_8_proof: Option<GuestCoprocProof>,
     pub ntt_bfly8_proof: Option<GuestCoprocProof>,
+    pub blake3_proof: Option<GuestCoprocProof>,
+    pub uint256_proof: Option<GuestCoprocProof>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,9 +393,9 @@ pub struct GuestCommittedRomHeader {
     pub rom_base: u64,
     pub ram_base: u64,
     pub ram_addr_bits: usize,
-    pub entry_mpc: u16,
-    pub halt_mpc: u16,
-    pub trap_mpc: u16,
+    pub entry_mpc: u32,
+    pub halt_mpc: u32,
+    pub trap_mpc: u32,
     pub rom_addr_bits: usize,
     pub precompile_cfg: GuestPrecompileConfig,
     pub uses_muldiv: bool,
@@ -392,11 +407,11 @@ impl GuestCommittedRomHeader {
         if self.ram_addr_bits == 0 || self.ram_addr_bits > 28 || self.ram_addr_bits % 4 != 0 {
             return Err("ram_addr_bits must be a multiple of 4 in 4..=28");
         }
-        if self.rom_addr_bits == 0 || self.rom_addr_bits > 16 {
-            return Err("rom_addr_bits must be in 1..=16");
+        if self.rom_addr_bits == 0 || self.rom_addr_bits > 24 {
+            return Err("rom_addr_bits must be in 1..=24");
         }
-        if self.rom_base % 4 != 0 {
-            return Err("rom_base must be 4-byte aligned");
+        if self.rom_base % 2 != 0 {
+            return Err("rom_base must be 2-byte aligned");
         }
         let ram_bytes = 1u64 << (self.ram_addr_bits + 3);
         if self.ram_base & (ram_bytes - 1) != 0 {
@@ -413,7 +428,7 @@ impl GuestCommittedRomHeader {
             return Err("halt_mpc must differ from trap_mpc");
         }
         let bc_addr_bits = ((self.rom_addr_bits.max(4) + 3) / 4) * 4;
-        let expected_packed_log_len = (bc_addr_bits + 8) - 7;
+        let expected_packed_log_len = (bc_addr_bits + crate::vm_verify::ROM_ROW_LOG_BITS) - 7;
         if self.rom_commitment.log_size != expected_packed_log_len {
             return Err("rom_commitment log_size mismatch");
         }
@@ -647,7 +662,7 @@ pub enum RecursionInput {
 
 // Re-export helper from r1cs for convenience
 #[inline]
-pub fn entry_dma_is_non_hint(rom: &GuestPreprocessedRom, mpc: u16) -> Option<(u64, bool, u8)> {
+pub fn entry_dma_is_non_hint(rom: &GuestPreprocessedRom, mpc: u32) -> Option<(u64, bool, u8)> {
     decode_dma_op(rom.dma_op(mpc))
 }
 
@@ -1186,9 +1201,10 @@ fn unpack_rom_entry(
     w0: u64,
     w1: u64,
     w2: u64,
+    w3: u64,
     err: &mut Option<&'static str>,
 ) -> GuestBytecodeEntry {
-    let shift_op = match ((w2 >> 50) & 7) as u8 {
+    let shift_op = match ((w3 >> 50) & 7) as u8 {
         0 => GuestShiftOp::None,
         1 => GuestShiftOp::Sll64,
         2 => GuestShiftOp::Srl64,
@@ -1203,7 +1219,7 @@ fn unpack_rom_entry(
             GuestShiftOp::None
         }
     };
-    let store_kind = match ((w2 >> 59) & 7) as u8 {
+    let store_kind = match ((w3 >> 59) & 7) as u8 {
         0 => GuestStoreKind::None,
         1 => GuestStoreKind::Sb,
         2 => GuestStoreKind::Sh,
@@ -1217,18 +1233,18 @@ fn unpack_rom_entry(
         }
     };
     GuestBytecodeEntry {
-        micro_pc: w0 as u16,
-        fallthrough_mpc: (w0 >> 16) as u16,
-        branch_mpc: (w0 >> 32) as u16,
-        arch_pc_word: ((w0 >> 48) & 0x7fff) as u16,
-        is_first_uop: (w0 >> 63) != 0,
-        rs1: ((w2 >> 32) & 0x3f) as u8,
-        rs2: ((w2 >> 38) & 0x3f) as u8,
-        rd: ((w2 >> 44) & 0x3f) as u8,
-        imm: w1,
-        flags: w2 as u32,
+        micro_pc: w0 as u32,
+        fallthrough_mpc: (w0 >> 32) as u32,
+        branch_mpc: w1 as u32,
+        arch_pc_half: ((w1 >> 32) & 0x7f_ffff) as u32,
+        is_first_uop: (w1 >> 63) != 0,
+        rs1: ((w3 >> 32) & 0x3f) as u8,
+        rs2: ((w3 >> 38) & 0x3f) as u8,
+        rd: ((w3 >> 44) & 0x3f) as u8,
+        imm: w2,
+        flags: w3 as u32,
         shift_op,
-        shift_amt: ((w2 >> 53) & 0x3f) as u8,
+        shift_amt: ((w3 >> 53) & 0x3f) as u8,
         store_kind,
     }
 }
@@ -1238,21 +1254,21 @@ pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
     let rom_base = r.read_u64();
     let ram_base = r.read_u64();
     let ram_addr_bits = r.read_usize();
-    let entry_mpc = r.read_u16();
-    let halt_mpc = r.read_u16();
-    let trap_mpc = r.read_u16();
+    let entry_mpc = r.read_u32();
+    let halt_mpc = r.read_u32();
+    let trap_mpc = r.read_u32();
     let rom_addr_bits = r.read_usize();
-    let n_entries = r.read_count(1 << 16);
+    let n_entries = r.read_count(1 << 24);
     r.align_to_8();
     let mut entries: Vec<GuestBytecodeEntry> = Vec::with_capacity(n_entries);
     if n_entries > 0 {
         let mut local_err = None;
-        let mut words = [0u64; 3];
+        let mut words = [0u64; 4];
         unsafe {
             let mut dst = entries.as_mut_ptr();
             let mut ok = true;
             for _ in 0..n_entries {
-                if !r.read_bytes_into(words.as_mut_ptr() as *mut u8, 24) {
+                if !r.read_bytes_into(words.as_mut_ptr() as *mut u8, 32) {
                     ok = false;
                     break;
                 }
@@ -1260,6 +1276,7 @@ pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
                     words[0].to_le(),
                     words[1].to_le(),
                     words[2].to_le(),
+                    words[3].to_le(),
                     &mut local_err,
                 ));
                 dst = dst.add(1);
@@ -1280,14 +1297,16 @@ pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
         gf128_mul16: r.read_bool(),
         mul32_8: r.read_bool(),
         ntt_bfly8: r.read_bool(),
+        blake3: r.read_bool(),
+        uint256: r.read_bool(),
         hint: r.read_bool(),
     };
     let has_dma_ops = r.read_bool();
     let dma_ops = if has_dma_ops {
-        let n_dma = r.read_count(1 << 16);
+        let n_dma = r.read_count(1 << 24);
         let mut ops = Vec::with_capacity(n_dma);
         for _ in 0..n_dma {
-            let idx = r.read_u16();
+            let idx = r.read_u32();
             let op = r.read_u16();
             ops.push((idx, op));
         }
@@ -1379,6 +1398,8 @@ fn read_magnetar_precompiles(r: &mut WireReader<'_>) -> GuestMagnetarPrecompiles
         gf128_mul16_proof: r.read_opt_coproc(),
         mul32_8_proof: r.read_opt_coproc(),
         ntt_bfly8_proof: r.read_opt_coproc(),
+        blake3_proof: r.read_opt_coproc(),
+        uint256_proof: r.read_opt_coproc(),
     }
 }
 
@@ -1409,9 +1430,9 @@ pub(crate) fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCom
         rom_base: r.read_u64(),
         ram_base: r.read_u64(),
         ram_addr_bits: r.read_usize(),
-        entry_mpc: r.read_u16(),
-        halt_mpc: r.read_u16(),
-        trap_mpc: r.read_u16(),
+        entry_mpc: r.read_u32(),
+        halt_mpc: r.read_u32(),
+        trap_mpc: r.read_u32(),
         rom_addr_bits: r.read_usize(),
         precompile_cfg: GuestPrecompileConfig {
             sha256: r.read_bool(),
@@ -1421,6 +1442,8 @@ pub(crate) fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCom
             gf128_mul16: r.read_bool(),
             mul32_8: r.read_bool(),
             ntt_bfly8: r.read_bool(),
+            blake3: r.read_bool(),
+            uint256: r.read_bool(),
             hint: r.read_bool(),
         },
         uses_muldiv: r.read_bool(),
@@ -1465,6 +1488,7 @@ fn read_magnetar_core_from(r: &mut WireReader<'_>) -> MagnetarCoreFields {
         bc_flags_eval: r.read_gf128(),
         ram_addr_eval: r.read_gf128(),
         bus_aux_eval: r.read_opt_gf128(),
+        bc_meta_hi_eval: r.read_gf128(),
         pc_cont_proof: read_sumcheck(r),
         pc_cont_evals: r.read_gf128_array::<5>(),
         pc_shift_proof: read_sumcheck(r),

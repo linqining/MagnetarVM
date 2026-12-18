@@ -17,6 +17,8 @@ pub const TAG_GF128_DOT: u64 = 7;
 pub const TAG_MUL32_8: u64 = 8;
 pub const TAG_NTT_BFLY8: u64 = 9;
 pub const TAG_GF128_MUL16: u64 = 10;
+pub const TAG_BLAKE3: u64 = 11;
+pub const TAG_UINT256: u64 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestGkrLayerProof {

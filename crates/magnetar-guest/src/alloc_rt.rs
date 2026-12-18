@@ -122,8 +122,10 @@ unsafe impl GlobalAlloc for LockedAlloc {
 core::arch::global_asm!(
     ".section .text._start",
     ".globl _start",
+    ".weak __tls_base",
     "_start:",
     "    la sp, _stack_top",
+    "    la tp, __tls_base",
     "    call rust_main",
     "1:",
     "    ebreak",

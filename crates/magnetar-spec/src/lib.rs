@@ -18,5 +18,5 @@ pub use compressed::{decode_compressed, CompressedError};
 pub use floating::{decode_fp, FpDecodeError, FpFormat, FpInstruction, FpOp};
 pub use instruction::{decode, DecodeError, Instruction, Op};
 pub use machine::{Addr, MachineConfig, MachineState, RegIdx, Word, NUM_REGS, XLEN};
-pub use program::ProgramImage;
+pub use program::{DecodedInstruction, ProgramImage};
 pub use trace::{MemoryAccess, MemoryEvent, MicroOpKind, SyscallTrace, Trace, TraceRow};

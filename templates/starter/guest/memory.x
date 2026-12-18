@@ -3,7 +3,7 @@ ENTRY(_start)
 
 MEMORY
 {
-    ROM (rx)  : ORIGIN = 0x00020000, LENGTH = 128K
+    ROM (rx)  : ORIGIN = 0x00020000, LENGTH = 4M
     RAM (rw)  : ORIGIN = 0x10000000, LENGTH = 8M
 }
 
@@ -34,6 +34,19 @@ SECTIONS
         PROVIDE(__global_pointer$ = . + 0x800);
         *(.sdata .sdata.*)
         *(.data .data.*)
+        . = ALIGN(16);
+    } > RAM :data
+
+    .tdata : ALIGN(16)
+    {
+        PROVIDE(__tls_base = .);
+        *(.tdata .tdata.*)
+        . = ALIGN(16);
+    } > RAM :data
+
+    .tbss (NOLOAD) : ALIGN(16)
+    {
+        *(.tbss .tbss.*)
         . = ALIGN(16);
     } > RAM :data
 

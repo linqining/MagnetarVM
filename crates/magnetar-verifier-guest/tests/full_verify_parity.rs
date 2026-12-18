@@ -21,8 +21,9 @@ use magnetar_fast::sumcheck::SumcheckProof;
 use magnetar_fast::virtual_spartan::eval_combined_base_matrices;
 use magnetar_fast::zk_sumcheck::{ZkSmallVectorProof, ZkSumcheckProof};
 use magnetar_spec::syscall::{
-    SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_GF128_MUL16, SYS_HINT, SYS_HINT_LEN,
-    SYS_KECCAK_PERMUTE, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_SHA256_COMPRESS,
+    SYS_BLAKE3_COMPRESS, SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_GF128_MUL16,
+    SYS_HINT, SYS_HINT_LEN, SYS_KECCAK_PERMUTE, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_SHA256_COMPRESS,
+    SYS_UINT256_MODMUL,
 };
 use magnetar_spec::{Instruction, MachineConfig, Op, ProgramImage};
 use magnetar_verifier_guest::ligerito::{GuestLigeritoConfig, GuestLevelProof};
@@ -1513,4 +1514,563 @@ fn p1_continuation_guest_parity_and_tamper_zk() {
         &bad_scrub,
     );
     assert!(execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bad_fin)).is_err());
+}
+
+#[test]
+fn large_rom_over_128kib_jalr_committed_rom_and_guest_parity() {
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    // 70,000 RV64I instructions = 280 KiB (> 128 KiB old limit, rom_addr_bits = 17 > 16 old limit)
+    let target_idx: usize = 69_632; // byte offset 0x44000 = 278,528 > 128 KiB
+    let mut prog = vec![enc(Op::Addi, 0, 0, 0, 0, 0); target_idx + 4];
+    // 0: auipc x5, 0             (x5 = rom_base)
+    // 1: lui   x6, 0x44000       (x6 = 278,528)
+    // 2: add   x5, x5, x6        (x5 = rom_base + 0x44000)
+    // 3: jalr  x1, x5, 0         (jump > 278 KiB; x1 = rom_base + 16)
+    // 4: addi  x17, x0, SYS_EXIT
+    // 5: ecall
+    prog[0] = enc(Op::Auipc, 5, 0, 0, 0, 0);
+    prog[1] = enc(Op::Lui, 6, 0, 0, 0x44000, 0);
+    prog[2] = enc(Op::Add, 5, 5, 6, 0, 0);
+    prog[3] = enc(Op::Jalr, 1, 5, 0, 0, 0);
+    prog[4] = enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0);
+    prog[5] = enc(Op::Ecall, 0, 0, 0, 0, 0);
+    // target_idx:
+    // +0: addi x10, x0, 42
+    // +1: jalr x0, x1, 0         (return to rom_base + 16)
+    prog[target_idx] = enc(Op::Addi, 10, 0, 0, 42, 0);
+    prog[target_idx + 1] = enc(Op::Jalr, 0, 1, 0, 0, 0);
+
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 64,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+    assert!(
+        rom.rom_addr_bits >= 17 && rom.entries.len() > 65_536,
+        "expected ROM > 2^16 uops (> 128 KiB), got rom_addr_bits={} entries={}",
+        rom.rom_addr_bits,
+        rom.entries.len()
+    );
+    let init = SparseInitialRam::new();
+    let crom = CommittedRom::from_rom(&rom).unwrap();
+
+    // 1. Non-ZK CommittedRom host + guest verifier parity
+    let trace = execute_compact_sparse(&rom, &init, 32).unwrap();
+    assert_eq!(trace.final_regs[10], 42);
+    let (proof, _) = prove_magnetar_with_rom(&rom, &crom, trace, None).unwrap();
+    verify_magnetar_committed_rom(&crom.header, &init, &proof, None)
+        .expect("host CommittedRom verify on >128KiB ROM must pass");
+
+    let g_hdr = decode_committed_rom_header(&encode_committed_rom_header(&crom.header)).unwrap();
+    let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+    let g_proof = decode_magnetar_proof(&encode_magnetar_proof(&proof)).unwrap();
+    verify_magnetar_guest_committed_rom(&g_hdr, &g_ram, &g_proof)
+        .expect("guest CommittedRom verify on >128KiB ROM must pass");
+
+    // Tamper bc_meta_hi_eval
+    let mut bad = proof.clone();
+    bad.virtual_spartan.bc_meta_hi_eval += Gf128::ONE;
+    assert!(verify_magnetar_committed_rom(&crom.header, &init, &bad, None).is_err());
+    let g_bad = decode_magnetar_proof(&encode_magnetar_proof(&bad)).unwrap();
+    assert!(verify_magnetar_guest_committed_rom(&g_hdr, &g_ram, &g_bad).is_err());
+
+    // 2. 120-bit ZK CommittedRom host + guest verifier parity
+    let trace_zk = execute_compact_sparse(&rom, &init, 32).unwrap();
+    let mut rng = HostZkRng::from_seed([0x99u8; 32]);
+    let (zk_proof, _) = prove_magnetar_zk_with_rom(&rom, &crom, trace_zk, None, &mut rng).unwrap();
+    verify_magnetar_zk_committed_rom(&crom.header, &init, &zk_proof, None)
+        .expect("host ZK CommittedRom verify on >128KiB ROM must pass");
+
+    let g_zk_proof = to_guest_magnetar_zk(&zk_proof);
+    verify_magnetar_zk_guest_committed_rom(&g_hdr, &g_ram, &g_zk_proof)
+        .expect("guest ZK CommittedRom verify on >128KiB ROM must pass");
+
+    let mut bad_zk = zk_proof.clone();
+    bad_zk.virtual_spartan.bc_meta_hi_eval += Gf128::ONE;
+    assert!(verify_magnetar_zk_committed_rom(&crom.header, &init, &bad_zk, None).is_err());
+    assert!(verify_magnetar_zk_guest_committed_rom(&g_hdr, &g_ram, &to_guest_magnetar_zk(&bad_zk)).is_err());
+}
+
+#[test]
+fn keccak_loop_auto_align_continuation_nonzk_zk_and_guest_parity() {
+    use magnetar_fast::continuation::{
+        derive_mem_cont_challenges_tree, fold_continuation_cm_tree, leaf_continuation_cm,
+        prove_segmented_with_hints_tree, prove_segmented_with_hints_zk_tree, verify_segmented_tree,
+        verify_segmented_zk_tree,
+    };
+    use magnetar_fast::guest_wire::{encode_wrap_cont_seg_bytes, encode_wrap_cont_seg_zk_bytes};
+    use magnetar_fast::magnetar::rom_digest;
+    use magnetar_verifier_guest::mem_cont::{
+        execute_cont_recursion_nonzk_from_reader, execute_cont_recursion_zk_from_reader,
+    };
+    use magnetar_verifier_guest::proof_types::WireReader;
+
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    let ram_addr_bits = 12;
+    // Back-to-back loop of 4 SYS_KECCAK_PERMUTE calls (~50 uops each) in a 128-cycle window (log=7).
+    // Without Milestone 1 auto-alignment, stub #3 crosses cycle 128 and would fail.
+    let prog = vec![
+        enc(Op::Lui, 10, 0, 0, ram_base as i64, 0),
+        enc(Op::Addi, 8, 0, 0, 4, 0),
+        // loop (pc +8):
+        enc(Op::Addi, 17, 0, 0, SYS_KECCAK_PERMUTE as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 8, 8, 0, -1, 0),
+        enc(Op::Bne, 0, 8, 0, -12, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << (ram_addr_bits + 3),
+        stack_top: ram_base + (1 << (ram_addr_bits + 3)),
+        max_cycles: 2048,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, ram_addr_bits).unwrap();
+    let init_ram = SparseInitialRam::from_pairs([(0, 0x0123_4567_89ab_cdef), (1, 0xfedc_ba98_7654_3210)]);
+    let app_rom_d = rom_digest(&rom);
+    let app_ram_d = init_ram.digest(ram_addr_bits);
+
+    // 1. Non-ZK auto-aligned Keccak continuation + guest WrapContSeg parity + tamper
+    let mut ht = HintTape::new(vec![]);
+    let (seg_proof, _) = prove_segmented_with_hints_tree(&rom, &init_ram, &mut ht, 7, 16).unwrap();
+    assert!(seg_proof.segments.len() >= 2);
+    assert!(
+        seg_proof.segments.iter().any(|s| s.boundary.active_cycles < 128),
+        "expected auto-aligned active_cycles < 128 on Keccak loop segments"
+    );
+    verify_segmented_tree(&rom, &init_ram, &seg_proof).expect("host Keccak auto-align verify");
+
+    let leaf_cms: Vec<[u8; 32]> = seg_proof
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(s, seg)| leaf_continuation_cm(s as u64, &seg.boundary.digest(), &seg.proof.commitment.root))
+        .collect();
+    let cm_root = fold_continuation_cm_tree(&leaf_cms);
+    let global_ch = derive_mem_cont_challenges_tree(
+        &app_rom_d,
+        &app_ram_d,
+        seg_proof.segments.len() as u64,
+        &cm_root,
+        &seg_proof.mem_scrub.commitment.root,
+    );
+    let dummy = [0x11u8; 32];
+    for seg in &seg_proof.segments {
+        let bytes = encode_wrap_cont_seg_bytes(
+            &dummy,
+            &dummy,
+            &dummy,
+            &dummy,
+            &rom,
+            &app_ram_d,
+            7,
+            seg_proof.segments.len() as u64,
+            &global_ch,
+            seg,
+        );
+        execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bytes))
+            .expect("guest WrapContSeg on auto-aligned Keccak segment must pass");
+    }
+    // Tamper active_cycles on segment 0 -> both host and guest MUST reject
+    let mut bad_seg = seg_proof.segments[0].clone();
+    bad_seg.boundary.active_cycles = 128;
+    let bad_bytes = encode_wrap_cont_seg_bytes(
+        &dummy,
+        &dummy,
+        &dummy,
+        &dummy,
+        &rom,
+        &app_ram_d,
+        7,
+        seg_proof.segments.len() as u64,
+        &global_ch,
+        &bad_seg,
+    );
+    assert!(execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bad_bytes)).is_err());
+
+    // 2. 120-bit ZK auto-aligned Keccak continuation + guest WrapContSegZk parity
+    let mut ht_zk = HintTape::new(vec![]);
+    let mut rng = HostZkRng::from_seed([0x77u8; 32]);
+    let (seg_zk, _) =
+        prove_segmented_with_hints_zk_tree(&rom, &init_ram, &mut ht_zk, 7, 16, &mut rng).unwrap();
+    assert!(seg_zk.segments.len() >= 2);
+    assert!(seg_zk.segments.iter().any(|s| s.boundary.active_cycles < 128));
+    verify_segmented_zk_tree(&rom, &init_ram, &seg_zk).expect("host ZK Keccak auto-align verify");
+
+    let zk_cms: Vec<[u8; 32]> = seg_zk
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(s, seg)| {
+            leaf_continuation_cm(s as u64, &seg.boundary_commitment.digest, &seg.proof.commitment.root)
+        })
+        .collect();
+    let zk_cm_root = fold_continuation_cm_tree(&zk_cms);
+    let zk_ch = derive_mem_cont_challenges_tree(
+        &app_rom_d,
+        &app_ram_d,
+        seg_zk.segments.len() as u64,
+        &zk_cm_root,
+        &seg_zk.mem_scrub.commitment.root,
+    );
+    for seg in &seg_zk.segments {
+        let bytes = encode_wrap_cont_seg_zk_bytes(
+            &dummy,
+            &dummy,
+            &dummy,
+            &dummy,
+            &rom,
+            &app_ram_d,
+            7,
+            seg_zk.segments.len() as u64,
+            &zk_ch,
+            seg,
+        );
+        execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bytes))
+            .expect("guest WrapContSegZk on auto-aligned Keccak segment must pass");
+    }
+}
+
+#[test]
+fn milestone2_rv64imac_and_cont_lift_committed_rom_tags_6_7_parity_and_tamper() {
+    use magnetar_fast::continuation::{
+        derive_mem_cont_challenges_tree, fold_continuation_cm_tree, leaf_continuation_cm,
+        prove_segmented_with_hints_tree_committed_rom,
+        prove_segmented_with_hints_zk_tree_committed_rom, verify_segmented_tree_committed_rom,
+        verify_segmented_zk_tree_committed_rom,
+    };
+    use magnetar_fast::guest_wire::{
+        encode_wrap_cont_seg_committed_rom_bytes, encode_wrap_cont_seg_zk_committed_rom_bytes,
+    };
+    use magnetar_fast::magnetar::committed_rom_digest;
+    use magnetar_verifier_guest::mem_cont::{
+        execute_cont_recursion_nonzk_from_reader, execute_cont_recursion_zk_from_reader,
+    };
+    use magnetar_verifier_guest::proof_types::WireReader;
+
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+    let ram_addr_bits = 12;
+    let push32 = |h: &mut Vec<u16>, w: u32| {
+        h.push(w as u16);
+        h.push((w >> 16) as u16);
+    };
+
+    // Mixed RV64IMAC program: RVC compressed ops + LR.D/SC.D + AMOADD.D + loop across >= 2 segments + SYS_COMMIT + SYS_EXIT
+    let mut halfs: Vec<u16> = Vec::new();
+    push32(&mut halfs, enc(Op::Lui, 10, 0, 0, ram_base as i64, 0));
+    halfs.push(0x4411); // c.li x8, 4 (loop counter)
+    halfs.push(0x4495); // c.li x9, 5 (increment)
+    // loop at byte +8 (half_idx = 4):
+    push32(&mut halfs, enc(Op::AmoaddD, 11, 10, 9, 0, 0));
+    halfs.push(0x147d); // c.addi x8, -1
+    halfs.push(0xfc6d); // c.bnez x8, -6 -> back to +8 (half_idx 4 -> 4*2=8; current pc=+14 -> 14-6=8!)
+    // LR.D + SC.D + SYS_COMMIT + SYS_EXIT
+    push32(&mut halfs, enc(Op::LrD, 12, 10, 0, 0, 0));
+    halfs.push(0x0629); // c.addi x12, 10
+    push32(&mut halfs, enc(Op::ScD, 13, 10, 12, 0, 0));
+    push32(&mut halfs, enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0));
+    push32(&mut halfs, enc(Op::Ecall, 0, 0, 0, 0, 0));
+    push32(&mut halfs, enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0));
+    push32(&mut halfs, enc(Op::Ecall, 0, 0, 0, 0, 0));
+
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << (ram_addr_bits + 3),
+        stack_top: ram_base + (1 << (ram_addr_bits + 3)),
+        max_cycles: 512,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::from_halfwords(rom_base, halfs), &cfg, ram_addr_bits)
+        .expect("RV64IMAC preprocess must succeed");
+    let crom = CommittedRom::from_rom(&rom).unwrap();
+    let init_ram = SparseInitialRam::from_pairs([(0, 100)]);
+    let app_rom_d = committed_rom_digest(&crom.header);
+    let app_ram_d = init_ram.digest(ram_addr_bits);
+    let dummy = [0x22u8; 32];
+
+    // 1. Non-ZK CommittedRom continuation + Guest Tag 6 WrapContSegCommittedRom parity + tamper
+    let mut ht = HintTape::new(vec![]);
+    let (seg_proof, _) = prove_segmented_with_hints_tree_committed_rom(
+        &rom,
+        &crom,
+        &init_ram,
+        &mut ht,
+        5, // 32 cycles/segment -> spans multiple segments!
+        16,
+    )
+    .unwrap();
+    assert!(seg_proof.segments.len() >= 2);
+    assert_eq!(seg_proof.final_regs[12], 130); // 100 + 4*5 + 10
+    assert_eq!(seg_proof.final_regs[13], 0); // SC.D succeeded!
+    verify_segmented_tree_committed_rom(&crom.header, &init_ram, &seg_proof)
+        .expect("host CommittedRom continuation verify must pass");
+
+    // Tamper next_arch_first_u32 on segment 0 -> host MUST reject!
+    let mut bad_host = seg_proof.clone();
+    bad_host.segments[0].boundary.next_arch_first_u32 ^= 1;
+    assert!(verify_segmented_tree_committed_rom(&crom.header, &init_ram, &bad_host).is_err());
+
+    let leaf_cms: Vec<[u8; 32]> = seg_proof
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(s, seg)| leaf_continuation_cm(s as u64, &seg.boundary.digest(), &seg.proof.commitment.root))
+        .collect();
+    let cm_root = fold_continuation_cm_tree(&leaf_cms);
+    let global_ch = derive_mem_cont_challenges_tree(
+        &app_rom_d,
+        &app_ram_d,
+        seg_proof.segments.len() as u64,
+        &cm_root,
+        &seg_proof.mem_scrub.commitment.root,
+    );
+    for seg in &seg_proof.segments {
+        let bytes = encode_wrap_cont_seg_committed_rom_bytes(
+            &dummy,
+            &dummy,
+            &dummy,
+            &dummy,
+            &crom.header,
+            &app_ram_d,
+            5,
+            seg_proof.segments.len() as u64,
+            &global_ch,
+            seg,
+        );
+        let stmt = execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bytes))
+            .expect("guest Tag 6 WrapContSegCommittedRom must pass");
+        assert_eq!(stmt.app_rom_digest, app_rom_d);
+    }
+    // Tamper next_arch_first_u32 on guest Tag 6 -> MUST reject!
+    let bad_bytes = encode_wrap_cont_seg_committed_rom_bytes(
+        &dummy,
+        &dummy,
+        &dummy,
+        &dummy,
+        &crom.header,
+        &app_ram_d,
+        5,
+        seg_proof.segments.len() as u64,
+        &global_ch,
+        &bad_host.segments[0],
+    );
+    assert!(execute_cont_recursion_nonzk_from_reader(&mut WireReader::new(&bad_bytes)).is_err());
+
+    // 2. 120-bit ZK CommittedRom continuation + Guest Tag 7 WrapContSegZkCommittedRom parity + tamper
+    let mut ht_zk = HintTape::new(vec![]);
+    let mut rng = HostZkRng::from_seed([0x88u8; 32]);
+    let (seg_zk, _) = prove_segmented_with_hints_zk_tree_committed_rom(
+        &rom,
+        &crom,
+        &init_ram,
+        &mut ht_zk,
+        5,
+        16,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(seg_zk.segments.len() >= 2);
+    assert_eq!(seg_zk.final_regs[12], 130);
+    assert_eq!(seg_zk.final_regs[13], 0);
+    verify_segmented_zk_tree_committed_rom(&crom.header, &init_ram, &seg_zk)
+        .expect("host ZK CommittedRom continuation verify must pass");
+
+    let zk_cms: Vec<[u8; 32]> = seg_zk
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(s, seg)| {
+            leaf_continuation_cm(s as u64, &seg.boundary_commitment.digest, &seg.proof.commitment.root)
+        })
+        .collect();
+    let zk_cm_root = fold_continuation_cm_tree(&zk_cms);
+    let zk_ch = derive_mem_cont_challenges_tree(
+        &app_rom_d,
+        &app_ram_d,
+        seg_zk.segments.len() as u64,
+        &zk_cm_root,
+        &seg_zk.mem_scrub.commitment.root,
+    );
+    for seg in &seg_zk.segments {
+        let bytes = encode_wrap_cont_seg_zk_committed_rom_bytes(
+            &dummy,
+            &dummy,
+            &dummy,
+            &dummy,
+            &crom.header,
+            &app_ram_d,
+            5,
+            seg_zk.segments.len() as u64,
+            &zk_ch,
+            seg,
+        );
+        let stmt = execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bytes))
+            .expect("guest Tag 7 WrapContSegZkCommittedRom must pass");
+        assert_eq!(stmt.app_rom_digest, app_rom_d);
+    }
+    let mut bad_zk_seg = seg_zk.segments[0].clone();
+    bad_zk_seg.boundary.next_arch_first_u32 ^= 1;
+    let bad_zk_bytes = encode_wrap_cont_seg_zk_committed_rom_bytes(
+        &dummy,
+        &dummy,
+        &dummy,
+        &dummy,
+        &crom.header,
+        &app_ram_d,
+        5,
+        seg_zk.segments.len() as u64,
+        &zk_ch,
+        &bad_zk_seg,
+    );
+    assert!(execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bad_zk_bytes)).is_err());
+}
+
+#[test]
+fn blake3_and_uint256_nonzk_and_zk_parity_and_tamper() {
+    use magnetar_fast::precompile::blake3::{Blake3Event, BLAKE3_IV};
+
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+
+    // 1. Official BLAKE3("abc") input state + message block at RAM offsets 0 and 64
+    let mut b3_state = [0u32; 16];
+    b3_state[0..8].copy_from_slice(&BLAKE3_IV);
+    b3_state[8..12].copy_from_slice(&BLAKE3_IV[0..4]);
+    b3_state[12] = 0; // counter_lo
+    b3_state[13] = 0; // counter_hi
+    b3_state[14] = 3; // block_len = 3 ("abc")
+    b3_state[15] = 1 | 2 | 8; // CHUNK_START | CHUNK_END | ROOT
+    let mut b3_block = [0u32; 16];
+    b3_block[0] = u32::from_le_bytes([b'a', b'b', b'c', 0]);
+    let expected_b3 = Blake3Event::compress_words(&b3_state, &b3_block);
+    let mut expected_b3_bytes = [0u8; 32];
+    for i in 0..8 {
+        expected_b3_bytes[i * 4..(i + 1) * 4].copy_from_slice(&expected_b3[i].to_le_bytes());
+    }
+    assert_eq!(
+        expected_b3_bytes,
+        [
+            0x64, 0x37, 0xb3, 0xac, 0x38, 0x46, 0x51, 0x33, 0xff, 0xb6, 0x3b, 0x75, 0x27, 0x3a,
+            0x8d, 0xb5, 0x48, 0xc5, 0x58, 0x46, 0x5d, 0x79, 0xdb, 0x03, 0xfd, 0x35, 0x9c, 0x6c,
+            0xd5, 0xbd, 0x9d, 0x85,
+        ]
+    );
+
+    // 2. secp256k1 prime p = 2^256 - 2^32 - 977: (p - 2) * (p - 3) mod p == 6
+    let secp_p: [u64; 4] = [
+        0xFFFF_FFFE_FFFF_FC2F,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+    ];
+    let u256_a = [secp_p[0] - 2, secp_p[1], secp_p[2], secp_p[3]];
+    let u256_b = [secp_p[0] - 3, secp_p[1], secp_p[2], secp_p[3]];
+
+    let mut init_pairs: Vec<(u32, u64)> = Vec::new();
+    for i in 0..8u32 {
+        let w = (b3_state[2 * i as usize] as u64) | ((b3_state[2 * i as usize + 1] as u64) << 32);
+        init_pairs.push((i, w)); // byte offset 0..64
+        let bw = (b3_block[2 * i as usize] as u64) | ((b3_block[2 * i as usize + 1] as u64) << 32);
+        init_pairs.push((8 + i, bw)); // byte offset 64..128
+    }
+    for i in 0..4u32 {
+        init_pairs.push((16 + i, u256_a[i as usize])); // byte offset 128..160
+        init_pairs.push((20 + i, u256_b[i as usize])); // byte offset 160..192
+        init_pairs.push((24 + i, secp_p[i as usize])); // byte offset 192..224
+    }
+    let init = SparseInitialRam::from_pairs(init_pairs);
+
+    // Program calls SYS_BLAKE3_COMPRESS(ram+0, ram+64), SYS_UINT256_MODMUL(ram+128, ram+160, ram+192),
+    // loads results into x6/x7/x8, and exits.
+    let prog = vec![
+        enc(Op::Lui, 5, 0, 0, 0x1000_0000, 0),
+        // SYS_BLAKE3_COMPRESS(a0=ram+0, a1=ram+64)
+        enc(Op::Add, 10, 5, 0, 0, 0),
+        enc(Op::Addi, 11, 5, 0, 64, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_BLAKE3_COMPRESS as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // SYS_UINT256_MODMUL(a0=ram+128, a1=ram+160, a2=ram+192)
+        enc(Op::Addi, 10, 5, 0, 128, 0),
+        enc(Op::Addi, 11, 5, 0, 160, 0),
+        enc(Op::Addi, 12, 5, 0, 192, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_UINT256_MODMUL as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // Check outputs in registers
+        enc(Op::Ld, 6, 5, 0, 0, 0),   // BLAKE3 out word 0..1
+        enc(Op::Ld, 7, 5, 0, 128, 0), // UINT256 out limb 0 (== 6)
+        enc(Op::Ld, 8, 5, 0, 136, 0), // UINT256 out limb 1 (== 0)
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 512,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+    assert!(rom.precompile_cfg.blake3);
+    assert!(rom.precompile_cfg.uint256);
+
+    let trace = execute_compact_sparse(&rom, &init, 512).unwrap();
+    assert_eq!(trace.blake3_events.len(), 1);
+    assert_eq!(trace.uint256_events.len(), 1);
+    assert_eq!(
+        trace.final_regs[6],
+        (expected_b3[0] as u64) | ((expected_b3[1] as u64) << 32)
+    );
+    assert_eq!(trace.final_regs[7], 6);
+    assert_eq!(trace.final_regs[8], 0);
+
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+
+    // Non-ZK host + guest parity + tamper
+    let (proof, _) = prove_magnetar(&rom, trace.clone(), Some(&r1cs)).unwrap();
+    verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
+
+    let g_rom = decode_preprocessed_rom(&encode_preprocessed_rom(&rom)).unwrap();
+    let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+    let g_proof = decode_magnetar_proof(&encode_magnetar_proof(&proof)).unwrap();
+    verify_magnetar_guest(&g_rom, &g_ram, &g_proof)
+        .expect("guest Non-ZK verifier must accept BLAKE3 + UINT256 proof");
+
+    let mut bad = proof.clone();
+    bad.precompiles.as_mut().unwrap().blake3_proof.as_mut().unwrap().row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&bad)).unwrap()).is_err());
+
+    let mut bad = proof.clone();
+    bad.precompiles.as_mut().unwrap().uint256_proof.as_mut().unwrap().row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(&g_rom, &g_ram, &decode_magnetar_proof(&encode_magnetar_proof(&bad)).unwrap()).is_err());
+
+    // 120-bit ZK host + guest parity + tamper
+    let mut rng = HostZkRng::from_seed([0x37u8; 32]);
+    let (zk_proof, _) = prove_magnetar_zk(&rom, trace, Some(&r1cs), &mut rng).unwrap();
+    verify_magnetar_zk(&rom, &init, &zk_proof, Some(&r1cs)).unwrap();
+
+    let g_zk_proof = to_guest_magnetar_zk(&zk_proof);
+    verify_magnetar_zk_guest(&g_rom, &g_ram, &g_zk_proof)
+        .expect("guest ZK verifier must accept BLAKE3 + UINT256 proof");
+
+    let mut bad_zk = zk_proof.clone();
+    bad_zk.precompiles.as_mut().unwrap().blake3_proof.as_mut().unwrap().row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &to_guest_magnetar_zk(&bad_zk)).is_err());
+
+    let mut bad_zk = zk_proof.clone();
+    bad_zk.precompiles.as_mut().unwrap().uint256_proof.as_mut().unwrap().row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &to_guest_magnetar_zk(&bad_zk)).is_err());
 }

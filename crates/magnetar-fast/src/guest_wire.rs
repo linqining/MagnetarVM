@@ -217,18 +217,18 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
     w.write_u64(rom.rom_base);
     w.write_u64(rom.ram_base);
     w.write_usize(rom.ram_addr_bits);
-    w.write_u16(rom.entry_mpc);
-    w.write_u16(rom.halt_mpc);
-    w.write_u16(rom.trap_mpc);
+    w.write_u32(rom.entry_mpc);
+    w.write_u32(rom.halt_mpc);
+    w.write_u32(rom.trap_mpc);
     w.write_usize(rom.rom_addr_bits);
     let mut live_len = rom.entries.len();
     while live_len > 0 {
         let k = live_len - 1;
         let e = &rom.entries[k];
-        if e.micro_pc == k as u16
+        if e.micro_pc == k as u32
             && e.fallthrough_mpc == rom.trap_mpc
             && e.branch_mpc == 0
-            && e.arch_pc_word == 0
+            && e.arch_pc_half == 0
             && !e.is_first_uop
             && e.rs1 == 0
             && e.rs2 == 0
@@ -263,9 +263,10 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
             StoreKind::Sw => 3,
             StoreKind::Sd => 4,
         };
-        let w0 = e.meta_word();
-        let w1 = e.imm;
-        let w2 = (e.flags as u64)
+        let w0 = e.meta_lo_word();
+        let w1 = e.meta_hi_word();
+        let w2 = e.imm;
+        let w3 = (e.flags as u64)
             | (((e.rs1 & 0x3f) as u64) << 32)
             | (((e.rs2 & 0x3f) as u64) << 38)
             | (((e.rd & 0x3f) as u64) << 44)
@@ -275,6 +276,7 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
         w.write_u64(w0);
         w.write_u64(w1);
         w.write_u64(w2);
+        w.write_u64(w3);
     }
     w.write_bool(rom.precompile_cfg.sha256);
     w.write_bool(rom.precompile_cfg.keccak);
@@ -283,6 +285,8 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
     w.write_bool(rom.precompile_cfg.gf128_mul16);
     w.write_bool(rom.precompile_cfg.mul32_8);
     w.write_bool(rom.precompile_cfg.ntt_bfly8);
+    w.write_bool(rom.precompile_cfg.blake3);
+    w.write_bool(rom.precompile_cfg.uint256);
     w.write_bool(rom.precompile_cfg.hint);
     let has_dma_ops = !rom.dma_ops.is_empty();
     w.write_bool(has_dma_ops);
@@ -291,7 +295,7 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
         w.write_usize(nnz);
         for (idx, &op) in rom.dma_ops.iter().enumerate() {
             if op != 0 {
-                w.write_u16(idx as u16);
+                w.write_u32(idx as u32);
                 w.write_u16(op);
             }
         }
@@ -299,7 +303,7 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
 }
 
 pub fn encode_preprocessed_rom(rom: &PreprocessedRom) -> Vec<u8> {
-    let mut w = WireWriter::new(256 + rom.entries.len() * 26);
+    let mut w = WireWriter::new(256 + rom.entries.len() * 34);
     write_rom(&mut w, rom);
     w.buf
 }
@@ -344,6 +348,7 @@ fn write_magnetar_core(
     w.write_gf128(vs.bc_flags_eval);
     w.write_gf128(vs.ram_addr_eval);
     w.write_option(&vs.bus_aux_eval, |w, v| w.write_gf128(*v));
+    w.write_gf128(vs.bc_meta_hi_eval);
     write_sumcheck(w, &vs.pc_cont_proof);
     w.write_gf128_raw(&vs.pc_cont_evals);
     write_sumcheck(w, &vs.pc_shift_proof);
@@ -406,6 +411,8 @@ fn write_magnetar_core(
         w.write_option(&pre.gf128_mul16_proof, write_coproc);
         w.write_option(&pre.mul32_8_proof, write_coproc);
         w.write_option(&pre.ntt_bfly8_proof, write_coproc);
+        w.write_option(&pre.blake3_proof, write_coproc);
+        w.write_option(&pre.uint256_proof, write_coproc);
     });
 
     write_sumcheck(w, &bytecode_shout.read_proof);
@@ -456,9 +463,9 @@ fn write_committed_rom_header(w: &mut WireWriter, hdr: &CommittedRomHeader) {
     w.write_u64(hdr.rom_base);
     w.write_u64(hdr.ram_base);
     w.write_usize(hdr.ram_addr_bits);
-    w.write_u16(hdr.entry_mpc);
-    w.write_u16(hdr.halt_mpc);
-    w.write_u16(hdr.trap_mpc);
+    w.write_u32(hdr.entry_mpc);
+    w.write_u32(hdr.halt_mpc);
+    w.write_u32(hdr.trap_mpc);
     w.write_usize(hdr.rom_addr_bits);
     w.write_bool(hdr.precompile_cfg.sha256);
     w.write_bool(hdr.precompile_cfg.keccak);
@@ -467,6 +474,8 @@ fn write_committed_rom_header(w: &mut WireWriter, hdr: &CommittedRomHeader) {
     w.write_bool(hdr.precompile_cfg.gf128_mul16);
     w.write_bool(hdr.precompile_cfg.mul32_8);
     w.write_bool(hdr.precompile_cfg.ntt_bfly8);
+    w.write_bool(hdr.precompile_cfg.blake3);
+    w.write_bool(hdr.precompile_cfg.uint256);
     w.write_bool(hdr.precompile_cfg.hint);
     w.write_bool(hdr.uses_muldiv);
     w.write_hash(&hdr.rom_commitment.root);
@@ -881,9 +890,11 @@ pub fn encode_step_ivc_zk_committed_rom_hint(
 fn write_segment_boundary(w: &mut WireWriter, b: &SegmentBoundary) {
     w.write_u64(b.seg_idx as u64);
     w.write_usize(b.log_cycles);
-    w.write_u16(b.start_mpc);
-    w.write_u16(b.final_mpc);
-    w.write_u16(b.next_mpc);
+    w.write_u64(b.active_cycles as u64);
+    w.write_u32(b.start_mpc);
+    w.write_u32(b.final_mpc);
+    w.write_u32(b.next_mpc);
+    w.write_u32(b.next_arch_first_u32);
     for &r in &b.start_regs {
         w.write_u64(r);
     }
@@ -909,9 +920,9 @@ fn write_continuation_statement(w: &mut WireWriter, s: &ContinuationStatement) {
     w.write_u64(s.total_segments);
     w.write_u64(s.start_seg_idx);
     w.write_u64(s.end_seg_idx);
-    w.write_u16(s.start_mpc);
-    w.write_u16(s.final_mpc);
-    w.write_u16(s.next_mpc);
+    w.write_u32(s.start_mpc);
+    w.write_u32(s.final_mpc);
+    w.write_u32(s.next_mpc);
     w.write_u8(s.is_finalized);
     w.write_hash(&s.start_regs_digest);
     w.write_hash(&s.end_regs_digest);
@@ -1106,6 +1117,63 @@ pub fn encode_wrap_cont_seg_hint(
     ))
 }
 
+/// Raw wire payload for `WrapContSegCommittedRom` (`tag = 6`, Non-ZK lift with O(1) CommittedRomHeader).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_wrap_cont_seg_committed_rom_bytes(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_digest: &[u8; 32],
+    join_verifier_init_ram_digest: &[u8; 32],
+    app_rom_hdr: &CommittedRomHeader,
+    app_init_ram_digest: &[u8; 32],
+    window_log_cycles: u64,
+    total_segments: u64,
+    global_ch: &MemContChallenges,
+    seg: &SegmentProof,
+) -> Vec<u8> {
+    let mut w = WireWriter::new(256 * 1024);
+    w.write_u8(6);
+    w.write_hash(leaf_verifier_rom_digest);
+    w.write_hash(leaf_verifier_init_ram_digest);
+    w.write_hash(join_verifier_rom_digest);
+    w.write_hash(join_verifier_init_ram_digest);
+    write_committed_rom_header(&mut w, app_rom_hdr);
+    w.write_hash(app_init_ram_digest);
+    w.write_u64(window_log_cycles);
+    w.write_u64(total_segments);
+    write_mem_cont_challenges(&mut w, global_ch);
+    write_segment_proof(&mut w, seg);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `WrapContSegCommittedRom` (`tag = 6`, Non-ZK lift).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_wrap_cont_seg_committed_rom_hint(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_digest: &[u8; 32],
+    join_verifier_init_ram_digest: &[u8; 32],
+    app_rom_hdr: &CommittedRomHeader,
+    app_init_ram_digest: &[u8; 32],
+    window_log_cycles: u64,
+    total_segments: u64,
+    global_ch: &MemContChallenges,
+    seg: &SegmentProof,
+) -> HintTape {
+    payload_to_hint_tape(&encode_wrap_cont_seg_committed_rom_bytes(
+        leaf_verifier_rom_digest,
+        leaf_verifier_init_ram_digest,
+        join_verifier_rom_digest,
+        join_verifier_init_ram_digest,
+        app_rom_hdr,
+        app_init_ram_digest,
+        window_log_cycles,
+        total_segments,
+        global_ch,
+        seg,
+    ))
+}
+
 /// Raw wire payload for `MergeCont` (`tag = 1`, Non-ZK join).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_merge_cont_bytes(
@@ -1249,6 +1317,63 @@ pub fn encode_wrap_cont_seg_zk_hint(
         join_verifier_rom_digest,
         join_verifier_init_ram_digest,
         app_rom,
+        app_init_ram_digest,
+        window_log_cycles,
+        total_segments,
+        global_ch,
+        seg,
+    ))
+}
+
+/// Raw wire payload for `WrapContSegZkCommittedRom` (`tag = 7`, 120-bit ZK lift with O(1) CommittedRomHeader).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_wrap_cont_seg_zk_committed_rom_bytes(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_digest: &[u8; 32],
+    join_verifier_init_ram_digest: &[u8; 32],
+    app_rom_hdr: &CommittedRomHeader,
+    app_init_ram_digest: &[u8; 32],
+    window_log_cycles: u64,
+    total_segments: u64,
+    global_ch: &MemContChallenges,
+    seg: &SegmentZkProof,
+) -> Vec<u8> {
+    let mut w = WireWriter::new(512 * 1024);
+    w.write_u8(7);
+    w.write_hash(leaf_verifier_rom_digest);
+    w.write_hash(leaf_verifier_init_ram_digest);
+    w.write_hash(join_verifier_rom_digest);
+    w.write_hash(join_verifier_init_ram_digest);
+    write_committed_rom_header(&mut w, app_rom_hdr);
+    w.write_hash(app_init_ram_digest);
+    w.write_u64(window_log_cycles);
+    w.write_u64(total_segments);
+    write_mem_cont_challenges(&mut w, global_ch);
+    write_segment_zk_proof(&mut w, seg);
+    w.buf
+}
+
+/// Hint encoder for bare-metal `WrapContSegZkCommittedRom` (`tag = 7`, 120-bit ZK lift).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_wrap_cont_seg_zk_committed_rom_hint(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_digest: &[u8; 32],
+    join_verifier_init_ram_digest: &[u8; 32],
+    app_rom_hdr: &CommittedRomHeader,
+    app_init_ram_digest: &[u8; 32],
+    window_log_cycles: u64,
+    total_segments: u64,
+    global_ch: &MemContChallenges,
+    seg: &SegmentZkProof,
+) -> HintTape {
+    payload_to_hint_tape(&encode_wrap_cont_seg_zk_committed_rom_bytes(
+        leaf_verifier_rom_digest,
+        leaf_verifier_init_ram_digest,
+        join_verifier_rom_digest,
+        join_verifier_init_ram_digest,
+        app_rom_hdr,
         app_init_ram_digest,
         window_log_cycles,
         total_segments,

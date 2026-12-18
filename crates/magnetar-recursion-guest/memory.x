@@ -3,7 +3,7 @@ ENTRY(_start)
 
 MEMORY
 {
-    ROM (rx)  : ORIGIN = 0x00020000, LENGTH = 128K
+    ROM (rx)  : ORIGIN = 0x00020000, LENGTH = 4M
     RAM (rw)  : ORIGIN = 0x10000000, LENGTH = 8M
 }
 

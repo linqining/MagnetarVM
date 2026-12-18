@@ -401,6 +401,8 @@ pub fn sha256_coproc_spec() -> CoprocSpec {
         s2_log_rows: 8,
         s1_rows: b.s1,
         s2_rows: b.s2,
+        s1_wide: Vec::new(),
+        s2_wide: Vec::new(),
         in_log_beats: 4,
         in_beat_valid,
         in_beat_word_cols,

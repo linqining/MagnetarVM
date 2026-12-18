@@ -254,6 +254,66 @@ unsafe fn hash_leaves_batch_hw(rows: &[u8], row_bytes: usize, out: &mut [Hash]) 
     }
 }
 
+/// Update a batch of incremental SHA-256 states (stored in native-endian `[u8; 32]` slots)
+/// with `blocks_per_row` 64-byte blocks per leaf using ARMv8 hardware SHA-256.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2,neon")]
+unsafe fn sha256_stream_update_hw(states: &mut [Hash], rows_bytes: &[u8], chunk_bytes: usize) {
+    use core::arch::aarch64::*;
+    debug_assert_eq!(chunk_bytes % 64, 0);
+    debug_assert_eq!(rows_bytes.len(), states.len() * chunk_bytes);
+    for (st_bytes, row) in states.iter_mut().zip(rows_bytes.chunks_exact(chunk_bytes)) {
+        let mut st_u32 = [0u32; 8];
+        for i in 0..8 {
+            st_u32[i] = u32::from_ne_bytes([
+                st_bytes[4 * i],
+                st_bytes[4 * i + 1],
+                st_bytes[4 * i + 2],
+                st_bytes[4 * i + 3],
+            ]);
+        }
+        let mut abcd = vld1q_u32(st_u32.as_ptr());
+        let mut efgh = vld1q_u32(st_u32.as_ptr().add(4));
+        let mut off = 0usize;
+        while off < chunk_bytes {
+            (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, row.as_ptr().add(off));
+            off += 64;
+        }
+        vst1q_u32(st_u32.as_mut_ptr(), abcd);
+        vst1q_u32(st_u32.as_mut_ptr().add(4), efgh);
+        for i in 0..8 {
+            st_bytes[4 * i..4 * i + 4].copy_from_slice(&st_u32[i].to_ne_bytes());
+        }
+    }
+}
+
+/// Finalize a batch of incremental SHA-256 states (where `total_row_bytes % 64 == 0`) in-place
+/// into big-endian SHA-256 leaf digests using ARMv8 hardware SHA-256.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2,neon")]
+unsafe fn sha256_stream_finalize_hw(states: &mut [Hash], pad_block: &[u8; 64]) {
+    use core::arch::aarch64::*;
+    for st_bytes in states.iter_mut() {
+        let mut st_u32 = [0u32; 8];
+        for i in 0..8 {
+            st_u32[i] = u32::from_ne_bytes([
+                st_bytes[4 * i],
+                st_bytes[4 * i + 1],
+                st_bytes[4 * i + 2],
+                st_bytes[4 * i + 3],
+            ]);
+        }
+        let abcd = vld1q_u32(st_u32.as_ptr());
+        let efgh = vld1q_u32(st_u32.as_ptr().add(4));
+        let (abcd, efgh) = sha256_compress_block_hw(abcd, efgh, pad_block.as_ptr());
+        vst1q_u8(st_bytes.as_mut_ptr(), vrev32q_u8(vreinterpretq_u8_u32(abcd)));
+        vst1q_u8(
+            st_bytes.as_mut_ptr().add(16),
+            vrev32q_u8(vreinterpretq_u8_u32(efgh)),
+        );
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
 #[inline]
@@ -439,6 +499,146 @@ unsafe fn hash_leaves_batch_x86(rows: &[u8], row_bytes: usize, out: &mut [Hash])
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn sha256_stream_update_x86(states: &mut [Hash], rows_bytes: &[u8], chunk_bytes: usize) {
+    debug_assert_eq!(chunk_bytes % 64, 0);
+    debug_assert_eq!(rows_bytes.len(), states.len() * chunk_bytes);
+    for (st_bytes, row) in states.iter_mut().zip(rows_bytes.chunks_exact(chunk_bytes)) {
+        let mut st_u32 = [0u32; 8];
+        for i in 0..8 {
+            st_u32[i] = u32::from_ne_bytes([
+                st_bytes[4 * i],
+                st_bytes[4 * i + 1],
+                st_bytes[4 * i + 2],
+                st_bytes[4 * i + 3],
+            ]);
+        }
+        let (mut abef, mut cdgh) = sha256_init_state_x86(&st_u32);
+        let mut off = 0usize;
+        while off < chunk_bytes {
+            sha256_compress_block_x86(&mut abef, &mut cdgh, row.as_ptr().add(off));
+            off += 64;
+        }
+        // Extract back to standard `[a,b,c,d,e,f,g,h]` native-endian u32s
+        let mut tmp = [0u8; 32];
+        sha256_store_hash_x86(abef, cdgh, tmp.as_mut_ptr());
+        for i in 0..8 {
+            let w = u32::from_be_bytes([tmp[4 * i], tmp[4 * i + 1], tmp[4 * i + 2], tmp[4 * i + 3]]);
+            st_bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn sha256_stream_finalize_x86(states: &mut [Hash], pad_block: &[u8; 64]) {
+    for st_bytes in states.iter_mut() {
+        let mut st_u32 = [0u32; 8];
+        for i in 0..8 {
+            st_u32[i] = u32::from_ne_bytes([
+                st_bytes[4 * i],
+                st_bytes[4 * i + 1],
+                st_bytes[4 * i + 2],
+                st_bytes[4 * i + 3],
+            ]);
+        }
+        let (mut abef, mut cdgh) = sha256_init_state_x86(&st_u32);
+        sha256_compress_block_x86(&mut abef, &mut cdgh, pad_block.as_ptr());
+        sha256_store_hash_x86(abef, cdgh, st_bytes.as_mut_ptr());
+    }
+}
+
+/// Initialize a slice of leaf hash slots to `SHA256_LEAF_IV` (native-endian) for streaming hashing.
+pub fn sha256_stream_init(states: &mut [Hash]) {
+    let mut iv_bytes = [0u8; 32];
+    for i in 0..8 {
+        iv_bytes[4 * i..4 * i + 4].copy_from_slice(&SHA256_LEAF_IV[i].to_ne_bytes());
+    }
+    states.fill(iv_bytes);
+}
+
+/// Feed `chunk_bytes` (must be a non-zero multiple of 64) per row into each leaf's SHA-256 state.
+pub fn sha256_stream_update_batch(states: &mut [Hash], rows_bytes: &[u8], chunk_bytes: usize) {
+    debug_assert!(chunk_bytes > 0 && chunk_bytes % 64 == 0);
+    debug_assert_eq!(rows_bytes.len(), states.len() * chunk_bytes);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            unsafe { sha256_stream_update_hw(states, rows_bytes, chunk_bytes) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            unsafe { sha256_stream_update_x86(states, rows_bytes, chunk_bytes) };
+            return;
+        }
+    }
+    for (st_bytes, row) in states.iter_mut().zip(rows_bytes.chunks_exact(chunk_bytes)) {
+        let mut st = [0u32; 8];
+        for i in 0..8 {
+            st[i] = u32::from_ne_bytes([
+                st_bytes[4 * i],
+                st_bytes[4 * i + 1],
+                st_bytes[4 * i + 2],
+                st_bytes[4 * i + 3],
+            ]);
+        }
+        for blk in row.chunks_exact(64) {
+            sha256_compress_block_sw(&mut st, blk.try_into().unwrap());
+        }
+        for i in 0..8 {
+            st_bytes[4 * i..4 * i + 4].copy_from_slice(&st[i].to_ne_bytes());
+        }
+    }
+}
+
+/// Finalize streaming SHA-256 leaf states (for `total_row_bytes % 64 == 0`) in-place into final digests.
+pub fn sha256_stream_finalize_batch(states: &mut [Hash], total_row_bytes: usize) {
+    debug_assert_eq!(total_row_bytes % 64, 0);
+    let mut pad_block = [0u8; 64];
+    pad_block[0] = 0x80;
+    let bit_len = (total_row_bytes as u64) * 8;
+    pad_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            unsafe { sha256_stream_finalize_hw(states, &pad_block) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            unsafe { sha256_stream_finalize_x86(states, &pad_block) };
+            return;
+        }
+    }
+    for st_bytes in states.iter_mut() {
+        let mut st = [0u32; 8];
+        for i in 0..8 {
+            st[i] = u32::from_ne_bytes([
+                st_bytes[4 * i],
+                st_bytes[4 * i + 1],
+                st_bytes[4 * i + 2],
+                st_bytes[4 * i + 3],
+            ]);
+        }
+        sha256_compress_block_sw(&mut st, &pad_block);
+        for i in 0..8 {
+            st_bytes[4 * i..4 * i + 4].copy_from_slice(&st[i].to_be_bytes());
+        }
+    }
+}
+
 #[inline]
 pub fn hash_leaf_bytes(data: &[u8]) -> Hash {
     #[cfg(target_arch = "aarch64")]
@@ -572,6 +772,24 @@ impl MerkleTree {
             .for_each(|(chunk_idx, out)| {
                 fill_leaf_chunk(chunk_idx * chunk_size, out);
             });
+        Self::build_internal_nodes(&mut nodes, num_leaves);
+        Self {
+            num_leaves,
+            log_leaves,
+            nodes,
+        }
+    }
+
+    /// Build a Merkle tree by passing direct mutable access to the `num_leaves` leaf buffer
+    /// (zero extra leaf allocation!) before computing internal nodes.
+    pub fn build_with_leaf_buf<F>(num_leaves: usize, fill_leaves: F) -> Self
+    where
+        F: FnOnce(&mut [Hash]),
+    {
+        assert!(num_leaves.is_power_of_two());
+        let log_leaves = num_leaves.trailing_zeros() as usize;
+        let mut nodes = vec![[0u8; 32]; 2 * num_leaves];
+        fill_leaves(&mut nodes[num_leaves..2 * num_leaves]);
         Self::build_internal_nodes(&mut nodes, num_leaves);
         Self {
             num_leaves,

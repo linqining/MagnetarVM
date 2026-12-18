@@ -9,7 +9,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bus::{
-    TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_KECCAK, TAG_MUL32_8, TAG_NTT_BFLY8, TAG_SHA256,
+    TAG_BLAKE3, TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_KECCAK, TAG_MUL32_8, TAG_NTT_BFLY8,
+    TAG_SHA256, TAG_UINT256,
 };
 use crate::field::{eq_table, mle_eval, mle_eval_with_eq};
 use crate::GuestGf128;
@@ -448,21 +449,22 @@ const COL_COND_SHIFT_BIT: usize = 384 + 61;
 const COL_RD_SIGN_BIT: usize = 384 + 62;
 const COL_CSHIFT_EN: usize = 384 + 63;
 const COL_NEXT_MPC: usize = 448;
-const COL_JALR_TARGET: usize = 448 + 16;
-const COL_CSHIFT_MASK: usize = 448 + 32;
-const COL_ALIGN_MASK: usize = 448 + 38;
+const COL_JALR_TARGET: usize = 448 + 32;
+const COL_CSHIFT_MASK: usize = 448 + 55;
+const COL_ALIGN_MASK: usize = 448 + 61;
 const COL_REG_RS1: usize = 512;
 const COL_REG_RS2: usize = 576;
 const COL_REG_RD: usize = 640;
 const COL_RAM_OLD: usize = 704;
 const COL_SHIFT_OUT: usize = 768;
 const COL_BC_IMM: usize = 832;
-const COL_FALLTHROUGH_MPC: usize = 896 + 16;
-const COL_BRANCH_MPC: usize = 896 + 32;
+const COL_FALLTHROUGH_MPC: usize = 896 + 32;
 const COL_BC_FLAGS: usize = 960;
 const COL_RAM_ADDR: usize = 992;
 const COL_BUS_AUX: usize = 1024;
+const COL_BRANCH_MPC: usize = 1088;
 const COL_CONST_ONE: usize = 2048;
+const ROM_PAGE_BITS: u32 = 24;
 
 #[inline(never)]
 fn push_packed_word(
@@ -507,9 +509,9 @@ pub fn eval_dual_cpu_matrices(
     r_row_2: &[GuestGf128],
     alpha: &[GuestGf128; 5],
     gamma: GuestGf128,
-    with_bus_aux: bool,
+    _with_bus_aux: bool,
 ) -> (Vec<GuestGf128>, GuestGf128) {
-    let out_len = if with_bus_aux { 2048 } else { TOTAL_WITNESS_BITS };
+    let out_len = 2048usize;
     let mut acc = R1csCombAccum::new(out_len, COL_CONST_ONE, r_row_1, r_row_2, *alpha, gamma);
 
     // s1 (128 rows)
@@ -668,11 +670,13 @@ pub fn eval_dual_cpu_matrices(
     acc.push_s2_bits(FL_BR_NONE, &[COL_BRANCH_TAKEN as u16, flc(F_IS_JAL)], &[]);
 
     // 8. `next_mpc` and `jalr_target` (2 rows)
-    acc.push_s2_mux(COL_BRANCH_TAKEN, COL_FALLTHROUGH_MPC, COL_BRANCH_MPC, COL_NEXT_MPC, 16);
+    acc.push_s2_mux(COL_BRANCH_TAKEN, COL_FALLTHROUGH_MPC, COL_BRANCH_MPC, COL_NEXT_MPC, 32);
     scratch.clear();
-    scratch.push((C1, GuestGf128::from_u128(((rom_base >> 17) as u128) << 16)));
-    scratch.push(((COL_JALR_TARGET + 15) as u16, GuestGf128::from_u128(1u128 << 63)));
-    push_packed_word(&mut scratch, COL_JALR_TARGET, 15, 1);
+    scratch.push((
+        C1,
+        GuestGf128::from_u128(((rom_base >> ROM_PAGE_BITS) as u128) << 23),
+    ));
+    push_packed_word(&mut scratch, COL_JALR_TARGET, 23, 0);
     push_adder_sum_packed(&mut scratch, 1, 63);
     acc.push_s2_gate_u(flc(F_IS_JALR), &scratch);
 
@@ -1599,6 +1603,8 @@ pub const GF128_DOT_ROW_LOG_BITS: usize = 13;
 pub const GF128_MUL16_ROW_LOG_BITS: usize = 13;
 pub const MUL32_8_ROW_LOG_BITS: usize = 15;
 pub const NTT_BFLY8_ROW_LOG_BITS: usize = 15;
+pub const BLAKE3_ROW_LOG_BITS: usize = 15;
+pub const UINT256_ROW_LOG_BITS: usize = 18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestCoprocKind {
@@ -1609,10 +1615,16 @@ pub enum GuestCoprocKind {
     Gf128Mul16,
     Mul32x8,
     NttBfly8,
+    Blake3,
+    Uint256,
 }
 
 pub enum CoprocMatrixEval {
     Sha256 { c_const: GuestGf128 },
+    #[cfg(not(feature = "verifier_core_only"))]
+    Blake3 { c_const: GuestGf128 },
+    #[cfg(not(feature = "verifier_core_only"))]
+    Uint256 { c_const: GuestGf128 },
     Comb(R1csCombResult),
 }
 
@@ -1626,6 +1638,8 @@ impl GuestCoprocKind {
             Self::Gf128Mul16 => TAG_GF128_MUL16,
             Self::Mul32x8 => TAG_MUL32_8,
             Self::NttBfly8 => TAG_NTT_BFLY8,
+            Self::Blake3 => TAG_BLAKE3,
+            Self::Uint256 => TAG_UINT256,
         }
     }
 
@@ -1638,12 +1652,14 @@ impl GuestCoprocKind {
             Self::Gf128Mul16 => GF128_MUL16_ROW_LOG_BITS,
             Self::Mul32x8 => MUL32_8_ROW_LOG_BITS,
             Self::NttBfly8 => NTT_BFLY8_ROW_LOG_BITS,
+            Self::Blake3 => BLAKE3_ROW_LOG_BITS,
+            Self::Uint256 => UINT256_ROW_LOG_BITS,
         }
     }
 
     pub const fn bus_col_log_bits(self) -> usize {
         match self {
-            Self::Sha256 => 11,
+            Self::Sha256 | Self::Blake3 | Self::Uint256 => 11,
             Self::Keccak => 12,
             Self::Gf128 => GF128_ROW_LOG_BITS,
             Self::Gf128Dot => GF128_DOT_ROW_LOG_BITS,
@@ -1657,7 +1673,8 @@ impl GuestCoprocKind {
         match self {
             Self::Sha256 | Self::Mul32x8 => 15,
             Self::Keccak => 16,
-            Self::NttBfly8 => 14,
+            Self::NttBfly8 | Self::Blake3 => 14,
+            Self::Uint256 => 17,
             Self::Gf128 | Self::Gf128Dot | Self::Gf128Mul16 => 0,
         }
     }
@@ -1670,13 +1687,20 @@ impl GuestCoprocKind {
             Self::Gf128Dot => 5,
             Self::Gf128Mul16 => 4,
             Self::NttBfly8 => 9,
+            Self::Blake3 => 7,
+            Self::Uint256 => 10,
         }
     }
 
     pub const fn has_s1(self) -> bool {
         matches!(
             self,
-            Self::Sha256 | Self::Keccak | Self::Mul32x8 | Self::NttBfly8
+            Self::Sha256
+                | Self::Keccak
+                | Self::Mul32x8
+                | Self::NttBfly8
+                | Self::Blake3
+                | Self::Uint256
         )
     }
 
@@ -1689,12 +1713,14 @@ impl GuestCoprocKind {
                 | Self::Gf128Mul16
                 | Self::Mul32x8
                 | Self::NttBfly8
+                | Self::Blake3
+                | Self::Uint256
         )
     }
 
     pub const fn in_log_beats(self) -> usize {
         match self {
-            Self::Sha256 | Self::NttBfly8 => 4,
+            Self::Sha256 | Self::NttBfly8 | Self::Blake3 | Self::Uint256 => 4,
             Self::Keccak => 5,
             Self::Gf128 => 2,
             Self::Gf128Dot => 7,
@@ -1705,10 +1731,10 @@ impl GuestCoprocKind {
 
     pub const fn out_log_beats(self) -> usize {
         match self {
-            Self::Sha256 => 2,
+            Self::Sha256 | Self::Uint256 => 2,
             Self::Keccak | Self::Gf128Mul16 => 5,
             Self::Gf128 | Self::Gf128Dot => 1,
-            Self::Mul32x8 | Self::NttBfly8 => 3,
+            Self::Mul32x8 | Self::NttBfly8 | Self::Blake3 => 3,
         }
     }
 
@@ -1813,6 +1839,34 @@ impl GuestCoprocKind {
                     None
                 }
             }
+            (Self::Blake3, false) => {
+                if beat < 16 {
+                    Some(2 + beat)
+                } else {
+                    None
+                }
+            }
+            (Self::Blake3, true) => {
+                if beat < 8 {
+                    Some(18 + beat)
+                } else {
+                    None
+                }
+            }
+            (Self::Uint256, false) => {
+                if beat < 12 {
+                    Some(2 + beat)
+                } else {
+                    None
+                }
+            }
+            (Self::Uint256, true) => {
+                if beat < 4 {
+                    Some(14 + beat)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1853,8 +1907,18 @@ impl GuestCoprocKind {
             Self::NttBfly8 => CoprocMatrixEval::Comb(eval_ntt_bfly8_matrices_comb(
                 r_row_1, r_row_2, alpha, gamma,
             )),
+            #[cfg(not(feature = "verifier_core_only"))]
+            Self::Blake3 => CoprocMatrixEval::Blake3 {
+                c_const: blake3_c_const(r_row_2, alpha),
+            },
+            #[cfg(not(feature = "verifier_core_only"))]
+            Self::Uint256 => CoprocMatrixEval::Uint256 {
+                c_const: uint256_c_const(r_row_2, alpha),
+            },
             #[cfg(feature = "verifier_core_only")]
-            Self::Keccak | Self::Mul32x8 | Self::NttBfly8 => unreachable!(),
+            Self::Keccak | Self::Mul32x8 | Self::NttBfly8 | Self::Blake3 | Self::Uint256 => {
+                unreachable!()
+            }
         }
     }
 }
@@ -2791,4 +2855,679 @@ pub fn eval_ntt_bfly8_matrices_comb(
         w += 2;
     }
     acc.finish_comb()
+}
+
+// ============================================================================
+// 5. Streaming BLAKE3 & UINT256_MODMUL Direct Evaluators (O(48 KiB) guest RAM!)
+// ============================================================================
+
+#[cfg(not(feature = "verifier_core_only"))]
+const BLAKE3_MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+#[cfg(not(feature = "verifier_core_only"))]
+#[inline(never)]
+pub fn blake3_c_const(r_row_2: &[GuestGf128], alpha: &[GuestGf128; 5]) -> GuestGf128 {
+    let eq_r2 = eq_table(r_row_2);
+    let mut sum = GuestGf128::ZERO;
+    for &e in &eq_r2[..100] {
+        sum += e;
+    }
+    alpha[2] * sum
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+struct Blake3EvalStream {
+    next_bit: usize,
+    eq_col: Vec<GuestGf128>,
+    eq_r1_lo: [GuestGf128; 16],
+    eq_r1_hi: Vec<GuestGf128>,
+    eq_r2: Vec<GuestGf128>,
+    pow2_32: [GuestGf128; 32],
+    slot_scales: [GuestGf128; 4],
+    s1_idx: usize,
+    s2_idx: usize,
+    s2_slot: usize,
+    s2_row_b: GuestGf128,
+    buf_a: [GuestGf128; 16],
+    buf_b: [GuestGf128; 16],
+    buf_c: [GuestGf128; 16],
+    acc_a1: GuestGf128,
+    acc_b1: GuestGf128,
+    acc_c1: GuestGf128,
+    acc_s2_b: GuestGf128,
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+impl Blake3EvalStream {
+    #[inline(always)]
+    fn alloc_bits(&mut self, n: usize) -> usize {
+        let off = self.next_bit;
+        self.next_bit += n;
+        off
+    }
+
+    #[inline(always)]
+    fn push_s1(&mut self, va: GuestGf128, vb: GuestGf128, vc: GuestGf128) {
+        let slot = self.s1_idx & 15;
+        self.buf_a[slot] = va;
+        self.buf_b[slot] = vb;
+        self.buf_c[slot] = vc;
+        self.s1_idx += 1;
+        if slot == 15 {
+            self.flush_n(16);
+        }
+    }
+
+    #[inline(never)]
+    fn flush_n(&mut self, n: usize) {
+        let hi = self.eq_r1_hi[(self.s1_idx - n) >> 4];
+        let eq_lo = &self.eq_r1_lo[..n];
+        for (buf, acc) in [
+            (&self.buf_a, &mut self.acc_a1),
+            (&self.buf_b, &mut self.acc_b1),
+            (&self.buf_c, &mut self.acc_c1),
+        ] {
+            let mut p = crate::field::dot(&buf[..n], eq_lo);
+            crate::sys_gf128_mul(&mut p.0, &hi.0);
+            *acc += p;
+        }
+    }
+
+    fn flush_s1(&mut self) {
+        let rem = self.s1_idx & 15;
+        if rem > 0 {
+            self.flush_n(rem);
+        }
+    }
+
+    #[inline(never)]
+    fn push_s2_zero_w32(&mut self, diff: &Word32Val) {
+        let mut word_val = crate::field::dot(diff, &self.pow2_32);
+        if self.s2_slot != 0 {
+            let sc = self.slot_scales[self.s2_slot];
+            crate::sys_gf128_mul(&mut word_val.0, &sc.0);
+        }
+        self.s2_row_b += word_val;
+        self.s2_slot += 1;
+        if self.s2_slot == 4 {
+            self.flush_s2();
+        }
+    }
+
+    fn flush_s2(&mut self) {
+        if self.s2_slot == 0 {
+            return;
+        }
+        let mut term = self.eq_r2[self.s2_idx];
+        crate::sys_gf128_mul(&mut term.0, &self.s2_row_b.0);
+        self.acc_s2_b += term;
+        self.s2_idx += 1;
+        self.s2_slot = 0;
+        self.s2_row_b = GuestGf128::ZERO;
+    }
+
+    fn emit_csa(&mut self, x: &Word32Val, y: &Word32Val, z: &Word32Val) -> (Word32Val, Word32Val) {
+        let mut u = [GuestGf128::ZERO; 32];
+        for i in 0..32 {
+            u[i] = x[i] + y[i] + z[i];
+        }
+        let v_off = self.alloc_bits(31);
+        for i in 0..31 {
+            let xi = x[i];
+            let vi = self.eq_col[v_off + i];
+            self.push_s1(xi + y[i], z[i] + xi, xi + vi);
+        }
+        let mut v_shifted = [GuestGf128::ZERO; 32];
+        v_shifted[1..32].copy_from_slice(&self.eq_col[v_off..v_off + 31]);
+        (u, v_shifted)
+    }
+
+    fn emit_ripple_add(&mut self, x: &Word32Val, y: &Word32Val) -> Word32Val {
+        let car_off = self.alloc_bits(31);
+        let out_off = self.alloc_bits(32);
+        let mut out = [GuestGf128::ZERO; 32];
+        out.copy_from_slice(&self.eq_col[out_off..out_off + 32]);
+        let mut diff = [GuestGf128::ZERO; 32];
+        let mut cin = GuestGf128::ZERO;
+        for i in 0..31 {
+            let co = self.eq_col[car_off + i];
+            self.push_s1(x[i] + cin, y[i] + cin, co + cin);
+            diff[i] = out[i] + x[i] + y[i] + cin;
+            cin = co;
+        }
+        diff[31] = out[31] + x[31] + y[31] + cin;
+        self.push_s2_zero_w32(&diff);
+        out
+    }
+
+    fn emit_add3(&mut self, x: &Word32Val, y: &Word32Val, z: &Word32Val) -> Word32Val {
+        let (u, v) = self.emit_csa(x, y, z);
+        self.emit_ripple_add(&u, &v)
+    }
+
+    fn materialize_w32(&mut self, expr: &Word32Val) -> Word32Val {
+        let out_off = self.alloc_bits(32);
+        let mut out = [GuestGf128::ZERO; 32];
+        out.copy_from_slice(&self.eq_col[out_off..out_off + 32]);
+        let mut diff = [GuestGf128::ZERO; 32];
+        for i in 0..32 {
+            diff[i] = out[i] + expr[i];
+        }
+        self.push_s2_zero_w32(&diff);
+        out
+    }
+
+    fn rotr_xor(x: &Word32Val, y: &Word32Val, r: usize) -> Word32Val {
+        let mut out = [GuestGf128::ZERO; 32];
+        for b in 0..32 {
+            let src = (b + r) & 31;
+            out[b] = x[src] + y[src];
+        }
+        out
+    }
+
+    fn emit_g(
+        &mut self,
+        v: &mut [Word32Val; 16],
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        mx: &Word32Val,
+        my: &Word32Val,
+    ) {
+        let a1 = self.emit_add3(&v[a], &v[b], mx);
+        let d1 = Self::rotr_xor(&v[d], &a1, 16);
+        let c1 = self.emit_ripple_add(&v[c], &d1);
+        let b1 = Self::rotr_xor(&v[b], &c1, 12);
+        let a2 = self.emit_add3(&a1, &b1, my);
+        let d2 = self.materialize_w32(&Self::rotr_xor(&d1, &a2, 8));
+        let c2 = self.emit_ripple_add(&c1, &d2);
+        let b2 = self.materialize_w32(&Self::rotr_xor(&b1, &c2, 7));
+        v[a] = a2;
+        v[b] = b2;
+        v[c] = c2;
+        v[d] = d2;
+    }
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+#[inline(never)]
+pub fn eval_blake3_at(
+    r_row_1: &[GuestGf128],
+    r_row_2: &[GuestGf128],
+    r_col: &[GuestGf128],
+    alpha: &[GuestGf128; 5],
+) -> GuestGf128 {
+    let col_en = W_COPROC_CTRL * 64 + BIT_COPROC_EN;
+    let eq_col = eq_table(r_col);
+    let mut eq_r1_lo = [GuestGf128::ZERO; 16];
+    crate::field::eq_table_into(&r_row_1[..4], &mut eq_r1_lo);
+    let eq_r1_hi = eq_table(&r_row_1[4..]);
+    let eq_r2 = eq_table(r_row_2);
+    let mut pow2_32 = [GuestGf128::ONE; 32];
+    for i in 1..32 {
+        pow2_32[i] = GuestGf128::from_u128(1u128 << i);
+    }
+    let slot_scales = [
+        GuestGf128::ONE,
+        GuestGf128::from_u128(1u128 << 32),
+        GuestGf128::from_u128(1u128 << 64),
+        GuestGf128::from_u128(1u128 << 96),
+    ];
+    let en_val = eq_col[col_en];
+
+    let mut init_state = [[GuestGf128::ZERO; 32]; 16];
+    let mut m = [[GuestGf128::ZERO; 32]; 16];
+    let mut out_words = [[GuestGf128::ZERO; 32]; 16];
+    for i in 0..16 {
+        init_state[i].copy_from_slice(&eq_col[2 * 64 + i * 32..2 * 64 + (i + 1) * 32]);
+        m[i].copy_from_slice(&eq_col[10 * 64 + i * 32..10 * 64 + (i + 1) * 32]);
+        out_words[i].copy_from_slice(&eq_col[18 * 64 + i * 32..18 * 64 + (i + 1) * 32]);
+    }
+
+    let mut s = Blake3EvalStream {
+        next_bit: 26 * 64,
+        eq_col,
+        eq_r1_lo,
+        eq_r1_hi,
+        eq_r2,
+        pow2_32,
+        slot_scales,
+        s1_idx: 0,
+        s2_idx: 0,
+        s2_slot: 0,
+        s2_row_b: GuestGf128::ZERO,
+        buf_a: [GuestGf128::ZERO; 16],
+        buf_b: [GuestGf128::ZERO; 16],
+        buf_c: [GuestGf128::ZERO; 16],
+        acc_a1: GuestGf128::ZERO,
+        acc_b1: GuestGf128::ZERO,
+        acc_c1: GuestGf128::ZERO,
+        acc_s2_b: GuestGf128::ZERO,
+    };
+
+    let mut v = init_state;
+    for round in 0..7 {
+        s.emit_g(&mut v, 0, 4, 8, 12, &m[0], &m[1]);
+        s.emit_g(&mut v, 1, 5, 9, 13, &m[2], &m[3]);
+        s.emit_g(&mut v, 2, 6, 10, 14, &m[4], &m[5]);
+        s.emit_g(&mut v, 3, 7, 11, 15, &m[6], &m[7]);
+        s.emit_g(&mut v, 0, 5, 10, 15, &m[8], &m[9]);
+        s.emit_g(&mut v, 1, 6, 11, 12, &m[10], &m[11]);
+        s.emit_g(&mut v, 2, 7, 8, 13, &m[12], &m[13]);
+        s.emit_g(&mut v, 3, 4, 9, 14, &m[14], &m[15]);
+        if round < 6 {
+            let mut next_m = [[GuestGf128::ZERO; 32]; 16];
+            for i in 0..16 {
+                next_m[i] = m[BLAKE3_MSG_PERM[i]];
+            }
+            m = next_m;
+        }
+    }
+
+    for i in 0..8 {
+        let mut diff = [GuestGf128::ZERO; 32];
+        for b in 0..32 {
+            diff[b] = out_words[i][b] + v[i][b] + v[i + 8][b];
+        }
+        s.push_s2_zero_w32(&diff);
+    }
+    for i in 0..8 {
+        let mut diff = [GuestGf128::ZERO; 32];
+        for b in 0..32 {
+            diff[b] = out_words[i + 8][b] + v[i + 8][b] + init_state[i][b];
+        }
+        s.push_s2_zero_w32(&diff);
+    }
+    s.flush_s2();
+
+    // 12 inactive-row guards (`w[2..26]`): `a = [c1, en]`, `b = sum_{bit=0..128} X^bit * w_bit`.
+    let mut acc_s2_a = GuestGf128::ZERO;
+    for pair in 0..12usize {
+        let er = s.eq_r2[s.s2_idx];
+        s.s2_idx += 1;
+        acc_s2_a += er;
+        let start_col = (2 + 2 * pair) * 64;
+        let mut row_b = GuestGf128::ZERO;
+        for chunk in 0..4usize {
+            let mut sub = crate::field::dot(
+                &s.eq_col[start_col + chunk * 32..start_col + (chunk + 1) * 32],
+                &s.pow2_32,
+            );
+            if chunk != 0 {
+                let sc = s.slot_scales[chunk];
+                crate::sys_gf128_mul(&mut sub.0, &sc.0);
+            }
+            row_b += sub;
+        }
+        let mut term = er;
+        crate::sys_gf128_mul(&mut term.0, &row_b.0);
+        s.acc_s2_b += term;
+    }
+
+    s.flush_s1();
+    alpha[0] * s.acc_a1
+        + alpha[1] * s.acc_b1
+        + alpha[4] * s.acc_c1
+        + alpha[2] * (acc_s2_a * en_val)
+        + alpha[3] * s.acc_s2_b
+}
+
+// --- UINT256_MODMUL (O(48 KiB) streaming split-eq evaluator!) ---
+
+#[cfg(not(feature = "verifier_core_only"))]
+const UINT256_S2_ACTIVE_ROWS: usize = 609;
+
+#[cfg(not(feature = "verifier_core_only"))]
+#[inline(never)]
+pub fn uint256_c_const(r_row_2: &[GuestGf128], alpha: &[GuestGf128; 5]) -> GuestGf128 {
+    let eq_r2 = eq_table(r_row_2);
+    let mut sum = GuestGf128::ZERO;
+    for &e in &eq_r2[..UINT256_S2_ACTIVE_ROWS] {
+        sum += e;
+    }
+    alpha[2] * sum
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+struct Uint256EvalStream {
+    next_bit: usize,
+    eq_col_lo: Vec<GuestGf128>, // 2^9 = 512 (8 KiB)
+    eq_col_hi: Vec<GuestGf128>, // 2^9 = 512 (8 KiB)
+    eq_r1_lo: [GuestGf128; 16],
+    eq_r1_hi_lo: Vec<GuestGf128>, // 2^7 = 128
+    eq_r1_hi_hi: Vec<GuestGf128>, // 2^6 = 64
+    eq_r2: Vec<GuestGf128>,       // 2^10 = 1024 (16 KiB)
+    s1_idx: usize,
+    s2_idx: usize,
+    s2_bit_pos: usize,
+    s2_cur_pow: GuestGf128,
+    s2_row_b: GuestGf128,
+    buf_a: [GuestGf128; 16],
+    buf_b: [GuestGf128; 16],
+    buf_c: [GuestGf128; 16],
+    acc_a1: GuestGf128,
+    acc_b1: GuestGf128,
+    acc_c1: GuestGf128,
+    acc_s2_b: GuestGf128,
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+impl Uint256EvalStream {
+    #[inline(always)]
+    fn col_val(&self, c: usize) -> GuestGf128 {
+        self.eq_col_lo[c & 511] * self.eq_col_hi[c >> 9]
+    }
+
+    #[inline(always)]
+    fn alloc_one(&mut self) -> GuestGf128 {
+        let c = self.next_bit;
+        self.next_bit += 1;
+        self.col_val(c)
+    }
+
+    fn alloc_vec(&mut self, n: usize) -> Vec<Option<GuestGf128>> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(Some(self.alloc_one()));
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn push_s1(&mut self, va: GuestGf128, vb: GuestGf128, vc: GuestGf128) {
+        let slot = self.s1_idx & 15;
+        self.buf_a[slot] = va;
+        self.buf_b[slot] = vb;
+        self.buf_c[slot] = vc;
+        self.s1_idx += 1;
+        if slot == 15 {
+            self.flush_n(16);
+        }
+    }
+
+    #[inline(never)]
+    fn flush_n(&mut self, n: usize) {
+        let hi_idx = (self.s1_idx - n) >> 4;
+        let hi = self.eq_r1_hi_lo[hi_idx & 127] * self.eq_r1_hi_hi[hi_idx >> 7];
+        let eq_lo = &self.eq_r1_lo[..n];
+        for (buf, acc) in [
+            (&self.buf_a, &mut self.acc_a1),
+            (&self.buf_b, &mut self.acc_b1),
+            (&self.buf_c, &mut self.acc_c1),
+        ] {
+            let mut p = crate::field::dot(&buf[..n], eq_lo);
+            crate::sys_gf128_mul(&mut p.0, &hi.0);
+            *acc += p;
+        }
+    }
+
+    fn flush_s1(&mut self) {
+        let rem = self.s1_idx & 15;
+        if rem > 0 {
+            self.flush_n(rem);
+        }
+    }
+
+    #[inline(always)]
+    fn push_s2_zero_bit(&mut self, sum_val: GuestGf128) {
+        if self.s2_bit_pos == 128 {
+            self.flush_s2();
+        }
+        if !sum_val.is_zero() {
+            let mut t = sum_val;
+            crate::sys_gf128_mul(&mut t.0, &self.s2_cur_pow.0);
+            self.s2_row_b += t;
+        }
+        self.s2_bit_pos += 1;
+        self.s2_cur_pow = gf128_mul_x(self.s2_cur_pow);
+    }
+
+    fn flush_s2(&mut self) {
+        if self.s2_bit_pos == 0 {
+            return;
+        }
+        let mut term = self.eq_r2[self.s2_idx];
+        crate::sys_gf128_mul(&mut term.0, &self.s2_row_b.0);
+        self.acc_s2_b += term;
+        self.s2_idx += 1;
+        self.s2_bit_pos = 0;
+        self.s2_cur_pow = GuestGf128::ONE;
+        self.s2_row_b = GuestGf128::ZERO;
+    }
+
+    #[inline(always)]
+    fn emit_and(&mut self, x: GuestGf128, y: GuestGf128) -> GuestGf128 {
+        let out = self.alloc_one();
+        self.push_s1(x, y, out);
+        out
+    }
+
+    #[inline(always)]
+    fn emit_carry(
+        &mut self,
+        x: Option<GuestGf128>,
+        y: Option<GuestGf128>,
+        cin: Option<GuestGf128>,
+        cout: Option<GuestGf128>,
+    ) {
+        let xv = x.unwrap_or(GuestGf128::ZERO);
+        let yv = y.unwrap_or(GuestGf128::ZERO);
+        let cv = cin.unwrap_or(GuestGf128::ZERO);
+        let ov = cout.unwrap_or(GuestGf128::ZERO);
+        self.push_s1(xv + cv, yv + cv, ov + cv);
+    }
+
+    fn emit_add_general(
+        &mut self,
+        a: &[Option<GuestGf128>],
+        b: &[Option<GuestGf128>],
+        b_shift: usize,
+        cin_init: Option<GuestGf128>,
+        width: usize,
+        keep_cout: bool,
+        target: Option<&[Option<GuestGf128>]>,
+    ) -> Vec<Option<GuestGf128>> {
+        let sum_bits = if keep_cout { width - 1 } else { width };
+        let out: Vec<Option<GuestGf128>> = match target {
+            Some(tgt) => tgt.to_vec(),
+            None => self.alloc_vec(width),
+        };
+        let mut cin = cin_init;
+        for i in 0..sum_bits {
+            let ai = if i < a.len() { a[i] } else { None };
+            let bi = if i >= b_shift && i - b_shift < b.len() {
+                b[i - b_shift]
+            } else {
+                None
+            };
+            let non_zero = ai.is_some() as usize + bi.is_some() as usize + cin.is_some() as usize;
+            let next_c = if i + 1 == sum_bits && !keep_cout {
+                if non_zero >= 2 {
+                    self.emit_carry(ai, bi, cin, None);
+                }
+                None
+            } else if non_zero >= 2 {
+                let c_val = if i + 1 == sum_bits && keep_cout {
+                    out[width - 1]
+                } else {
+                    Some(self.alloc_one())
+                };
+                self.emit_carry(ai, bi, cin, c_val);
+                c_val
+            } else {
+                if i + 1 == sum_bits && keep_cout {
+                    self.push_s2_zero_bit(out[width - 1].unwrap_or(GuestGf128::ZERO));
+                }
+                None
+            };
+            let diff = out[i].unwrap_or(GuestGf128::ZERO)
+                + ai.unwrap_or(GuestGf128::ZERO)
+                + bi.unwrap_or(GuestGf128::ZERO)
+                + cin.unwrap_or(GuestGf128::ZERO);
+            self.push_s2_zero_bit(diff);
+            cin = next_c;
+        }
+        out
+    }
+
+    fn emit_schoolbook_mul(
+        &mut self,
+        x: &[Option<GuestGf128>],
+        y: &[Option<GuestGf128>],
+    ) -> Vec<Option<GuestGf128>> {
+        let wx = x.len();
+        let wy = y.len();
+        let mut rows: Vec<(usize, Vec<Option<GuestGf128>>)> = Vec::with_capacity(wy);
+        for j in 0..wy {
+            let yj = y[j].unwrap();
+            let mut row = Vec::with_capacity(wx);
+            for i in 0..wx {
+                row.push(Some(self.emit_and(x[i].unwrap(), yj)));
+            }
+            rows.push((j, row));
+        }
+        while rows.len() > 1 {
+            let mut next = Vec::with_capacity((rows.len() + 1) / 2);
+            let mut idx = 0usize;
+            while idx + 1 < rows.len() {
+                let (sh0, ref r0) = rows[idx];
+                let (sh1, ref r1) = rows[idx + 1];
+                let rel_shift = sh1 - sh0;
+                let natural_w = (r1.len() + rel_shift).max(r0.len()) + 1;
+                let sum_w = natural_w.min(wx + wy - sh0);
+                let keep_cout = sum_w == natural_w;
+                let sum = self.emit_add_general(r0, r1, rel_shift, None, sum_w, keep_cout, None);
+                next.push((sh0, sum));
+                idx += 2;
+            }
+            if idx < rows.len() {
+                next.push(rows[idx].clone());
+            }
+            rows = next;
+        }
+        let (_, mut res) = rows.pop().unwrap();
+        res.truncate(wx + wy);
+        res
+    }
+
+    fn emit_karatsuba_mul(
+        &mut self,
+        x: &[Option<GuestGf128>],
+        y: &[Option<GuestGf128>],
+    ) -> Vec<Option<GuestGf128>> {
+        let w = x.len();
+        if w <= 36 {
+            return self.emit_schoolbook_mul(x, y);
+        }
+        let lo = w / 2;
+        let hi = w - lo;
+        let (x_lo, x_hi) = x.split_at(lo);
+        let (y_lo, y_hi) = y.split_at(lo);
+
+        let sx = self.emit_add_general(x_lo, x_hi, 0, None, hi + 1, true, None);
+        let sy = self.emit_add_general(y_lo, y_hi, 0, None, hi + 1, true, None);
+        let p0 = self.emit_karatsuba_mul(x_lo, y_lo);
+        let p2 = self.emit_karatsuba_mul(x_hi, y_hi);
+        let p1 = self.emit_karatsuba_mul(&sx, &sy);
+
+        let s02 = self.emit_add_general(&p0, &p2, 0, None, 2 * hi + 1, true, None);
+        let mid = self.alloc_vec(w + 1);
+        self.emit_add_general(&s02, &mid, 0, None, p1.len(), false, Some(&p1));
+
+        let mut p02_hi = Vec::with_capacity(2 * w - lo);
+        p02_hi.extend_from_slice(&p0[lo..]);
+        p02_hi.extend_from_slice(&p2);
+        let out_hi = self.emit_add_general(&p02_hi, &mid, 0, None, 2 * w - lo, false, None);
+
+        let mut out = Vec::with_capacity(2 * w);
+        out.extend_from_slice(&p0[..lo]);
+        out.extend_from_slice(&out_hi);
+        out
+    }
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+#[inline(never)]
+pub fn eval_uint256_at(
+    r_row_1: &[GuestGf128],
+    r_row_2: &[GuestGf128],
+    r_col: &[GuestGf128],
+    alpha: &[GuestGf128; 5],
+) -> GuestGf128 {
+    let col_en = W_COPROC_CTRL * 64 + BIT_COPROC_EN;
+    let eq_col_lo = eq_table(&r_col[..9]);
+    let eq_col_hi = eq_table(&r_col[9..18]);
+    let mut eq_r1_lo = [GuestGf128::ZERO; 16];
+    crate::field::eq_table_into(&r_row_1[..4], &mut eq_r1_lo);
+    let eq_r1_hi_lo = eq_table(&r_row_1[4..11]);
+    let eq_r1_hi_hi = eq_table(&r_row_1[11..17]);
+    let eq_r2 = eq_table(r_row_2);
+
+    let mut s = Uint256EvalStream {
+        next_bit: 26 * 64,
+        eq_col_lo,
+        eq_col_hi,
+        eq_r1_lo,
+        eq_r1_hi_lo,
+        eq_r1_hi_hi,
+        eq_r2,
+        s1_idx: 0,
+        s2_idx: 0,
+        s2_bit_pos: 0,
+        s2_cur_pow: GuestGf128::ONE,
+        s2_row_b: GuestGf128::ZERO,
+        buf_a: [GuestGf128::ZERO; 16],
+        buf_b: [GuestGf128::ZERO; 16],
+        buf_c: [GuestGf128::ZERO; 16],
+        acc_a1: GuestGf128::ZERO,
+        acc_b1: GuestGf128::ZERO,
+        acc_c1: GuestGf128::ZERO,
+        acc_s2_b: GuestGf128::ZERO,
+    };
+
+    let en_val = s.col_val(col_en);
+    let load_256 = |st: &Uint256EvalStream, start_w: usize| -> Vec<Option<GuestGf128>> {
+        (0..256).map(|i| Some(st.col_val(start_w * 64 + i))).collect()
+    };
+    let a_cols = load_256(&s, 2);
+    let b_cols = load_256(&s, 6);
+    let m_cols = load_256(&s, 10);
+    let r_cols = load_256(&s, 14);
+    let q_cols = load_256(&s, 18);
+    let diff_cols = load_256(&s, 22);
+
+    let prod_ab = s.emit_karatsuba_mul(&a_cols, &b_cols);
+    let prod_qm = s.emit_karatsuba_mul(&q_cols, &m_cols);
+    s.emit_add_general(&prod_qm, &r_cols, 0, None, 512, false, Some(&prod_ab));
+    s.emit_add_general(&r_cols, &diff_cols, 0, Some(en_val), 256, false, Some(&m_cols));
+    s.flush_s2();
+
+    // 8 inactive-row guards (`w[2..18]`): `a = [c1, en]`, `b = sum_{bit=0..128} X^bit * w_bit`.
+    let mut acc_s2_a = GuestGf128::ZERO;
+    for pair in 0..8usize {
+        let er = s.eq_r2[s.s2_idx];
+        s.s2_idx += 1;
+        acc_s2_a += er;
+        let start_col = (2 + 2 * pair) * 64;
+        let mut row_b = GuestGf128::ZERO;
+        let mut cur_pow = GuestGf128::ONE;
+        for bit in 0..128usize {
+            let mut term = s.col_val(start_col + bit);
+            crate::sys_gf128_mul(&mut term.0, &cur_pow.0);
+            row_b += term;
+            cur_pow = gf128_mul_x(cur_pow);
+        }
+        let mut t = er;
+        crate::sys_gf128_mul(&mut t.0, &row_b.0);
+        s.acc_s2_b += t;
+    }
+
+    s.flush_s1();
+    alpha[0] * s.acc_a1
+        + alpha[1] * s.acc_b1
+        + alpha[4] * s.acc_c1
+        + alpha[2] * (acc_s2_a * en_val)
+        + alpha[3] * s.acc_s2_b
 }
