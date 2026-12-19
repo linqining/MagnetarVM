@@ -321,41 +321,11 @@ pub fn prove_eq_r1cs_gruen(
         let lo_mask = (1usize << lo_bits) - 1;
 
         let need_q1 = tau_i.is_zero();
-        let (q0, q1_direct, q2) = if half >= 4096 {
-            (0..half)
-                .into_par_iter()
-                .chunks(1024)
-                .map(|chunk| {
-                    let mut s0 = Gf128::ZERO;
-                    let mut s1 = Gf128::ZERO;
-                    let mut s2 = Gf128::ZERO;
-                    for i in chunk {
-                        let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
-                        let a0 = a[2 * i];
-                        let a1 = a[2 * i + 1];
-                        let b0 = b[2 * i];
-                        let b1 = b[2 * i + 1];
-                        let c0 = c[2 * i];
-                        let da = a0 + a1;
-                        let db = b0 + b1;
-                        s0 += w * (a0 * b0 + c0);
-                        s2 += w * (da * db);
-                        if need_q1 {
-                            let c1 = c[2 * i + 1];
-                            s1 += w * (a0 * db + da * b0 + (c0 + c1));
-                        }
-                    }
-                    (s0, s1, s2)
-                })
-                .reduce(
-                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                    |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                )
-        } else {
+        let eval_range = |start: usize, end: usize| {
             let mut s0 = Gf128::ZERO;
             let mut s1 = Gf128::ZERO;
             let mut s2 = Gf128::ZERO;
-            for i in 0..half {
+            for i in start..end {
                 let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
                 let a0 = a[2 * i];
                 let a1 = a[2 * i + 1];
@@ -372,6 +342,18 @@ pub fn prove_eq_r1cs_gruen(
                 }
             }
             (s0, s1, s2)
+        };
+        let (q0, q1_direct, q2) = if half >= 4096 {
+            let nc = half.div_ceil(1024);
+            (0..nc)
+                .into_par_iter()
+                .map(|ci| eval_range(ci * 1024, ((ci + 1) * 1024).min(half)))
+                .reduce(
+                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                    |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                )
+        } else {
+            eval_range(0, half)
         };
 
         let q0 = q0 * eq_prefix;
@@ -435,12 +417,14 @@ pub(crate) fn prove_multi_product_inner(
     for round_idx in 0..num_rounds {
         let half = factors[0].len() / 2;
         let evals = if half >= 4096 {
-            (0..half)
+            let nc = half.div_ceil(1024);
+            (0..nc)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|chunk| {
+                .map(|ci| {
+                    let start = ci * 1024;
+                    let end = (start + 1024).min(half);
                     let mut acc = vec![Gf128::ZERO; d + 1];
-                    for i in chunk {
+                    for i in start..end {
                         // t = 0
                         let mut p0 = Gf128::ONE;
                         let mut p1 = Gf128::ONE;

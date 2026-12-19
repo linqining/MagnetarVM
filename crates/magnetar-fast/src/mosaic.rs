@@ -20,8 +20,8 @@
 //!    proves `P_G(r*) = v*` against the protocol's sole commitment `cm_G`.
 
 use crate::field::{
-    eq_eval, eq_eval_bool, eq_table, eq_table_into, fold_lsb_from_slice, fold_lsb_in_place,
-    ByteBitLut, Gf128,
+    eq_eval, eq_eval_bool, eq_table, eq_table_into, eval_u128_tbl16, eval_u128_tbl16_dense,
+    fold_lsb_from_slice, fold_lsb_in_place, ByteBitLut, FixedGf128, Gf128,
 };
 use crate::ligerito::{
     commit, commit_zk, open_multilinear, open_multilinear_ref, open_multilinear_zk,
@@ -216,6 +216,51 @@ impl MosaicLayout {
     pub fn packed_len(&self) -> usize {
         1usize << self.packed_log_len
     }
+
+    /// Validate structural invariants on a potentially deserialized `MosaicLayout`:
+    /// dimensions, subcube alignment, suffix consistency, and pairwise disjointness.
+    pub fn validate(&self) -> Result<(), MosaicError> {
+        let max_packed_log = LIGERITO_MAX_LOG_SIZE.min((usize::BITS as usize) - 2);
+        if self.packed_log_len < 6
+            || self.packed_log_len > max_packed_log
+            || self.total_log_bits != self.packed_log_len + 7
+        {
+            return Err(MosaicError::Verify("invalid Mosaic layout dimensions"));
+        }
+        let max_words = 1usize << self.packed_log_len;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(self.components.len());
+        for (idx, spec) in self.components.iter().enumerate() {
+            if spec.id != idx {
+                return Err(MosaicError::Verify("Mosaic component id mismatch"));
+            }
+            if spec.log_bits < 7 || spec.log_bits > self.total_log_bits {
+                return Err(MosaicError::Verify("Mosaic component log_bits out of range"));
+            }
+            let wlen = 1usize << (spec.log_bits - 7);
+            if (spec.word_offset & (wlen - 1)) != 0
+                || spec.suffix != (spec.word_offset >> (spec.log_bits - 7))
+            {
+                return Err(MosaicError::Verify(
+                    "Mosaic component subcube misaligned or suffix mismatch",
+                ));
+            }
+            let end = spec
+                .word_offset
+                .checked_add(wlen)
+                .ok_or(MosaicError::Verify("Mosaic component word range overflow"))?;
+            if end > max_words {
+                return Err(MosaicError::Verify("Mosaic component exceeds packed_len"));
+            }
+            ranges.push((spec.word_offset, end));
+        }
+        ranges.sort_unstable_by_key(|r| r.0);
+        for w in ranges.windows(2) {
+            if w[0].1 > w[1].0 {
+                return Err(MosaicError::Verify("Mosaic components overlap"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An evaluation claim `p_{comp_id}(point) = value` on a bit-valued component.
@@ -286,6 +331,7 @@ pub fn eval_bit_component(words: &[Gf128], point: &[Gf128]) -> Gf128 {
     debug_assert_eq!(words.len(), 1usize << (lb - 7));
     let eq_lo = eq_table(&point[..7]);
     let lut = ByteBitLut::from_weights(&eq_lo);
+    let tbl16 = lut.as_tbl16();
     let eq_hi = eq_table(&point[7..]);
     if words.len() >= 4096 {
         words
@@ -294,7 +340,9 @@ pub fn eval_bit_component(words: &[Gf128], point: &[Gf128]) -> Gf128 {
             .map(|(w_chunk, e_chunk)| {
                 let mut acc = Gf128::ZERO;
                 for (&w, &e) in w_chunk.iter().zip(e_chunk.iter()) {
-                    acc += lut.eval_u128(w.0) * e;
+                    if w.0 != 0 {
+                        acc += eval_u128_tbl16_dense(tbl16, w.0) * e;
+                    }
                 }
                 acc
             })
@@ -302,38 +350,35 @@ pub fn eval_bit_component(words: &[Gf128], point: &[Gf128]) -> Gf128 {
     } else {
         let mut acc = Gf128::ZERO;
         for (&w, &e) in words.iter().zip(eq_hi.iter()) {
-            acc += lut.eval_u128(w.0) * e;
+            if w.0 != 0 {
+                acc += eval_u128_tbl16_dense(tbl16, w.0) * e;
+            }
         }
         acc
     }
 }
 
 /// Accumulate `S[u] = sum_v bit(words[v], u) * weights[v]` for all `u in 0..128`
-/// using 32-nibble L1-resident bucket accumulation (only 8 KiB, ZERO field multiplications!).
+/// using 100% branchless 32-nibble L1-resident bucket accumulation (only 8 KiB, ZERO field multiplications!).
 fn accumulate_128_bit_sums(words: &[Gf128], weights: &[Gf128], parallel: bool) -> [Gf128; 128] {
     debug_assert_eq!(words.len(), weights.len());
-    let accum_into = |buckets: &mut [[Gf128; 16]], w_slice: &[Gf128], e_slice: &[Gf128]| {
+    let accum_into = |buckets: &mut [[Gf128; 16]; 32], w_slice: &[Gf128], e_slice: &[Gf128]| {
         for (&w, &e) in w_slice.iter().zip(e_slice.iter()) {
             let raw = w.0;
             if raw == 0 {
                 continue;
             }
+            let ev = e.0;
             let lo = raw as u64;
             if lo != 0 {
                 for n in 0..16 {
-                    let nib = ((lo >> (n * 4)) & 0xf) as usize;
-                    if nib != 0 {
-                        buckets[n][nib] += e;
-                    }
+                    buckets[n][((lo >> (n * 4)) & 0xf) as usize].0 ^= ev;
                 }
             }
             let hi = (raw >> 64) as u64;
             if hi != 0 {
                 for n in 0..16 {
-                    let nib = ((hi >> (n * 4)) & 0xf) as usize;
-                    if nib != 0 {
-                        buckets[16 + n][nib] += e;
-                    }
+                    buckets[16 + n][((hi >> (n * 4)) & 0xf) as usize].0 ^= ev;
                 }
             }
         }
@@ -345,14 +390,14 @@ fn accumulate_128_bit_sums(words: &[Gf128], weights: &[Gf128], parallel: bool) -
             .par_chunks(chunk_sz)
             .zip(weights.par_chunks(chunk_sz))
             .fold(
-                || vec![[Gf128::ZERO; 16]; 32],
+                || Box::new([[Gf128::ZERO; 16]; 32]),
                 |mut buckets, (ws, es)| {
                     accum_into(&mut buckets, ws, es);
                     buckets
                 },
             )
             .reduce(
-                || vec![[Gf128::ZERO; 16]; 32],
+                || Box::new([[Gf128::ZERO; 16]; 32]),
                 |mut a, b| {
                     for n in 0..32 {
                         for v in 1..16 {
@@ -363,12 +408,12 @@ fn accumulate_128_bit_sums(words: &[Gf128], weights: &[Gf128], parallel: bool) -
                 },
             )
     } else {
-        let mut buckets = vec![[Gf128::ZERO; 16]; 32];
+        let mut buckets = Box::new([[Gf128::ZERO; 16]; 32]);
         accum_into(&mut buckets, words, weights);
         buckets
     };
 
-    // Extract the 128 individual bit sums from the 32 x 16 nibble buckets.
+    // Extract the 128 individual bit sums from the 32 x 16 nibble buckets (`v == 0` is unused!).
     let mut out = [Gf128::ZERO; 128];
     for n in 0..32 {
         let tbl = &merged[n];
@@ -386,13 +431,15 @@ fn accumulate_128_bit_sums(words: &[Gf128], weights: &[Gf128], parallel: bool) -
     out
 }
 
-/// Threshold (`packed_len > 2^22` = 64 MiB) above which MosaicPCS Phase 1b and Phase 2
-/// fuse 2 sumcheck rounds on the fly, keeping peak extra RAM at `0.5 * packed` instead of
-/// `1.5 * packed` (saves 4 GiB at `2^25` and 8 GiB at `2^26`!).
-const MOSAIC_QUARTER_FUSION_LEN: usize = 1usize << 22;
+/// Threshold (`packed_len > 2^24` = 256 MiB) above which MosaicPCS Phase 1b and Phase 2
+/// fuse 2 sumcheck rounds on the fly:
+/// - `<= 2^24` (`2^16..2^22` Non-ZK & ZK): uses cached `eq_hi` + single-pass `g_full` (~4x faster!).
+/// - `> 2^24` (`2^25..2^26` recursion): fuses 2 rounds so peak extra RAM stays `0.5 * packed`
+///   (saves 4 GiB at `2^25` and 8 GiB at `2^26`!).
+const MOSAIC_QUARTER_FUSION_LEN: usize = 1usize << 24;
 
 /// Compute `S[u] = sum_{v=0}^{4*Q-1} bit(packed[v], u) * f[v & 3] * eq_q[v >> 2]`
-/// using 4 L1-resident 8 KiB nibble-bucket tables (ZERO field multiplications in the inner loop!).
+/// using 4 L1-resident 8 KiB branchless nibble-bucket tables (ZERO field multiplications in the inner loop!).
 fn accumulate_128_bit_sums_quad(
     packed: &[Gf128],
     eq_q: &[Gf128],
@@ -401,6 +448,7 @@ fn accumulate_128_bit_sums_quad(
     debug_assert_eq!(packed.len(), eq_q.len() * 4);
     let accum_quad = |buckets: &mut [[[Gf128; 16]; 32]; 4], p_slice: &[Gf128], e_slice: &[Gf128]| {
         for (i, &e) in e_slice.iter().enumerate() {
+            let ev = e.0;
             let base = i * 4;
             for lane in 0..4 {
                 let raw = p_slice[base + lane].0;
@@ -411,19 +459,13 @@ fn accumulate_128_bit_sums_quad(
                 let lo = raw as u64;
                 if lo != 0 {
                     for n in 0..16 {
-                        let nib = ((lo >> (n * 4)) & 0xf) as usize;
-                        if nib != 0 {
-                            b[n][nib] += e;
-                        }
+                        b[n][((lo >> (n * 4)) & 0xf) as usize].0 ^= ev;
                     }
                 }
                 let hi = (raw >> 64) as u64;
                 if hi != 0 {
                     for n in 0..16 {
-                        let nib = ((hi >> (n * 4)) & 0xf) as usize;
-                        if nib != 0 {
-                            b[16 + n][nib] += e;
-                        }
+                        b[16 + n][((hi >> (n * 4)) & 0xf) as usize].0 ^= ev;
                     }
                 }
             }
@@ -511,6 +553,7 @@ fn mosaic_p1b_round7_c0_c2(
     claim_cids: &[usize],
     claim_lo_scales: &[Gf128],
 ) -> (Gf128, Gf128) {
+    let tbl_g = lut_g_lo.as_tbl16();
     let mut total_c0 = Gf128::ZERO;
     let mut total_c2 = Gf128::ZERO;
     for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
@@ -536,15 +579,17 @@ fn mosaic_p1b_round7_c0_c2(
             if wlen >= 2 {
                 let pairs = wlen / 2;
                 let (s0, s2) = if pairs >= 2048 {
-                    (0..pairs)
+                    let nc = pairs.div_ceil(2048);
+                    (0..nc)
                         .into_par_iter()
-                        .chunks(2048)
-                        .map(|chunk| {
+                        .map(|ci| {
+                            let start = ci * 2048;
+                            let end = (start + 2048).min(pairs);
                             let mut a0 = Gf128::ZERO;
                             let mut a2 = Gf128::ZERO;
-                            for i in chunk {
-                                let g0 = lut_g_lo.eval_u128(packed[off + 2 * i].0);
-                                let g1 = lut_g_lo.eval_u128(packed[off + 2 * i + 1].0);
+                            for i in start..end {
+                                let g0 = eval_u128_tbl16(tbl_g, packed[off + 2 * i].0);
+                                let g1 = eval_u128_tbl16(tbl_g, packed[off + 2 * i + 1].0);
                                 let e0 = eq_hi[2 * i];
                                 let e1 = eq_hi[2 * i + 1];
                                 a0 += g0 * e0;
@@ -560,8 +605,8 @@ fn mosaic_p1b_round7_c0_c2(
                     let mut a0 = Gf128::ZERO;
                     let mut a2 = Gf128::ZERO;
                     for i in 0..pairs {
-                        let g0 = lut_g_lo.eval_u128(packed[off + 2 * i].0);
-                        let g1 = lut_g_lo.eval_u128(packed[off + 2 * i + 1].0);
+                        let g0 = eval_u128_tbl16(tbl_g, packed[off + 2 * i].0);
+                        let g1 = eval_u128_tbl16(tbl_g, packed[off + 2 * i + 1].0);
                         let e0 = eq_hi[2 * i];
                         let e1 = eq_hi[2 * i + 1];
                         a0 += g0 * e0;
@@ -573,8 +618,8 @@ fn mosaic_p1b_round7_c0_c2(
                 total_c2 += scale * s2;
             } else {
                 let pair_base = off & !1;
-                let g0 = lut_g_lo.eval_u128(packed[pair_base].0);
-                let g1 = lut_g_lo.eval_u128(packed[pair_base + 1].0);
+                let g0 = eval_u128_tbl16(tbl_g, packed[pair_base].0);
+                let g1 = eval_u128_tbl16(tbl_g, packed[pair_base + 1].0);
                 if (off & 1) == 0 {
                     total_c0 += g0 * scale;
                 }
@@ -597,6 +642,8 @@ fn mosaic_p1b_round8_c0_c2(
     claim_cids: &[usize],
     claim_lo_scales: &[Gf128],
 ) -> (Gf128, Gf128) {
+    let tbl_g = lut_g_lo.as_tbl16();
+    let fx_r7 = FixedGf128::new(r7);
     let mut total_c0 = Gf128::ZERO;
     let mut total_c2 = Gf128::ZERO;
     for (hi_pt, group_claims) in unique_hi_pts.iter().zip(hi_groups.iter()) {
@@ -616,20 +663,22 @@ fn mosaic_p1b_round8_c0_c2(
                 let off = spec.word_offset;
                 let quads = spec.word_len() / 4;
                 let (s0, s2) = if quads >= 1024 {
-                    (0..quads)
+                    let nc = quads.div_ceil(1024);
+                    (0..nc)
                         .into_par_iter()
-                        .chunks(1024)
-                        .map(|chunk| {
+                        .map(|ci| {
+                            let start = ci * 1024;
+                            let end = (start + 1024).min(quads);
                             let mut a0 = Gf128::ZERO;
                             let mut a2 = Gf128::ZERO;
-                            for q in chunk {
+                            for q in start..end {
                                 let base = off + 4 * q;
-                                let g0 = lut_g_lo.eval_u128(packed[base].0);
-                                let g1 = lut_g_lo.eval_u128(packed[base + 1].0);
-                                let g2 = lut_g_lo.eval_u128(packed[base + 2].0);
-                                let g3 = lut_g_lo.eval_u128(packed[base + 3].0);
-                                let gh0 = g0 + r7 * (g1 + g0);
-                                let gh1 = g2 + r7 * (g3 + g2);
+                                let g0 = eval_u128_tbl16(tbl_g, packed[base].0);
+                                let g1 = eval_u128_tbl16(tbl_g, packed[base + 1].0);
+                                let g2 = eval_u128_tbl16(tbl_g, packed[base + 2].0);
+                                let g3 = eval_u128_tbl16(tbl_g, packed[base + 3].0);
+                                let gh0 = g0 + fx_r7.mul(g1 + g0);
+                                let gh1 = g2 + fx_r7.mul(g3 + g2);
                                 let e0 = eq_hi1[2 * q];
                                 let e1 = eq_hi1[2 * q + 1];
                                 a0 += gh0 * e0;
@@ -646,12 +695,12 @@ fn mosaic_p1b_round8_c0_c2(
                     let mut a2 = Gf128::ZERO;
                     for q in 0..quads {
                         let base = off + 4 * q;
-                        let g0 = lut_g_lo.eval_u128(packed[base].0);
-                        let g1 = lut_g_lo.eval_u128(packed[base + 1].0);
-                        let g2 = lut_g_lo.eval_u128(packed[base + 2].0);
-                        let g3 = lut_g_lo.eval_u128(packed[base + 3].0);
-                        let gh0 = g0 + r7 * (g1 + g0);
-                        let gh1 = g2 + r7 * (g3 + g2);
+                        let g0 = eval_u128_tbl16(tbl_g, packed[base].0);
+                        let g1 = eval_u128_tbl16(tbl_g, packed[base + 1].0);
+                        let g2 = eval_u128_tbl16(tbl_g, packed[base + 2].0);
+                        let g3 = eval_u128_tbl16(tbl_g, packed[base + 3].0);
+                        let gh0 = g0 + fx_r7.mul(g1 + g0);
+                        let gh1 = g2 + fx_r7.mul(g3 + g2);
                         let e0 = eq_hi1[2 * q];
                         let e1 = eq_hi1[2 * q + 1];
                         a0 += gh0 * e0;
@@ -670,12 +719,12 @@ fn mosaic_p1b_round8_c0_c2(
                 let spec = &layout.components[cid];
                 let off = spec.word_offset;
                 let qb = off & !3;
-                let g0 = lut_g_lo.eval_u128(packed[qb].0);
-                let g1 = lut_g_lo.eval_u128(packed[qb + 1].0);
-                let g2 = lut_g_lo.eval_u128(packed[qb + 2].0);
-                let g3 = lut_g_lo.eval_u128(packed[qb + 3].0);
-                let gh0 = g0 + r7 * (g1 + g0);
-                let gh1 = g2 + r7 * (g3 + g2);
+                let g0 = eval_u128_tbl16(tbl_g, packed[qb].0);
+                let g1 = eval_u128_tbl16(tbl_g, packed[qb + 1].0);
+                let g2 = eval_u128_tbl16(tbl_g, packed[qb + 2].0);
+                let g3 = eval_u128_tbl16(tbl_g, packed[qb + 3].0);
+                let gh0 = g0 + fx_r7.mul(g1 + g0);
+                let gh1 = g2 + fx_r7.mul(g3 + g2);
                 let w_val = if hi_pt.len() == 1 {
                     scale * (Gf128::ONE + hi_pt[0] + r7)
                 } else if (off & 1) == 0 {
@@ -750,6 +799,9 @@ fn mosaic_p1b_build_quarter(
         }
     }
 
+    let tbl_g = lut_g_lo.as_tbl16();
+    let fx_r7 = FixedGf128::new(r7);
+    let fx_r8 = FixedGf128::new(r8);
     let mut g_quarter: Vec<Gf128> = Vec::with_capacity(q_words);
     unsafe {
         g_quarter.set_len(q_words);
@@ -761,13 +813,13 @@ fn mosaic_p1b_build_quarter(
             let base_q = ci * 4096;
             for j in 0..gc.len() {
                 let idx = (base_q + j) * 4;
-                let g0 = lut_g_lo.eval_u128(packed[idx].0);
-                let g1 = lut_g_lo.eval_u128(packed[idx + 1].0);
-                let g2 = lut_g_lo.eval_u128(packed[idx + 2].0);
-                let g3 = lut_g_lo.eval_u128(packed[idx + 3].0);
-                let gh0 = g0 + r7 * (g1 + g0);
-                let gh1 = g2 + r7 * (g3 + g2);
-                gc[j] = gh0 + r8 * (gh1 + gh0);
+                let g0 = eval_u128_tbl16(tbl_g, packed[idx].0);
+                let g1 = eval_u128_tbl16(tbl_g, packed[idx + 1].0);
+                let g2 = eval_u128_tbl16(tbl_g, packed[idx + 2].0);
+                let g3 = eval_u128_tbl16(tbl_g, packed[idx + 3].0);
+                let gh0 = g0 + fx_r7.mul(g1 + g0);
+                let gh1 = g2 + fx_r7.mul(g3 + g2);
+                gc[j] = gh0 + fx_r8.mul(gh1 + gh0);
             }
         });
     (g_quarter, w_quarter)
@@ -782,15 +834,20 @@ fn mosaic_rs_round0_quad(
 ) -> (Gf128, Gf128) {
     let q_words = eq_q.len();
     debug_assert_eq!(packed.len(), q_words * 4);
+    let tbl_l = lut_l.as_tbl16();
+    let fx0 = FixedGf128::new(f[0]);
+    let fx1 = FixedGf128::new(f[1]);
+    let fx2 = FixedGf128::new(f[2]);
+    let fx3 = FixedGf128::new(f[3]);
     let eval_chunk = |range: std::ops::Range<usize>| {
         let mut s0 = Gf128::ZERO;
         let mut s2 = Gf128::ZERO;
         for q in range {
             let e = eq_q[q];
-            let a0 = lut_l.eval_u128((f[0] * e).0);
-            let a1 = lut_l.eval_u128((f[1] * e).0);
-            let a2 = lut_l.eval_u128((f[2] * e).0);
-            let a3 = lut_l.eval_u128((f[3] * e).0);
+            let a0 = eval_u128_tbl16_dense(tbl_l, fx0.mul(e).0);
+            let a1 = eval_u128_tbl16_dense(tbl_l, fx1.mul(e).0);
+            let a2 = eval_u128_tbl16_dense(tbl_l, fx2.mul(e).0);
+            let a3 = eval_u128_tbl16_dense(tbl_l, fx3.mul(e).0);
             let base = q * 4;
             let p0 = packed[base];
             let p1 = packed[base + 1];
@@ -802,10 +859,10 @@ fn mosaic_rs_round0_quad(
         (s0, s2)
     };
     if q_words >= 4096 {
-        (0..q_words)
+        let nc = q_words.div_ceil(2048);
+        (0..nc)
             .into_par_iter()
-            .chunks(2048)
-            .map(|c| eval_chunk(c[0]..c[c.len() - 1] + 1))
+            .map(|ci| eval_chunk(ci * 2048..((ci + 1) * 2048).min(q_words)))
             .reduce(
                 || (Gf128::ZERO, Gf128::ZERO),
                 |(x0, x2), (y0, y2)| (x0 + y0, x2 + y2),
@@ -825,34 +882,40 @@ fn mosaic_rs_round1_quad(
 ) -> (Gf128, Gf128) {
     let q_words = eq_q.len();
     debug_assert_eq!(packed.len(), q_words * 4);
+    let tbl_l = lut_l.as_tbl16();
+    let fx0 = FixedGf128::new(f[0]);
+    let fx1 = FixedGf128::new(f[1]);
+    let fx2 = FixedGf128::new(f[2]);
+    let fx3 = FixedGf128::new(f[3]);
+    let fx_r0 = FixedGf128::new(rs_r0);
     let eval_chunk = |range: std::ops::Range<usize>| {
         let mut s0 = Gf128::ZERO;
         let mut s2 = Gf128::ZERO;
         for q in range {
             let e = eq_q[q];
-            let a0 = lut_l.eval_u128((f[0] * e).0);
-            let a1 = lut_l.eval_u128((f[1] * e).0);
-            let a2 = lut_l.eval_u128((f[2] * e).0);
-            let a3 = lut_l.eval_u128((f[3] * e).0);
-            let af0 = a0 + rs_r0 * (a1 + a0);
-            let af1 = a2 + rs_r0 * (a3 + a2);
+            let a0 = eval_u128_tbl16_dense(tbl_l, fx0.mul(e).0);
+            let a1 = eval_u128_tbl16_dense(tbl_l, fx1.mul(e).0);
+            let a2 = eval_u128_tbl16_dense(tbl_l, fx2.mul(e).0);
+            let a3 = eval_u128_tbl16_dense(tbl_l, fx3.mul(e).0);
+            let af0 = a0 + fx_r0.mul(a1 + a0);
+            let af1 = a2 + fx_r0.mul(a3 + a2);
             let base = q * 4;
             let p0 = packed[base];
             let p1 = packed[base + 1];
             let p2 = packed[base + 2];
             let p3 = packed[base + 3];
-            let pf0 = p0 + rs_r0 * (p1 + p0);
-            let pf1 = p2 + rs_r0 * (p3 + p2);
+            let pf0 = p0 + fx_r0.mul(p1 + p0);
+            let pf1 = p2 + fx_r0.mul(p3 + p2);
             s0 += pf0 * af0;
             s2 += (pf0 + pf1) * (af0 + af1);
         }
         (s0, s2)
     };
     if q_words >= 4096 {
-        (0..q_words)
+        let nc = q_words.div_ceil(2048);
+        (0..nc)
             .into_par_iter()
-            .chunks(2048)
-            .map(|c| eval_chunk(c[0]..c[c.len() - 1] + 1))
+            .map(|ci| eval_chunk(ci * 2048..((ci + 1) * 2048).min(q_words)))
             .reduce(
                 || (Gf128::ZERO, Gf128::ZERO),
                 |(x0, x2), (y0, y2)| (x0 + y0, x2 + y2),
@@ -875,6 +938,13 @@ fn mosaic_rs_fold_quad(
     let q_words = eq_q.len();
     debug_assert_eq!(packed.len(), q_words * 4);
     debug_assert_eq!(p_q.len(), q_words);
+    let tbl_l = lut_l.as_tbl16();
+    let fx0 = FixedGf128::new(f[0]);
+    let fx1 = FixedGf128::new(f[1]);
+    let fx2 = FixedGf128::new(f[2]);
+    let fx3 = FixedGf128::new(f[3]);
+    let fx_r0 = FixedGf128::new(rs_r0);
+    let fx_r1 = FixedGf128::new(rs_r1);
     eq_q.par_chunks_mut(4096)
         .zip(p_q.par_chunks_mut(4096))
         .enumerate()
@@ -882,22 +952,22 @@ fn mosaic_rs_fold_quad(
             let base_q = ci * 4096;
             for j in 0..ac.len() {
                 let e = ac[j];
-                let a0 = lut_l.eval_u128((f[0] * e).0);
-                let a1 = lut_l.eval_u128((f[1] * e).0);
-                let a2 = lut_l.eval_u128((f[2] * e).0);
-                let a3 = lut_l.eval_u128((f[3] * e).0);
-                let af0 = a0 + rs_r0 * (a1 + a0);
-                let af1 = a2 + rs_r0 * (a3 + a2);
-                ac[j] = af0 + rs_r1 * (af1 + af0);
+                let a0 = eval_u128_tbl16_dense(tbl_l, fx0.mul(e).0);
+                let a1 = eval_u128_tbl16_dense(tbl_l, fx1.mul(e).0);
+                let a2 = eval_u128_tbl16_dense(tbl_l, fx2.mul(e).0);
+                let a3 = eval_u128_tbl16_dense(tbl_l, fx3.mul(e).0);
+                let af0 = a0 + fx_r0.mul(a1 + a0);
+                let af1 = a2 + fx_r0.mul(a3 + a2);
+                ac[j] = af0 + fx_r1.mul(af1 + af0);
 
                 let idx = (base_q + j) * 4;
                 let p0 = packed[idx];
                 let p1 = packed[idx + 1];
                 let p2 = packed[idx + 2];
                 let p3 = packed[idx + 3];
-                let pf0 = p0 + rs_r0 * (p1 + p0);
-                let pf1 = p2 + rs_r0 * (p3 + p2);
-                pc[j] = pf0 + rs_r1 * (pf1 + pf0);
+                let pf0 = p0 + fx_r0.mul(p1 + p0);
+                let pf1 = p2 + fx_r0.mul(p3 + p2);
+                pc[j] = pf0 + fx_r1.mul(pf1 + pf0);
             }
         });
 }
@@ -1068,7 +1138,7 @@ fn open_mosaic_inner(
     {
         let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
         order.sort_by_key(|&idx| unique_hi_pts[idx].len());
-        let mut budget_elems: usize = 1usize << 24; // 256 MiB max total
+        let mut budget_elems: usize = 1usize << 25; // 256 MiB max total
         let mut to_cache: Vec<usize> = Vec::new();
         for idx in order {
             let sz = 1usize << unique_hi_pts[idx].len();
@@ -1226,12 +1296,13 @@ fn open_mosaic_inner(
         unsafe {
             g_full.set_len(packed_len);
         }
+        let tbl_g = lut_g_lo.as_tbl16();
         g_full
             .par_chunks_mut(8192)
             .zip(committed.packed.par_chunks(8192))
             .for_each(|(gc, pc)| {
                 for (dst, &src) in gc.iter_mut().zip(pc.iter()) {
-                    *dst = lut_g_lo.eval_u128(src.0);
+                    *dst = eval_u128_tbl16(tbl_g, src.0);
                 }
             });
         tm1_g = std::time::Instant::now();
@@ -1322,9 +1393,10 @@ fn open_mosaic_inner(
 
         let eq_r_pp = eq_table(&r_pp);
         let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+        let tbl_l = lut_l.as_tbl16();
         a_full.par_chunks_mut(8192).for_each(|chunk| {
             for v in chunk.iter_mut() {
-                *v = lut_l.eval_u128(v.0);
+                *v = eval_u128_tbl16_dense(tbl_l, v.0);
             }
         });
 
@@ -1486,9 +1558,7 @@ pub fn verify_mosaic(
     if claims.is_empty() {
         return Err(MosaicError::Verify("empty claim list"));
     }
-    if layout.total_log_bits != layout.packed_log_len + 7 || layout.packed_log_len < 6 {
-        return Err(MosaicError::Verify("invalid Mosaic layout dimensions"));
-    }
+    layout.validate()?;
     if commitment.log_size != layout.packed_log_len {
         return Err(MosaicError::Verify("commitment log_size mismatch"));
     }
@@ -1713,7 +1783,7 @@ pub fn open_mosaic_zk(
     {
         let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
         order.sort_by_key(|&idx| unique_hi_pts[idx].len());
-        let mut budget_elems: usize = 1usize << 24;
+        let mut budget_elems: usize = 1usize << 25;
         let mut to_cache: Vec<usize> = Vec::new();
         for idx in order {
             let sz = 1usize << unique_hi_pts[idx].len();
@@ -1875,12 +1945,13 @@ pub fn open_mosaic_zk(
         unsafe {
             g_full.set_len(packed_len);
         }
+        let tbl_g = lut_g_lo.as_tbl16();
         g_full
             .par_chunks_mut(8192)
             .zip(committed.packed.par_chunks(8192))
             .for_each(|(gc, pc)| {
                 for (dst, &src) in gc.iter_mut().zip(pc.iter()) {
-                    *dst = lut_g_lo.eval_u128(src.0);
+                    *dst = eval_u128_tbl16(tbl_g, src.0);
                 }
             });
         prove_masked_product2_with_state(
@@ -1993,9 +2064,10 @@ pub fn open_mosaic_zk(
 
         let eq_r_pp = eq_table(&r_pp);
         let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+        let tbl_l = lut_l.as_tbl16();
         a_full.par_chunks_mut(8192).for_each(|chunk| {
             for v in chunk.iter_mut() {
-                *v = lut_l.eval_u128(v.0);
+                *v = eval_u128_tbl16_dense(tbl_l, v.0);
             }
         });
 
@@ -2199,9 +2271,8 @@ pub fn verify_mosaic_zk(
     if claims.is_empty() {
         return Err(MosaicError::Verify("empty claim list"));
     }
-    if layout.total_log_bits != layout.packed_log_len + 7
-        || layout.packed_log_len < LIGERITO_ZK_MIN_LOG_SIZE
-    {
+    layout.validate()?;
+    if layout.packed_log_len < LIGERITO_ZK_MIN_LOG_SIZE {
         return Err(MosaicError::Verify("invalid ZK-Mosaic layout dimensions"));
     }
     if commitment.log_size != layout.packed_log_len {
@@ -2473,7 +2544,7 @@ pub fn open_mosaic_zk_with_ctx(
     {
         let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
         order.sort_by_key(|&idx| unique_hi_pts[idx].len());
-        let mut budget_elems: usize = 1usize << 24;
+        let mut budget_elems: usize = 1usize << 25;
         let mut to_cache: Vec<usize> = Vec::new();
         for idx in order {
             let sz = 1usize << unique_hi_pts[idx].len();
@@ -2631,12 +2702,13 @@ pub fn open_mosaic_zk_with_ctx(
         unsafe {
             g_full.set_len(packed_len);
         }
+        let tbl_g = lut_g_lo.as_tbl16();
         g_full
             .par_chunks_mut(8192)
             .zip(committed.packed.par_chunks(8192))
             .for_each(|(gc, pc)| {
                 for (dst, &src) in gc.iter_mut().zip(pc.iter()) {
-                    *dst = lut_g_lo.eval_u128(src.0);
+                    *dst = eval_u128_tbl16(tbl_g, src.0);
                 }
             });
         prove_product2_with_masker(
@@ -2729,9 +2801,10 @@ pub fn open_mosaic_zk_with_ctx(
 
         let eq_r_pp = eq_table(&r_pp);
         let lut_l = ByteBitLut::from_weights(&eq_r_pp);
+        let tbl_l = lut_l.as_tbl16();
         a_full.par_chunks_mut(8192).for_each(|chunk| {
             for v in chunk.iter_mut() {
-                *v = lut_l.eval_u128(v.0);
+                *v = eval_u128_tbl16_dense(tbl_l, v.0);
             }
         });
 
@@ -2920,9 +2993,8 @@ pub fn verify_mosaic_zk_with_ctx(
     if claims.is_empty() {
         return Err(MosaicError::Verify("empty claim list"));
     }
-    if layout.total_log_bits != layout.packed_log_len + 7
-        || layout.packed_log_len < LIGERITO_ZK_MIN_LOG_SIZE
-    {
+    layout.validate()?;
+    if layout.packed_log_len < LIGERITO_ZK_MIN_LOG_SIZE {
         return Err(MosaicError::Verify("invalid ZK-Mosaic layout dimensions"));
     }
     if commitment.log_size != layout.packed_log_len {

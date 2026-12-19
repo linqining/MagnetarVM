@@ -2008,6 +2008,7 @@ pub(crate) fn prove_mem_cont_segment_inner(
     }
 
     // 3. Initial RAM Binding (`M_init_s(ram_r_bit, ram_r_k)`)
+    transcript.absorb_gf128(b"mem-cont-minit", m_init_eval);
     let (got_m_init, m_init_proof) = prove_table_m_eval_inner(
         witness,
         comp_mem_words,
@@ -2303,6 +2304,7 @@ pub(crate) fn verify_mem_cont_segment_inner(
     }
 
     // 3. Initial RAM binding
+    transcript.absorb_gf128(b"mem-cont-minit", proof.m_init_eval);
     verify_table_m_eval_inner(
         log_rows,
         ram_addr_bits,
@@ -2736,6 +2738,9 @@ pub fn prove_mem_scrub_zk(
 
     transcript.absorb_bytes(b"mem-scrub-root", &scrub.commitment.root);
     transcript.absorb_bytes(b"mem-scrub-zk-aux", &cm_zk_aux);
+    transcript.absorb_u64(b"mem-scrub-zk-logm", zk_aux_log_m as u64);
+    transcript.absorb_u64(b"mem-scrub-zk-rand", zk_num_rand_slots as u64);
+    transcript.absorb_u64(b"mem-scrub-zk-prods", zk_num_prods as u64);
     let mut claims = Vec::new();
     let mut sink = ProverClaims::Zk(&mut claims);
 
@@ -2830,6 +2835,9 @@ pub fn verify_mem_scrub_zk(
 
     transcript.absorb_bytes(b"mem-scrub-root", &proof.commitment.root);
     transcript.absorb_bytes(b"mem-scrub-zk-aux", &proof.cm_zk_aux);
+    transcript.absorb_u64(b"mem-scrub-zk-logm", proof.zk_aux_log_m as u64);
+    transcript.absorb_u64(b"mem-scrub-zk-rand", proof.zk_num_rand_slots as u64);
+    transcript.absorb_u64(b"mem-scrub-zk-prods", proof.zk_num_prods as u64);
     let mut claims = Vec::new();
     let mut sink = VerifierClaims::Zk(&mut claims);
 

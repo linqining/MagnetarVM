@@ -174,22 +174,39 @@ export class MagnetarVerifierWasm {
   }
 
   /**
-   * Verify a 120-bit ZK recursive root proof (`RecursionStatement` + `CommittedZkProof`).
+   * Verify a 120-bit ZK recursive root proof (`RecursionStatement` + `CommittedZkProof`),
+   * cryptographically binding both the verifier ELF and the application `(appRomDigest32, appRamDigest32)`.
    * Returns the authenticated 32-byte `stmt.folded_io_digest`.
    *
    * @param {Uint8Array} verifierRomHdrBytes
    * @param {Uint8Array} verifierRamBytes
+   * @param {Uint8Array} expectedAppRomDigest32
+   * @param {Uint8Array} expectedAppRamDigest32
    * @param {Uint8Array} stmtBytes
    * @param {Uint8Array} proofBytes
    * @returns {Uint8Array}
    */
-  verifyRecursiveRootZk(verifierRomHdrBytes, verifierRamBytes, stmtBytes, proofBytes) {
+  verifyRecursiveRootZk(
+    verifierRomHdrBytes,
+    verifierRamBytes,
+    expectedAppRomDigest32,
+    expectedAppRamDigest32,
+    stmtBytes,
+    proofBytes,
+  ) {
+    const appRom = asU8(expectedAppRomDigest32);
+    const appRam = asU8(expectedAppRamDigest32);
+    if (appRom.byteLength !== 32 || appRam.byteLength !== 32) {
+      throw new RangeError("expectedAppRomDigest32 and expectedAppRamDigest32 must be 32 bytes each");
+    }
     const hdr = asU8(verifierRomHdrBytes);
     const ram = asU8(verifierRamBytes);
     const stmt = asU8(stmtBytes);
     const proof = asU8(proofBytes);
     const [hdrPtr, hdrLen] = this._copyIn(hdr);
     const [ramPtr, ramLen] = this._copyIn(ram);
+    const [arPtr, arLen] = this._copyIn(appRom);
+    const [amPtr, amLen] = this._copyIn(appRam);
     const [stmtPtr, stmtLen] = this._copyIn(stmt);
     const [proofPtr, proofLen] = this._copyIn(proof);
     const outPtr = this._exports.wasm_alloc(32);
@@ -199,6 +216,8 @@ export class MagnetarVerifierWasm {
         hdrLen,
         ramPtr,
         ramLen,
+        arPtr,
+        amPtr,
         stmtPtr,
         stmtLen,
         proofPtr,
@@ -213,19 +232,24 @@ export class MagnetarVerifierWasm {
       this._free(outPtr, 32);
       this._free(proofPtr, proofLen);
       this._free(stmtPtr, stmtLen);
+      this._free(amPtr, amLen);
+      this._free(arPtr, arLen);
       this._free(ramPtr, ramLen);
       this._free(hdrPtr, hdrLen);
     }
   }
 
   /**
-   * Verify a finalized 120-bit ZK continuation recursive root proof in O(1) time.
+   * Verify a finalized 120-bit ZK continuation recursive root proof in O(1) time,
+   * cryptographically binding both the lift/join verifier ELFs and the application `(appRomDigest32, appRamDigest32)`.
    * Returns the authenticated 32-byte `stmt.pub_io_digest`.
    *
    * @param {Uint8Array} leafRomDigest32
    * @param {Uint8Array} leafRamDigest32
    * @param {Uint8Array} joinRomHdrBytes
    * @param {Uint8Array} joinRamBytes
+   * @param {Uint8Array} expectedAppRomDigest32
+   * @param {Uint8Array} expectedAppRamDigest32
    * @param {Uint8Array} stmtBytes
    * @param {Uint8Array} proofBytes
    * @returns {Uint8Array}
@@ -235,13 +259,24 @@ export class MagnetarVerifierWasm {
     leafRamDigest32,
     joinRomHdrBytes,
     joinRamBytes,
+    expectedAppRomDigest32,
+    expectedAppRamDigest32,
     stmtBytes,
     proofBytes,
   ) {
     const leafRom = asU8(leafRomDigest32);
     const leafRam = asU8(leafRamDigest32);
-    if (leafRom.byteLength !== 32 || leafRam.byteLength !== 32) {
-      throw new RangeError("leafRomDigest32 and leafRamDigest32 must be 32 bytes each");
+    const appRom = asU8(expectedAppRomDigest32);
+    const appRam = asU8(expectedAppRamDigest32);
+    if (
+      leafRom.byteLength !== 32 ||
+      leafRam.byteLength !== 32 ||
+      appRom.byteLength !== 32 ||
+      appRam.byteLength !== 32
+    ) {
+      throw new RangeError(
+        "leafRomDigest32, leafRamDigest32, expectedAppRomDigest32, and expectedAppRamDigest32 must be 32 bytes each",
+      );
     }
     const hdr = asU8(joinRomHdrBytes);
     const ram = asU8(joinRamBytes);
@@ -251,6 +286,8 @@ export class MagnetarVerifierWasm {
     const [lmPtr, lmLen] = this._copyIn(leafRam);
     const [hdrPtr, hdrLen] = this._copyIn(hdr);
     const [ramPtr, ramLen] = this._copyIn(ram);
+    const [arPtr, arLen] = this._copyIn(appRom);
+    const [amPtr, amLen] = this._copyIn(appRam);
     const [stmtPtr, stmtLen] = this._copyIn(stmt);
     const [proofPtr, proofLen] = this._copyIn(proof);
     const outPtr = this._exports.wasm_alloc(32);
@@ -262,6 +299,8 @@ export class MagnetarVerifierWasm {
         hdrLen,
         ramPtr,
         ramLen,
+        arPtr,
+        amPtr,
         stmtPtr,
         stmtLen,
         proofPtr,
@@ -276,6 +315,8 @@ export class MagnetarVerifierWasm {
       this._free(outPtr, 32);
       this._free(proofPtr, proofLen);
       this._free(stmtPtr, stmtLen);
+      this._free(amPtr, amLen);
+      this._free(arPtr, arLen);
       this._free(ramPtr, ramLen);
       this._free(hdrPtr, hdrLen);
       this._free(lmPtr, lmLen);

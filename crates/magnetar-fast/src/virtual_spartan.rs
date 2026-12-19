@@ -890,14 +890,16 @@ fn prove_s1_row_rounds(
                         }
                     }
                 }
-                (0..t)
+                let nc_t = t.div_ceil(1024);
+                (0..nc_t)
                     .into_par_iter()
-                    .chunks(1024)
-                    .map(|chunk| {
+                    .map(|ci| {
+                        let start = ci * 1024;
+                        let end = (start + 1024).min(t);
                         let mut s0 = Gf128::ZERO;
                         let mut s1 = Gf128::ZERO;
                         let mut s2 = Gf128::ZERO;
-                        for cyc in chunk {
+                        for cyc in start..end {
                             let (a1, b1, _) = load_s1_bits(rom, trace, direct_segs, cyc);
                             let w = eq_cyc[cyc];
                             let a_bytes = a1.to_le_bytes();
@@ -946,14 +948,16 @@ fn prove_s1_row_rounds(
                         ByteBitLut::from_weights(&scaled)
                     })
                     .collect();
-                (0..t)
+                let nc_t = t.div_ceil(1024);
+                (0..nc_t)
                     .into_par_iter()
-                    .chunks(1024)
-                    .map(|chunk| {
+                    .map(|ci| {
+                        let start = ci * 1024;
+                        let end = (start + 1024).min(t);
                         let mut s0 = Gf128::ZERO;
                         let mut s1 = Gf128::ZERO;
                         let mut s2 = Gf128::ZERO;
-                        for cyc in chunk {
+                        for cyc in start..end {
                             let (a1, b1, _) = load_s1_bits(rom, trace, direct_segs, cyc);
                             let w = eq_cyc[cyc];
                             let a_bytes = a1.to_le_bytes();
@@ -1072,15 +1076,17 @@ fn prove_s2_row_rounds(
 
         let (ab_q0, ab_q1, ab_q2) = if round == 0 {
             // Fused Round 0 + `c2_six` accumulation in ONE single pass over `T`!
-            let (s0, s1, s2, c2_six) = (0..t)
+            let nc_t = t.div_ceil(1024);
+            let (s0, s1, s2, c2_six) = (0..nc_t)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|chunk| {
+                .map(|ci| {
+                    let start = ci * 1024;
+                    let end = (start + 1024).min(t);
                     let mut s0 = Gf128::ZERO;
                     let mut s1 = Gf128::ZERO;
                     let mut s2 = Gf128::ZERO;
                     let mut c_acc = [Gf128::ZERO; 6];
-                    for cyc in chunk {
+                    for cyc in start..end {
                         let w = load_cycle_words(rom, trace, direct_segs, cyc);
                         let ba = bus_aux.map_or(0, |v| v[cyc]);
                         let (a_mask, b, c_vals) = eval_s2_cycle_u64(&w, ba, rom_base, ram_base);
@@ -1171,14 +1177,16 @@ fn prove_s2_row_rounds(
                         )
                     })
                     .collect();
-                (0..t)
+                let nc_t = t.div_ceil(1024);
+                (0..nc_t)
                     .into_par_iter()
-                    .chunks(1024)
-                    .map(|chunk| {
+                    .map(|ci| {
+                        let start = ci * 1024;
+                        let end = (start + 1024).min(t);
                         let mut s0 = Gf128::ZERO;
                         let mut s1 = Gf128::ZERO;
                         let mut s2 = Gf128::ZERO;
-                        for cyc in chunk {
+                        for cyc in start..end {
                             let w = load_cycle_words(rom, trace, direct_segs, cyc);
                             let (a_mask, _) = eval_s2_a_mask_and_c(&w);
                             let ew = eq_cyc[cyc];
@@ -1222,14 +1230,16 @@ fn prove_s2_row_rounds(
                         |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
                     )
             } else {
-                (0..t)
+                let nc_t = t.div_ceil(1024);
+                (0..nc_t)
                     .into_par_iter()
-                    .chunks(1024)
-                    .map(|chunk| {
+                    .map(|ci| {
+                        let start = ci * 1024;
+                        let end = (start + 1024).min(t);
                         let mut s0 = Gf128::ZERO;
                         let mut s1 = Gf128::ZERO;
                         let mut s2 = Gf128::ZERO;
-                        for cyc in chunk {
+                        for cyc in start..end {
                             let w = load_cycle_words(rom, trace, direct_segs, cyc);
                             let ba = bus_aux.map_or(0, |v| v[cyc]);
                             let (a_mask, b, _) = eval_s2_cycle_u64(&w, ba, rom_base, ram_base);
@@ -1400,13 +1410,21 @@ fn prove_combined_cycle_rounds(
     let mut claim = initial_claim;
     let mut eq_prefix = Gf128::ONE;
 
-    let (mut a1, mut b1, mut a2, mut b2, mut cc, start_round) = if n < 20 {
-        // Single-pass materialization into `T` arrays (5 MiB at 2^16, 20 MiB at 2^18 -> 0 recomputation!)
-        let mut a1 = vec![Gf128::ZERO; t];
-        let mut b1 = vec![Gf128::ZERO; t];
-        let mut a2 = vec![Gf128::ZERO; t];
-        let mut b2 = vec![Gf128::ZERO; t];
-        let mut cc = vec![Gf128::ZERO; t];
+    let (mut a1, mut b1, mut a2, mut b2, mut cc, start_round) = if n < 23 {
+        // Single-pass materialization into `T` arrays (`<= 320 MiB` up to `2^22` cycles -> 0 Round-0 recomputation!
+        // `2^23..2^26` recursion uses the `else` fused Round-0 branch so peak RAM stays `0.5 * T`!)
+        let mut a1: Vec<Gf128> = Vec::with_capacity(t);
+        let mut b1: Vec<Gf128> = Vec::with_capacity(t);
+        let mut a2: Vec<Gf128> = Vec::with_capacity(t);
+        let mut b2: Vec<Gf128> = Vec::with_capacity(t);
+        let mut cc: Vec<Gf128> = Vec::with_capacity(t);
+        unsafe {
+            a1.set_len(t);
+            b1.set_len(t);
+            a2.set_len(t);
+            b2.set_len(t);
+            cc.set_len(t);
+        }
         (
             a1.par_chunks_mut(1024),
             b1.par_chunks_mut(1024),
@@ -1448,14 +1466,16 @@ fn prove_combined_cycle_rounds(
         let eq_hi0 = eq_table(&rem0[lo_bits0..]);
         let lo_mask0 = (1usize << lo_bits0) - 1;
 
-        let (q0_0, q1_0, q2_0) = (0..half0)
+        let nc0 = half0.div_ceil(1024);
+        let (q0_0, q1_0, q2_0) = (0..nc0)
             .into_par_iter()
-            .chunks(1024)
-            .map(|chunk| {
+            .map(|ci| {
+                let start = ci * 1024;
+                let end = (start + 1024).min(half0);
                 let mut s0 = Gf128::ZERO;
                 let mut s1 = Gf128::ZERO;
                 let mut s2 = Gf128::ZERO;
-                for i in chunk {
+                for i in start..end {
                     let w = eq_lo0[i & lo_mask0] * eq_hi0[i >> lo_bits0];
                     let (a1_0, b1_0, a2_0, b2_0, c_0) = eval_cycle_outer_scalars(
                         rom,
@@ -1557,6 +1577,8 @@ fn prove_combined_cycle_rounds(
         (a1, b1, a2, b2, cc, 1usize)
     };
 
+    let fx_gamma = crate::field::FixedGf128::new(gamma);
+
     // --- Rounds `start_round..n` (Split-Eq in-place folding) ---
     for round in start_round..n {
         let half = a1.len() / 2;
@@ -1568,50 +1590,11 @@ fn prove_combined_cycle_rounds(
         let eq_hi = eq_table(&rem[lo_bits..]);
         let lo_mask = (1usize << lo_bits) - 1;
 
-        let (q0, q1, q2) = if half >= 4096 {
-            (0..half)
-                .into_par_iter()
-                .chunks(1024)
-                .map(|chunk| {
-                    let mut s0 = Gf128::ZERO;
-                    let mut s1 = Gf128::ZERO;
-                    let mut s2 = Gf128::ZERO;
-                    for i in chunk {
-                        let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
-                        let u0 = a1[2 * i];
-                        let u1 = a1[2 * i + 1];
-                        let v0 = b1[2 * i];
-                        let v1 = b1[2 * i + 1];
-                        let x0 = a2[2 * i];
-                        let x1 = a2[2 * i + 1];
-                        let y0 = b2[2 * i];
-                        let y1 = b2[2 * i + 1];
-                        let z0 = cc[2 * i];
-                        let du = u0 + u1;
-                        let dv = v0 + v1;
-                        let dx = x0 + x1;
-                        let dy = y0 + y1;
-                        s0 += w * (u0 * v0 + gamma * (x0 * y0) + z0);
-                        s2 += w * (du * dv + gamma * (dx * dy));
-                        if need_q1 {
-                            let z1 = cc[2 * i + 1];
-                            s1 += w
-                                * ((u0 * dv + du * v0)
-                                    + gamma * (x0 * dy + dx * y0)
-                                    + (z0 + z1));
-                        }
-                    }
-                    (s0, s1, s2)
-                })
-                .reduce(
-                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                    |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                )
-        } else {
+        let eval_range = |start: usize, end: usize| {
             let mut s0 = Gf128::ZERO;
             let mut s1 = Gf128::ZERO;
             let mut s2 = Gf128::ZERO;
-            for i in 0..half {
+            for i in start..end {
                 let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
                 let u0 = a1[2 * i];
                 let u1 = a1[2 * i + 1];
@@ -1626,15 +1609,28 @@ fn prove_combined_cycle_rounds(
                 let dv = v0 + v1;
                 let dx = x0 + x1;
                 let dy = y0 + y1;
-                s0 += w * (u0 * v0 + gamma * (x0 * y0) + z0);
-                s2 += w * (du * dv + gamma * (dx * dy));
+                s0 += w * (u0 * v0 + fx_gamma.mul(x0 * y0) + z0);
+                s2 += w * (du * dv + fx_gamma.mul(dx * dy));
                 if need_q1 {
                     let z1 = cc[2 * i + 1];
                     s1 += w
-                        * ((u0 * dv + du * v0) + gamma * (x0 * dy + dx * y0) + (z0 + z1));
+                        * ((u0 * dv + du * v0) + fx_gamma.mul(x0 * dy + dx * y0) + (z0 + z1));
                 }
             }
             (s0, s1, s2)
+        };
+
+        let (q0, q1, q2) = if half >= 4096 {
+            let nc = half.div_ceil(1024);
+            (0..nc)
+                .into_par_iter()
+                .map(|ci| eval_range(ci * 1024, ((ci + 1) * 1024).min(half)))
+                .reduce(
+                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                    |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                )
+        } else {
+            eval_range(0, half)
         };
 
         let rp = gruen_deg3_round(tau_i, claim, eq_prefix, q0, q2, q1);
@@ -1891,14 +1887,16 @@ fn prove_pc_continuity(
     let mut r_pc = Vec::with_capacity(n);
 
     // Round 0 fused on the fly (fast-skips zero pairs: >95% of honest non-JALR cycles!)
-    let (c0_0, c2_0, c3_0) = (0..half0)
+    let nc_pc0 = half0.div_ceil(1024);
+    let (c0_0, c2_0, c3_0) = (0..nc_pc0)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(half0);
             let mut s0 = Gf128::ZERO;
             let mut s2 = Gf128::ZERO;
             let mut s3 = Gf128::ZERO;
-            for i in chunk {
+            for i in start..end {
                 let c0_idx = 2 * i;
                 let c1_idx = c0_idx + 1;
                 let f0 = rom_meta[trace.mpc[c0_idx] as usize].0 as u64;
@@ -2072,16 +2070,18 @@ fn prove_pc_continuity(
 
     // Evaluate the 5 individual polynomials at `r_pc` using `eq_r_pc`.
     let eq_r_pc = eq_table(&r_pc);
-    let pc_cont_evals = (0..t)
+    let nc_pce = t.div_ceil(1024);
+    let pc_cont_evals = (0..nc_pce)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(t);
             let mut v_jalr = Gf128::ZERO;
             let mut v_next = Gf128::ZERO;
             let mut v_jtgt = Gf128::ZERO;
             let mut v_smpc = Gf128::ZERO;
             let mut v_saf = Gf128::ZERO;
-            for cyc in chunk {
+            for cyc in start..end {
                 let ew = eq_r_pc[cyc];
                 if rom_meta[trace.mpc[cyc] as usize].0 != 0 {
                     v_jalr += ew;
@@ -2170,13 +2170,15 @@ fn prove_pc_continuity(
         .map(|&(_, sm, sa)| Gf128(sm as u128) + beta_sh.mul_u64(sa as u64))
         .collect();
 
-    let (sh_c0, sh_c2) = (0..half0)
+    let nc_sh = half0.div_ceil(2048);
+    let (sh_c0, sh_c2) = (0..nc_sh)
         .into_par_iter()
-        .chunks(2048)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 2048;
+            let end = (start + 2048).min(half0);
             let mut s0 = Gf128::ZERO;
             let mut s2 = Gf128::ZERO;
-            for i in chunk {
+            for i in start..end {
                 let a0 = if i == 0 {
                     Gf128::ZERO
                 } else {
@@ -2257,24 +2259,22 @@ fn prove_pc_continuity(
     let eq_r_sh = eq_table(&r_sh);
     let (v_micro_pc_sh, v_arch_first_sh) = if rom_meta.len() <= 2048 {
         let rom_len = rom_meta.len();
-        let hist = (0..t)
+        let nc_h = t.div_ceil(8192);
+        let hist = (0..nc_h)
             .into_par_iter()
-            .chunks(2048)
-            .fold(
-                || vec![Gf128::ZERO; rom_len],
-                |mut h, chunk| {
-                    for y in chunk {
-                        h[trace.mpc[y] as usize] += eq_r_sh[y];
-                    }
-                    h
-                },
-            )
+            .map(|ci| {
+                let start = ci * 8192;
+                let end = (start + 8192).min(t);
+                let mut h = vec![Gf128::ZERO; rom_len];
+                for y in start..end {
+                    h[trace.mpc[y] as usize] += eq_r_sh[y];
+                }
+                h
+            })
             .reduce(
                 || vec![Gf128::ZERO; rom_len],
                 |mut a, b| {
-                    for i in 0..rom_len {
-                        a[i] += b[i];
-                    }
+                    Gf128::xor_assign_slice(&mut a, &b);
                     a
                 },
             );
@@ -2293,13 +2293,15 @@ fn prove_pc_continuity(
         }
         (sm, sa)
     } else {
-        (0..t)
+        let nc_h = t.div_ceil(1024);
+        (0..nc_h)
             .into_par_iter()
-            .chunks(1024)
-            .map(|chunk| {
+            .map(|ci| {
+                let start = ci * 1024;
+                let end = (start + 1024).min(t);
                 let mut sm = Gf128::ZERO;
                 let mut sa = Gf128::ZERO;
-                for y in chunk {
+                for y in start..end {
                     let ew = eq_r_sh[y];
                     let (_, mpc_v, af_v) = rom_meta[trace.mpc[y] as usize];
                     if mpc_v != 0 {

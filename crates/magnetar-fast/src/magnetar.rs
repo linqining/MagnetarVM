@@ -70,14 +70,14 @@ use crate::sparse_ram::SparseInitialRam;
 use crate::sumcheck::{prove_product2_rounds, verify_sumcheck, SumcheckProof};
 use crate::transcript::Transcript;
 use crate::twist_shout::{
-    pack_onehot_into_bytes, prove_addr_bits_consistency, prove_addr_bits_consistency_inner,
-    prove_binary_shout_ext, prove_binary_shout_ext_inner, prove_binary_twist,
-    prove_binary_twist_inner, split_addr_digits, split_addr_digits_u32,
-    verify_addr_bits_consistency, verify_addr_bits_consistency_inner, verify_binary_shout,
-    verify_binary_shout_deferred, verify_binary_shout_deferred_zk, verify_binary_shout_inner,
-    verify_binary_twist_with_m0_eval, verify_binary_twist_with_m0_eval_inner, AddrBitsProof,
-    BinaryShoutProof, BinaryTwistProof, OneHotClaim, PortAddrs, ShoutGroup, TwistConfig,
-    TwistShoutError, ZkOneHotClaim, ZkVerifyOneHotClaim,
+    prove_addr_bits_consistency, prove_addr_bits_consistency_inner, prove_binary_shout_ext,
+    prove_binary_shout_ext_inner, prove_binary_twist, prove_binary_twist_inner, split_addr_digits,
+    split_addr_digits_u32, verify_addr_bits_consistency, verify_addr_bits_consistency_inner,
+    verify_binary_shout, verify_binary_shout_deferred, verify_binary_shout_deferred_zk,
+    verify_binary_shout_inner, verify_binary_twist_with_m0_eval,
+    verify_binary_twist_with_m0_eval_inner, AddrBitsProof, BinaryShoutProof, BinaryTwistProof,
+    OneHotClaim, PortAddrs, ShoutGroup, TwistConfig, TwistShoutError, ZkOneHotClaim,
+    ZkVerifyOneHotClaim,
 };
 use crate::virtual_spartan::{
     prove_virtual_spartan_with_boundaries, prove_virtual_spartan_with_boundaries_zk,
@@ -507,10 +507,10 @@ pub fn zk_aux_budget(
         prods += 4;
     }
     for (opt_l, in_b, out_b) in [
-        (coproc.sha256_log_rows, 5usize, 3usize),
+        (coproc.sha256_log_rows, 4usize, 2usize),
         (coproc.keccak_log_rows, 5usize, 5usize),
         (coproc.gf128_log_rows, 2usize, 1usize),
-        (coproc.gf128_dot_log_rows, 6usize, 1usize),
+        (coproc.gf128_dot_log_rows, 7usize, 1usize),
         (coproc.gf128_mul16_log_rows, 6usize, 5usize),
         (coproc.mul32_8_log_rows, 3usize, 3usize),
         (coproc.ntt_bfly8_log_rows, 4usize, 3usize),
@@ -540,11 +540,11 @@ pub fn zk_aux_budget(
         || coproc.uint256_log_rows.is_some()
         || coproc.m31_mul8_log_rows.is_some()
     {
-        // CPU IN & OUT GPs + root combining products
+        // CPU IN & OUT GPs + root combining products (up to 2 * (10 - 1) = 18 products)
         let (r, p) = gp_cost(n);
         rand += 2 * r;
         prods += 2 * p;
-        prods += 8;
+        prods += 18;
     }
     if let Some(mc_l) = coproc.mem_cont_log_rows {
         let (r, p) = gp_cost(mc_l);
@@ -585,11 +585,18 @@ impl CommittedRomHeader {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.rom_addr_bits == 0 || self.rom_addr_bits > MAX_ROM_ADDR_BITS {
+        if self.rom_addr_bits < 4 || self.rom_addr_bits > MAX_ROM_ADDR_BITS {
             return Err("invalid rom_addr_bits");
         }
         if self.ram_addr_bits == 0 || self.ram_addr_bits > 28 || self.ram_addr_bits % 4 != 0 {
             return Err("invalid ram_addr_bits");
+        }
+        if self.rom_base % 2 != 0 {
+            return Err("rom_base must be 2-byte aligned");
+        }
+        let ram_bytes = 1u64 << (self.ram_addr_bits + 3);
+        if self.ram_base & (ram_bytes - 1) != 0 {
+            return Err("ram_base must be aligned to RAM byte size");
         }
         let rom_len = 1usize << self.rom_addr_bits;
         if (self.entry_mpc as usize) >= rom_len
@@ -597,6 +604,9 @@ impl CommittedRomHeader {
             || (self.trap_mpc as usize) >= rom_len
         {
             return Err("entry/halt/trap mpc out of range");
+        }
+        if self.halt_mpc == self.trap_mpc {
+            return Err("halt_mpc must differ from trap_mpc");
         }
         let bc_addr_bits = padded_bc_addr_bits(self.rom_addr_bits);
         let expected_packed_log_len = (bc_addr_bits + ROM_ROW_LOG_BITS) - 7;
@@ -2120,57 +2130,55 @@ fn commit_magnetar_segment_inner(
         trace.ram_inc = Vec::new();
     }
 
-    // Pack Register, RAM, and Bytecode one-hot components one group at a time and drop each
-    // transient digit buffer immediately BEFORE `commit_mosaic` (saves 1.34 GiB at 2^26!).
+    // Pack Register (6 x c=3), RAM (`ram_d` x c=4), and Bytecode (`bc_d` x c=4) one-hot components
+    // directly into `packed_g` in ONE single zero-allocation parallel pass!
     {
-        let mut ra1_u16 = vec![0u16; t];
-        let mut ra2_u16 = vec![0u16; t];
-        let mut wa_reg_u16 = vec![0u16; t];
-        (
-            ra1_u16.par_chunks_mut(1024),
-            ra2_u16.par_chunks_mut(1024),
-            wa_reg_u16.par_chunks_mut(1024),
-            trace.mpc.par_chunks(1024),
-        )
-            .into_par_iter()
-            .for_each(|(c1, c2, cw, cmpc)| {
-                for k in 0..cmpc.len() {
-                    let e = &rom.entries[cmpc[k] as usize];
-                    c1[k] = e.rs1 as u16;
-                    c2[k] = e.rs2 as u16;
-                    cw[k] = e.rd as u16;
+        let reg_offsets: [usize; 6] =
+            core::array::from_fn(|i| layout.components[10 + i].word_offset);
+        let ram_offsets: Vec<usize> = (0..ram_d)
+            .map(|i| layout.components[16 + i].word_offset)
+            .collect();
+        let bc_offsets: Vec<usize> = (0..bc_d)
+            .map(|i| layout.components[16 + ram_d + i].word_offset)
+            .collect();
+
+        let oh_chunk = 4096usize.min(t);
+        let oh_num_chunks = t / oh_chunk;
+        (0..oh_num_chunks).into_par_iter().for_each(|cid| {
+            let start = cid * oh_chunk;
+            let ptr = &base_ptr;
+            unsafe {
+                let reg_ptrs: [*mut u8; 6] =
+                    core::array::from_fn(|i| (ptr.0.add(reg_offsets[i]) as *mut u8).add(start));
+                let mut ram_ptrs = [core::ptr::null_mut::<u16>(); 8];
+                for i in 0..ram_d {
+                    ram_ptrs[i] = (ptr.0.add(ram_offsets[i]) as *mut u16).add(start);
                 }
-            });
-        let mut reg_digits = split_addr_digits(&ra1_u16, 2, 3);
-        reg_digits.extend(split_addr_digits(&ra2_u16, 2, 3));
-        reg_digits.extend(split_addr_digits(&wa_reg_u16, 2, 3));
-        for (i, dig) in reg_digits.iter().enumerate() {
-            let spec = &layout.components[10 + i];
-            let dst: &mut [u8] = bytemuck::cast_slice_mut(
-                &mut packed_g[spec.word_offset..spec.word_offset + spec.word_len()],
-            );
-            pack_onehot_into_bytes(dig, 3, dst);
-        }
-    }
-    {
-        let ram_digits = split_addr_digits_u32(&trace.ram_addr, ram_d, 4);
-        for (i, dig) in ram_digits.iter().enumerate() {
-            let spec = &layout.components[16 + i];
-            let dst: &mut [u8] = bytemuck::cast_slice_mut(
-                &mut packed_g[spec.word_offset..spec.word_offset + spec.word_len()],
-            );
-            pack_onehot_into_bytes(dig, 4, dst);
-        }
-    }
-    {
-        let bc_digits = split_addr_digits_u32(&trace.mpc, bc_d, 4);
-        for (i, dig) in bc_digits.iter().enumerate() {
-            let spec = &layout.components[16 + ram_d + i];
-            let dst: &mut [u8] = bytemuck::cast_slice_mut(
-                &mut packed_g[spec.word_offset..spec.word_offset + spec.word_len()],
-            );
-            pack_onehot_into_bytes(dig, 4, dst);
-        }
+                let mut bc_ptrs = [core::ptr::null_mut::<u16>(); 8];
+                for i in 0..bc_d {
+                    bc_ptrs[i] = (ptr.0.add(bc_offsets[i]) as *mut u16).add(start);
+                }
+                for k in 0..oh_chunk {
+                    let cyc = start + k;
+                    let mpc_val = trace.mpc[cyc];
+                    let e = &rom.entries[mpc_val as usize];
+                    *reg_ptrs[0].add(k) = 1u8 << (e.rs1 & 7);
+                    *reg_ptrs[1].add(k) = 1u8 << ((e.rs1 >> 3) & 7);
+                    *reg_ptrs[2].add(k) = 1u8 << (e.rs2 & 7);
+                    *reg_ptrs[3].add(k) = 1u8 << ((e.rs2 >> 3) & 7);
+                    *reg_ptrs[4].add(k) = 1u8 << (e.rd & 7);
+                    *reg_ptrs[5].add(k) = 1u8 << ((e.rd >> 3) & 7);
+
+                    let ra = trace.ram_addr[cyc];
+                    for i in 0..ram_d {
+                        *ram_ptrs[i].add(k) = (1u16 << ((ra >> (i * 4)) & 0xf)).to_le();
+                    }
+                    for i in 0..bc_d {
+                        *bc_ptrs[i].add(k) = (1u16 << ((mpc_val >> (i * 4)) & 0xf)).to_le();
+                    }
+                }
+            }
+        });
     }
 
     // Optional RV64M + Precompiles shared `bus_aux` (`comp_bus_aux`) written directly into `packed_g`.
@@ -2709,33 +2717,38 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
         num_addr_ports: 3,
         has_write_val_claim: true,
     };
-    let mut ra1_u16 = vec![0u16; t];
-    let mut ra2_u16 = vec![0u16; t];
-    let mut wa_reg_u16 = vec![0u16; t];
+    let mut ra1_u16: Vec<u16> = Vec::with_capacity(t);
+    let mut ra2_u16: Vec<u16> = Vec::with_capacity(t);
+    let mut wa_reg_u16: Vec<u16> = Vec::with_capacity(t);
+    let mut reg_wa_old: Vec<u64> = Vec::with_capacity(t);
+    unsafe {
+        ra1_u16.set_len(t);
+        ra2_u16.set_len(t);
+        wa_reg_u16.set_len(t);
+        reg_wa_old.set_len(t);
+    }
     (
-        ra1_u16.par_chunks_mut(1024),
-        ra2_u16.par_chunks_mut(1024),
-        wa_reg_u16.par_chunks_mut(1024),
-        trace.mpc.par_chunks(1024),
+        ra1_u16.par_chunks_mut(16384),
+        ra2_u16.par_chunks_mut(16384),
+        wa_reg_u16.par_chunks_mut(16384),
+        reg_wa_old.par_chunks_mut(16384),
+        trace.mpc.par_chunks(16384),
     )
         .into_par_iter()
-        .for_each(|(c1, c2, cw, cmpc)| {
+        .enumerate()
+        .for_each(|(blk, (c1, c2, cw, cold, cmpc))| {
+            let base = blk * 16384;
             for k in 0..cmpc.len() {
                 let e = &rom.entries[cmpc[k] as usize];
                 c1[k] = e.rs1 as u16;
                 c2[k] = e.rs2 as u16;
                 cw[k] = e.rd as u16;
+                cold[k] = trace.rd_val[base + k] ^ reg_inc_slice[base + k];
             }
         });
     let mut reg_digits = split_addr_digits(&ra1_u16, 2, 3);
     reg_digits.extend(split_addr_digits(&ra2_u16, 2, 3));
     reg_digits.extend(split_addr_digits(&wa_reg_u16, 2, 3));
-    let reg_wa_old: Vec<u64> = trace
-        .rd_val
-        .par_iter()
-        .zip(reg_inc_slice.par_iter())
-        .map(|(&rd, &inc)| rd ^ inc)
-        .collect();
     let reg_drefs: Vec<&[u8]> = reg_digits.iter().map(|v| v.as_slice()).collect();
     let (reg_twist_proof, reg_twist_claims) = prove_binary_twist(
         reg_cfg,
@@ -5031,33 +5044,38 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         num_addr_ports: 3,
         has_write_val_claim: true,
     };
-    let mut ra1_u16 = vec![0u16; t];
-    let mut ra2_u16 = vec![0u16; t];
-    let mut wa_reg_u16 = vec![0u16; t];
+    let mut ra1_u16: Vec<u16> = Vec::with_capacity(t);
+    let mut ra2_u16: Vec<u16> = Vec::with_capacity(t);
+    let mut wa_reg_u16: Vec<u16> = Vec::with_capacity(t);
+    let mut reg_wa_old: Vec<u64> = Vec::with_capacity(t);
+    unsafe {
+        ra1_u16.set_len(t);
+        ra2_u16.set_len(t);
+        wa_reg_u16.set_len(t);
+        reg_wa_old.set_len(t);
+    }
     (
-        ra1_u16.par_chunks_mut(1024),
-        ra2_u16.par_chunks_mut(1024),
-        wa_reg_u16.par_chunks_mut(1024),
-        trace.mpc.par_chunks(1024),
+        ra1_u16.par_chunks_mut(16384),
+        ra2_u16.par_chunks_mut(16384),
+        wa_reg_u16.par_chunks_mut(16384),
+        reg_wa_old.par_chunks_mut(16384),
+        trace.mpc.par_chunks(16384),
     )
         .into_par_iter()
-        .for_each(|(c1, c2, cw, cmpc)| {
+        .enumerate()
+        .for_each(|(blk, (c1, c2, cw, cold, cmpc))| {
+            let base = blk * 16384;
             for k in 0..cmpc.len() {
                 let e = &rom.entries[cmpc[k] as usize];
                 c1[k] = e.rs1 as u16;
                 c2[k] = e.rs2 as u16;
                 cw[k] = e.rd as u16;
+                cold[k] = trace.rd_val[base + k] ^ reg_inc_slice[base + k];
             }
         });
     let mut reg_digits = split_addr_digits(&ra1_u16, 2, 3);
     reg_digits.extend(split_addr_digits(&ra2_u16, 2, 3));
     reg_digits.extend(split_addr_digits(&wa_reg_u16, 2, 3));
-    let reg_wa_old: Vec<u64> = trace
-        .rd_val
-        .par_iter()
-        .zip(reg_inc_slice.par_iter())
-        .map(|(&rd, &inc)| rd ^ inc)
-        .collect();
     let reg_drefs: Vec<&[u8]> = reg_digits.iter().map(|v| v.as_slice()).collect();
     let (reg_twist_proof, _, reg_twist_zk) = prove_binary_twist_inner(
         reg_cfg,

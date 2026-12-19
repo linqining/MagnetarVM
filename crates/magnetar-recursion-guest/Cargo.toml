@@ -6,7 +6,7 @@ autobins = false
 description = "Bare-metal riscv64imac-unknown-none-elf self-referential recursive verifier binary for MagnetarVM"
 
 [features]
-default = ["nonzk"]
+default = []
 nonzk = ["magnetar-verifier-guest/nonzk"]
 zk = ["magnetar-verifier-guest/zk"]
 cont_lift = ["magnetar-verifier-guest/cont_lift"]

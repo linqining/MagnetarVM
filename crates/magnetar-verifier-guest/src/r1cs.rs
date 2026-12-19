@@ -2340,9 +2340,11 @@ pub fn eval_keccak_matrices(
     gamma: GuestGf128,
 ) -> (Vec<GuestGf128>, GuestGf128) {
     let row_bits = 1usize << KECCAK_ROW_LOG_BITS;
-    let col_const_one = row_bits as u16;
+    // Keccak witness bits only occupy 0..40,128 (< u16::MAX), so u16::MAX is a non-aliasing
+    // constant-1 sentinel avoiding `65536 as u16 == 0 == col_en` wrap-around!
+    let col_const_one: u16 = u16::MAX;
     let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u16;
-    let mut acc = R1csCombAccum::new(row_bits, row_bits, r_row_1, r_row_2, *alpha, gamma);
+    let mut acc = R1csCombAccum::new(row_bits, col_const_one as usize, r_row_1, r_row_2, *alpha, gamma);
 
     let mut cur_in_base = 2usize;
     let mut c = vec![[0u16; 5]; 5 * 64];

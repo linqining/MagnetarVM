@@ -817,14 +817,19 @@ fn prove_segmented_with_hints_mode(
     max_segments: usize,
     use_tree_challenges: bool,
 ) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
-    if window_log_cycles < 4 {
+    if window_log_cycles < 4 || window_log_cycles > 28 {
         return Err(ContinuationError::InvalidParams(
-            "window_log_cycles must be >= 4",
+            "window_log_cycles must be in 4..=28",
         ));
     }
     if max_segments == 0 || max_segments > u16::MAX as usize {
         return Err(ContinuationError::InvalidParams(
             "max_segments must be in 1..=65535",
+        ));
+    }
+    if committed_rom.is_some() && !use_tree_challenges {
+        return Err(ContinuationError::InvalidParams(
+            "CommittedRom continuation requires use_tree_challenges = true",
         ));
     }
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
@@ -870,7 +875,7 @@ fn prove_segmented_with_hints_mode(
         };
         cur_mpc = exec.next_mpc;
         cur_regs = exec.end_regs;
-        let halted = exec.halted;
+        let halted = exec.halted && final_mpc == rom.halt_mpc;
         public_io_digest = exec.public_io_digest;
 
         // Determine exact `v_init` (first `ram_old` observed for each `addr`, fallback `ram.read_word(addr)`)
@@ -1201,8 +1206,13 @@ fn verify_segmented_mode(
         .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
 
     let s_count = proof.segments.len();
-    if s_count == 0 {
-        return Err(ContinuationError::Verify("empty segmented proof"));
+    if s_count == 0 || s_count > u16::MAX as usize {
+        return Err(ContinuationError::Verify(
+            "segmented proof segment count out of 1..=65535 range",
+        ));
+    }
+    if proof.window_log_cycles < 4 || proof.window_log_cycles > 28 {
+        return Err(ContinuationError::Verify("window_log_cycles out of 4..=28 range"));
     }
 
     // 1. Validate contiguous control-flow & register boundaries across all segments
@@ -1558,14 +1568,19 @@ fn prove_segmented_with_hints_zk_mode(
     rng: &mut ZkRng,
     use_tree_challenges: bool,
 ) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
-    if window_log_cycles < 4 {
+    if window_log_cycles < 4 || window_log_cycles > 28 {
         return Err(ContinuationError::InvalidParams(
-            "window_log_cycles must be >= 4",
+            "window_log_cycles must be in 4..=28",
         ));
     }
     if max_segments == 0 || max_segments > u16::MAX as usize {
         return Err(ContinuationError::InvalidParams(
             "max_segments must be in 1..=65535",
+        ));
+    }
+    if committed_rom.is_some() && !use_tree_challenges {
+        return Err(ContinuationError::InvalidParams(
+            "CommittedRom continuation requires use_tree_challenges = true",
         ));
     }
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
@@ -1614,7 +1629,7 @@ fn prove_segmented_with_hints_zk_mode(
         let (b_cm, b_salt) = commit_salted_boundary(&boundary, rng);
         cur_mpc = exec.next_mpc;
         cur_regs = exec.end_regs;
-        let halted = exec.halted;
+        let halted = exec.halted && final_mpc == rom.halt_mpc;
         public_io_digest = exec.public_io_digest;
 
         let mut first_old: HashMap<u32, u64> = HashMap::with_capacity(exec.touched_addrs.len() * 2);
@@ -1927,8 +1942,13 @@ fn verify_segmented_zk_mode(
         .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
 
     let s_count = proof.segments.len();
-    if s_count == 0 {
-        return Err(ContinuationError::Verify("empty segmented ZK proof"));
+    if s_count == 0 || s_count > u16::MAX as usize {
+        return Err(ContinuationError::Verify(
+            "segmented ZK proof segment count out of 1..=65535 range",
+        ));
+    }
+    if proof.window_log_cycles < 4 || proof.window_log_cycles > 28 {
+        return Err(ContinuationError::Verify("window_log_cycles out of 4..=28 range"));
     }
 
     // 1. Validate contiguous control-flow, salted boundary openings, and register chaining
@@ -2285,14 +2305,24 @@ pub fn plan_distributed_continuation(
     use_tree_challenges: bool,
     mut rng: Option<&mut ZkRng>,
 ) -> Result<DistributedPlan, ContinuationError> {
-    if window_log_cycles < 4 {
+    if window_log_cycles < 4 || window_log_cycles > 28 {
         return Err(ContinuationError::InvalidParams(
-            "window_log_cycles must be >= 4",
+            "window_log_cycles must be in 4..=28",
         ));
     }
     if max_segments == 0 || max_segments > u16::MAX as usize {
         return Err(ContinuationError::InvalidParams(
             "max_segments must be in 1..=65535",
+        ));
+    }
+    if zk && rng.is_none() {
+        return Err(ContinuationError::InvalidParams(
+            "ZK distributed continuation requires Some(rng)",
+        ));
+    }
+    if committed_rom.is_some() && !use_tree_challenges {
+        return Err(ContinuationError::InvalidParams(
+            "CommittedRom distributed continuation requires use_tree_challenges = true",
         ));
     }
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
@@ -2354,7 +2384,7 @@ pub fn plan_distributed_continuation(
         cur_regs = exec.end_regs;
         final_regs = exec.trace.final_regs;
         public_io_digest = exec.public_io_digest;
-        let halted = exec.halted;
+        let halted = exec.halted && final_mpc == rom.halt_mpc;
 
         let mut first_old: HashMap<u32, u64> = HashMap::with_capacity(exec.touched_addrs.len() * 2);
         for (&addr, &old) in exec.trace.ram_addr.iter().zip(exec.trace.ram_old.iter()) {

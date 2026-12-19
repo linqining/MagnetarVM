@@ -328,6 +328,20 @@ impl Gf128 {
         }
     }
 
+    /// Parallel `dst[i] ^= src[i]` when `dst.len() >= 32_768`.
+    #[inline]
+    pub fn par_xor_assign_slice(dst: &mut [Self], src: &[Self]) {
+        debug_assert_eq!(dst.len(), src.len());
+        if dst.len() >= 32_768 {
+            use rayon::prelude::*;
+            dst.par_chunks_mut(16_384)
+                .zip(src.par_chunks(16_384))
+                .for_each(|(d, s)| Self::xor_assign_slice(d, s));
+        } else {
+            Self::xor_assign_slice(dst, src);
+        }
+    }
+
     /// `dst[i] ^= scalar * src[i]`.
     #[inline]
     pub fn axpy_slice(dst: &mut [Self], src: &[Self], scalar: Self) {
@@ -361,6 +375,60 @@ impl Gf128 {
         #[allow(unreachable_code)]
         for (d, &s) in dst.iter_mut().zip(src.iter()) {
             *d += scalar * s;
+        }
+    }
+
+    /// Parallel `dst[i] ^= scalar * src[i]` when `dst.len() >= 32_768`.
+    #[inline]
+    pub fn par_axpy_slice(dst: &mut [Self], src: &[Self], scalar: Self) {
+        debug_assert_eq!(dst.len(), src.len());
+        if scalar == Self::ZERO {
+            return;
+        }
+        if scalar == Self::ONE {
+            Self::par_xor_assign_slice(dst, src);
+            return;
+        }
+        if dst.len() >= 32_768 {
+            use rayon::prelude::*;
+            dst.par_chunks_mut(16_384)
+                .zip(src.par_chunks(16_384))
+                .for_each(|(d, s)| Self::axpy_slice(d, s, scalar));
+        } else {
+            Self::axpy_slice(dst, src, scalar);
+        }
+    }
+
+    /// Sum-check degree-2 pair sums across two disjoint block slices:
+    /// returns `(sum_k f0[k]*g0[k], sum_k (f0[k]^f1[k])*(g0[k]^g1[k]))` with deferred reduction.
+    #[inline]
+    pub fn product2_sum_disjoint(f0: &[Self], f1: &[Self], g0: &[Self], g1: &[Self]) -> (Self, Self) {
+        debug_assert_eq!(f0.len(), f1.len());
+        debug_assert_eq!(f0.len(), g0.len());
+        debug_assert_eq!(f0.len(), g1.len());
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        {
+            return unsafe { product2_sum_disjoint_neon(f0, f1, g0, g1) };
+        }
+        #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
+        {
+            if std::arch::is_aarch64_feature_detected!("aes") {
+                return unsafe { product2_sum_disjoint_neon(f0, f1, g0, g1) };
+            }
+        }
+        #[allow(unreachable_code)]
+        {
+            let mut s0 = Self::ZERO;
+            let mut s2 = Self::ZERO;
+            for k in 0..f0.len() {
+                let a0 = f0[k];
+                let a1 = f1[k];
+                let b0 = g0[k];
+                let b1 = g1[k];
+                s0 += a0 * b0;
+                s2 += (a0 + a1) * (b0 + b1);
+            }
+            (s0, s2)
         }
     }
 
@@ -505,29 +573,197 @@ unsafe fn square_neon(a: u128) -> Gf128 {
     Gf128(core::mem::transmute(reduce_neon_vec(lo, hi)))
 }
 
+/// Precomputed fixed multiplier `b` over `GF(2^128) = F_2[X]/(X^128 + 0x87)`.
+///
+/// Precomputes `b_sh = (b * X^64) mod (X^128 + 0x87) = s0 + s1 * X^64` (`deg(b1 * 0x87) <= 70 < 128`)
+/// and packs `b_lo_pair = (b0, s0)` and `b_hi_pair = (b1, s1)`.
+/// Then for any `a = a0 + a1 * X^64`:
+/// - `L = a0 * b0 ^ a1 * s0` (`deg <= 126`, no reduction needed!)
+/// - `Q = a0 * b1 ^ a1 * s1` (`deg <= 126 => deg(Q_hi) <= 62 => deg(Q_hi * 0x87) <= 69 < 128`!)
+/// - `a * b = L ^ (Q_lo << 64) ^ (Q_hi * 0x87)` in **10 NEON instructions** (vs 18 for Karatsuba,
+///   with 4 independent `pmull`s, 1 `vextq` instead of 6, and 1-stage reduction instead of 2!).
+///
+/// Crucially, `b -> (b_lo_pair, b_hi_pair)` is `F_2`-linear, so `FixedGf128(x ^ y) = FixedGf128(x) ^ FixedGf128(y)`!
+#[derive(Clone, Copy)]
+pub struct FixedGf128 {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) b_lo: [u64; 2],
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) b_hi: [u64; 2],
+    #[cfg(not(target_arch = "aarch64"))]
+    pub(crate) raw: Gf128,
+}
+
+impl FixedGf128 {
+    pub const ZERO: Self = Self {
+        #[cfg(target_arch = "aarch64")]
+        b_lo: [0, 0],
+        #[cfg(target_arch = "aarch64")]
+        b_hi: [0, 0],
+        #[cfg(not(target_arch = "aarch64"))]
+        raw: Gf128::ZERO,
+    };
+
+    #[inline(always)]
+    pub fn new(b: Gf128) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        {
+            return unsafe { fixed_gf128_new_neon(b.0) };
+        }
+        #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
+        {
+            if std::arch::is_aarch64_feature_detected!("aes") {
+                return unsafe { fixed_gf128_new_neon(b.0) };
+            }
+            let b0 = b.0 as u64;
+            let b1 = (b.0 >> 64) as u64;
+            let b_sh = ((b0 as u128) << 64) ^ mul_soft(b1 as u128, 0x87).0;
+            return Self {
+                b_lo: [b0, b_sh as u64],
+                b_hi: [b1, (b_sh >> 64) as u64],
+            };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self { raw: b }
+        }
+    }
+
+    #[inline(always)]
+    pub fn xor(self, rhs: Self) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self {
+                b_lo: [self.b_lo[0] ^ rhs.b_lo[0], self.b_lo[1] ^ rhs.b_lo[1]],
+                b_hi: [self.b_hi[0] ^ rhs.b_hi[0], self.b_hi[1] ^ rhs.b_hi[1]],
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self {
+                raw: self.raw + rhs.raw,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul(self, a: Gf128) -> Gf128 {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        {
+            return unsafe {
+                use core::arch::aarch64::*;
+                let av: uint64x2_t = core::mem::transmute(a.0);
+                let blo: uint64x2_t = core::mem::transmute(self.b_lo);
+                let bhi: uint64x2_t = core::mem::transmute(self.b_hi);
+                let poly_vec = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+                let zero = vdupq_n_u8(0);
+                Gf128(core::mem::transmute(mul_fixed_neon_vec(
+                    av, blo, bhi, poly_vec, zero,
+                )))
+            };
+        }
+        #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
+        {
+            if std::arch::is_aarch64_feature_detected!("aes") {
+                return unsafe {
+                    use core::arch::aarch64::*;
+                    let av: uint64x2_t = core::mem::transmute(a.0);
+                    let blo: uint64x2_t = core::mem::transmute(self.b_lo);
+                    let bhi: uint64x2_t = core::mem::transmute(self.b_hi);
+                    let poly_vec = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+                    let zero = vdupq_n_u8(0);
+                    Gf128(core::mem::transmute(mul_fixed_neon_vec(
+                        av, blo, bhi, poly_vec, zero,
+                    )))
+                };
+            }
+            return Gf128((self.b_lo[0] as u128) | ((self.b_hi[0] as u128) << 64)) * a;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.raw * a
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+#[inline]
+unsafe fn fixed_gf128_new_neon(b: u128) -> FixedGf128 {
+    use core::arch::aarch64::*;
+    let zero = vdupq_n_u8(0);
+    let poly_vec = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+    let bv: uint64x2_t = core::mem::transmute(b);
+    let b_shl64 = vreinterpretq_u64_u8(vextq_u8::<8>(zero, vreinterpretq_u8_u64(bv)));
+    let b1_red: uint64x2_t =
+        core::mem::transmute(vmull_high_p64(vreinterpretq_p64_u64(bv), poly_vec));
+    let b_sh = veorq_u64(b_shl64, b1_red);
+    let b_lo = vzip1q_u64(bv, b_sh);
+    let b_hi = vzip2q_u64(bv, b_sh);
+    FixedGf128 {
+        b_lo: core::mem::transmute(b_lo),
+        b_hi: core::mem::transmute(b_hi),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+#[inline]
+pub(crate) unsafe fn mul_fixed_neon_vec(
+    a: core::arch::aarch64::uint64x2_t,
+    b_lo: core::arch::aarch64::uint64x2_t,
+    b_hi: core::arch::aarch64::uint64x2_t,
+    poly_vec: core::arch::aarch64::poly64x2_t,
+    zero: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint64x2_t {
+    use core::arch::aarch64::*;
+    let ap = vreinterpretq_p64_u64(a);
+    let blo_p = vreinterpretq_p64_u64(b_lo);
+    let bhi_p = vreinterpretq_p64_u64(b_hi);
+    let a0 = vgetq_lane_u64::<0>(a);
+
+    let l0: uint64x2_t = core::mem::transmute(vmull_p64(a0, vgetq_lane_u64::<0>(b_lo)));
+    let l1: uint64x2_t = core::mem::transmute(vmull_high_p64(ap, blo_p));
+    let q0: uint64x2_t = core::mem::transmute(vmull_p64(a0, vgetq_lane_u64::<0>(b_hi)));
+    let q1: uint64x2_t = core::mem::transmute(vmull_high_p64(ap, bhi_p));
+
+    let l = veorq_u64(l0, l1);
+    let q = veorq_u64(q0, q1);
+    let q_shl64 = vreinterpretq_u64_u8(vextq_u8::<8>(zero, vreinterpretq_u8_u64(q)));
+    let red: uint64x2_t = core::mem::transmute(vmull_high_p64(vreinterpretq_p64_u64(q), poly_vec));
+    veorq_u64(veorq_u64(l, q_shl64), red)
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,aes")]
 unsafe fn mul_slice_neon(slice: &mut [Gf128], s: u128) {
     use core::arch::aarch64::*;
-    let bv: uint64x2_t = core::mem::transmute(s);
-    let b_swap = vextq_u64::<1>(bv, bv);
-    let b_xor = vreinterpretq_p64_u64(veorq_u64(bv, b_swap));
+    let fx = fixed_gf128_new_neon(s);
+    let blo: uint64x2_t = core::mem::transmute(fx.b_lo);
+    let bhi: uint64x2_t = core::mem::transmute(fx.b_hi);
     let poly_vec = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+    let zero = vdupq_n_u8(0);
     let ptr = slice.as_mut_ptr() as *mut u64;
     let len = slice.len();
     let mut i = 0;
-    while i + 2 <= len {
+    while i + 4 <= len {
         let a0 = vld1q_u64(ptr.add(i * 2));
         let a1 = vld1q_u64(ptr.add((i + 1) * 2));
-        let r0 = mul_neon_vec(a0, bv, b_xor, poly_vec);
-        let r1 = mul_neon_vec(a1, bv, b_xor, poly_vec);
+        let a2 = vld1q_u64(ptr.add((i + 2) * 2));
+        let a3 = vld1q_u64(ptr.add((i + 3) * 2));
+        let r0 = mul_fixed_neon_vec(a0, blo, bhi, poly_vec, zero);
+        let r1 = mul_fixed_neon_vec(a1, blo, bhi, poly_vec, zero);
+        let r2 = mul_fixed_neon_vec(a2, blo, bhi, poly_vec, zero);
+        let r3 = mul_fixed_neon_vec(a3, blo, bhi, poly_vec, zero);
         vst1q_u64(ptr.add(i * 2), r0);
         vst1q_u64(ptr.add((i + 1) * 2), r1);
-        i += 2;
+        vst1q_u64(ptr.add((i + 2) * 2), r2);
+        vst1q_u64(ptr.add((i + 3) * 2), r3);
+        i += 4;
     }
     while i < len {
         let a0 = vld1q_u64(ptr.add(i * 2));
-        let r0 = mul_neon_vec(a0, bv, b_xor, poly_vec);
+        let r0 = mul_fixed_neon_vec(a0, blo, bhi, poly_vec, zero);
         vst1q_u64(ptr.add(i * 2), r0);
         i += 1;
     }
@@ -537,36 +773,47 @@ unsafe fn mul_slice_neon(slice: &mut [Gf128], s: u128) {
 #[target_feature(enable = "neon,aes")]
 unsafe fn ntt_butterfly_neon(u: &mut [Gf128], w: &mut [Gf128], lambda: u128) {
     use core::arch::aarch64::*;
-    let bv: uint64x2_t = core::mem::transmute(lambda);
-    let b_swap = vextq_u64::<1>(bv, bv);
-    let b_xor = vreinterpretq_p64_u64(veorq_u64(bv, b_swap));
+    let fx = fixed_gf128_new_neon(lambda);
+    let blo: uint64x2_t = core::mem::transmute(fx.b_lo);
+    let bhi: uint64x2_t = core::mem::transmute(fx.b_hi);
     let poly_vec = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+    let zero = vdupq_n_u8(0);
     let len = u.len();
     let u_ptr = u.as_mut_ptr() as *mut u64;
     let w_ptr = w.as_mut_ptr() as *mut u64;
     let mut i = 0;
-    // 2x unrolled to saturate Apple Silicon's multiple NEON/PMULL pipelines!
-    while i + 2 <= len {
+    // 4x unrolled with 10-instruction fixed-twiddle kernel to saturate all Apple Silicon NEON/PMULL pipes!
+    while i + 4 <= len {
         let w0 = vld1q_u64(w_ptr.add(i * 2));
         let w1 = vld1q_u64(w_ptr.add((i + 1) * 2));
+        let w2 = vld1q_u64(w_ptr.add((i + 2) * 2));
+        let w3 = vld1q_u64(w_ptr.add((i + 3) * 2));
         let u0 = vld1q_u64(u_ptr.add(i * 2));
         let u1 = vld1q_u64(u_ptr.add((i + 1) * 2));
-        let p0 = mul_neon_vec(w0, bv, b_xor, poly_vec);
-        let p1 = mul_neon_vec(w1, bv, b_xor, poly_vec);
+        let u2 = vld1q_u64(u_ptr.add((i + 2) * 2));
+        let u3 = vld1q_u64(u_ptr.add((i + 3) * 2));
+        let p0 = mul_fixed_neon_vec(w0, blo, bhi, poly_vec, zero);
+        let p1 = mul_fixed_neon_vec(w1, blo, bhi, poly_vec, zero);
+        let p2 = mul_fixed_neon_vec(w2, blo, bhi, poly_vec, zero);
+        let p3 = mul_fixed_neon_vec(w3, blo, bhi, poly_vec, zero);
         let u0_new = veorq_u64(u0, p0);
         let u1_new = veorq_u64(u1, p1);
-        let w0_new = veorq_u64(w0, u0_new);
-        let w1_new = veorq_u64(w1, u1_new);
+        let u2_new = veorq_u64(u2, p2);
+        let u3_new = veorq_u64(u3, p3);
         vst1q_u64(u_ptr.add(i * 2), u0_new);
         vst1q_u64(u_ptr.add((i + 1) * 2), u1_new);
-        vst1q_u64(w_ptr.add(i * 2), w0_new);
-        vst1q_u64(w_ptr.add((i + 1) * 2), w1_new);
-        i += 2;
+        vst1q_u64(u_ptr.add((i + 2) * 2), u2_new);
+        vst1q_u64(u_ptr.add((i + 3) * 2), u3_new);
+        vst1q_u64(w_ptr.add(i * 2), veorq_u64(w0, u0_new));
+        vst1q_u64(w_ptr.add((i + 1) * 2), veorq_u64(w1, u1_new));
+        vst1q_u64(w_ptr.add((i + 2) * 2), veorq_u64(w2, u2_new));
+        vst1q_u64(w_ptr.add((i + 3) * 2), veorq_u64(w3, u3_new));
+        i += 4;
     }
     while i < len {
         let w0 = vld1q_u64(w_ptr.add(i * 2));
         let u0 = vld1q_u64(u_ptr.add(i * 2));
-        let p0 = mul_neon_vec(w0, bv, b_xor, poly_vec);
+        let p0 = mul_fixed_neon_vec(w0, blo, bhi, poly_vec, zero);
         let u0_new = veorq_u64(u0, p0);
         let w0_new = veorq_u64(w0, u0_new);
         vst1q_u64(u_ptr.add(i * 2), u0_new);
@@ -579,35 +826,44 @@ unsafe fn ntt_butterfly_neon(u: &mut [Gf128], w: &mut [Gf128], lambda: u128) {
 #[target_feature(enable = "neon,aes")]
 unsafe fn axpy_neon(dst: &mut [Gf128], src: &[Gf128], s: u128) {
     use core::arch::aarch64::*;
-    let bv: uint64x2_t = core::mem::transmute(s);
-    let b_swap = vextq_u64::<1>(bv, bv);
-    let b_xor = vreinterpretq_p64_u64(veorq_u64(bv, b_swap));
+    let fx = fixed_gf128_new_neon(s);
+    let blo: uint64x2_t = core::mem::transmute(fx.b_lo);
+    let bhi: uint64x2_t = core::mem::transmute(fx.b_hi);
     let poly_vec = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+    let zero = vdupq_n_u8(0);
     let len = dst.len();
     let d_ptr = dst.as_mut_ptr() as *mut u64;
     let s_ptr = src.as_ptr() as *const u64;
     let mut i = 0;
-    while i + 2 <= len {
+    while i + 4 <= len {
         let s0 = vld1q_u64(s_ptr.add(i * 2));
         let s1 = vld1q_u64(s_ptr.add((i + 1) * 2));
+        let s2 = vld1q_u64(s_ptr.add((i + 2) * 2));
+        let s3 = vld1q_u64(s_ptr.add((i + 3) * 2));
         let d0 = vld1q_u64(d_ptr.add(i * 2));
         let d1 = vld1q_u64(d_ptr.add((i + 1) * 2));
-        let p0 = mul_neon_vec(s0, bv, b_xor, poly_vec);
-        let p1 = mul_neon_vec(s1, bv, b_xor, poly_vec);
+        let d2 = vld1q_u64(d_ptr.add((i + 2) * 2));
+        let d3 = vld1q_u64(d_ptr.add((i + 3) * 2));
+        let p0 = mul_fixed_neon_vec(s0, blo, bhi, poly_vec, zero);
+        let p1 = mul_fixed_neon_vec(s1, blo, bhi, poly_vec, zero);
+        let p2 = mul_fixed_neon_vec(s2, blo, bhi, poly_vec, zero);
+        let p3 = mul_fixed_neon_vec(s3, blo, bhi, poly_vec, zero);
         vst1q_u64(d_ptr.add(i * 2), veorq_u64(d0, p0));
         vst1q_u64(d_ptr.add((i + 1) * 2), veorq_u64(d1, p1));
-        i += 2;
+        vst1q_u64(d_ptr.add((i + 2) * 2), veorq_u64(d2, p2));
+        vst1q_u64(d_ptr.add((i + 3) * 2), veorq_u64(d3, p3));
+        i += 4;
     }
     while i < len {
         let s0 = vld1q_u64(s_ptr.add(i * 2));
         let d0 = vld1q_u64(d_ptr.add(i * 2));
-        let p0 = mul_neon_vec(s0, bv, b_xor, poly_vec);
+        let p0 = mul_fixed_neon_vec(s0, blo, bhi, poly_vec, zero);
         vst1q_u64(d_ptr.add(i * 2), veorq_u64(d0, p0));
         i += 1;
     }
 }
 
-/// Pure-NEON deferred-reduction dot product on ARM64: reduces ONCE at the end!
+/// Pure-NEON 2x-unrolled deferred-reduction dot product on ARM64: reduces ONCE at the end!
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,aes")]
 unsafe fn dot_neon(a: &[Gf128], b: &[Gf128]) -> Gf128 {
@@ -616,20 +872,62 @@ unsafe fn dot_neon(a: &[Gf128], b: &[Gf128]) -> Gf128 {
     let mut acc_z0 = vdupq_n_u64(0);
     let mut acc_z1 = vdupq_n_u64(0);
     let mut acc_z2 = vdupq_n_u64(0);
+    let mut acc_w0 = vdupq_n_u64(0);
+    let mut acc_w1 = vdupq_n_u64(0);
+    let mut acc_w2 = vdupq_n_u64(0);
     let a_ptr = a.as_ptr() as *const u64;
     let b_ptr = b.as_ptr() as *const u64;
     let len = a.len();
     let mut i = 0;
+    while i + 2 <= len {
+        let av0 = vld1q_u64(a_ptr.add(i * 2));
+        let bv0 = vld1q_u64(b_ptr.add(i * 2));
+        let av1 = vld1q_u64(a_ptr.add((i + 1) * 2));
+        let bv1 = vld1q_u64(b_ptr.add((i + 1) * 2));
+
+        let z0: uint64x2_t = core::mem::transmute(vmull_p64(
+            vgetq_lane_u64::<0>(av0),
+            vgetq_lane_u64::<0>(bv0),
+        ));
+        let z2: uint64x2_t = core::mem::transmute(vmull_high_p64(
+            vreinterpretq_p64_u64(av0),
+            vreinterpretq_p64_u64(bv0),
+        ));
+        let a0_xor = vreinterpretq_p64_u64(veorq_u64(av0, vextq_u64::<1>(av0, av0)));
+        let b0_xor = vreinterpretq_p64_u64(veorq_u64(bv0, vextq_u64::<1>(bv0, bv0)));
+        let z1: uint64x2_t = core::mem::transmute(vmull_high_p64(a0_xor, b0_xor));
+
+        let w0: uint64x2_t = core::mem::transmute(vmull_p64(
+            vgetq_lane_u64::<0>(av1),
+            vgetq_lane_u64::<0>(bv1),
+        ));
+        let w2: uint64x2_t = core::mem::transmute(vmull_high_p64(
+            vreinterpretq_p64_u64(av1),
+            vreinterpretq_p64_u64(bv1),
+        ));
+        let a1_xor = vreinterpretq_p64_u64(veorq_u64(av1, vextq_u64::<1>(av1, av1)));
+        let b1_xor = vreinterpretq_p64_u64(veorq_u64(bv1, vextq_u64::<1>(bv1, bv1)));
+        let w1: uint64x2_t = core::mem::transmute(vmull_high_p64(a1_xor, b1_xor));
+
+        acc_z0 = veorq_u64(acc_z0, z0);
+        acc_z2 = veorq_u64(acc_z2, z2);
+        acc_z1 = veorq_u64(acc_z1, z1);
+        acc_w0 = veorq_u64(acc_w0, w0);
+        acc_w2 = veorq_u64(acc_w2, w2);
+        acc_w1 = veorq_u64(acc_w1, w1);
+        i += 2;
+    }
     while i < len {
         let av = vld1q_u64(a_ptr.add(i * 2));
         let bv = vld1q_u64(b_ptr.add(i * 2));
-        let ap = vreinterpretq_p64_u64(av);
-        let bp = vreinterpretq_p64_u64(bv);
         let z0: uint64x2_t = core::mem::transmute(vmull_p64(
             vgetq_lane_u64::<0>(av),
             vgetq_lane_u64::<0>(bv),
         ));
-        let z2: uint64x2_t = core::mem::transmute(vmull_high_p64(ap, bp));
+        let z2: uint64x2_t = core::mem::transmute(vmull_high_p64(
+            vreinterpretq_p64_u64(av),
+            vreinterpretq_p64_u64(bv),
+        ));
         let a_xor = vreinterpretq_p64_u64(veorq_u64(av, vextq_u64::<1>(av, av)));
         let b_xor = vreinterpretq_p64_u64(veorq_u64(bv, vextq_u64::<1>(bv, bv)));
         let z1: uint64x2_t = core::mem::transmute(vmull_high_p64(a_xor, b_xor));
@@ -638,6 +936,9 @@ unsafe fn dot_neon(a: &[Gf128], b: &[Gf128]) -> Gf128 {
         acc_z1 = veorq_u64(acc_z1, z1);
         i += 1;
     }
+    acc_z0 = veorq_u64(acc_z0, acc_w0);
+    acc_z1 = veorq_u64(acc_z1, acc_w1);
+    acc_z2 = veorq_u64(acc_z2, acc_w2);
     let mid = veorq_u64(veorq_u64(acc_z1, acc_z0), acc_z2);
     let mid_b = vreinterpretq_u8_u64(mid);
     let lo = veorq_u64(acc_z0, vreinterpretq_u64_u8(vextq_u8::<8>(zero, mid_b)));
@@ -693,6 +994,80 @@ unsafe fn product2_sum_neon(f: &[Gf128], g: &[Gf128]) -> (Gf128, Gf128) {
             vgetq_lane_u64::<0>(dg),
         ));
         let w2: uint64x2_t = core::mem::transmute(vmull_high_p64(dfp, dgp));
+        let dfx = vreinterpretq_p64_u64(veorq_u64(df, vextq_u64::<1>(df, df)));
+        let dgx = vreinterpretq_p64_u64(veorq_u64(dg, vextq_u64::<1>(dg, dg)));
+        let w1: uint64x2_t = core::mem::transmute(vmull_high_p64(dfx, dgx));
+        a2_z0 = veorq_u64(a2_z0, w0);
+        a2_z2 = veorq_u64(a2_z2, w2);
+        a2_z1 = veorq_u64(a2_z1, w1);
+
+        i += 1;
+    }
+    let mid0 = vreinterpretq_u8_u64(veorq_u64(veorq_u64(a0_z1, a0_z0), a0_z2));
+    let lo0 = veorq_u64(a0_z0, vreinterpretq_u64_u8(vextq_u8::<8>(zero, mid0)));
+    let hi0 = veorq_u64(a0_z2, vreinterpretq_u64_u8(vextq_u8::<8>(mid0, zero)));
+    let r0 = Gf128(core::mem::transmute(reduce_neon_vec(lo0, hi0)));
+
+    let mid2 = vreinterpretq_u8_u64(veorq_u64(veorq_u64(a2_z1, a2_z0), a2_z2));
+    let lo2 = veorq_u64(a2_z0, vreinterpretq_u64_u8(vextq_u8::<8>(zero, mid2)));
+    let hi2 = veorq_u64(a2_z2, vreinterpretq_u64_u8(vextq_u8::<8>(mid2, zero)));
+    let r2 = Gf128(core::mem::transmute(reduce_neon_vec(lo2, hi2)));
+    (r0, r2)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+unsafe fn product2_sum_disjoint_neon(
+    f0_s: &[Gf128],
+    f1_s: &[Gf128],
+    g0_s: &[Gf128],
+    g1_s: &[Gf128],
+) -> (Gf128, Gf128) {
+    use core::arch::aarch64::*;
+    let zero = vdupq_n_u8(0);
+    let mut a0_z0 = vdupq_n_u64(0);
+    let mut a0_z1 = vdupq_n_u64(0);
+    let mut a0_z2 = vdupq_n_u64(0);
+    let mut a2_z0 = vdupq_n_u64(0);
+    let mut a2_z1 = vdupq_n_u64(0);
+    let mut a2_z2 = vdupq_n_u64(0);
+    let f0p = f0_s.as_ptr() as *const u64;
+    let f1p = f1_s.as_ptr() as *const u64;
+    let g0p = g0_s.as_ptr() as *const u64;
+    let g1p = g1_s.as_ptr() as *const u64;
+    let len = f0_s.len();
+    let mut i = 0;
+    while i < len {
+        let f0 = vld1q_u64(f0p.add(i * 2));
+        let f1 = vld1q_u64(f1p.add(i * 2));
+        let g0 = vld1q_u64(g0p.add(i * 2));
+        let g1 = vld1q_u64(g1p.add(i * 2));
+
+        let z0: uint64x2_t = core::mem::transmute(vmull_p64(
+            vgetq_lane_u64::<0>(f0),
+            vgetq_lane_u64::<0>(g0),
+        ));
+        let z2: uint64x2_t = core::mem::transmute(vmull_high_p64(
+            vreinterpretq_p64_u64(f0),
+            vreinterpretq_p64_u64(g0),
+        ));
+        let f0x = vreinterpretq_p64_u64(veorq_u64(f0, vextq_u64::<1>(f0, f0)));
+        let g0x = vreinterpretq_p64_u64(veorq_u64(g0, vextq_u64::<1>(g0, g0)));
+        let z1: uint64x2_t = core::mem::transmute(vmull_high_p64(f0x, g0x));
+        a0_z0 = veorq_u64(a0_z0, z0);
+        a0_z2 = veorq_u64(a0_z2, z2);
+        a0_z1 = veorq_u64(a0_z1, z1);
+
+        let df = veorq_u64(f0, f1);
+        let dg = veorq_u64(g0, g1);
+        let w0: uint64x2_t = core::mem::transmute(vmull_p64(
+            vgetq_lane_u64::<0>(df),
+            vgetq_lane_u64::<0>(dg),
+        ));
+        let w2: uint64x2_t = core::mem::transmute(vmull_high_p64(
+            vreinterpretq_p64_u64(df),
+            vreinterpretq_p64_u64(dg),
+        ));
         let dfx = vreinterpretq_p64_u64(veorq_u64(df, vextq_u64::<1>(df, df)));
         let dgx = vreinterpretq_p64_u64(veorq_u64(dg, vextq_u64::<1>(dg, dg)));
         let w1: uint64x2_t = core::mem::transmute(vmull_high_p64(dfx, dgx));
@@ -1112,6 +1487,7 @@ pub fn lt_table(r: &[Gf128]) -> Vec<Gf128> {
         let mut lt_next = vec![Gf128::ZERO; cur_len * 2];
         if cur_len >= 8192 {
             use rayon::prelude::*;
+            let fx_rb = FixedGf128::new(rb);
             eq_cur
                 .par_chunks(4096)
                 .zip(lt_cur.par_chunks(4096))
@@ -1121,7 +1497,7 @@ pub fn lt_table(r: &[Gf128]) -> Vec<Gf128> {
                     for i in 0..ec.len() {
                         let e = ec[i];
                         let l = lc[i];
-                        let er = e * rb;
+                        let er = fx_rb.mul(e);
                         en[2 * i] = e + er;
                         ln[2 * i] = l + er;
                         en[2 * i + 1] = er;
@@ -1129,10 +1505,11 @@ pub fn lt_table(r: &[Gf128]) -> Vec<Gf128> {
                     }
                 });
         } else {
+            let fx_rb = FixedGf128::new(rb);
             for i in 0..cur_len {
                 let e = eq_cur[i];
                 let l = lt_cur[i];
-                let er = e * rb;
+                let er = fx_rb.mul(e);
                 eq_next[2 * i] = e + er;
                 lt_next[2 * i] = l + er;
                 eq_next[2 * i + 1] = er;
@@ -1159,29 +1536,38 @@ pub fn mle_eval(values: &[Gf128], point: &[Gf128]) -> Gf128 {
 #[target_feature(enable = "neon,aes")]
 unsafe fn fold_lsb_slice_neon(src: &[Gf128], dst: &mut [Gf128], r: u128) {
     use core::arch::aarch64::*;
-    let rv: uint64x2_t = core::mem::transmute(r);
-    let r_swap = vextq_u64::<1>(rv, rv);
-    let r_xor = vreinterpretq_p64_u64(veorq_u64(rv, r_swap));
+    let fx = fixed_gf128_new_neon(r);
+    let blo: uint64x2_t = core::mem::transmute(fx.b_lo);
+    let bhi: uint64x2_t = core::mem::transmute(fx.b_hi);
     let poly_vec = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+    let zero = vdupq_n_u8(0);
     let sp = src.as_ptr() as *const u64;
     let dp = dst.as_mut_ptr() as *mut u64;
     let len = dst.len();
     let mut i = 0;
-    while i + 2 <= len {
+    while i + 4 <= len {
         let v0a = vld1q_u64(sp.add(i * 4));
         let v1a = vld1q_u64(sp.add(i * 4 + 2));
         let v0b = vld1q_u64(sp.add(i * 4 + 4));
         let v1b = vld1q_u64(sp.add(i * 4 + 6));
-        let pa = mul_neon_vec(veorq_u64(v0a, v1a), rv, r_xor, poly_vec);
-        let pb = mul_neon_vec(veorq_u64(v0b, v1b), rv, r_xor, poly_vec);
+        let v0c = vld1q_u64(sp.add(i * 4 + 8));
+        let v1c = vld1q_u64(sp.add(i * 4 + 10));
+        let v0d = vld1q_u64(sp.add(i * 4 + 12));
+        let v1d = vld1q_u64(sp.add(i * 4 + 14));
+        let pa = mul_fixed_neon_vec(veorq_u64(v0a, v1a), blo, bhi, poly_vec, zero);
+        let pb = mul_fixed_neon_vec(veorq_u64(v0b, v1b), blo, bhi, poly_vec, zero);
+        let pc = mul_fixed_neon_vec(veorq_u64(v0c, v1c), blo, bhi, poly_vec, zero);
+        let pd = mul_fixed_neon_vec(veorq_u64(v0d, v1d), blo, bhi, poly_vec, zero);
         vst1q_u64(dp.add(i * 2), veorq_u64(v0a, pa));
         vst1q_u64(dp.add(i * 2 + 2), veorq_u64(v0b, pb));
-        i += 2;
+        vst1q_u64(dp.add(i * 2 + 4), veorq_u64(v0c, pc));
+        vst1q_u64(dp.add(i * 2 + 6), veorq_u64(v0d, pd));
+        i += 4;
     }
     while i < len {
         let v0 = vld1q_u64(sp.add(i * 4));
         let v1 = vld1q_u64(sp.add(i * 4 + 2));
-        let p = mul_neon_vec(veorq_u64(v0, v1), rv, r_xor, poly_vec);
+        let p = mul_fixed_neon_vec(veorq_u64(v0, v1), blo, bhi, poly_vec, zero);
         vst1q_u64(dp.add(i * 2), veorq_u64(v0, p));
         i += 1;
     }
@@ -1191,27 +1577,36 @@ unsafe fn fold_lsb_slice_neon(src: &[Gf128], dst: &mut [Gf128], r: u128) {
 #[target_feature(enable = "neon,aes")]
 unsafe fn fold_lsb_inplace_neon(values: &mut [Gf128], half: usize, r: u128) {
     use core::arch::aarch64::*;
-    let rv: uint64x2_t = core::mem::transmute(r);
-    let r_swap = vextq_u64::<1>(rv, rv);
-    let r_xor = vreinterpretq_p64_u64(veorq_u64(rv, r_swap));
+    let fx = fixed_gf128_new_neon(r);
+    let blo: uint64x2_t = core::mem::transmute(fx.b_lo);
+    let bhi: uint64x2_t = core::mem::transmute(fx.b_hi);
     let poly_vec = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+    let zero = vdupq_n_u8(0);
     let ptr = values.as_mut_ptr() as *mut u64;
     let mut i = 0;
-    while i + 2 <= half {
+    while i + 4 <= half {
         let v0a = vld1q_u64(ptr.add(i * 4));
         let v1a = vld1q_u64(ptr.add(i * 4 + 2));
         let v0b = vld1q_u64(ptr.add(i * 4 + 4));
         let v1b = vld1q_u64(ptr.add(i * 4 + 6));
-        let pa = mul_neon_vec(veorq_u64(v0a, v1a), rv, r_xor, poly_vec);
-        let pb = mul_neon_vec(veorq_u64(v0b, v1b), rv, r_xor, poly_vec);
+        let v0c = vld1q_u64(ptr.add(i * 4 + 8));
+        let v1c = vld1q_u64(ptr.add(i * 4 + 10));
+        let v0d = vld1q_u64(ptr.add(i * 4 + 12));
+        let v1d = vld1q_u64(ptr.add(i * 4 + 14));
+        let pa = mul_fixed_neon_vec(veorq_u64(v0a, v1a), blo, bhi, poly_vec, zero);
+        let pb = mul_fixed_neon_vec(veorq_u64(v0b, v1b), blo, bhi, poly_vec, zero);
+        let pc = mul_fixed_neon_vec(veorq_u64(v0c, v1c), blo, bhi, poly_vec, zero);
+        let pd = mul_fixed_neon_vec(veorq_u64(v0d, v1d), blo, bhi, poly_vec, zero);
         vst1q_u64(ptr.add(i * 2), veorq_u64(v0a, pa));
         vst1q_u64(ptr.add(i * 2 + 2), veorq_u64(v0b, pb));
-        i += 2;
+        vst1q_u64(ptr.add(i * 2 + 4), veorq_u64(v0c, pc));
+        vst1q_u64(ptr.add(i * 2 + 6), veorq_u64(v0d, pd));
+        i += 4;
     }
     while i < half {
         let v0 = vld1q_u64(ptr.add(i * 4));
         let v1 = vld1q_u64(ptr.add(i * 4 + 2));
-        let p = mul_neon_vec(veorq_u64(v0, v1), rv, r_xor, poly_vec);
+        let p = mul_fixed_neon_vec(veorq_u64(v0, v1), blo, bhi, poly_vec, zero);
         vst1q_u64(ptr.add(i * 2), veorq_u64(v0, p));
         i += 1;
     }
@@ -1373,46 +1768,57 @@ impl ByteBitLut {
 
     #[inline(always)]
     pub fn eval_u64(&self, bits: u64) -> Gf128 {
-        debug_assert!(self.tables.len() >= 8);
         if bits == 0 {
             return Gf128::ZERO;
         }
+        let tbls: &[[Gf128; 256]; 8] = self.tables[..8].try_into().unwrap();
         let b = bits.to_le_bytes();
-        let a0 = self.tables[0][b[0] as usize] + self.tables[1][b[1] as usize];
-        let a1 = self.tables[2][b[2] as usize] + self.tables[3][b[3] as usize];
-        let a2 = self.tables[4][b[4] as usize] + self.tables[5][b[5] as usize];
-        let a3 = self.tables[6][b[6] as usize] + self.tables[7][b[7] as usize];
+        let a0 = tbls[0][b[0] as usize] + tbls[1][b[1] as usize];
+        let a1 = tbls[2][b[2] as usize] + tbls[3][b[3] as usize];
+        let a2 = tbls[4][b[4] as usize] + tbls[5][b[5] as usize];
+        let a3 = tbls[6][b[6] as usize] + tbls[7][b[7] as usize];
         (a0 + a1) + (a2 + a3)
     }
 
     #[inline(always)]
     pub fn eval_u128(&self, bits: u128) -> Gf128 {
-        debug_assert!(self.tables.len() >= 16);
         if bits == 0 {
             return Gf128::ZERO;
         }
-        let lo = bits as u64;
-        let hi = (bits >> 64) as u64;
-        let mut acc = if lo != 0 {
-            let b = lo.to_le_bytes();
-            let a0 = self.tables[0][b[0] as usize] + self.tables[1][b[1] as usize];
-            let a1 = self.tables[2][b[2] as usize] + self.tables[3][b[3] as usize];
-            let a2 = self.tables[4][b[4] as usize] + self.tables[5][b[5] as usize];
-            let a3 = self.tables[6][b[6] as usize] + self.tables[7][b[7] as usize];
-            (a0 + a1) + (a2 + a3)
-        } else {
-            Gf128::ZERO
-        };
-        if hi != 0 {
-            let b = hi.to_le_bytes();
-            let a0 = self.tables[8][b[0] as usize] + self.tables[9][b[1] as usize];
-            let a1 = self.tables[10][b[2] as usize] + self.tables[11][b[3] as usize];
-            let a2 = self.tables[12][b[4] as usize] + self.tables[13][b[5] as usize];
-            let a3 = self.tables[14][b[6] as usize] + self.tables[15][b[7] as usize];
-            acc += (a0 + a1) + (a2 + a3);
-        }
-        acc
+        let tbls: &[[Gf128; 256]; 16] = self.tables[..16].try_into().unwrap();
+        eval_u128_tbl16_dense(tbls, bits)
     }
+
+    /// Borrow the underlying 16-byte LUT array once outside a tight loop so every inner call
+    /// performs zero slice length checks and zero data-dependent `lo/hi` branches!
+    #[inline(always)]
+    pub fn as_tbl16(&self) -> &[[Gf128; 256]; 16] {
+        self.tables[..16].try_into().expect("ByteBitLut requires >= 16 byte tables")
+    }
+}
+
+/// Branchless 16-byte LUT evaluation for dense 128-bit field elements (e.g. Ring-Switching).
+#[inline(always)]
+pub fn eval_u128_tbl16_dense(tbls: &[[Gf128; 256]; 16], bits: u128) -> Gf128 {
+    let b = bits.to_le_bytes();
+    let a0 = tbls[0][b[0] as usize] + tbls[1][b[1] as usize];
+    let a1 = tbls[2][b[2] as usize] + tbls[3][b[3] as usize];
+    let a2 = tbls[4][b[4] as usize] + tbls[5][b[5] as usize];
+    let a3 = tbls[6][b[6] as usize] + tbls[7][b[7] as usize];
+    let a4 = tbls[8][b[8] as usize] + tbls[9][b[9] as usize];
+    let a5 = tbls[10][b[10] as usize] + tbls[11][b[11] as usize];
+    let a6 = tbls[12][b[12] as usize] + tbls[13][b[13] as usize];
+    let a7 = tbls[14][b[14] as usize] + tbls[15][b[15] as usize];
+    ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))
+}
+
+/// Sparse-fast 16-byte LUT evaluation (fast-paths `bits == 0`, branchless on `lo`/`hi` when non-zero).
+#[inline(always)]
+pub fn eval_u128_tbl16(tbls: &[[Gf128; 256]; 16], bits: u128) -> Gf128 {
+    if bits == 0 {
+        return Gf128::ZERO;
+    }
+    eval_u128_tbl16_dense(tbls, bits)
 }
 
 /// Evaluate the increment-by-1 multilinear extension `inc(x, y)` (LSB-first):
@@ -1587,5 +1993,77 @@ mod tests {
             }
         }
         assert_eq!(lut.eval_u128(bits), expected);
+    }
+
+    #[test]
+    fn fixed_gf128_and_4x_simd_kernels_match_scalar_bit_for_bit() {
+        let edge_scalars = [
+            Gf128::ZERO,
+            Gf128::ONE,
+            Gf128(u128::MAX),
+            Gf128(1u128 << 127),
+            Gf128((1u128 << 63) | (1u128 << 127)),
+            Gf128(0xdead_beef_cafe_babe_fedc_ba98_7654_3210),
+            Gf128(0x8000_0000_0000_0001_8000_0000_0000_0001),
+        ];
+        let inputs: Vec<Gf128> = (0..73)
+            .map(|i| {
+                let lo = (i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (1u128 << 63);
+                let hi = (i as u128).wrapping_mul(0xd1b5_4a32_d192_ed03) ^ (1u128 << 63);
+                Gf128(lo | (hi << 64))
+            })
+            .collect();
+
+        for &s in &edge_scalars {
+            let fx = FixedGf128::new(s);
+            for &x in &inputs {
+                assert_eq!(fx.mul(x), mul_soft(s.0, x.0), "FixedGf128 mismatch for s={s}, x={x}");
+            }
+            for &s2 in &edge_scalars {
+                let fx2 = FixedGf128::new(s2);
+                let fx_xor = fx.xor(fx2);
+                for &x in &inputs[..8] {
+                    assert_eq!(fx_xor.mul(x), (s + s2) * x);
+                }
+            }
+        }
+
+        let r = Gf128(0xfedc_ba98_7654_3210_89ab_cdef_0123_4567);
+        for len in [1usize, 2, 3, 4, 5, 7, 15, 16, 17, 33] {
+            let mut a = inputs[..len].to_vec();
+            let a_ref: Vec<Gf128> = a.iter().map(|&v| v * r).collect();
+            Gf128::mul_slice_assign(&mut a, r);
+            assert_eq!(a, a_ref);
+
+            let mut dst = inputs[5..5 + len].to_vec();
+            let src = &inputs[..len];
+            let dst_ref: Vec<Gf128> = dst.iter().zip(src).map(|(&d, &s)| d + r * s).collect();
+            Gf128::axpy_slice(&mut dst, src, r);
+            assert_eq!(dst, dst_ref);
+
+            let pairs = &inputs[..2 * len];
+            let mut folded_slice = vec![Gf128::ZERO; len];
+            fold_lsb_from_slice(pairs, &mut folded_slice, r);
+            let mut folded_inp = pairs.to_vec();
+            fold_lsb_in_place(&mut folded_inp, r);
+            let folded_ref: Vec<Gf128> = (0..len)
+                .map(|i| pairs[2 * i] + r * (pairs[2 * i] + pairs[2 * i + 1]))
+                .collect();
+            assert_eq!(folded_slice, folded_ref);
+            assert_eq!(folded_inp, folded_ref);
+
+            let f0 = &inputs[..len];
+            let f1 = &inputs[1..1 + len];
+            let g0 = &inputs[2..2 + len];
+            let g1 = &inputs[3..3 + len];
+            let (s0, s2) = Gf128::product2_sum_disjoint(f0, f1, g0, g1);
+            let mut r0 = Gf128::ZERO;
+            let mut r2 = Gf128::ZERO;
+            for i in 0..len {
+                r0 += f0[i] * g0[i];
+                r2 += (f0[i] + f1[i]) * (g0[i] + g1[i]);
+            }
+            assert_eq!((s0, s2), (r0, r2));
+        }
     }
 }

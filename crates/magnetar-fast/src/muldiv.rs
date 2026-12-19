@@ -2323,7 +2323,7 @@ pub(crate) fn verify_muldiv_inner(
     transcript: &mut Transcript,
 ) -> Result<(Gf128, Vec<BitClaim>, Option<(ZkLinear, Vec<ZkVerifyBitClaim>)>), MulDivError> {
     let log_rows = proof.log_rows;
-    if log_rows < 4 || log_rows > 24 || r_bus_bit.len() != 6 {
+    if log_rows < 4 || log_rows > 27 || r_bus_bit.len() != 6 {
         return Err(MulDivError::Verify("invalid MulDiv log_rows or r_bus_bit"));
     }
     let tau_cyc = transcript.challenge_vec(log_rows);

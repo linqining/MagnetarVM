@@ -21,12 +21,13 @@ use crate::merkle::{
 };
 use crate::ntt::BinaryRsCode;
 use crate::rng::ZkRng;
-use crate::sumcheck::{prove_product2, prove_product2_rounds, verify_sumcheck, RoundPoly};
+use crate::sumcheck::{
+    prove_product2, prove_product2_rounds, verify_sumcheck, RoundPoly, SumcheckProof,
+};
 use crate::transcript::Transcript;
 use crate::zk_sumcheck::{
-    prove_masked_product2, prove_masked_product2_rounds, verify_masked_sumcheck,
-    verify_small_linear_claims, Char2MaskPoly, ZkSmallLinearClaim, ZkSmallVectorPcs,
-    ZkSmallVectorProof, ZkSumcheckProof,
+    prove_masked_product2_rounds, verify_masked_sumcheck, verify_small_linear_claims,
+    Char2MaskPoly, ZkSmallLinearClaim, ZkSmallVectorPcs, ZkSmallVectorProof, ZkSumcheckProof,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,10 @@ pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 /// Number of independent uniform random rows prepended in low-degree basis positions
 /// (`0..256 > Q = 195`) in ZK-Ligerito for information-theoretic query blinding.
 pub const LIGERITO_ZK_BLIND_ROWS: usize = 256;
-pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 10;
+/// Minimum `log_size` (`11` => `n_0 >= 4` columns => `1024` blind `Gf128` words = `131,072` bits)
+/// so `(256 - 195) * n_0 = 244 > 130` spare `Gf128` words remain even when `MosaicZkProof` sends
+/// 128 unblinded ring-switching bit-plane sums (`rs_partials`).
+pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 11;
 
 #[derive(Debug, Error)]
 pub enum LigeritoError {
@@ -237,8 +241,12 @@ pub struct LigeritoCommitment {
 
 /// Codeword size threshold (in `Gf128` elements) above which Level 0 uses streaming
 /// column-group NTT + incremental SHA-256 leaf hashing and drops the 4x codeword buffer
-/// immediately after committing (`1 << 20` = 16 MiB codeword -> saves 8-16 GiB at 2^25-2^26!).
-const LIGERITO_STREAMING_THRESHOLD_ELEMS: usize = 1usize << 20;
+/// immediately after committing:
+/// - `<= 1 << 27` (`<= 2 GiB` codeword = `<= 512 MiB` poly, covering `2^16..2^22` Non-ZK & ZK):
+///   retains Level-0 codeword in RAM so `open` extracts queried rows in O(Q) without re-running NTT!
+/// - `> 1 << 27` (`2^25..2^26` recursion, `8..16 GiB` codeword): uses zero-codeword streaming commit
+///   + query-pruned subtree NTT opening so 18 GB RAM peak RSS stays well below 8.5 GiB!
+const LIGERITO_STREAMING_THRESHOLD_ELEMS: usize = 1usize << 27;
 
 /// Prover state retained between Step 1 (Commit) and Step 7 (Open).
 ///
@@ -319,6 +327,16 @@ fn extract_queried_rows_streaming(
     unsafe impl Send for BufPtr {}
     unsafe impl Sync for BufPtr {}
 
+    // Partition queries by coset and sort ascending once so each coset runs a query-pruned NTT!
+    let mut coset_queries: Vec<Vec<usize>> = vec![Vec::new(); num_cosets];
+    for &q in queries {
+        coset_queries[q / m].push(q % m);
+    }
+    for cq in &mut coset_queries {
+        cq.sort_unstable();
+        cq.dedup();
+    }
+
     let mut rows = vec![vec![Gf128::ZERO; n]; num_q];
     for c0 in (0..n).step_by(group_cols) {
         // 1. Tiled sequential transpose of `poly[r, c0..c0+group_cols]` into coset 0.
@@ -341,19 +359,22 @@ fn extract_queried_rows_streaming(
                 }
             });
 
-        // 2. Replicate coset 0 into cosets 1..num_cosets in parallel per column.
+        // 2. Replicate coset 0 into cosets 1..num_cosets in parallel per column (skipping empty cosets!).
         work_buf.par_chunks_mut(block).for_each(|col| {
             for coset in 1..num_cosets {
-                col.copy_within(0..m, coset * m);
+                if !coset_queries[coset].is_empty() {
+                    col.copy_within(0..m, coset * m);
+                }
             }
         });
 
-        // 3. Encode all `group_cols * num_cosets` (16) cosets in parallel!
+        // 3. Query-pruned encode across all `group_cols * num_cosets` (16) cosets in parallel!
         work_buf
             .par_chunks_mut(m)
             .enumerate()
             .for_each(|(idx, coset_buf)| {
-                rs.ntt_coset_slice(coset_buf, idx % num_cosets);
+                let coset_idx = idx % num_cosets;
+                rs.ntt_coset_pruned_queries(coset_buf, coset_idx, &coset_queries[coset_idx]);
             });
 
         // 4. Extract queried codeword rows for columns `c0..c0+group_cols`.
@@ -599,7 +620,11 @@ fn commit_matrix_opt(
     // Hash rows in cache-friendly tiles of 256 rows directly into the Merkle tree leaves!
     let tree = MerkleTree::build_with(block, |r0, out_hashes| {
         let rows = out_hashes.len();
-        let mut tile_buf = vec![Gf128::ZERO; rows * n];
+        let mut tile_buf: Vec<Gf128> = Vec::with_capacity(rows * n);
+        // SAFETY: Every `[i * n + c]` slot is overwritten immediately below before `hash_leaf_batch`.
+        unsafe {
+            tile_buf.set_len(rows * n);
+        }
         for c in 0..n {
             let src = &cols[c * block + r0..c * block + r0 + rows];
             for (i, &v) in src.iter().enumerate() {
@@ -631,6 +656,14 @@ pub fn commit_with_config(
     poly: &[Gf128],
     config: LigeritoConfig,
 ) -> Result<LigeritoProverState, LigeritoError> {
+    commit_with_config_and_threshold(poly, config, LIGERITO_STREAMING_THRESHOLD_ELEMS)
+}
+
+fn commit_with_config_and_threshold(
+    poly: &[Gf128],
+    config: LigeritoConfig,
+    streaming_threshold_elems: usize,
+) -> Result<LigeritoProverState, LigeritoError> {
     if poly.len() != 1usize << config.log_size {
         return Err(LigeritoError::LengthMismatch {
             actual: poly.len(),
@@ -641,7 +674,7 @@ pub fn commit_with_config(
     let n0 = 1usize << config.initial_k;
     let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
     let block0 = rs0.block_len();
-    let (cols, tree) = if n0 * block0 > LIGERITO_STREAMING_THRESHOLD_ELEMS && n0 >= 4 && n0 % 4 == 0 {
+    let (cols, tree) = if n0 * block0 > streaming_threshold_elems && n0 >= 4 && n0 % 4 == 0 {
         (None, commit_matrix_streaming(poly, m0, n0, &rs0, false))
     } else {
         let (c, _, t) = commit_matrix(poly, m0, n0, &rs0);
@@ -811,10 +844,23 @@ fn open_multilinear_inner(
 
     // Step 2: Compute `v_1[row] = sum_col poly[row * n0 + col] * eq(rho_0, col)`.
     let eq_rho0 = eq_table(&rho_0);
-    let mut v: Vec<Gf128> = poly
-        .par_chunks_exact(n0)
-        .map(|row| Gf128::dot(row, &eq_rho0))
-        .collect();
+    let mut v: Vec<Gf128> = Vec::with_capacity(m0);
+    unsafe {
+        v.set_len(m0);
+    }
+    if m0 >= 2048 {
+        v.par_chunks_mut(1024)
+            .zip(poly.par_chunks(1024 * n0))
+            .for_each(|(vc, pc)| {
+                for (dst, row) in vc.iter_mut().zip(pc.chunks_exact(n0)) {
+                    *dst = Gf128::dot(row, &eq_rho0);
+                }
+            });
+    } else {
+        for (dst, row) in v.iter_mut().zip(poly.chunks_exact(n0)) {
+            *dst = Gf128::dot(row, &eq_rho0);
+        }
+    }
 
     // Commit `v_1` as Level 1 (`dims[0]`).
     let mut rs_prev = BinaryRsCode::new(
@@ -946,14 +992,11 @@ fn compute_row_folded_cols(
     n0: usize,
 ) -> Vec<Gf128> {
     if m0 >= 2048 {
-        (0..m0)
-            .into_par_iter()
-            .chunks(1024)
-            .map(|chunk| {
+        poly.par_chunks(1024 * n0)
+            .zip(eq_r_row.par_chunks(1024))
+            .map(|(p_chunk, eq_chunk)| {
                 let mut acc = vec![Gf128::ZERO; n0];
-                for row in chunk {
-                    let w = eq_r_row[row];
-                    let row_slice = &poly[row * n0..(row + 1) * n0];
+                for (row_slice, &w) in p_chunk.chunks_exact(n0).zip(eq_chunk.iter()) {
                     Gf128::axpy_slice(&mut acc, row_slice, w);
                 }
                 acc
@@ -1302,6 +1345,13 @@ pub struct LigeritoZkProof {
 /// Commit to a zero-knowledge multilinear polynomial `poly` (`2^log_size`, `log_size >= 10`)
 /// whose tail `LIGERITO_ZK_BLIND_ROWS * n_0` elements are uniform random blinding words.
 pub fn commit_zk(poly: &[Gf128]) -> Result<LigeritoProverState, LigeritoError> {
+    commit_zk_with_threshold(poly, LIGERITO_STREAMING_THRESHOLD_ELEMS)
+}
+
+fn commit_zk_with_threshold(
+    poly: &[Gf128],
+    streaming_threshold_elems: usize,
+) -> Result<LigeritoProverState, LigeritoError> {
     assert!(poly.len().is_power_of_two());
     let log_size = poly.len().trailing_zeros() as usize;
     if log_size < LIGERITO_ZK_MIN_LOG_SIZE || log_size > LIGERITO_MAX_LOG_SIZE {
@@ -1316,7 +1366,7 @@ pub fn commit_zk(poly: &[Gf128]) -> Result<LigeritoProverState, LigeritoError> {
     let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
     let block0 = rs0.block_len();
     // Flip rows so tail random rows `m0 - 256 .. m0` sit at low-degree basis rows `0 .. 256`!
-    let (cols, tree) = if n0 * block0 > LIGERITO_STREAMING_THRESHOLD_ELEMS && n0 >= 4 && n0 % 4 == 0 {
+    let (cols, tree) = if n0 * block0 > streaming_threshold_elems && n0 >= 4 && n0 % 4 == 0 {
         (None, commit_matrix_streaming(poly, m0, n0, &rs0, true))
     } else {
         let (c, _, t) = commit_matrix_opt(poly, m0, n0, &rs0, true);
@@ -1341,12 +1391,14 @@ fn compute_row_folded_cols_flipped(
 ) -> Vec<Gf128> {
     let row_mask = m0 - 1;
     if m0 >= 2048 {
-        (0..m0)
+        let nc = m0.div_ceil(1024);
+        (0..nc)
             .into_par_iter()
-            .chunks(1024)
-            .map(|chunk| {
+            .map(|ci| {
+                let start = ci * 1024;
+                let end = (start + 1024).min(m0);
                 let mut acc = vec![Gf128::ZERO; n0];
-                for row in chunk {
+                for row in start..end {
                     let w = eq_r_row_flip[row];
                     let phys_row = row ^ row_mask;
                     let row_slice = &poly[phys_row * n0..(phys_row + 1) * n0];
@@ -1429,7 +1481,10 @@ pub fn open_multilinear_zk(
         .iter()
         .map(|&k| Char2MaskPoly::random(k, 2, rng))
         .collect();
+    let m_u0 = rng.next_gf128();
     let mut sc_mask_vals = col_mask.coeffs.clone();
+    let u0_idx = sc_mask_vals.len();
+    sc_mask_vals.push(m_u0);
     let mut step_mask_offsets = Vec::with_capacity(steps);
     for sm in &step_masks {
         step_mask_offsets.push(sc_mask_vals.len());
@@ -1441,37 +1496,81 @@ pub fn open_multilinear_zk(
     transcript.absorb_hash(b"ligerito-zk-sc-cm", &cm_sc_mask);
     transcript.absorb_u64(b"ligerito-zk-sc-logm", sc_mask_log_m as u64);
 
-    // Step 1: Masked column sumcheck `<u, eq(r_col)> = value`.
+    // Step 1: Masked column sumcheck `<u, eq(r_col)> = value`, keeping `u(rho_0)` blinded by `m_u0`
+    // (`col_eval_sc.mask_eval = u0_blind = u(rho_0) + m_u0`) so even structured `point`s with zero
+    // high row coordinates leak zero witness evaluations!
     let eq_r_row = eq_table(&r_row_flip);
-    let u = compute_row_folded_cols_flipped(poly, &eq_r_row, m0, n0);
-    let eq_r_col = eq_table(r_col);
-    let (col_eval_sc, rho_0, u_at_rho0, _) =
-        prove_masked_product2(u, eq_r_col, cfg.initial_k, &col_mask, transcript);
+    let mut u = compute_row_folded_cols_flipped(poly, &eq_r_row, m0, n0);
+    let mut eq_r_col = eq_table(r_col);
+    let col_mask_sum = col_mask.total_sum();
+    transcript.absorb_gf128(b"zk-sc-mask-sum", col_mask_sum);
+    let rho_col = transcript.challenge_nonzero();
+    let mut col_rounds = Vec::with_capacity(cfg.initial_k);
+    let mut rho_0 = Vec::with_capacity(cfg.initial_k);
+    let mut acc_col_mask = Gf128::ZERO;
+    crate::zk_sumcheck::prove_masked_product2_with_state(
+        &mut u,
+        &mut eq_r_col,
+        0,
+        cfg.initial_k,
+        &col_mask,
+        rho_col,
+        &mut acc_col_mask,
+        &mut col_rounds,
+        &mut rho_0,
+        transcript,
+    );
+    let u_at_rho0 = u[0];
+    let eq_col_val = eq_r_col[0];
+    let masked_col_final = u_at_rho0 * eq_col_val + rho_col * acc_col_mask;
+    let u0_blind = u_at_rho0 + m_u0;
+    transcript.absorb_gf128(b"zk-sc-mask-eval", u0_blind);
+    let col_eval_sc = ZkSumcheckProof {
+        mask_sum: col_mask_sum,
+        masked_rounds: SumcheckProof { rounds: col_rounds },
+        mask_eval: u0_blind,
+    };
 
+    let mut col_eval_w: Vec<Gf128> = Char2MaskPoly::linear_weights_for_eval(&rho_0, 2)
+        .into_iter()
+        .map(|w| rho_col * w)
+        .collect();
+    col_eval_w.push(eq_col_val);
     let mut sc_claims = vec![
         ZkSmallLinearClaim {
             offset: 0,
             weights: Char2MaskPoly::linear_weights_for_sum(cfg.initial_k, 2),
-            value: col_eval_sc.mask_sum,
+            value: col_mask_sum,
         },
         ZkSmallLinearClaim {
             offset: 0,
-            weights: Char2MaskPoly::linear_weights_for_eval(&rho_0, 2),
-            value: col_eval_sc.mask_eval,
+            weights: col_eval_w,
+            value: masked_col_final + eq_col_val * u0_blind,
         },
     ];
 
     // Step 2: Fold rows `v1` (flipped order) and prepend `m0` independent random elements!
     let eq_rho0 = eq_table(&rho_0);
-    let v1: Vec<Gf128> = (0..m0)
-        .into_par_iter()
-        .map(|row| {
-            let phys_row = row ^ (m0 - 1);
-            Gf128::dot(&poly[phys_row * n0..(phys_row + 1) * n0], &eq_rho0)
-        })
-        .collect();
     let mut v = rng.next_gf128_vec(m0);
-    v.extend_from_slice(&v1);
+    v.resize(2 * m0, Gf128::ZERO);
+    let v1_dst = &mut v[m0..2 * m0];
+    if m0 >= 2048 {
+        v1_dst
+            .par_chunks_mut(1024)
+            .enumerate()
+            .for_each(|(ci, vc)| {
+                let base = ci * 1024;
+                for (k, dst) in vc.iter_mut().enumerate() {
+                    let phys_row = (base + k) ^ (m0 - 1);
+                    *dst = Gf128::dot(&poly[phys_row * n0..(phys_row + 1) * n0], &eq_rho0);
+                }
+            });
+    } else {
+        for (row, dst) in v1_dst.iter_mut().enumerate() {
+            let phys_row = row ^ (m0 - 1);
+            *dst = Gf128::dot(&poly[phys_row * n0..(phys_row + 1) * n0], &eq_rho0);
+        }
+    }
 
     // Commit Level 1 with doubled height (`2 * m1`) so indices `0..m1` of every column hold `r_blind`!
     let mut rs_prev = BinaryRsCode::new(
@@ -1513,23 +1612,69 @@ pub fn open_multilinear_zk(
 
     for step in 0..steps {
         let k = cfg.ks[step];
-        let (step_sc, rs_chal) = prove_masked_product2_rounds(
-            &mut v,
-            &mut basis,
-            k,
-            &step_masks[step],
-            transcript,
-        );
-        sc_claims.push(ZkSmallLinearClaim {
-            offset: step_mask_offsets[step],
-            weights: Char2MaskPoly::linear_weights_for_sum(k, 2),
-            value: step_sc.mask_sum,
-        });
-        sc_claims.push(ZkSmallLinearClaim {
-            offset: step_mask_offsets[step],
-            weights: Char2MaskPoly::linear_weights_for_eval(&rs_chal, 2),
-            value: step_sc.mask_eval,
-        });
+        let (step_sc, rs_chal) = if step == 0 {
+            let rho_s0 = transcript.challenge_nonzero();
+            let s0_masked_sum = m_u0 + rho_s0 * step_masks[0].total_sum();
+            transcript.absorb_gf128(b"zk-sc-mask-sum", s0_masked_sum);
+            let mut s0_rounds = Vec::with_capacity(k);
+            let mut s0_chals = Vec::with_capacity(k);
+            let mut acc_s0 = Gf128::ZERO;
+            crate::zk_sumcheck::prove_masked_product2_with_state(
+                &mut v,
+                &mut basis,
+                0,
+                k,
+                &step_masks[0],
+                rho_s0,
+                &mut acc_s0,
+                &mut s0_rounds,
+                &mut s0_chals,
+                transcript,
+            );
+            transcript.absorb_gf128(b"zk-sc-mask-eval", acc_s0);
+            let mut ws0 = Vec::with_capacity(1 + 3 * k);
+            ws0.push(Gf128::ONE);
+            for w in Char2MaskPoly::linear_weights_for_sum(k, 2) {
+                ws0.push(rho_s0 * w);
+            }
+            sc_claims.push(ZkSmallLinearClaim {
+                offset: u0_idx,
+                weights: ws0,
+                value: s0_masked_sum,
+            });
+            sc_claims.push(ZkSmallLinearClaim {
+                offset: step_mask_offsets[0],
+                weights: Char2MaskPoly::linear_weights_for_eval(&s0_chals, 2),
+                value: acc_s0,
+            });
+            (
+                ZkSumcheckProof {
+                    mask_sum: s0_masked_sum,
+                    masked_rounds: SumcheckProof { rounds: s0_rounds },
+                    mask_eval: acc_s0,
+                },
+                s0_chals,
+            )
+        } else {
+            let (step_sc, rs_chal) = prove_masked_product2_rounds(
+                &mut v,
+                &mut basis,
+                k,
+                &step_masks[step],
+                transcript,
+            );
+            sc_claims.push(ZkSmallLinearClaim {
+                offset: step_mask_offsets[step],
+                weights: Char2MaskPoly::linear_weights_for_sum(k, 2),
+                value: step_sc.mask_sum,
+            });
+            sc_claims.push(ZkSmallLinearClaim {
+                offset: step_mask_offsets[step],
+                weights: Char2MaskPoly::linear_weights_for_eval(&rs_chal, 2),
+                value: step_sc.mask_eval,
+            });
+            (step_sc, rs_chal)
+        };
         step_sumchecks.push(step_sc);
 
         if step == steps - 1 {
@@ -1745,17 +1890,31 @@ pub fn verify_multilinear_zk(
     transcript.absorb_hash(b"ligerito-zk-sc-cm", &proof.cm_sc_mask);
     transcript.absorb_u64(b"ligerito-zk-sc-logm", proof.sc_mask_log_m as u64);
 
-    // Step 1: Masked column sumcheck `<u, eq(r_col)> = value`.
-    let (rho_0, col_final, _) =
-        verify_masked_sumcheck(&proof.col_eval_sc, value, cfg.initial_k, 2, transcript)
-            .ok_or(LigeritoError::Verify("ZK column sumcheck failed"))?;
+    // Step 1: Masked column sumcheck `<u, eq(r_col)> = value` with blinded `u0_blind = u(rho_0) + m_u0`.
+    transcript.absorb_gf128(b"zk-sc-mask-sum", proof.col_eval_sc.mask_sum);
+    let rho_col = transcript.challenge_nonzero();
+    let (rho_0, masked_col_final) = crate::sumcheck::verify_sumcheck(
+        &proof.col_eval_sc.masked_rounds,
+        value + rho_col * proof.col_eval_sc.mask_sum,
+        cfg.initial_k,
+        2,
+        transcript,
+    )
+    .ok_or(LigeritoError::Verify("ZK column sumcheck failed"))?;
+    let u0_blind = proof.col_eval_sc.mask_eval;
+    transcript.absorb_gf128(b"zk-sc-mask-eval", u0_blind);
     let eq_col_val = eq_eval(r_col, &rho_0);
-    let inv_eq_col = eq_col_val
-        .inv()
-        .ok_or(LigeritoError::Verify("degenerate eq(r_col, rho_0)"))?;
-    let u_at_rho0 = col_final * inv_eq_col;
+    if eq_col_val.is_zero() {
+        return Err(LigeritoError::Verify("degenerate eq(r_col, rho_0)"));
+    }
 
-    let mut mask_off = 0usize;
+    let u0_idx = cfg.initial_k * 3;
+    let mut mask_off = u0_idx + 1;
+    let mut col_eval_w: Vec<Gf128> = Char2MaskPoly::linear_weights_for_eval(&rho_0, 2)
+        .into_iter()
+        .map(|w| rho_col * w)
+        .collect();
+    col_eval_w.push(eq_col_val);
     let mut sc_claims = vec![
         ZkSmallLinearClaim {
             offset: 0,
@@ -1764,11 +1923,10 @@ pub fn verify_multilinear_zk(
         },
         ZkSmallLinearClaim {
             offset: 0,
-            weights: Char2MaskPoly::linear_weights_for_eval(&rho_0, 2),
-            value: proof.col_eval_sc.mask_eval,
+            weights: col_eval_w,
+            value: masked_col_final + eq_col_val * u0_blind,
         },
     ];
-    mask_off += cfg.initial_k * 3;
 
     transcript.absorb_hash(b"ligerito-cm", &proof.recursive_commitments[0]);
 
@@ -1803,35 +1961,67 @@ pub fn verify_multilinear_zk(
         return Err(LigeritoError::Verify("ZK level 0 s0 mismatch"));
     }
 
-    let mut running_claim = u_at_rho0 + beta0 * proof.initial_s;
+    let mut running_claim = u0_blind + beta0 * proof.initial_s;
 
     // Step 3: Recursive masked levels.
     for step in 0..steps {
         let k = cfg.ks[step];
-        let (rs_chal, step_final, _) = verify_masked_sumcheck(
-            &proof.step_sumchecks[step],
-            running_claim,
-            k,
-            2,
-            transcript,
-        )
-        .ok_or(LigeritoError::Verify("ZK recursive sumcheck failed"))?;
+        let (rs_chal, step_final) = if step == 0 {
+            let s0_sc = &proof.step_sumchecks[0];
+            let rho_s0 = transcript.challenge_nonzero();
+            transcript.absorb_gf128(b"zk-sc-mask-sum", s0_sc.mask_sum);
+            let (ch, masked_s0_final) = crate::sumcheck::verify_sumcheck(
+                &s0_sc.masked_rounds,
+                running_claim + s0_sc.mask_sum,
+                k,
+                2,
+                transcript,
+            )
+            .ok_or(LigeritoError::Verify("ZK recursive sumcheck failed"))?;
+            transcript.absorb_gf128(b"zk-sc-mask-eval", s0_sc.mask_eval);
+            let mut ws0 = Vec::with_capacity(1 + 3 * k);
+            ws0.push(Gf128::ONE);
+            for w in Char2MaskPoly::linear_weights_for_sum(k, 2) {
+                ws0.push(rho_s0 * w);
+            }
+            sc_claims.push(ZkSmallLinearClaim {
+                offset: u0_idx,
+                weights: ws0,
+                value: s0_sc.mask_sum,
+            });
+            sc_claims.push(ZkSmallLinearClaim {
+                offset: mask_off,
+                weights: Char2MaskPoly::linear_weights_for_eval(&ch, 2),
+                value: s0_sc.mask_eval,
+            });
+            mask_off += k * 3;
+            (ch, masked_s0_final + rho_s0 * s0_sc.mask_eval)
+        } else {
+            let (ch, sf, _) = verify_masked_sumcheck(
+                &proof.step_sumchecks[step],
+                running_claim,
+                k,
+                2,
+                transcript,
+            )
+            .ok_or(LigeritoError::Verify("ZK recursive sumcheck failed"))?;
+            sc_claims.push(ZkSmallLinearClaim {
+                offset: mask_off,
+                weights: Char2MaskPoly::linear_weights_for_sum(k, 2),
+                value: proof.step_sumchecks[step].mask_sum,
+            });
+            sc_claims.push(ZkSmallLinearClaim {
+                offset: mask_off,
+                weights: Char2MaskPoly::linear_weights_for_eval(&ch, 2),
+                value: proof.step_sumchecks[step].mask_eval,
+            });
+            mask_off += k * 3;
+            (ch, sf)
+        };
         for &r in &rs_chal {
             basis.fold(r);
         }
         running_claim = step_final;
-
-        sc_claims.push(ZkSmallLinearClaim {
-            offset: mask_off,
-            weights: Char2MaskPoly::linear_weights_for_sum(k, 2),
-            value: proof.step_sumchecks[step].mask_sum,
-        });
-        sc_claims.push(ZkSmallLinearClaim {
-            offset: mask_off,
-            weights: Char2MaskPoly::linear_weights_for_eval(&rs_chal, 2),
-            value: proof.step_sumchecks[step].mask_eval,
-        });
-        mask_off += k * 3;
 
         let log_m_cur = cfg.log_dims[step] + 1; // doubled height for blinding!
         let log_rows_cur = log_m_cur + LIGERITO_LOG_INV_RATE;
@@ -1984,7 +2174,7 @@ pub fn simulate_zk_ligerito_proof(
         }
         let wi = crate::field::eq_eval_bool(point, idx);
         let cur_i = crate::field::mle_eval(&dummy, point);
-        dummy[idx] = (value + cur_i) * wi.inv().expect("point must avoid zero weight on chosen vertex");
+        dummy[idx] += (value + cur_i) * wi.inv().expect("point must avoid zero weight on chosen vertex");
     }
 
     let state = commit_zk(&dummy)?;
@@ -2056,7 +2246,7 @@ mod tests {
 
     #[test]
     fn zk_ligerito_round_trip_tamper_and_hvzk_sim() {
-        for log_size in [10usize, 14, 18] {
+        for log_size in [11usize, 14, 18] {
             let n = 1usize << log_size;
             let cfg = LigeritoConfig::for_log_size_zk(log_size);
             let n0 = 1usize << cfg.initial_k;
@@ -2117,6 +2307,24 @@ mod tests {
                 sim_proof.initial_proof.opened_rows[0],
                 proof.initial_proof.opened_rows[0]
             );
+
+            // Regression test (ZK-3 + all-ONE simulator vertex): structured opening points with
+            // `point[log_size - 1] == ZERO` (witness half-hypercube) and all-`ONE` point both succeed!
+            let mut zero_hi_pt = point.clone();
+            zero_hi_pt[log_size - 1] = Gf128::ZERO;
+            let val_z = mle_eval(&poly, &zero_hi_pt);
+            let st_z = commit_zk(&poly).unwrap();
+            let mut pt_z = Transcript::new(b"zk-zero-hi");
+            let pr_z = open_multilinear_zk(st_z, &poly, &zero_hi_pt, val_z, &mut rng, &mut pt_z).unwrap();
+            let mut vt_z = Transcript::new(b"zk-zero-hi");
+            verify_multilinear_zk(&cm, &zero_hi_pt, val_z, &pr_z, &mut vt_z).unwrap();
+
+            let ones_pt = vec![Gf128::ONE; log_size];
+            let mut sim_ones_pt = Transcript::new(b"zk-ones-sim");
+            let (sim_ones_cm, sim_ones_pr) =
+                simulate_zk_ligerito_proof(log_size, &ones_pt, Gf128::ONE, &mut rng, &mut sim_ones_pt).unwrap();
+            let mut sim_ones_vt = Transcript::new(b"zk-ones-sim");
+            verify_multilinear_zk(&sim_ones_cm, &ones_pt, Gf128::ONE, &sim_ones_pr, &mut sim_ones_vt).unwrap();
         }
     }
 
@@ -2155,7 +2363,8 @@ mod tests {
             }
         }
 
-        // Full E2E streaming non-ZK + ZK roundtrip at `log_size = 19` (`2^19 * 4 = 2^21 > threshold`)
+        // Full E2E streaming non-ZK + ZK roundtrip at `log_size = 19` (explicitly forcing streaming
+        // threshold = 0 AND checking exact Merkle root parity against materialized commit!).
         let log_size = 19usize;
         let poly: Vec<Gf128> = (0..(1usize << log_size))
             .map(|i| Gf128(((i as u128).wrapping_mul(0x517c_c1b7_2722_0a95)) ^ 0xabcd_ef01))
@@ -2165,16 +2374,20 @@ mod tests {
             .collect();
         let val = mle_eval(&poly, &point);
 
-        let st = commit(&poly).unwrap();
-        assert!(st.cols.is_none(), "expected streaming zero-codeword state at log_size=19");
+        let st_mat = commit(&poly).unwrap();
+        let st = commit_with_config_and_threshold(&poly, LigeritoConfig::for_log_size(log_size), 0).unwrap();
+        assert!(st.cols.is_none(), "expected streaming zero-codeword state");
+        assert_eq!(st.commitment(), st_mat.commitment());
         let cm = st.commitment();
         let mut pt = Transcript::new(b"stream-nonzk");
         let proof = open_multilinear_ref(&st, &poly, &point, val, &mut pt).unwrap();
         let mut vt = Transcript::new(b"stream-nonzk");
         verify_multilinear(&cm, &point, val, &proof, &mut vt).unwrap();
 
-        let st_zk = commit_zk(&poly).unwrap();
-        assert!(st_zk.cols.is_none(), "expected streaming ZK state at log_size=19");
+        let st_zk_mat = commit_zk(&poly).unwrap();
+        let st_zk = commit_zk_with_threshold(&poly, 0).unwrap();
+        assert!(st_zk.cols.is_none(), "expected streaming ZK state");
+        assert_eq!(st_zk.commitment(), st_zk_mat.commitment());
         let cm_zk = st_zk.commitment();
         let mut rng = ZkRng::from_seed([0x33u8; 32]);
         let mut pt_zk = Transcript::new(b"stream-zk");

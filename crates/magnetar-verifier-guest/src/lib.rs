@@ -745,7 +745,7 @@ pub fn verify_sumcheck_compact(
     transcript: &mut GuestTranscript,
     challenges_out: &mut [GuestGf128],
 ) -> Result<GuestGf128, &'static str> {
-    if max_degree == 0 || max_degree > 4 || challenges_out.len() < rounds.len() {
+    if rounds.is_empty() || max_degree == 0 || max_degree > 4 || challenges_out.len() != rounds.len() {
         return Err("invalid sumcheck parameters");
     }
     let mut claim = initial_claim;
@@ -892,15 +892,16 @@ pub fn aggregate_two_segments(
     tr.absorb_gf128(b"join-claim", witness.join_claim);
 
     let mut chals = [GuestGf128::ZERO; 32];
-    if witness.sumcheck_rounds.len() > chals.len() {
-        return Err("too many sumcheck rounds");
+    let n_rounds = witness.sumcheck_rounds.len();
+    if n_rounds == 0 || n_rounds > chals.len() {
+        return Err("invalid sumcheck round count");
     }
     let final_eval = verify_sumcheck_compact(
         witness.sumcheck_rounds,
         witness.join_claim,
         witness.max_degree,
         &mut tr,
-        &mut chals,
+        &mut chals[..n_rounds],
     )?;
     let expected = witness.left_leaf_eval.mul(witness.right_leaf_eval);
     if final_eval != expected {

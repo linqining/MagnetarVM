@@ -27,6 +27,8 @@ const inlineProof = readBin("inline_zk_proof.bin");
 const cromHdrBytes = readBin("committed_rom_hdr.bin");
 const cromExpected = readBin("committed_rom_expected_digest.bin");
 const cromProof = readBin("committed_rom_zk_proof.bin");
+const appRomD = readBin("app_rom_digest.bin");
+const appRamD = readBin("app_init_ram_digest.bin");
 const recStmt = readBin("rec_stmt.bin");
 const recExpectedFolded = readBin("rec_expected_folded.bin");
 const contLeafRomD = readBin("cont_leaf_rom_d.bin");
@@ -49,7 +51,14 @@ assert.deepEqual(d2, cromExpected, "CommittedRom ZK digest mismatch");
 
 // 3. RecursiveRootZk proof
 const t2 = performance.now();
-const d3 = verifier.verifyRecursiveRootZk(cromHdrBytes, ramBytes, recStmt, cromProof);
+const d3 = verifier.verifyRecursiveRootZk(
+  cromHdrBytes,
+  ramBytes,
+  appRomD,
+  appRamD,
+  recStmt,
+  cromProof,
+);
 const dtRec = performance.now() - t2;
 assert.deepEqual(d3, recExpectedFolded, "RecursiveRootZk folded_io_digest mismatch");
 
@@ -60,6 +69,8 @@ const d4 = verifier.verifyContinuationRootZk(
   contLeafRamD,
   cromHdrBytes,
   ramBytes,
+  appRomD,
+  appRamD,
   contStmt,
   contProof,
 );
@@ -84,8 +95,31 @@ assert.throws(
 const badRecStmt = recStmt.slice();
 badRecStmt[badRecStmt.length - 1] ^= 0x01;
 assert.throws(
-  () => verifier.verifyRecursiveRootZk(cromHdrBytes, ramBytes, badRecStmt, cromProof),
+  () =>
+    verifier.verifyRecursiveRootZk(
+      cromHdrBytes,
+      ramBytes,
+      appRomD,
+      appRamD,
+      badRecStmt,
+      cromProof,
+    ),
   (err) => err instanceof MagnetarVerifyError && err.code !== 0,
+);
+
+const wrongAppRom = appRomD.slice();
+wrongAppRom[0] ^= 0x01;
+assert.throws(
+  () =>
+    verifier.verifyRecursiveRootZk(
+      cromHdrBytes,
+      ramBytes,
+      wrongAppRom,
+      appRamD,
+      recStmt,
+      cromProof,
+    ),
+  (err) => err instanceof MagnetarVerifyError && err.code === STATUS_VERIFY_FAILED,
 );
 
 const badLeafRom = contLeafRomD.slice();
@@ -97,6 +131,23 @@ assert.throws(
       contLeafRamD,
       cromHdrBytes,
       ramBytes,
+      appRomD,
+      appRamD,
+      contStmt,
+      contProof,
+    ),
+  (err) => err instanceof MagnetarVerifyError && err.code === STATUS_VERIFY_FAILED,
+);
+
+assert.throws(
+  () =>
+    verifier.verifyContinuationRootZk(
+      contLeafRomD,
+      contLeafRamD,
+      cromHdrBytes,
+      ramBytes,
+      wrongAppRom,
+      appRamD,
       contStmt,
       contProof,
     ),

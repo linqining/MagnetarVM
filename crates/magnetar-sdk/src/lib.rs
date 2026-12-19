@@ -25,10 +25,12 @@ pub mod distributed;
 pub mod evm;
 
 use magnetar_fast::continuation::{
-    prove_segmented_with_hints, prove_segmented_with_hints_tree, prove_segmented_with_hints_zk,
-    prove_segmented_with_hints_zk_tree, verify_segmented, verify_segmented_tree,
-    verify_segmented_zk, verify_segmented_zk_tree, ContinuationError, SegmentedProof,
-    SegmentedZkProof,
+    prove_segmented_with_hints, prove_segmented_with_hints_tree,
+    prove_segmented_with_hints_tree_committed_rom, prove_segmented_with_hints_zk,
+    prove_segmented_with_hints_zk_tree, prove_segmented_with_hints_zk_tree_committed_rom,
+    verify_segmented, verify_segmented_tree, verify_segmented_tree_committed_rom,
+    verify_segmented_zk, verify_segmented_zk_tree, verify_segmented_zk_tree_committed_rom,
+    ContinuationError, SegmentedProof, SegmentedZkProof,
 };
 use magnetar_fast::elf::{load_elf64_riscv, ElfDataSegment, ElfError, ElfSymbol};
 use magnetar_fast::magnetar::{committed_rom_digest, rom_digest, MagnetarError};
@@ -260,12 +262,46 @@ impl ProvingKey {
 
 /// Serializable verifying key sufficient to verify single-shot or segmented proofs
 /// (both Non-ZK and 120-bit ZK).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct VerifyingKey {
     rom: PreprocessedRom,
     initial_ram: SparseInitialRam,
     rom_digest: [u8; 32],
     initial_ram_digest: [u8; 32],
+}
+
+impl<'de> Deserialize<'de> for VerifyingKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawVk {
+            rom: PreprocessedRom,
+            initial_ram: SparseInitialRam,
+            rom_digest: [u8; 32],
+            initial_ram_digest: [u8; 32],
+        }
+        let raw = RawVk::deserialize(deserializer)?;
+        raw.rom.validate().map_err(serde::de::Error::custom)?;
+        raw.initial_ram
+            .validate(raw.rom.ram_addr_bits)
+            .map_err(serde::de::Error::custom)?;
+        if rom_digest(&raw.rom) != raw.rom_digest {
+            return Err(serde::de::Error::custom("verifying key ROM digest mismatch"));
+        }
+        if raw.initial_ram.digest(raw.rom.ram_addr_bits) != raw.initial_ram_digest {
+            return Err(serde::de::Error::custom(
+                "verifying key initial RAM digest mismatch",
+            ));
+        }
+        Ok(Self {
+            rom: raw.rom,
+            initial_ram: raw.initial_ram,
+            rom_digest: raw.rom_digest,
+            initial_ram_digest: raw.initial_ram_digest,
+        })
+    }
 }
 
 impl VerifyingKey {
@@ -320,12 +356,54 @@ impl VerifyingKey {
 
 /// Succinct verifying key for verifying recursive root proofs (`ProofKind::Recursive` and
 /// `ProofKind::RecursiveZk`) without loading the full verifier ELF or `PreprocessedRom`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RecursiveVerifyingKey {
     verifier_rom_hdr: CommittedRomHeader,
     verifier_init_ram: SparseInitialRam,
     verifier_rom_digest: [u8; 32],
     verifier_init_ram_digest: [u8; 32],
+}
+
+impl<'de> Deserialize<'de> for RecursiveVerifyingKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawRvk {
+            verifier_rom_hdr: CommittedRomHeader,
+            verifier_init_ram: SparseInitialRam,
+            verifier_rom_digest: [u8; 32],
+            verifier_init_ram_digest: [u8; 32],
+        }
+        let raw = RawRvk::deserialize(deserializer)?;
+        raw.verifier_rom_hdr
+            .validate()
+            .map_err(serde::de::Error::custom)?;
+        raw.verifier_init_ram
+            .validate(raw.verifier_rom_hdr.ram_addr_bits)
+            .map_err(serde::de::Error::custom)?;
+        if committed_rom_digest(&raw.verifier_rom_hdr) != raw.verifier_rom_digest {
+            return Err(serde::de::Error::custom(
+                "recursive verifying key ROM digest mismatch",
+            ));
+        }
+        if raw
+            .verifier_init_ram
+            .digest(raw.verifier_rom_hdr.ram_addr_bits)
+            != raw.verifier_init_ram_digest
+        {
+            return Err(serde::de::Error::custom(
+                "recursive verifying key initial RAM digest mismatch",
+            ));
+        }
+        Ok(Self {
+            verifier_rom_hdr: raw.verifier_rom_hdr,
+            verifier_init_ram: raw.verifier_init_ram,
+            verifier_rom_digest: raw.verifier_rom_digest,
+            verifier_init_ram_digest: raw.verifier_init_ram_digest,
+        })
+    }
 }
 
 impl RecursiveVerifyingKey {
@@ -387,7 +465,7 @@ impl RecursiveVerifyingKey {
 
 /// Succinct verifying key for verifying constant-size compressed continuation root proofs
 /// (`ProofKind::ContinuationRecursive` and `ProofKind::ContinuationRecursiveZk`) in `O(1)` time.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ContinuationVerifyingKey {
     leaf_verifier_rom_digest: [u8; 32],
     leaf_verifier_init_ram_digest: [u8; 32],
@@ -395,6 +473,52 @@ pub struct ContinuationVerifyingKey {
     join_verifier_init_ram: SparseInitialRam,
     join_verifier_rom_digest: [u8; 32],
     join_verifier_init_ram_digest: [u8; 32],
+}
+
+impl<'de> Deserialize<'de> for ContinuationVerifyingKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawCvk {
+            leaf_verifier_rom_digest: [u8; 32],
+            leaf_verifier_init_ram_digest: [u8; 32],
+            join_verifier_rom_hdr: CommittedRomHeader,
+            join_verifier_init_ram: SparseInitialRam,
+            join_verifier_rom_digest: [u8; 32],
+            join_verifier_init_ram_digest: [u8; 32],
+        }
+        let raw = RawCvk::deserialize(deserializer)?;
+        raw.join_verifier_rom_hdr
+            .validate()
+            .map_err(serde::de::Error::custom)?;
+        raw.join_verifier_init_ram
+            .validate(raw.join_verifier_rom_hdr.ram_addr_bits)
+            .map_err(serde::de::Error::custom)?;
+        if committed_rom_digest(&raw.join_verifier_rom_hdr) != raw.join_verifier_rom_digest {
+            return Err(serde::de::Error::custom(
+                "continuation verifying key join ROM digest mismatch",
+            ));
+        }
+        if raw
+            .join_verifier_init_ram
+            .digest(raw.join_verifier_rom_hdr.ram_addr_bits)
+            != raw.join_verifier_init_ram_digest
+        {
+            return Err(serde::de::Error::custom(
+                "continuation verifying key join initial RAM digest mismatch",
+            ));
+        }
+        Ok(Self {
+            leaf_verifier_rom_digest: raw.leaf_verifier_rom_digest,
+            leaf_verifier_init_ram_digest: raw.leaf_verifier_init_ram_digest,
+            join_verifier_rom_hdr: raw.join_verifier_rom_hdr,
+            join_verifier_init_ram: raw.join_verifier_init_ram,
+            join_verifier_rom_digest: raw.join_verifier_rom_digest,
+            join_verifier_init_ram_digest: raw.join_verifier_init_ram_digest,
+        })
+    }
 }
 
 impl ContinuationVerifyingKey {
@@ -602,8 +726,24 @@ pub struct ProofBundle {
 }
 
 impl ProofBundle {
-    /// Return `true` if this proof provides 120-bit Zero-Knowledge.
+    /// Return `true` if this proof bundle is self-contained 120-bit Zero-Knowledge
+    /// (`SingleZk`, `RecursiveZk`, or `ContinuationRecursiveZk`).
+    ///
+    /// Note: Uncompressed `SegmentedZk` / `SegmentedZkTree` bundles mask every per-segment
+    /// subproof in ZK, but still carry cross-segment boundaries prior to compression via
+    /// [`ContinuationRecursiveClient::compress_zk`] (see [`ProofBundle::has_zk_segments`]).
     pub fn is_zk(&self) -> bool {
+        matches!(
+            self.kind,
+            ProofKind::SingleZk(_)
+                | ProofKind::RecursiveZk { .. }
+                | ProofKind::ContinuationRecursiveZk { .. }
+        )
+    }
+
+    /// Return `true` if all underlying segment proofs use 120-bit ZK masking (including
+    /// uncompressed `SegmentedZk` / `SegmentedZkTree` continuation witness bundles).
+    pub fn has_zk_segments(&self) -> bool {
         matches!(
             self.kind,
             ProofKind::SingleZk(_)
@@ -846,7 +986,10 @@ impl ProverClient {
         let mut claims = Vec::with_capacity(composed.inner_proofs.len());
         for inner in &composed.inner_proofs {
             self.verify(&inner.vk, &inner.proof)?;
-            claims.push((inner.vk.vk_digest(), *inner.proof.public_outputs.as_bytes()));
+            let fresh_rom_d = rom_digest(&inner.vk.rom);
+            let fresh_ram_d = inner.vk.initial_ram.digest(inner.vk.rom.ram_addr_bits);
+            let fresh_vk_d = compute_vk_digest(&fresh_rom_d, &fresh_ram_d);
+            claims.push((fresh_vk_d, *inner.proof.public_outputs.as_bytes()));
         }
         let deferred_acc = compute_deferred_accumulator(&claims);
         let expected_outer_commit =
@@ -940,9 +1083,21 @@ impl ProverClient {
                     return Err(SdkError::Verify("bundle public_outputs mismatch"));
                 }
             }
+            ProofKind::SegmentedTree(proof) => {
+                verify_segmented_tree_committed_rom(rom_hdr, initial_ram, proof)?;
+                if proof.public_io_digest != *bundle.public_outputs.as_bytes() {
+                    return Err(SdkError::Verify("bundle public_outputs mismatch"));
+                }
+            }
+            ProofKind::SegmentedZkTree(proof) => {
+                verify_segmented_zk_tree_committed_rom(rom_hdr, initial_ram, proof)?;
+                if proof.public_io_digest != *bundle.public_outputs.as_bytes() {
+                    return Err(SdkError::Verify("bundle public_outputs mismatch"));
+                }
+            }
             _ => {
                 return Err(SdkError::Verify(
-                    "verify_committed_rom only supports Single / SingleZk bundles",
+                    "verify_committed_rom only supports Single / SingleZk / SegmentedTree / SegmentedZkTree bundles",
                 ));
             }
         }
@@ -950,15 +1105,13 @@ impl ProverClient {
     }
 
     /// Verify a constant-size recursive root [`ProofBundle`] (`ProofKind::Recursive` or
-    /// `ProofKind::RecursiveZk`) against a succinct [`RecursiveVerifyingKey`].
-    ///
-    /// Optionally asserts that `statement.app_rom_digest` and `statement.app_init_ram_digest`
-    /// match the expected application digests.
+    /// `ProofKind::RecursiveZk`) against a succinct [`RecursiveVerifyingKey`] and the
+    /// expected application `(app_rom_digest, app_init_ram_digest)`.
     pub fn verify_recursive(
         &self,
         rvk: &RecursiveVerifyingKey,
-        expected_app_rom_digest: Option<&[u8; 32]>,
-        expected_app_ram_digest: Option<&[u8; 32]>,
+        expected_app_rom_digest: &[u8; 32],
+        expected_app_ram_digest: &[u8; 32],
         bundle: &ProofBundle,
     ) -> Result<(), SdkError> {
         let r1cs = build_dual_cpu_r1cs(
@@ -974,15 +1127,11 @@ impl ProverClient {
             {
                 return Err(SdkError::Verify("recursive verifier identity mismatch"));
             }
-            if let Some(exp_rom) = expected_app_rom_digest {
-                if &stmt.app_rom_digest != exp_rom {
-                    return Err(SdkError::Verify("recursive app_rom_digest mismatch"));
-                }
+            if &stmt.app_rom_digest != expected_app_rom_digest {
+                return Err(SdkError::Verify("recursive app_rom_digest mismatch"));
             }
-            if let Some(exp_ram) = expected_app_ram_digest {
-                if &stmt.app_init_ram_digest != exp_ram {
-                    return Err(SdkError::Verify("recursive app_init_ram_digest mismatch"));
-                }
+            if &stmt.app_init_ram_digest != expected_app_ram_digest {
+                return Err(SdkError::Verify("recursive app_init_ram_digest mismatch"));
             }
             if pub_io != stmt.digest() {
                 return Err(SdkError::Verify(
@@ -1029,8 +1178,8 @@ impl ProverClient {
     pub fn verify_continuation_recursive(
         &self,
         cvk: &ContinuationVerifyingKey,
-        expected_app_rom_digest: Option<&[u8; 32]>,
-        expected_app_ram_digest: Option<&[u8; 32]>,
+        expected_app_rom_digest: &[u8; 32],
+        expected_app_ram_digest: &[u8; 32],
         bundle: &ProofBundle,
     ) -> Result<(), SdkError> {
         let r1cs = build_dual_cpu_r1cs(
@@ -1038,15 +1187,11 @@ impl ProverClient {
             cvk.join_verifier_rom_hdr.ram_base,
         );
         let check_app_and_pub = |stmt: &ContinuationStatement| -> Result<(), SdkError> {
-            if let Some(exp_rom) = expected_app_rom_digest {
-                if &stmt.app_rom_digest != exp_rom {
-                    return Err(SdkError::Verify("continuation app_rom_digest mismatch"));
-                }
+            if &stmt.app_rom_digest != expected_app_rom_digest {
+                return Err(SdkError::Verify("continuation app_rom_digest mismatch"));
             }
-            if let Some(exp_ram) = expected_app_ram_digest {
-                if &stmt.app_init_ram_digest != exp_ram {
-                    return Err(SdkError::Verify("continuation app_init_ram_digest mismatch"));
-                }
+            if &stmt.app_init_ram_digest != expected_app_ram_digest {
+                return Err(SdkError::Verify("continuation app_init_ram_digest mismatch"));
             }
             if stmt.pub_io_digest != *bundle.public_outputs.as_bytes() {
                 return Err(SdkError::Verify(
@@ -1776,6 +1921,23 @@ impl<'a> ProveBuilder<'a> {
                 })
             }
             (Some(window_log), false) => {
+                if let Some(crom) = self.committed_rom {
+                    let (proof, _) = prove_segmented_with_hints_tree_committed_rom(
+                        &self.pk.rom,
+                        crom,
+                        &self.pk.initial_ram,
+                        &mut hints,
+                        window_log,
+                        self.max_segments,
+                    )?;
+                    let executed_cycles = proof.segments.len() << window_log;
+                    let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
+                    return Ok(ProofBundle {
+                        kind: ProofKind::SegmentedTree(proof),
+                        public_outputs,
+                        executed_cycles,
+                    });
+                }
                 if self.tree_challenges {
                     let (proof, _) = prove_segmented_with_hints_tree(
                         &self.pk.rom,
@@ -1813,6 +1975,24 @@ impl<'a> ProveBuilder<'a> {
                     Some(s) => ZkRng::from_seed(s),
                     None => ZkRng::from_os(),
                 };
+                if let Some(crom) = self.committed_rom {
+                    let (proof, _) = prove_segmented_with_hints_zk_tree_committed_rom(
+                        &self.pk.rom,
+                        crom,
+                        &self.pk.initial_ram,
+                        &mut hints,
+                        window_log,
+                        self.max_segments,
+                        &mut rng,
+                    )?;
+                    let executed_cycles = proof.segments.len() << window_log;
+                    let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
+                    return Ok(ProofBundle {
+                        kind: ProofKind::SegmentedZkTree(proof),
+                        public_outputs,
+                        executed_cycles,
+                    });
+                }
                 if self.tree_challenges {
                     let (proof, _) = prove_segmented_with_hints_zk_tree(
                         &self.pk.rom,
@@ -1990,7 +2170,8 @@ mod tests {
             .segment_log_cycles(7)
             .run()
             .expect("prove segmented zk");
-        assert!(seg_zk_bundle.is_zk());
+        assert!(!seg_zk_bundle.is_zk());
+        assert!(seg_zk_bundle.has_zk_segments());
         assert!(seg_zk_bundle.is_segmented());
         assert!(seg_zk_bundle.num_segments() >= 2);
         assert_eq!(seg_zk_bundle.public_outputs, expected);
@@ -2059,19 +2240,19 @@ mod tests {
         let app_rom_d = committed_rom_digest(&crom.header);
         let app_ram_d = vk.initial_ram_digest();
         client
-            .verify_recursive(&rvk_restored, Some(&app_rom_d), Some(&app_ram_d), &wrapped)
+            .verify_recursive(&rvk_restored, &app_rom_d, &app_ram_d, &wrapped)
             .expect("verify_recursive");
 
         // Reject wrong app digest or tampered public_outputs
         let mut wrong_rom = app_rom_d;
         wrong_rom[0] ^= 1;
         assert!(client
-            .verify_recursive(&rvk_restored, Some(&wrong_rom), Some(&app_ram_d), &wrapped)
+            .verify_recursive(&rvk_restored, &wrong_rom, &app_ram_d, &wrapped)
             .is_err());
         let mut tampered = wrapped.clone();
         tampered.public_outputs = PublicOutputs::from_u64s([0; 4]);
         assert!(client
-            .verify_recursive(&rvk_restored, Some(&app_rom_d), Some(&app_ram_d), &tampered)
+            .verify_recursive(&rvk_restored, &app_rom_d, &app_ram_d, &tampered)
             .is_err());
     }
 
@@ -2107,7 +2288,8 @@ mod tests {
             .run()
             .expect("prove segmented tree zk");
         assert!(seg_zk_tree.is_segmented());
-        assert!(seg_zk_tree.is_zk());
+        assert!(!seg_zk_tree.is_zk());
+        assert!(seg_zk_tree.has_zk_segments());
         assert!(seg_zk_tree.num_segments() >= 2);
         client.verify(&vk, &seg_zk_tree).expect("verify segmented tree zk");
 
@@ -2343,5 +2525,32 @@ mod tests {
         let mut bad5 = roundtripped.clone();
         bad5.inner_proofs[0].proof.public_outputs = PublicOutputs::from_u64s([0; 4]);
         assert!(client.verify_composed(&outer_vk, &bad5).is_err());
+
+        // Adversarial tamper 6 (Regression S-1): forge inner VK replacing `rom` with B's ROM while
+        // keeping A's cached `rom_digest` — custom `Deserialize` on `VerifyingKey` AND fresh digest
+        // recomputation in `verify_composed` MUST BOTH reject!
+        let mut forged_vk = vk_b.clone();
+        forged_vk.rom_digest = vk_a.rom_digest;
+        forged_vk.initial_ram_digest = vk_a.initial_ram_digest;
+        let forged_composed = ComposedProof {
+            outer_proof: roundtripped.outer_proof.clone(),
+            user_public_outputs: roundtripped.user_public_outputs,
+            inner_proofs: vec![
+                ComposedInnerProof {
+                    vk: forged_vk,
+                    proof: proof_b.clone(),
+                },
+                roundtripped.inner_proofs[1].clone(),
+            ],
+        };
+        assert!(
+            client.verify_composed(&outer_vk, &forged_composed).is_err(),
+            "verify_composed must reject forged cached VK digests"
+        );
+        let forged_bytes = forged_composed.to_bytes().unwrap();
+        assert!(
+            ComposedProof::from_bytes(&forged_bytes).is_err(),
+            "ComposedProof::from_bytes must reject forged cached VK digests on deserialize"
+        );
     }
 }

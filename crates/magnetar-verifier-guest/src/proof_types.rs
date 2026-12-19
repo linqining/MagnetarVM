@@ -411,8 +411,8 @@ impl GuestCommittedRomHeader {
         if self.ram_addr_bits == 0 || self.ram_addr_bits > 28 || self.ram_addr_bits % 4 != 0 {
             return Err("ram_addr_bits must be a multiple of 4 in 4..=28");
         }
-        if self.rom_addr_bits == 0 || self.rom_addr_bits > 24 {
-            return Err("rom_addr_bits must be in 1..=24");
+        if self.rom_addr_bits < 4 || self.rom_addr_bits > 24 {
+            return Err("rom_addr_bits must be in 4..=24");
         }
         if self.rom_base % 2 != 0 {
             return Err("rom_base must be 2-byte aligned");
@@ -886,13 +886,35 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline(never)]
-    pub fn read_count(&mut self, max: usize) -> usize {
+    pub fn read_count_shift(&mut self, max: usize, elem_shift: u32) -> usize {
         let c = self.read_usize();
-        if c > max {
-            self.set_err("wire vector length exceeds bound");
+        if self.err.is_some() {
+            return 0;
+        }
+        if c > max || c > (self.remaining() >> elem_shift) {
+            self.set_err("wire vector length exceeds bound or remaining buffer");
             return 0;
         }
         c
+    }
+
+    #[inline(never)]
+    pub fn read_count_min_bytes(&mut self, max: usize, min_elem_bytes: usize) -> usize {
+        let c = self.read_usize();
+        if self.err.is_some() {
+            return 0;
+        }
+        let step = min_elem_bytes.max(1);
+        if c > max || c.saturating_mul(step) > self.remaining() {
+            self.set_err("wire vector length exceeds bound or remaining buffer");
+            return 0;
+        }
+        c
+    }
+
+    #[inline(always)]
+    pub fn read_count(&mut self, max: usize) -> usize {
+        self.read_count_shift(max, 2)
     }
 
     #[inline(never)]
@@ -927,9 +949,12 @@ impl<'a> WireReader<'a> {
 
     #[inline(never)]
     pub fn read_usize_vec(&mut self) -> Vec<usize> {
-        let n = self.read_count(MAX_VEC_ELEMS);
+        let n = self.read_count_shift(MAX_VEC_ELEMS, 2);
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
+            if self.err.is_some() {
+                break;
+            }
             out.push(self.read_usize());
         }
         out
@@ -937,7 +962,7 @@ impl<'a> WireReader<'a> {
 
     #[inline(never)]
     pub fn read_hash_vec(&mut self) -> Vec<Hash> {
-        let n = self.read_count(MAX_VEC_ELEMS);
+        let n = self.read_count_shift(MAX_VEC_ELEMS, 5);
         self.align_to_8();
         let mut out = Vec::with_capacity(n);
         if n > 0 && self.read_bytes_into(out.as_mut_ptr() as *mut u8, n * 32) {
@@ -948,7 +973,7 @@ impl<'a> WireReader<'a> {
 
     #[inline(never)]
     pub fn read_gf128_vec(&mut self) -> Vec<GuestGf128> {
-        let n = self.read_count(MAX_VEC_ELEMS);
+        let n = self.read_count_shift(MAX_VEC_ELEMS, 4);
         self.align_to_8();
         let mut out: Vec<GuestGf128> = Vec::with_capacity(n);
         if n > 0 && self.read_bytes_into(out.as_mut_ptr() as *mut u8, n * 16) {
@@ -1262,7 +1287,7 @@ pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
     let halt_mpc = r.read_u32();
     let trap_mpc = r.read_u32();
     let rom_addr_bits = r.read_usize();
-    let n_entries = r.read_count(1 << 24);
+    let n_entries = r.read_count_shift(1 << 24, 5);
     r.align_to_8();
     let mut entries: Vec<GuestBytecodeEntry> = Vec::with_capacity(n_entries);
     if n_entries > 0 {
@@ -1308,9 +1333,12 @@ pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
     };
     let has_dma_ops = r.read_bool();
     let dma_ops = if has_dma_ops {
-        let n_dma = r.read_count(1 << 24);
+        let n_dma = r.read_count_min_bytes(1 << 24, 6);
         let mut ops = Vec::with_capacity(n_dma);
         for _ in 0..n_dma {
+            if r.err.is_some() {
+                break;
+            }
             let idx = r.read_u32();
             let op = r.read_u16();
             ops.push((idx, op));
@@ -1343,9 +1371,12 @@ pub fn decode_preprocessed_rom(bytes: &[u8]) -> Result<GuestPreprocessedRom, &'s
 
 #[inline(never)]
 pub(crate) fn read_sparse_ram_from(r: &mut WireReader<'_>) -> GuestSparseInitialRam {
-    let n = r.read_count(MAX_VEC_ELEMS);
+    let n = r.read_count_min_bytes(MAX_VEC_ELEMS, 12);
     let mut entries = Vec::with_capacity(n);
     for _ in 0..n {
+        if r.err.is_some() {
+            break;
+        }
         let idx = r.read_u32();
         let word = r.read_u64();
         entries.push((idx, word));
@@ -1660,8 +1691,6 @@ pub(crate) fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::Gu
         Some(crate::zk::GuestZkSmallColSumcheck {
             g_sum: r.read_gf128(),
             masked_rounds: read_sumcheck(r),
-            g_eval: r.read_gf128(),
-            s_ug: r.read_gf128(),
             z_g: r.read_gf128_vec(),
         })
     } else {
@@ -1713,15 +1742,21 @@ fn read_ligerito_zk_from(r: &mut WireReader<'_>) -> crate::zk::GuestLigeritoZkPr
     let recursive_commitments = r.read_hash_vec();
     let initial_proof = read_level_proof(r);
     let initial_s = r.read_gf128();
-    let n_rp = r.read_count(MAX_VEC_ELEMS);
+    let n_rp = r.read_count_shift(MAX_VEC_ELEMS, 4);
     let mut recursive_proofs = Vec::with_capacity(n_rp);
     for _ in 0..n_rp {
+        if r.err.is_some() {
+            break;
+        }
         recursive_proofs.push(read_level_proof(r));
     }
     let recursive_s = r.read_gf128_vec();
-    let n_sc = r.read_count(MAX_VEC_ELEMS);
+    let n_sc = r.read_count_min_bytes(MAX_VEC_ELEMS, 36);
     let mut step_sumchecks = Vec::with_capacity(n_sc);
     for _ in 0..n_sc {
+        if r.err.is_some() {
+            break;
+        }
         step_sumchecks.push(read_zk_sumcheck_from(r));
     }
     let cm_yr_u = r.read_hash();

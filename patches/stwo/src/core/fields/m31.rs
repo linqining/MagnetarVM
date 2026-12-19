@@ -27,10 +27,24 @@ pub const P: u32 = 2147483647; // 2 ** 31 - 1
     Pod,
     Zeroable,
     Serialize,
-    Deserialize,
 )]
 pub struct M31(pub u32);
 pub type BaseField = M31;
+
+impl<'de> Deserialize<'de> for M31 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = u32::deserialize(deserializer)?;
+        if val >= P {
+            return Err(serde::de::Error::custom(
+                "M31 value out of canonical range [0, 2^31 - 1)",
+            ));
+        }
+        Ok(Self(val))
+    }
+}
 
 impl_field!(M31, P);
 
@@ -280,5 +294,26 @@ mod tests {
         assert_eq!(M31::from(-10_i32), M31::from(P - 10));
         assert_eq!(M31::from(1_i32), M31::from(1));
         assert_eq!(M31::from(10_i32), M31::from(10));
+    }
+
+    #[test]
+    fn test_m31_deserialize_rejects_non_canonical() {
+        use serde::de::value::{Error as DeError, U32Deserializer};
+        use serde::Deserialize;
+
+        assert_eq!(
+            M31::deserialize(U32Deserializer::<DeError>::new(0)).unwrap(),
+            M31(0)
+        );
+        assert_eq!(
+            M31::deserialize(U32Deserializer::<DeError>::new(P - 1)).unwrap(),
+            M31(P - 1)
+        );
+        for bad in [P, P + 1, 0x8000_0000, 0x8000_0001, u32::MAX] {
+            assert!(
+                M31::deserialize(U32Deserializer::<DeError>::new(bad)).is_err(),
+                "must reject non-canonical M31({bad:#010x})"
+            );
+        }
     }
 }

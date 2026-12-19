@@ -20,6 +20,7 @@ exclude = [
     "patches/sha2",
     "patches/tiny-keccak",
     "patches/blake3",
+    "patches/stwo",
 ]
 
 [workspace.package]

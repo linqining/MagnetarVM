@@ -7,9 +7,9 @@
 use crate::bus::TAG_KECCAK;
 use crate::field::Gf128;
 use crate::precompile::{
-    check_coproc_r1cs, CoprocSpec, PrecompileKind, BIT_COPROC_EN, W_COPROC_CID, W_COPROC_CTRL,
+    check_coproc_r1cs, CoprocSpec, PrecompileKind, WideSparseRow, BIT_COPROC_EN, W_COPROC_CID,
+    W_COPROC_CTRL,
 };
-use crate::rv64i::SparseRow;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -123,9 +123,9 @@ fn round_word_base(rnd: usize) -> usize {
 
 /// Build the static `CoprocSpec` for `SYS_KECCAK_PERMUTE`.
 pub fn keccak_coproc_spec() -> CoprocSpec {
-    let col_const_one = (1usize << KECCAK_ROW_LOG_BITS) as u16;
-    let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u16;
-    let mut s1_rows = Vec::with_capacity(24 * 1600);
+    let col_const_one = 1u32 << KECCAK_ROW_LOG_BITS;
+    let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u32;
+    let mut s1_wide = Vec::with_capacity(24 * 1600);
 
     let state_cols = |base_word: usize| -> [[u16; 64]; 25] {
         core::array::from_fn(|lane| {
@@ -196,17 +196,17 @@ pub fn keccak_coproc_spec() -> CoprocSpec {
                     let mut a_terms = Vec::with_capacity(1 + b1.len());
                     a_terms.push((col_const_one, Gf128::ONE));
                     for &col in b1 {
-                        a_terms.push((col, Gf128::ONE));
+                        a_terms.push((col as u32, Gf128::ONE));
                     }
-                    let b_terms: Vec<(u16, Gf128)> =
-                        b2.iter().map(|&col| (col, Gf128::ONE)).collect();
+                    let b_terms: Vec<(u32, Gf128)> =
+                        b2.iter().map(|&col| (col as u32, Gf128::ONE)).collect();
                     let mut c_cols = xor_terms_f2(b0, &[out_col]);
                     if x == 0 && y == 0 && ((rc >> z) & 1) != 0 {
-                        c_cols = xor_terms_f2(&c_cols, &[col_en]);
+                        c_cols = xor_terms_f2(&c_cols, &[col_en as u16]);
                     }
-                    let c_terms: Vec<(u16, Gf128)> =
-                        c_cols.into_iter().map(|col| (col, Gf128::ONE)).collect();
-                    s1_rows.push(SparseRow {
+                    let c_terms: Vec<(u32, Gf128)> =
+                        c_cols.into_iter().map(|col| (col as u32, Gf128::ONE)).collect();
+                    s1_wide.push(WideSparseRow {
                         a: a_terms,
                         b: b_terms,
                         c: c_terms,
@@ -221,7 +221,7 @@ pub fn keccak_coproc_spec() -> CoprocSpec {
         });
     }
 
-    debug_assert_eq!(s1_rows.len(), 24 * 1600);
+    debug_assert_eq!(s1_wide.len(), 24 * 1600);
 
     let mut in_beat_valid = vec![0u8; 32];
     let mut in_beat_word_cols = vec![None; 32];
@@ -241,9 +241,9 @@ pub fn keccak_coproc_spec() -> CoprocSpec {
         bus_col_log_bits: 12, // words 0..52 < 64 words = 4096 bits
         s1_log_rows: 16,      // 65,536 (>= 38,400)
         s2_log_rows: 0,
-        s1_rows,
+        s1_rows: Vec::new(),
         s2_rows: Vec::new(),
-        s1_wide: Vec::new(),
+        s1_wide,
         s2_wide: Vec::new(),
         in_log_beats: 5,
         in_beat_valid,
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn keccak_precompile_nist_zero_vector_and_mosaic_end_to_end() {
         let spec = keccak_coproc_spec();
-        assert_eq!(spec.s1_rows.len(), 38_400);
+        assert_eq!(spec.s1_wide.len(), 38_400);
 
         // NIST Keccak-f[1600] vector on all-zero state (first two lanes verified against FIPS 202)
         let ev0 = KeccakEvent::eval(1, [0u64; 25]);
@@ -381,5 +381,11 @@ mod tests {
         let mut bad_flat = flat.clone();
         bad_flat[27] ^= 1;
         assert!(check_coproc_r1cs(&spec, &bad_flat).is_err());
+
+        // Regression test: col_const_one = 65536 (not truncated to 0 == col_en!),
+        // so setting en = 0 with non-zero b2 input and zero rounds/output MUST fail Chi `(!b1) & b2`!
+        let mut forged_zero_en = vec![0u64; KECCAK_ROW_WORDS];
+        forged_zero_en[2 + 2] = 1; // lane x=2, y=0 bit 0 -> b2 = 1 while b1 = 0, en = 0
+        assert!(check_coproc_r1cs(&spec, &forged_zero_en).is_err());
     }
 }

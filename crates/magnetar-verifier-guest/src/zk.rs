@@ -49,7 +49,7 @@ use crate::vm_verify::{
 use crate::{GuestGf128, GuestSha256, GuestTranscript};
 
 pub const LIGERITO_ZK_BLIND_ROWS: usize = 256;
-pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 10;
+pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 11;
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
 pub const ZK_SMALL_LOG_INV_RATE: usize = 2;
 pub const ZK_SMALL_QUERIES_120BIT: usize = 195;
@@ -80,8 +80,6 @@ pub(crate) const fn zk_small_dims(log_m: usize) -> (usize, usize, usize) {
 pub struct GuestZkSmallColSumcheck {
     pub g_sum: GuestGf128,
     pub masked_rounds: GuestSumcheckProof,
-    pub g_eval: GuestGf128,
-    pub s_ug: GuestGf128,
     pub z_g: Vec<GuestGf128>,
 }
 
@@ -166,7 +164,7 @@ pub struct GuestMagnetarZkProof {
 // Mask Polynomials & Shared SmallVectorPCS / Beaver Verifier
 // ============================================================================
 
-fn mask_linear_weights_for_sum(num_vars: usize, degree: usize) -> Vec<GuestGf128> {
+pub(crate) fn mask_linear_weights_for_sum(num_vars: usize, degree: usize) -> Vec<GuestGf128> {
     let mut w = vec![GuestGf128::ZERO; num_vars * (degree + 1)];
     if num_vars > 0 {
         for j in 1..=degree {
@@ -176,7 +174,7 @@ fn mask_linear_weights_for_sum(num_vars: usize, degree: usize) -> Vec<GuestGf128
     w
 }
 
-fn mask_linear_weights_for_eval(r: &[GuestGf128], degree: usize) -> Vec<GuestGf128> {
+pub(crate) fn mask_linear_weights_for_eval(r: &[GuestGf128], degree: usize) -> Vec<GuestGf128> {
     let n = r.len();
     let stride = degree + 1;
     let mut w = vec![GuestGf128::ZERO; n * stride];
@@ -197,9 +195,9 @@ fn mask_linear_weights_for_eval(r: &[GuestGf128], degree: usize) -> Vec<GuestGf1
 
 #[derive(Clone, Debug)]
 pub(crate) struct GuestZkSmallLinearClaim {
-    offset: usize,
-    weights: Vec<GuestGf128>,
-    value: GuestGf128,
+    pub(crate) offset: usize,
+    pub(crate) weights: Vec<GuestGf128>,
+    pub(crate) value: GuestGf128,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -241,40 +239,52 @@ impl ZkLin {
 }
 
 #[inline(never)]
-fn simplify_arena_tail(arena: &mut Vec<(u32, GuestGf128)>, start: usize) -> u32 {
-    let slice = &mut arena[start..];
-    if slice.len() > 1 {
+fn simplify_arena_tail(
+    arena_slots: &mut Vec<u32>,
+    arena_weights: &mut Vec<GuestGf128>,
+    start: usize,
+) -> u32 {
+    let slots = &mut arena_slots[start..];
+    let weights = &mut arena_weights[start..];
+    let n = slots.len();
+    if n > 1 {
         // Small insertion sort by slot avoids pulling in 3+ KiB of `core::slice::sort`
         // (quicksort/heapsort/ipnsort) in bare-metal RV64I verifier builds.
-        for i in 1..slice.len() {
-            if slice[i - 1].0 > slice[i].0 {
-                let cur = slice[i];
+        for i in 1..n {
+            if slots[i - 1] > slots[i] {
+                let cur_s = slots[i];
+                let cur_w = weights[i];
                 let mut j = i;
-                while j > 0 && slice[j - 1].0 > cur.0 {
-                    slice[j] = slice[j - 1];
+                while j > 0 && slots[j - 1] > cur_s {
+                    slots[j] = slots[j - 1];
+                    weights[j] = weights[j - 1];
                     j -= 1;
                 }
-                slice[j] = cur;
+                slots[j] = cur_s;
+                weights[j] = cur_w;
             }
         }
     }
     let mut write = 0usize;
-    for read in 0..slice.len() {
-        let (s, w) = slice[read];
+    for read in 0..n {
+        let s = slots[read];
+        let w = weights[read];
         if w.is_zero() {
             continue;
         }
-        if write > 0 && slice[write - 1].0 == s {
-            slice[write - 1].1 += w;
-            if slice[write - 1].1.is_zero() {
+        if write > 0 && slots[write - 1] == s {
+            weights[write - 1] += w;
+            if weights[write - 1].is_zero() {
                 write -= 1;
             }
         } else {
-            slice[write] = (s, w);
+            slots[write] = s;
+            weights[write] = w;
             write += 1;
         }
     }
-    arena.truncate(start + write);
+    arena_slots.truncate(start + write);
+    arena_weights.truncate(start + write);
     write as u32
 }
 
@@ -360,7 +370,7 @@ fn verify_weighted_2d(
     let rs = GuestBinaryRsCode::new(log_r, log_block);
 
     let u_row_len = if log_k == 0 { 1 } else { 3 };
-    let (v_fold, zeta, eta, r_c, sc_opt) = if log_k == 0 {
+    let (target_inner, zeta, eta, r_c, sc_opt) = if log_k == 0 {
         if proof.col_sc.is_some() {
             return Err("ZkSmallVectorPcs unexpected col_sc for log_k == 0");
         }
@@ -388,16 +398,13 @@ fn verify_weighted_2d(
             transcript,
         )
         .ok_or("ZkSmallVectorPcs col sumcheck failed")?;
-        transcript.absorb_gf128(b"zk-small-geval", sc.g_eval);
-        let v_fold = masked_final + rho * sc.g_eval;
         let lambda_g = transcript.challenge_gf128();
         transcript.absorb_gf128(b"zk-small-su", proof.s_u);
-        transcript.absorb_gf128(b"zk-small-sug", sc.s_ug);
         let zeta = transcript.challenge_nonzero();
         transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
         transcript.absorb_gf128_slice(b"zk-small-zg", &sc.z_g);
         let eta = transcript.challenge_gf128();
-        (v_fold, zeta, eta, r_c, Some((sc, lambda_g)))
+        (masked_final + lambda_g * sc.g_sum, zeta, eta, r_c, Some((sc, rho, lambda_g)))
     };
 
     let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
@@ -414,56 +421,148 @@ fn verify_weighted_2d(
     let eq_rc = eq_table(&r_c);
     let w_fold = build_w_fold(&eq_rc);
     let got_inner = dot(&proof.m_masked[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], &w_fold);
-    if got_inner != v_fold + zeta * proof.s_u {
-        return Err("ZkSmallVectorPcs inner product mismatch");
-    }
 
     let z_comb_buf: Vec<GuestGf128>;
-    let z_slice: &[GuestGf128] = if let Some((sc, lambda_g)) = sc_opt {
+    let z_slice: &[GuestGf128] = if let Some((sc, rho, lambda_g)) = sc_opt {
         let w_gsum = mask_linear_weights_for_sum(log_k, 2);
         let w_geval = mask_linear_weights_for_eval(&r_c, 2);
         let mut w_g = Vec::with_capacity(w_gsum.len());
-        for (&a, &b) in w_gsum.iter().zip(&w_geval) {
-            let mut lb = b;
-            crate::sys_gf128_mul(&mut lb.0, &lambda_g.0);
-            w_g.push(a + lb);
+        for (&ws, &we) in w_gsum.iter().zip(&w_geval) {
+            let mut ls = ws;
+            crate::sys_gf128_mul(&mut ls.0, &lambda_g.0);
+            let mut re = we;
+            crate::sys_gf128_mul(&mut re.0, &rho.0);
+            w_g.push(ls + re);
         }
-        let v_g = sc.g_sum + lambda_g * sc.g_eval;
         let got_g = dot(&sc.z_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()], &w_g);
-        if got_g != v_g + zeta * sc.s_ug {
-            return Err("ZkSmallVectorPcs mask inner product mismatch");
+        if got_inner + got_g != target_inner + zeta * proof.s_u {
+            return Err("ZkSmallVectorPcs combined inner product mismatch");
         }
-        let mut zc = Vec::with_capacity(r);
-        for i in 0..r {
+        let mut zc = vec![GuestGf128::ZERO; r];
+        let eta16 = [eta.0; 16];
+        let mut prod16 = [[0u64; 2]; 16];
+        let mut i = 0usize;
+        while i + 16 <= r {
+            unsafe {
+                crate::sys_gf128_mul16_ptr(
+                    prod16.as_mut_ptr(),
+                    sc.z_g.as_ptr().add(i) as *const [u64; 2],
+                    eta16.as_ptr(),
+                );
+            }
+            for j in 0..16 {
+                zc[i + j] = proof.m_masked[i + j] + GuestGf128(prod16[j]);
+            }
+            i += 16;
+        }
+        while i < r {
             let mut ez = sc.z_g[i];
             crate::sys_gf128_mul(&mut ez.0, &eta.0);
-            zc.push(proof.m_masked[i] + ez);
+            zc[i] = proof.m_masked[i] + ez;
+            i += 1;
         }
         z_comb_buf = zc;
         &z_comb_buf
     } else {
+        if got_inner != target_inner + zeta * proof.s_u {
+            return Err("ZkSmallVectorPcs inner product mismatch");
+        }
         &proof.m_masked
     };
 
     let cw_vals = rs.eval_at_queries(z_slice, &queries);
-    for (i, &cw_q) in cw_vals.iter().enumerate() {
-        let m_row = &proof.m_openings[i * k..(i + 1) * k];
-        let u_row = &proof.u_openings[i * u_row_len..(i + 1) * u_row_len];
-        let m_fold_q = dot(m_row, &eq_rc);
-        let mut z_um = u_row[0];
-        crate::sys_gf128_mul(&mut z_um.0, &zeta.0);
-        let rhs = if sc_opt.is_some() {
-            let mut z_ug = u_row[2];
-            crate::sys_gf128_mul(&mut z_ug.0, &zeta.0);
-            let mut rhs_g = u_row[1] + z_ug;
-            crate::sys_gf128_mul(&mut rhs_g.0, &eta.0);
-            (m_fold_q + z_um) + rhs_g
-        } else {
-            m_fold_q + z_um
-        };
-        if cw_q != rhs {
-            return Err("ZkSmallVectorPcs RS consistency check failed");
+    let nq = cw_vals.len();
+    let mut m_folds = vec![GuestGf128::ZERO; nq];
+    if k == 1 {
+        m_folds.copy_from_slice(&proof.m_openings[..nq]);
+    } else if k == 8 {
+        let mut eq2 = [[0u64; 2]; 16];
+        for j in 0..8 {
+            eq2[j] = eq_rc[j].0;
+            eq2[8 + j] = eq_rc[j].0;
         }
+        let mut prod16 = [[0u64; 2]; 16];
+        let mut i = 0usize;
+        while i + 2 <= nq {
+            unsafe {
+                crate::sys_gf128_mul16_ptr(
+                    prod16.as_mut_ptr(),
+                    proof.m_openings.as_ptr().add(i * 8) as *const [u64; 2],
+                    eq2.as_ptr(),
+                );
+            }
+            let mut s0 = [0u64; 2];
+            let mut s1 = [0u64; 2];
+            for j in 0..8 {
+                s0[0] ^= prod16[j][0];
+                s0[1] ^= prod16[j][1];
+                s1[0] ^= prod16[8 + j][0];
+                s1[1] ^= prod16[8 + j][1];
+            }
+            m_folds[i] = GuestGf128(s0);
+            m_folds[i + 1] = GuestGf128(s1);
+            i += 2;
+        }
+        while i < nq {
+            m_folds[i] = dot(&proof.m_openings[i * 8..(i + 1) * 8], &eq_rc);
+            i += 1;
+        }
+    } else {
+        for (i, dst) in m_folds.iter_mut().enumerate() {
+            *dst = dot(&proof.m_openings[i * k..(i + 1) * k], &eq_rc);
+        }
+    }
+
+    let zeta16 = [zeta.0; 16];
+    let eta16 = [eta.0; 16];
+    let mut in_a = [[0u64; 2]; 16];
+    let mut prod_a = [[0u64; 2]; 16];
+    let mut in_b = [[0u64; 2]; 16];
+    let mut prod_b = [[0u64; 2]; 16];
+    let mut base = 0usize;
+    while base < nq {
+        let cnt = (nq - base).min(16);
+        for j in 0..cnt {
+            in_a[j] = proof.u_openings[(base + j) * u_row_len].0;
+        }
+        for j in cnt..16 {
+            in_a[j] = [0, 0];
+        }
+        unsafe {
+            crate::sys_gf128_mul16_ptr(prod_a.as_mut_ptr(), in_a.as_ptr(), zeta16.as_ptr());
+        }
+        if sc_opt.is_some() {
+            for j in 0..cnt {
+                in_b[j] = proof.u_openings[(base + j) * u_row_len + 2].0;
+            }
+            for j in cnt..16 {
+                in_b[j] = [0, 0];
+            }
+            unsafe {
+                crate::sys_gf128_mul16_ptr(prod_b.as_mut_ptr(), in_b.as_ptr(), zeta16.as_ptr());
+            }
+            for j in 0..cnt {
+                let u1 = proof.u_openings[(base + j) * u_row_len + 1].0;
+                in_b[j] = [u1[0] ^ prod_b[j][0], u1[1] ^ prod_b[j][1]];
+            }
+            unsafe {
+                crate::sys_gf128_mul16_ptr(prod_b.as_mut_ptr(), in_b.as_ptr(), eta16.as_ptr());
+            }
+            for j in 0..cnt {
+                let rhs = (m_folds[base + j] + GuestGf128(prod_a[j])) + GuestGf128(prod_b[j]);
+                if cw_vals[base + j] != rhs {
+                    return Err("ZkSmallVectorPcs RS consistency check failed");
+                }
+            }
+        } else {
+            for j in 0..cnt {
+                let rhs = m_folds[base + j] + GuestGf128(prod_a[j]);
+                if cw_vals[base + j] != rhs {
+                    return Err("ZkSmallVectorPcs RS consistency check failed");
+                }
+            }
+        }
+        base += cnt;
     }
     Ok(())
 }
@@ -533,7 +632,8 @@ fn verify_sparse_arena_claims(
     cm_m: &Hash,
     log_m: usize,
     claims: &[ZkLin],
-    arena: &[(u32, GuestGf128)],
+    arena_slots: &[u32],
+    arena_weights: &[GuestGf128],
     proof: &GuestZkSmallVectorProof,
     transcript: &mut GuestTranscript,
 ) -> Result<(), &'static str> {
@@ -547,14 +647,17 @@ fn verify_sparse_arena_claims(
     let mut hpos = 0usize;
     let max_slot = m - ZK_SMALL_BLIND_LEN;
     for c in claims {
-        let terms = &arena[c.start as usize..c.start as usize + c.len as usize];
+        let s0 = c.start as usize;
+        let s1 = s0 + c.len as usize;
+        let t_slots = &arena_slots[s0..s1];
+        let t_weights = &arena_weights[s0..s1];
         if hpos + 8 > 256 {
             h.update(&hbuf.0[..hpos]);
             hpos = 0;
         }
-        hbuf.0[hpos..hpos + 8].copy_from_slice(&(terms.len() as u64).to_le_bytes());
+        hbuf.0[hpos..hpos + 8].copy_from_slice(&(t_slots.len() as u64).to_le_bytes());
         hpos += 8;
-        for &(slot, w) in terms {
+        for (&slot, &w) in t_slots.iter().zip(t_weights) {
             if (slot as usize) >= max_slot {
                 return Err("ZkSmallVectorPcs sparse claim slot exceeds m");
             }
@@ -586,9 +689,11 @@ fn verify_sparse_arena_claims(
     let d_mask = d - 1;
     let mut v_comb = GuestGf128::ZERO;
     for (c, &lam) in claims.iter().zip(&lambdas) {
-        let mut prod = c.pub_offset;
-        crate::sys_gf128_mul(&mut prod.0, &lam.0);
-        v_comb += prod;
+        if !c.pub_offset.is_zero() {
+            let mut prod = c.pub_offset;
+            crate::sys_gf128_mul(&mut prod.0, &lam.0);
+            v_comb += prod;
+        }
     }
 
     verify_weighted_2d(
@@ -601,14 +706,22 @@ fn verify_sparse_arena_claims(
         transcript,
         &mut |eq_rc| {
             let mut w_fold = vec![GuestGf128::ZERO; d];
+            let mut b_rows = [0usize; 16];
+            let mut b_lhs = [[0u64; 2]; 16];
+            let mut b_rhs = [[0u64; 2]; 16];
+            let mut b_prod = [[0u64; 2]; 16];
+            let mut b_cnt = 0usize;
             for (c, &lam) in claims.iter().zip(&lambdas) {
                 if lam.is_zero() {
                     continue;
                 }
-                let terms = &arena[c.start as usize..c.start as usize + c.len as usize];
+                let s0 = c.start as usize;
+                let s1 = s0 + c.len as usize;
+                let t_slots = &arena_slots[s0..s1];
+                let t_weights = &arena_weights[s0..s1];
                 let mut last_col = usize::MAX;
                 let mut lam_eq = GuestGf128::ZERO;
-                for &(slot, w) in terms {
+                for (&slot, &w) in t_slots.iter().zip(t_weights) {
                     let su = slot as usize;
                     let col = su >> log_data;
                     let row = su & d_mask;
@@ -620,10 +733,40 @@ fn verify_sparse_arena_claims(
                     if w == GuestGf128::ONE {
                         w_fold[row] += lam_eq;
                     } else {
-                        let mut p = lam_eq;
-                        crate::sys_gf128_mul(&mut p.0, &w.0);
-                        w_fold[row] += p;
+                        b_rows[b_cnt] = row;
+                        b_lhs[b_cnt] = lam_eq.0;
+                        b_rhs[b_cnt] = w.0;
+                        b_cnt += 1;
+                        if b_cnt == 16 {
+                            unsafe {
+                                crate::sys_gf128_mul16_ptr(
+                                    b_prod.as_mut_ptr(),
+                                    b_lhs.as_ptr(),
+                                    b_rhs.as_ptr(),
+                                );
+                            }
+                            for j in 0..16 {
+                                w_fold[b_rows[j]] += GuestGf128(b_prod[j]);
+                            }
+                            b_cnt = 0;
+                        }
                     }
+                }
+            }
+            if b_cnt > 0 {
+                for j in b_cnt..16 {
+                    b_lhs[j] = [0, 0];
+                    b_rhs[j] = [0, 0];
+                }
+                unsafe {
+                    crate::sys_gf128_mul16_ptr(
+                        b_prod.as_mut_ptr(),
+                        b_lhs.as_ptr(),
+                        b_rhs.as_ptr(),
+                    );
+                }
+                for j in 0..b_cnt {
+                    w_fold[b_rows[j]] += GuestGf128(b_prod[j]);
                 }
             }
             w_fold
@@ -632,7 +775,7 @@ fn verify_sparse_arena_claims(
 }
 
 // ============================================================================
-// GuestZkVerifierCtx (bump-arena linear handles, zero Drop glue)
+// GuestZkVerifierCtx (SoA bump-arena linear handles, zero Drop glue)
 // ============================================================================
 
 pub(crate) struct GuestZkVerifierCtx<'a> {
@@ -645,7 +788,8 @@ pub(crate) struct GuestZkVerifierCtx<'a> {
     sc_masked_inits: &'a [GuestGf128],
     next_sc: usize,
     products: &'a [GuestBlindedProductProof],
-    arena: Vec<(u32, GuestGf128)>,
+    arena_slots: Vec<u32>,
+    arena_weights: Vec<GuestGf128>,
     claims: Vec<ZkLin>,
 }
 
@@ -659,13 +803,28 @@ impl<'a> GuestZkVerifierCtx<'a> {
         sc_masked_inits: &'a [GuestGf128],
         products: &'a [GuestBlindedProductProof],
     ) -> Result<Self, &'static str> {
+        let prods_slots = num_prods.checked_mul(6).ok_or("zk_aux num_prods overflow")?;
         let needed = ZK_SMALL_BLIND_LEN
             .checked_add(num_rand_slots)
-            .and_then(|x| x.checked_add(6 * num_prods))
+            .and_then(|x| x.checked_add(prods_slots))
             .ok_or("zk_aux size overflow")?;
-        if !(9..=22).contains(&log_m) || needed > (1usize << log_m) {
+        let expected_m = needed.max(512).next_power_of_two();
+        if !(9..=22).contains(&log_m)
+            || (1usize << log_m) != expected_m
+            || products.len() > num_prods
+        {
             return Err("invalid zk_aux log_m or capacity");
         }
+        let arena_cap = num_rand_slots
+            .saturating_mul(3)
+            .saturating_add(products.len().saturating_mul(16))
+            .max(512)
+            .min(65535);
+        let claims_cap = sc_masked_inits
+            .len()
+            .saturating_add(products.len().saturating_mul(5))
+            .saturating_add(256)
+            .min(8192);
         Ok(Self {
             cm_zk_aux,
             log_m,
@@ -676,8 +835,9 @@ impl<'a> GuestZkVerifierCtx<'a> {
             sc_masked_inits,
             next_sc: 0,
             products,
-            arena: Vec::new(),
-            claims: Vec::new(),
+            arena_slots: Vec::with_capacity(arena_cap),
+            arena_weights: Vec::with_capacity(arena_cap),
+            claims: Vec::with_capacity(claims_cap),
         })
     }
 
@@ -694,10 +854,16 @@ impl<'a> GuestZkVerifierCtx<'a> {
         Ok(start)
     }
 
+    #[inline(always)]
+    fn push_term(&mut self, slot: u32, weight: GuestGf128) {
+        self.arena_slots.push(slot);
+        self.arena_weights.push(weight);
+    }
+
     #[inline(never)]
     fn push_blinded(&mut self, v_blind: GuestGf128, mask_slot: u32) -> ZkLin {
-        let start = self.arena.len() as u32;
-        self.arena.push((mask_slot, GuestGf128::ONE));
+        let start = self.arena_slots.len() as u32;
+        self.push_term(mask_slot, GuestGf128::ONE);
         ZkLin {
             pub_offset: v_blind,
             start,
@@ -718,7 +884,7 @@ impl<'a> GuestZkVerifierCtx<'a> {
 
     #[inline(never)]
     pub(crate) fn lin_comb(&mut self, mut pub_offset: GuestGf128, pairs: &[(ZkLin, GuestGf128)]) -> ZkLin {
-        let start = self.arena.len();
+        let start = self.arena_slots.len();
         let mut non_empty = 0usize;
         for &(lin, k) in pairs {
             if k.is_zero() {
@@ -730,7 +896,8 @@ impl<'a> GuestZkVerifierCtx<'a> {
                     non_empty += 1;
                     let lstart = lin.start as usize;
                     let lend = lstart + lin.len as usize;
-                    self.arena.extend_from_within(lstart..lend);
+                    self.arena_slots.extend_from_within(lstart..lend);
+                    self.arena_weights.extend_from_within(lstart..lend);
                 }
             } else {
                 let mut po = lin.pub_offset;
@@ -740,17 +907,18 @@ impl<'a> GuestZkVerifierCtx<'a> {
                     non_empty += 1;
                     let lstart = lin.start as usize;
                     for idx in lstart..lstart + lin.len as usize {
-                        let (s, mut w) = self.arena[idx];
+                        let s = self.arena_slots[idx];
+                        let mut w = self.arena_weights[idx];
                         crate::sys_gf128_mul(&mut w.0, &k.0);
-                        self.arena.push((s, w));
+                        self.push_term(s, w);
                     }
                 }
             }
         }
         let len = if non_empty <= 1 {
-            (self.arena.len() - start) as u32
+            (self.arena_slots.len() - start) as u32
         } else {
-            simplify_arena_tail(&mut self.arena, start)
+            simplify_arena_tail(&mut self.arena_slots, &mut self.arena_weights, start)
         };
         ZkLin {
             pub_offset,
@@ -789,6 +957,9 @@ impl<'a> GuestZkVerifierCtx<'a> {
         transcript: &mut GuestTranscript,
     ) -> Result<ZkLin, &'static str> {
         let num_vars = r_out.len();
+        if num_vars == 0 {
+            return Err("ZK sumcheck num_vars must be >= 1");
+        }
         if self.next_sc >= self.sc_masked_inits.len() {
             return Err("missing sc_masked_init entry");
         }
@@ -800,17 +971,19 @@ impl<'a> GuestZkVerifierCtx<'a> {
         let rho = transcript.challenge_nonzero();
         transcript.absorb_gf128(b"zk-sc-init", masked_init);
 
-        let start = self.arena.len();
-        let lstart = init_lin.start as usize;
-        for idx in lstart..lstart + init_lin.len as usize {
-            self.arena.push(self.arena[idx]);
+        let start = self.arena_slots.len();
+        if init_lin.len > 0 {
+            let lstart = init_lin.start as usize;
+            let lend = lstart + init_lin.len as usize;
+            self.arena_slots.extend_from_within(lstart..lend);
+            self.arena_weights.extend_from_within(lstart..lend);
         }
         if num_vars > 0 {
             for j in 1..=degree {
-                self.arena.push(((mask_slot + j) as u32, rho));
+                self.push_term((mask_slot + j) as u32, rho);
             }
         }
-        let slen = simplify_arena_tail(&mut self.arena, start);
+        let slen = simplify_arena_tail(&mut self.arena_slots, &mut self.arena_weights, start);
         self.claims.push(ZkLin {
             pub_offset: init_lin.pub_offset + masked_init,
             start: start as u32,
@@ -827,14 +1000,14 @@ impl<'a> GuestZkVerifierCtx<'a> {
         .ok_or("masked sumcheck round verification failed")?;
 
         let eval_w = mask_linear_weights_for_eval(r_out, degree);
-        let rstart = self.arena.len();
+        let rstart = self.arena_slots.len();
         for (i, &w) in eval_w.iter().enumerate() {
             let rw = rho * w;
             if !rw.is_zero() {
-                self.arena.push(((mask_slot + i) as u32, rw));
+                self.push_term((mask_slot + i) as u32, rw);
             }
         }
-        let rlen = (self.arena.len() - rstart) as u32;
+        let rlen = (self.arena_slots.len() - rstart) as u32;
         Ok(ZkLin {
             pub_offset: masked_final,
             start: rstart as u32,
@@ -922,33 +1095,35 @@ impl<'a> GuestZkVerifierCtx<'a> {
         self.assert_eq(a_lin, a_handle);
         self.assert_eq(b_lin, b_handle);
 
-        let s1 = self.arena.len() as u32;
-        self.arena
-            .extend_from_slice(&[(off, e), (off + 3, GuestGf128::ONE)]);
+        let s1 = self.arena_slots.len() as u32;
+        self.arena_slots.extend_from_slice(&[off, off + 3]);
+        self.arena_weights
+            .extend_from_slice(&[e, GuestGf128::ONE]);
         self.claims.push(ZkLin {
             pub_offset: p.z,
             start: s1,
             len: 2,
         });
 
-        let s2 = self.arena.len() as u32;
-        self.arena.extend_from_slice(&[
-            (off + 1, p.z),
-            (off + 2, e),
-            (off + 4, GuestGf128::ONE),
-        ]);
+        let s2 = self.arena_slots.len() as u32;
+        self.arena_slots
+            .extend_from_slice(&[off + 1, off + 2, off + 4]);
+        self.arena_weights
+            .extend_from_slice(&[p.z, e, GuestGf128::ONE]);
         self.claims.push(ZkLin {
             pub_offset: GuestGf128::ZERO,
             start: s2,
             len: 3,
         });
 
-        let s3 = self.arena.len() as u32;
-        self.arena.extend_from_slice(&[
-            (off, p.b_blind),
-            (off + 1, p.a_blind),
-            (off + 2, GuestGf128::ONE),
-            (off + 5, GuestGf128::ONE),
+        let s3 = self.arena_slots.len() as u32;
+        self.arena_slots
+            .extend_from_slice(&[off, off + 1, off + 2, off + 5]);
+        self.arena_weights.extend_from_slice(&[
+            p.b_blind,
+            p.a_blind,
+            GuestGf128::ONE,
+            GuestGf128::ONE,
         ]);
         self.claims.push(ZkLin {
             pub_offset: p.a_blind * p.b_blind + p.c_blind,
@@ -975,7 +1150,8 @@ impl<'a> GuestZkVerifierCtx<'a> {
             &self.cm_zk_aux,
             self.log_m,
             &self.claims,
-            &self.arena,
+            &self.arena_slots,
+            &self.arena_weights,
             aux_proof,
             transcript,
         )
@@ -1076,6 +1252,7 @@ pub fn verify_multilinear_zk(
 pub fn mosaic_layout_from_log_bits_zk(
     log_bits_list: &[usize],
 ) -> Result<GuestMosaicLayout, &'static str> {
+    let max_packed_log = LIGERITO_MAX_LOG_SIZE.min((usize::BITS as usize) - 2);
     let base = GuestMosaicLayout::from_log_bits(log_bits_list)?;
     let cursor_words: usize = base
         .components
@@ -1083,20 +1260,79 @@ pub fn mosaic_layout_from_log_bits_zk(
         .map(|c| c.word_offset + (1usize << (c.log_bits - 7)))
         .max()
         .unwrap_or(0);
-    let mut packed_words = (1usize << base.packed_log_len).max(1usize << LIGERITO_ZK_MIN_LOG_SIZE);
+    let mut packed_log = base.packed_log_len.max(LIGERITO_ZK_MIN_LOG_SIZE);
     loop {
-        let packed_log = crate::field::ctz64(packed_words as u64);
+        if packed_log > max_packed_log {
+            return Err("ZK Mosaic layout exceeds max_packed_log");
+        }
         let cfg = ligerito_config_for_log_size_zk(packed_log)?;
+        let packed_words = 1usize << packed_log;
         let blind_words = LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);
-        if cursor_words + blind_words <= packed_words {
+        if cursor_words.saturating_add(blind_words) <= packed_words {
             return Ok(GuestMosaicLayout {
                 components: base.components,
                 total_log_bits: packed_log + 7,
                 packed_log_len: packed_log,
             });
         }
-        packed_words <<= 1;
+        packed_log += 1;
     }
+}
+
+fn guest_zk_aux_budget(
+    log_cycles: usize,
+    ram_addr_bits: usize,
+    bc_addr_bits: usize,
+    coproc: GuestCoprocLayout,
+    layout: &GuestMosaicLayout,
+) -> (usize, usize) {
+    let n = log_cycles;
+    let ram_d = ram_addr_bits / 4;
+    let bc_d = bc_addr_bits / 4;
+    let mut rand = 512
+        + (76 + ram_d + bc_d) * n
+        + 3 * (ram_addr_bits + bc_addr_bits)
+        + 3 * (layout.total_log_bits + layout.packed_log_len);
+    let mut prods = 40 + 4 * ram_d + 4 * bc_d;
+    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 8 * l + 32, l + 4) };
+    if let Some(ml) = coproc.muldiv_log_rows {
+        let (r0, p0) = gp_cost(n);
+        let (r1, p1) = gp_cost(ml);
+        rand += r0 + r1 + 4 * ml + 224;
+        prods += p0 + p1 + 4;
+    }
+    let mut any_coproc = false;
+    for (opt_l, in_b, out_b) in [
+        (coproc.sha256_log_rows, 4usize, 2usize),
+        (coproc.keccak_log_rows, 5usize, 5usize),
+        (coproc.gf128_log_rows, 2usize, 1usize),
+        (coproc.gf128_dot_log_rows, 7usize, 1usize),
+        (coproc.gf128_mul16_log_rows, 6usize, 5usize),
+        (coproc.mul32_8_log_rows, 3usize, 3usize),
+        (coproc.ntt_bfly8_log_rows, 4usize, 3usize),
+        (coproc.blake3_log_rows, 4usize, 3usize),
+        (coproc.uint256_log_rows, 4usize, 2usize),
+        (coproc.m31_mul8_log_rows, 3usize, 2usize),
+    ] {
+        if let Some(pl) = opt_l {
+            any_coproc = true;
+            let (ri, pi) = gp_cost(pl + in_b);
+            let (ro, po) = gp_cost(pl + out_b);
+            rand += ri + ro + 4 * pl + 320;
+            prods += pi + po + 6;
+        }
+    }
+    if any_coproc {
+        let (r, p) = gp_cost(n);
+        rand += 2 * r;
+        prods += 2 * p + 18;
+    }
+    if let Some(mc_l) = coproc.mem_cont_log_rows {
+        let (r, p) = gp_cost(mc_l);
+        rand += 2 * r + (3 * ram_d + 24) * mc_l + (2 * ram_d + 6) * n + 16 * ram_d + 384;
+        prods += 2 * p + 8 * ram_d + 24;
+    }
+    (rand, prods)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2167,7 +2403,7 @@ pub(crate) fn verify_grand_product_zk(
     transcript: &mut GuestTranscript,
 ) -> Result<(ZkLin, ZkLin), &'static str> {
     let n = proof.log_len;
-    if n == 0 || n > 28 || n != expected_log_len || r_out.len() != n || proof.layers.len() != n - 1 {
+    if n == 0 || n > 35 || n != expected_log_len || r_out.len() != n || proof.layers.len() != n - 1 {
         return Err("grand product log_len/layers mismatch");
     }
     let root_lin = zk.unblind_wire(proof.root_prod, b"gkr-root", transcript)?;
@@ -2185,7 +2421,7 @@ pub(crate) fn verify_grand_product_zk(
         ],
     );
 
-    let mut r_prime = [GuestGf128::ZERO; 28];
+    let mut r_prime = [GuestGf128::ZERO; 35];
     for (idx, lp) in proof.layers.iter().enumerate() {
         let k = idx + 1;
         let flin =
@@ -2237,7 +2473,7 @@ fn verify_muldiv_zk(
     transcript: &mut GuestTranscript,
 ) -> Result<ZkLin, &'static str> {
     let log_rows = proof.log_rows;
-    if !(4..=24).contains(&log_rows) || r_bus_bit.len() != 6 {
+    if !(4..=27).contains(&log_rows) || r_bus_bit.len() != 6 {
         return Err("invalid MulDiv log_rows or r_bus_bit");
     }
     let mut outer = SpartanOuterZkResult::default();
@@ -2340,10 +2576,10 @@ fn verify_coproc_half_bus_zk(
         kind.in_log_beats()
     };
     let total_log = log_beats + log_rows;
-    if total_log > 28 {
+    if total_log > 35 {
         return Err("coproc half bus log_len out of range");
     }
-    let mut r_gp_leaf = [GuestGf128::ZERO; 28];
+    let mut r_gp_leaf = [GuestGf128::ZERO; 35];
     let (v_gp_leaf_lin, gp_root_lin) = verify_grand_product_zk(
         total_log,
         &half.gp_proof,
@@ -2351,7 +2587,7 @@ fn verify_coproc_half_bus_zk(
         &mut r_gp_leaf[..total_log],
         transcript,
     )?;
-    let mut r_leaf_prime = [GuestGf128::ZERO; 28];
+    let mut r_leaf_prime = [GuestGf128::ZERO; 35];
     let (leaf_en_lin, leaf_h_lin) = verify_bus_leaf_zk(
         &r_gp_leaf[..total_log],
         v_gp_leaf_lin,
@@ -3351,6 +3587,11 @@ pub(crate) fn verify_magnetar_zk_with_hook(
     let layout = magnetar_mosaic_layout_zk(n, ram_addr_bits, bc_addr_bits, coproc_layout)?;
     if proof.commitment.log_size != layout.packed_log_len {
         return Err("commitment log_size does not match ZK layout");
+    }
+    let (exp_rand, exp_prods) =
+        guest_zk_aux_budget(n, ram_addr_bits, bc_addr_bits, coproc_layout, &layout);
+    if proof.zk_num_rand_slots != exp_rand || proof.zk_num_prods != exp_prods {
+        return Err("zk_aux budget does not match public shape");
     }
 
     let mut zk = GuestZkVerifierCtx::new(

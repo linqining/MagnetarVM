@@ -332,15 +332,17 @@ pub(crate) fn prove_shift_router_inner(
     });
 
     // Round 0 fused on the fly (with zero-skip on non-shift pairs + mul_x evaluation!)
-    let (p0_0, px_0, px1_0, pinf_0) = (0..half0)
+    let nc0 = half0.div_ceil(1024);
+    let (p0_0, px_0, px1_0, pinf_0) = (0..nc0)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(half0);
             let mut s0 = Gf128::ZERO;
             let mut sx = Gf128::ZERO;
             let mut sx1 = Gf128::ZERO;
             let mut sinf = Gf128::ZERO;
-            for i in chunk {
+            for i in start..end {
                 let m0 = mpc[2 * i] as usize;
                 let m1 = mpc[2 * i + 1] as usize;
                 let l0 = rom_qlo[m0];
@@ -445,10 +447,10 @@ pub(crate) fn prove_shift_router_inner(
             (s0, sx, sx1, sinf)
         };
         let (p0, px, px1, pinf) = if half >= 4096 {
-            (0..half)
+            let nc = half.div_ceil(1024);
+            (0..nc)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|c| eval_c(c[0]..c[c.len() - 1] + 1))
+                .map(|ci| eval_c(ci * 1024..((ci + 1) * 1024).min(half)))
                 .reduce(
                     || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
                     |(a0, a1, a2, a3), (b0, b1, b2, b3)| (a0 + b0, a1 + b1, a2 + b2, a3 + b3),
@@ -868,12 +870,14 @@ pub(crate) fn prove_store_router_inner(
     let mut eq_cyc = eq_table(&r_st_cyc);
 
     // Evaluate `Inc_ram(r_st_bit, r_st_cyc)`
-    let inc_ram_eval = (0..t)
+    let nc_t = t.div_ceil(1024);
+    let inc_ram_eval = (0..nc_t)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(t);
             let mut acc = Gf128::ZERO;
-            for j in chunk {
+            for j in start..end {
                 let w = ram_inc[j];
                 if w != 0 {
                     acc += eq_cyc[j] * bit_lut.eval_u64(w);
@@ -898,11 +902,14 @@ pub(crate) fn prove_store_router_inner(
         .collect();
 
     // Accumulate `A_st[u | (sel << 6) | (h << 7) | (off << 9)]` ONLY for active store cycles (`h in 0..4`)!
-    let mut a_st = (0..t)
+    let nc_st = t.div_ceil(16384);
+    let mut a_st = (0..nc_st)
         .into_par_iter()
-        .fold(
-            || vec![Gf128::ZERO; 64 * 2 * 4 * 8],
-            |mut acc, j| {
+        .map(|ci| {
+            let start = ci * 16384;
+            let end = (start + 16384).min(t);
+            let mut acc = vec![Gf128::ZERO; 64 * 2 * 4 * 8];
+            for j in start..end {
                 if let Some(h) = rom_sk[mpc[j] as usize] {
                     let off = ((load_lanes_flags[j] >> 56) & 7) as usize;
                     let slot = (off << 9) | ((h as usize) << 7);
@@ -920,15 +927,13 @@ pub(crate) fn prove_store_router_inner(
                         acc[slot + 64 + b] += w;
                     }
                 }
-                acc
-            },
-        )
+            }
+            acc
+        })
         .reduce(
             || vec![Gf128::ZERO; 64 * 2 * 4 * 8],
             |mut a, b| {
-                for i in 0..a.len() {
-                    a[i] += b[i];
-                }
+                Gf128::xor_assign_slice(&mut a, &b);
                 a
             },
         );
@@ -1042,12 +1047,14 @@ pub(crate) fn prove_store_router_inner(
     }
 
     // Round 0 fused on the fly (skips non-store pairs completely!)
-    let acc0 = (0..half0)
+    let nc_s2 = half0.div_ceil(1024);
+    let acc0 = (0..nc_s2)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(half0);
             let mut acc = [Gf128::ZERO; 6];
-            for i in chunk {
+            for i in start..end {
                 let j0 = 2 * i;
                 let j1 = j0 + 1;
                 let q0 = rom_qst[mpc[j0] as usize];
@@ -1157,10 +1164,10 @@ pub(crate) fn prove_store_router_inner(
             acc
         };
         let acc = if half >= 4096 {
-            (0..half)
+            let nc = half.div_ceil(1024);
+            (0..nc)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|c| eval_c(c[0]..c[c.len() - 1] + 1))
+                .map(|ci| eval_c(ci * 1024..((ci + 1) * 1024).min(half)))
                 .reduce(
                     || [Gf128::ZERO; 6],
                     |mut a, b| {
@@ -1202,13 +1209,15 @@ pub(crate) fn prove_store_router_inner(
 
     // Compute `mem_old_copy(r_u, r_st_cyc_out)` and `rs2_copy(r_u, r_st_cyc_out)` directly!
     let eq_out = eq_table(&r_st_cyc_out);
-    let (v_mem_old, v_rs2) = (0..t)
+    let nc_out = t.div_ceil(1024);
+    let (v_mem_old, v_rs2) = (0..nc_out)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(t);
             let mut m = Gf128::ZERO;
             let mut r = Gf128::ZERO;
-            for j in chunk {
+            for j in start..end {
                 let ew = eq_out[j];
                 m += ew * u_lut.eval_u64(mem_old_copy[j]);
                 r += ew * u_lut.eval_u64(rs2_copy[j]);

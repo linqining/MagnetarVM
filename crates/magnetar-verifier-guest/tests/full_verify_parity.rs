@@ -677,8 +677,6 @@ fn to_guest_small_vec(p: &ZkSmallVectorProof) -> GuestZkSmallVectorProof {
             magnetar_verifier_guest::zk::GuestZkSmallColSumcheck {
                 g_sum: GuestGf128::from_u128(sc.g_sum.0),
                 masked_rounds: to_guest_sc(&sc.masked_rounds),
-                g_eval: GuestGf128::from_u128(sc.g_eval.0),
-                s_ug: GuestGf128::from_u128(sc.s_ug.0),
                 z_g: to_guest_vec(&sc.z_g),
             }
         }),
@@ -2157,4 +2155,289 @@ fn m31_mul8_nonzk_and_zk_guest_parity() {
     let mut bad_zk = zk_proof.clone();
     bad_zk.precompiles.as_mut().unwrap().m31_mul8_proof.as_mut().unwrap().row_w_eval += Gf128::ONE;
     assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &to_guest_magnetar_zk(&bad_zk)).is_err());
+}
+
+#[test]
+fn phase_a_security_audit_regressions() {
+    use magnetar_fast::continuation::{prove_segmented_with_hints, verify_segmented};
+    use magnetar_fast::magnetar::CommittedRom;
+    use magnetar_fast::rv64i::{execute_to_halt_auto_pad, HintTape};
+    use magnetar_verifier_guest::mosaic::GuestMosaicLayout;
+
+    // 1. RV64C 2-byte aligned `rom_base = 0x1002` + exact power-of-two pre-halt cycles (15, 16, 17, 32)
+    //    + continuation window boundary halting at exact cycle `2^4 - 1 = 15`!
+    for nop_count in [13usize, 14, 15, 16, 30, 31] {
+        let rom_base = 0x1002u64;
+        let ram_base = 0x1000_0000u64;
+        let mut words = Vec::with_capacity(nop_count + 2);
+        for _ in 0..nop_count {
+            words.push(enc(Op::Addi, 0, 0, 0, 0, 0));
+        }
+        words.push(enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0));
+        words.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+        let cfg = MachineConfig {
+            entry: rom_base,
+            rom_base,
+            ram_base,
+            ram_size: 1 << 11,
+            stack_top: ram_base + (1 << 11),
+            max_cycles: 512,
+        };
+        let rom = preprocess_rv64i(&ProgramImage::new(rom_base, words), &cfg, 8).unwrap();
+        let init = SparseInitialRam::new();
+        let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+
+        // Single-shot auto-pad prove & host + guest verify
+        let mut hints = HintTape::default();
+        let seg = execute_to_halt_auto_pad(&rom, &init, &mut hints, 512).unwrap();
+        assert!(seg.trace.num_cycles.is_power_of_two());
+        let (proof, _) = prove_magnetar(&rom, seg.trace, Some(&r1cs)).unwrap();
+        verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
+        let g_rom = decode_preprocessed_rom(&encode_preprocessed_rom(&rom)).unwrap();
+        let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+        let g_proof = decode_magnetar_proof(&encode_magnetar_proof(&proof)).unwrap();
+        verify_magnetar_guest(&g_rom, &g_ram, &g_proof).unwrap();
+
+        // Continuation window `2^4 = 16` cycles (hits `SYS_EXIT` landing on last cycle 15!)
+        let mut hints_seg = HintTape::default();
+        let (seg_proof, _) = prove_segmented_with_hints(&rom, &init, &mut hints_seg, 4, 16).unwrap();
+        verify_segmented(&rom, &init, &seg_proof).unwrap();
+
+        // 2. Host & guest `CommittedRomHeader::validate` parity on forged headers
+        if nop_count == 15 {
+            let crom = CommittedRom::from_rom(&rom).unwrap();
+            let mut bad_halt = crom.header.clone();
+            bad_halt.halt_mpc = bad_halt.trap_mpc;
+            assert!(bad_halt.validate().is_err(), "host must reject halt_mpc == trap_mpc");
+
+            let mut bad_ram_base = crom.header.clone();
+            bad_ram_base.ram_base |= 8;
+            assert!(bad_ram_base.validate().is_err(), "host must reject unaligned ram_base");
+
+            let mut bad_rom_base = crom.header.clone();
+            bad_rom_base.rom_base |= 1;
+            assert!(bad_rom_base.validate().is_err(), "host must reject odd rom_base");
+
+            let mut bad_rom_bits = crom.header;
+            bad_rom_bits.rom_addr_bits = 3;
+            assert!(bad_rom_bits.validate().is_err(), "host must reject rom_addr_bits < 4");
+        }
+    }
+
+    // 3. Truncated wire buffer declaring `n_entries = 1 << 24` must return graceful Err (no OOM)
+    let mut trunc_rom = vec![0u8; 48];
+    // Write `n_entries = 1 << 24` at offset 36 (`rom_base(8) + ram_base(8) + ram_bits(4) + 3*mpc(12) + rom_bits(4)`)
+    trunc_rom[36..40].copy_from_slice(&(1u32 << 24).to_le_bytes());
+    assert!(decode_preprocessed_rom(&trunc_rom).is_err());
+
+    // 4. `GuestMosaicLayout::from_log_bits` rejects oversized log_bits without panic/shift-wrap
+    for bad_lb in [6usize, 46, 70] {
+        assert!(GuestMosaicLayout::from_log_bits(&[bad_lb]).is_err());
+    }
+}
+
+#[test]
+fn zk_multilevel_ligerito_and_large_zk_aux_guest_parity() {
+    use magnetar_fast::guest_wire::encode_merge_cont_zk_bytes;
+    use magnetar_fast::magnetar::{committed_rom_digest, CommittedRom};
+    use magnetar_fast::rng::ZkRng;
+    use magnetar_fast::rv64i::{build_dual_cpu_r1cs, execute_to_halt_auto_pad, HintTape};
+    use magnetar_fast::tree_recursion::{
+        prove_committed_magnetar_zk_with_rom_commitment, verify_committed_magnetar_zk_with_rom_header,
+        ContinuationStatement,
+    };
+    use magnetar_spec::syscall::{
+        SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL, SYS_GF128_MUL16, SYS_HINT,
+        SYS_SHA256_COMPRESS,
+    };
+    use magnetar_verifier_guest::mem_cont::execute_cont_recursion_zk_from_reader;
+    use magnetar_verifier_guest::proof_types::WireReader;
+
+    // Build a 2^16-cycle ROM exercising Sha256 + Gf128 + Gf128Dot + Gf128Mul16 so that:
+    // - `commitment.log_size >= 18` -> `steps >= 2` (multi-level ZK Ligerito recursion!)
+    // - `zk_aux_log_m >= 13` -> `zk_small_dims` `(10, 9, log_m - 9)` branch!
+    let rom_base = 0x20000u64;
+    let ram_base = 0x1000_0000u64;
+    let ram_addr_bits = 20;
+    let mut prog = vec![
+        enc(Op::Lui, 6, 0, 0, ram_base as i64, 0),
+        enc(Op::Addi, 8, 0, 0, 380, 0),
+    ];
+    let loop_idx = prog.len();
+    for sys in [
+        SYS_SHA256_COMPRESS,
+        SYS_GF128_MUL,
+        SYS_GF128_DOT16,
+        SYS_GF128_MUL16,
+    ] {
+        prog.push(enc(Op::Addi, 10, 6, 0, 256, 0));
+        prog.push(enc(Op::Addi, 11, 6, 0, 512, 0));
+        prog.push(enc(Op::Addi, 12, 6, 0, 1024, 0));
+        prog.push(enc(Op::Addi, 17, 0, 0, sys as i64, 0));
+        prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+    }
+    prog.push(enc(Op::Addi, 8, 8, 0, -1, 0));
+    let br_off = ((loop_idx as i64) - (prog.len() as i64)) * 4;
+    prog.push(enc(Op::Bne, 0, 8, 0, br_off, 0));
+    for i in 0..4 {
+        prog.push(enc(Op::Addi, 10, 0, 0, 0, 0));
+        prog.push(enc(Op::Addi, 17, 0, 0, SYS_HINT as i64, 0));
+        prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+        prog.push(enc(Op::Sd, 0, 6, 10, i * 8, 0));
+    }
+    prog.push(enc(Op::Addi, 10, 6, 0, 0, 0));
+    prog.push(enc(Op::Addi, 17, 0, 0, SYS_COMMIT as i64, 0));
+    prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+    prog.push(enc(Op::Addi, 10, 0, 0, 0, 0));
+    prog.push(enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0));
+    prog.push(enc(Op::Ecall, 0, 0, 0, 0, 0));
+
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << (ram_addr_bits + 3),
+        stack_top: ram_base + (1 << (ram_addr_bits + 3)),
+        max_cycles: 1 << 18,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, ram_addr_bits).unwrap();
+    let crom = CommittedRom::from_rom(&rom).unwrap();
+    let init_ram = SparseInitialRam::new();
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+    let rom_d = committed_rom_digest(&crom.header);
+    let ram_d = init_ram.digest(ram_addr_bits);
+
+    let mk_stmt = |idx: u64, start_d: [u8; 32], end_d: [u8; 32], start_mpc: u32, next_mpc: u32| {
+        ContinuationStatement {
+            leaf_verifier_rom_digest: rom_d,
+            leaf_verifier_init_ram_digest: ram_d,
+            verifier_rom_digest: rom_d,
+            verifier_init_ram_digest: ram_d,
+            app_rom_digest: [0x11; 32],
+            app_init_ram_digest: [0x22; 32],
+            window_log_cycles: 5,
+            total_segments: 2,
+            start_seg_idx: idx,
+            end_seg_idx: idx + 1,
+            start_mpc,
+            final_mpc: next_mpc,
+            next_mpc,
+            is_finalized: 0,
+            start_regs_digest: start_d,
+            end_regs_digest: end_d,
+            cm_root: [idx as u8 + 1; 32],
+            global_ch_digest: [0x33; 32],
+            read_prod: [1, 0],
+            write_prod: [1, 0],
+            pub_io_digest: if idx == 1 { [0x44; 32] } else { [0; 32] },
+        }
+    };
+    let s0 = mk_stmt(0, [0xaa; 32], [0xbb; 32], 0, 5);
+    let s1 = mk_stmt(1, [0xbb; 32], [0xcc; 32], 5, 9);
+    let mut rng = ZkRng::from_seed([0xA8; 32]);
+    let prove_one = |st: &ContinuationStatement, rng: &mut ZkRng| {
+        let d = st.digest();
+        let words: Vec<u64> = (0..4)
+            .map(|i| u64::from_le_bytes(d[i * 8..(i + 1) * 8].try_into().unwrap()))
+            .collect();
+        let mut ht = HintTape::new(words);
+        let ex = execute_to_halt_auto_pad(&rom, &init_ram, &mut ht, 1 << 18).unwrap();
+        let (p, _) = prove_committed_magnetar_zk_with_rom_commitment(
+            &rom,
+            Some(&crom),
+            ex,
+            Some(&r1cs),
+            rng,
+        )
+        .unwrap();
+        verify_committed_magnetar_zk_with_rom_header(&crom.header, &init_ram, &p, Some(&r1cs))
+            .unwrap();
+        p
+    };
+    let p0 = prove_one(&s0, &mut rng);
+    let p1 = prove_one(&s1, &mut rng);
+    eprintln!(
+        "[multilevel-zk] log_cycles={}, commitment.log_size={}, zk_aux_log_m={}, steps={}",
+        p0.proof.log_cycles,
+        p0.proof.commitment.log_size,
+        p0.proof.zk_aux_log_m,
+        p0.proof.mosaic_zk_proof.ligerito_proof.config.log_dims.len(),
+    );
+    assert!(p0.proof.mosaic_zk_proof.ligerito_proof.config.log_dims.len() >= 2);
+    assert!(p0.proof.zk_aux_log_m >= 13);
+
+    let bytes = encode_merge_cont_zk_bytes(
+        &crom.header,
+        &init_ram,
+        Some((&crom.header, &init_ram)),
+        &s0,
+        &p0,
+        &s1,
+        &p1,
+    );
+    let g_stmt = execute_cont_recursion_zk_from_reader(&mut WireReader::new(&bytes))
+        .expect("guest MergeContZk failed on multilevel Ligerito / large zk_aux");
+    assert_eq!(g_stmt.start_seg_idx, 0);
+    assert_eq!(g_stmt.end_seg_idx, 2);
+
+    // Also run the REAL bare-metal `magnetar-recursion-cont-join-zk-guest` RV64I ELF on `(p0, p1)`!
+    let join_elf_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-join-zk-guest");
+    if join_elf_path.exists() {
+        let join_elf = std::fs::read(&join_elf_path).unwrap();
+        let join_rec =
+            magnetar_fast::tree_recursion::RecursiveProver::from_elf_bytes(&join_elf, 1 << 27)
+                .unwrap();
+        // Rebuild statements bound to `join_rec`'s verifier digests!
+        let mk_bm_stmt = |idx: u64, start_d: [u8; 32], end_d: [u8; 32], start_mpc: u32, next_mpc: u32| {
+            ContinuationStatement {
+                leaf_verifier_rom_digest: rom_d,
+                leaf_verifier_init_ram_digest: ram_d,
+                verifier_rom_digest: join_rec.verifier_rom_digest,
+                verifier_init_ram_digest: join_rec.verifier_init_ram_digest,
+                app_rom_digest: [0x11; 32],
+                app_init_ram_digest: [0x22; 32],
+                window_log_cycles: 5,
+                total_segments: 2,
+                start_seg_idx: idx,
+                end_seg_idx: idx + 1,
+                start_mpc,
+                final_mpc: next_mpc,
+                next_mpc,
+                is_finalized: 0,
+                start_regs_digest: start_d,
+                end_regs_digest: end_d,
+                cm_root: [idx as u8 + 1; 32],
+                global_ch_digest: [0x33; 32],
+                read_prod: [1, 0],
+                write_prod: [1, 0],
+                pub_io_digest: if idx == 1 { [0x44; 32] } else { [0; 32] },
+            }
+        };
+        let bs0 = mk_bm_stmt(0, [0xaa; 32], [0xbb; 32], 0, 5);
+        let bs1 = mk_bm_stmt(1, [0xbb; 32], [0xcc; 32], 5, 9);
+        let bp0 = prove_one(&bs0, &mut rng);
+        let bp1 = prove_one(&bs1, &mut rng);
+        let bm_prover = magnetar_fast::tree_recursion::ContinuationRecursiveProver {
+            lift: magnetar_fast::tree_recursion::RecursiveProver {
+                verifier_rom: rom,
+                verifier_committed_rom: crom,
+                verifier_init_ram: init_ram,
+                verifier_r1cs: r1cs,
+                verifier_rom_digest: rom_d,
+                verifier_init_ram_digest: ram_d,
+                max_cycles: 1 << 18,
+            },
+            join: join_rec,
+        };
+        let (bm_merged, bm_exec) = bm_prover
+            .execute_merge_cont_zk(&bs0, &bp0, &bs1, &bp1)
+            .expect("bare-metal MergeContZk failed on multilevel Ligerito / large zk_aux");
+        assert_eq!(bm_merged.start_seg_idx, 0);
+        assert_eq!(bm_merged.end_seg_idx, 2);
+        eprintln!(
+            "[multilevel-zk] bare-metal MergeContZk PASSED in {} cycles!",
+            bm_exec.trace.executed_cycles
+        );
+    }
 }

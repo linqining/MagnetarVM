@@ -73,6 +73,45 @@ fn pack_lanes(vals: &[u64; 8]) -> [u64; 4] {
 }
 
 impl NttBfly8Event {
+    /// Evaluate 8 lanes of Solinas NTT butterfly, returning `None` if `limb > 1`,
+    /// any `u[i] >= Q_m`, or any `b[i], zeta[i] >= 2^28` (or upper bits `[28..32)` set).
+    #[inline]
+    pub fn try_eval(
+        call_id: u64,
+        u_words: [u64; 4],
+        b_words: [u64; 4],
+        z_words: [u64; 4],
+        limb: u64,
+    ) -> Option<Self> {
+        if limb > 1 {
+            return None;
+        }
+        let q = if limb == 0 { Q0 } else { Q1 };
+        let mut u_out = [0u64; 8];
+        let mut v_out = [0u64; 8];
+        for lane in 0..8 {
+            let u = unpack_lane(&u_words, lane);
+            let b = unpack_lane(&b_words, lane);
+            let z = unpack_lane(&z_words, lane);
+            if u >= q || b >= (1u64 << 28) || z >= (1u64 << 28) {
+                return None;
+            }
+            let v = (b * z) % q;
+            let s = u + v;
+            u_out[lane] = if s >= q { s - q } else { s };
+            v_out[lane] = if u >= v { u - v } else { u + q - v };
+        }
+        Some(Self {
+            call_id,
+            u_words,
+            b_words,
+            z_words,
+            limb,
+            u_out_words: pack_lanes(&u_out),
+            v_out_words: pack_lanes(&v_out),
+        })
+    }
+
     #[inline]
     pub fn eval(
         call_id: u64,
@@ -81,36 +120,23 @@ impl NttBfly8Event {
         z_words: [u64; 4],
         limb: u64,
     ) -> Self {
-        let q = if (limb & 1) == 0 { Q0 } else { Q1 };
-        let mut u_out = [0u64; 8];
-        let mut v_out = [0u64; 8];
-        for lane in 0..8 {
-            let u = unpack_lane(&u_words, lane);
-            let b = unpack_lane(&b_words, lane);
-            let z = unpack_lane(&z_words, lane);
-            let v = (b * z) % q;
-            let s = u + v;
-            u_out[lane] = if s >= q { s - q } else { s };
-            v_out[lane] = if u >= v { u - v } else { u + q - v };
-        }
-        Self {
-            call_id,
-            u_words,
-            b_words,
-            z_words,
-            limb: limb & 1,
-            u_out_words: pack_lanes(&u_out),
-            v_out_words: pack_lanes(&v_out),
-        }
+        Self::try_eval(call_id, u_words, b_words, z_words, limb)
+            .expect("NttBfly8Event::eval: operand or limb out of valid 28-bit range")
     }
 
     #[inline]
-    pub fn from_dma_words(call_id: u64, dma_in: &[u64]) -> Self {
+    pub fn try_from_dma_words(call_id: u64, dma_in: &[u64]) -> Option<Self> {
         let u_words: [u64; 4] = dma_in[0..4].try_into().unwrap();
         let b_words: [u64; 4] = dma_in[4..8].try_into().unwrap();
         let z_words: [u64; 4] = dma_in[8..12].try_into().unwrap();
         let limb = dma_in[12];
-        Self::eval(call_id, u_words, b_words, z_words, limb)
+        Self::try_eval(call_id, u_words, b_words, z_words, limb)
+    }
+
+    #[inline]
+    pub fn from_dma_words(call_id: u64, dma_in: &[u64]) -> Self {
+        Self::try_from_dma_words(call_id, dma_in)
+            .expect("NttBfly8Event::from_dma_words: operand or limb out of valid 28-bit range")
     }
 }
 

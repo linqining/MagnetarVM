@@ -72,14 +72,18 @@ pub fn verify_zk_committed_rom_bundle_bytes(
 }
 
 /// Verify a 120-bit ZK recursive root proof against a succinct verifier `CommittedRomHeader`,
-/// verifier `SparseInitialRam`, and `RecursionStatement`.
+/// verifier `SparseInitialRam`, expected application `(app_rom_digest, app_init_ram_digest)`,
+/// and `RecursionStatement`.
 ///
-/// Checks that `stmt` binds the exact verifier `(rom_hdr, initial_ram)`, verifies the outer
-/// 120-bit ZK proof in `O(1)` ROM cost, confirms `proof.pub_out_words == stmt.digest()`,
-/// and returns the authenticated 32-byte `stmt.folded_io_digest`.
+/// Checks that `stmt` binds both the exact verifier `(rom_hdr, initial_ram)` and the expected
+/// application `(app_rom_digest, app_init_ram_digest)`, verifies the outer 120-bit ZK proof in
+/// `O(1)` ROM cost, confirms `proof.pub_out_words == stmt.digest()`, and returns the authenticated
+/// 32-byte `stmt.folded_io_digest`.
 pub fn verify_recursive_root_zk_bytes(
     verifier_rom_hdr_bytes: &[u8],
     verifier_ram_bytes: &[u8],
+    expected_app_rom_digest: &[u8; 32],
+    expected_app_ram_digest: &[u8; 32],
     stmt_bytes: &[u8],
     proof_bytes: &[u8],
 ) -> Result<[u8; 32], (i32, &'static str)> {
@@ -101,6 +105,15 @@ pub fn verify_recursive_root_zk_bytes(
             "statement verifier_init_ram_digest mismatch",
         ));
     }
+    if stmt.app_rom_digest != *expected_app_rom_digest {
+        return Err((STATUS_VERIFY_FAILED, "statement app_rom_digest mismatch"));
+    }
+    if stmt.app_init_ram_digest != *expected_app_ram_digest {
+        return Err((
+            STATUS_VERIFY_FAILED,
+            "statement app_init_ram_digest mismatch",
+        ));
+    }
 
     verify_committed_magnetar_zk_guest_with_rom_header(&rom_hdr, &ram, &proof)
         .map_err(|e| (STATUS_VERIFY_FAILED, e))?;
@@ -116,14 +129,17 @@ pub fn verify_recursive_root_zk_bytes(
 }
 
 /// Verify a finalized 120-bit ZK continuation recursive root proof in `O(1)` time against
-/// `(leaf_verifier_rom_digest, leaf_verifier_ram_digest, join_verifier_rom_hdr, join_verifier_ram, stmt, root_proof)`.
+/// `(leaf_verifier_rom_digest, leaf_verifier_ram_digest, join_verifier_rom_hdr, join_verifier_ram, expected_app_rom_digest, expected_app_ram_digest, stmt, root_proof)`.
 ///
 /// Returns the authenticated 32-byte `stmt.pub_io_digest` committed by the final halted segment.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_continuation_root_zk_bytes(
     leaf_verifier_rom_digest: &[u8; 32],
     leaf_verifier_ram_digest: &[u8; 32],
     join_verifier_rom_hdr_bytes: &[u8],
     join_verifier_ram_bytes: &[u8],
+    expected_app_rom_digest: &[u8; 32],
+    expected_app_ram_digest: &[u8; 32],
     stmt_bytes: &[u8],
     proof_bytes: &[u8],
 ) -> Result<[u8; 32], (i32, &'static str)> {
@@ -162,6 +178,18 @@ pub fn verify_continuation_root_zk_bytes(
         return Err((
             STATUS_VERIFY_FAILED,
             "continuation join verifier_init_ram_digest mismatch",
+        ));
+    }
+    if stmt.app_rom_digest != *expected_app_rom_digest {
+        return Err((
+            STATUS_VERIFY_FAILED,
+            "continuation app_rom_digest mismatch",
+        ));
+    }
+    if stmt.app_init_ram_digest != *expected_app_ram_digest {
+        return Err((
+            STATUS_VERIFY_FAILED,
+            "continuation app_init_ram_digest mismatch",
         ));
     }
 
@@ -280,18 +308,34 @@ pub unsafe extern "C" fn wasm_verify_recursive_root_zk(
     verifier_rom_hdr_len: usize,
     verifier_ram_ptr: *const u8,
     verifier_ram_len: usize,
+    expected_app_rom_digest_ptr: *const u8,
+    expected_app_ram_digest_ptr: *const u8,
     stmt_ptr: *const u8,
     stmt_len: usize,
     proof_ptr: *const u8,
     proof_len: usize,
     out_folded_io_ptr: *mut u8,
 ) -> i32 {
+    if expected_app_rom_digest_ptr.is_null() || expected_app_ram_digest_ptr.is_null() {
+        return STATUS_BAD_ROM;
+    }
+    let mut app_rom_d = [0u8; 32];
+    let mut app_ram_d = [0u8; 32];
+    app_rom_d.copy_from_slice(slice::from_raw_parts(expected_app_rom_digest_ptr, 32));
+    app_ram_d.copy_from_slice(slice::from_raw_parts(expected_app_ram_digest_ptr, 32));
     let rom_hdr_bytes = slice::from_raw_parts(verifier_rom_hdr_ptr, verifier_rom_hdr_len);
     let ram_bytes = slice::from_raw_parts(verifier_ram_ptr, verifier_ram_len);
     let stmt_bytes = slice::from_raw_parts(stmt_ptr, stmt_len);
     let proof_bytes = slice::from_raw_parts(proof_ptr, proof_len);
 
-    match verify_recursive_root_zk_bytes(rom_hdr_bytes, ram_bytes, stmt_bytes, proof_bytes) {
+    match verify_recursive_root_zk_bytes(
+        rom_hdr_bytes,
+        ram_bytes,
+        &app_rom_d,
+        &app_ram_d,
+        stmt_bytes,
+        proof_bytes,
+    ) {
         Ok(folded_io) => {
             if !out_folded_io_ptr.is_null() {
                 let out = slice::from_raw_parts_mut(out_folded_io_ptr, 32);
@@ -309,7 +353,8 @@ pub unsafe extern "C" fn wasm_verify_recursive_root_zk(
 /// to `out_pub_io_ptr` (if non-null).
 ///
 /// # Safety
-/// `leaf_rom_digest_ptr` and `leaf_ram_digest_ptr` must each point to 32 readable bytes;
+/// `leaf_rom_digest_ptr`, `leaf_ram_digest_ptr`, `expected_app_rom_digest_ptr`, and
+/// `expected_app_ram_digest_ptr` must each point to 32 readable bytes;
 /// all pointer/length pairs must point to valid readable ranges in linear memory;
 /// `out_pub_io_ptr` must be either null or writable for 32 bytes.
 #[no_mangle]
@@ -320,19 +365,29 @@ pub unsafe extern "C" fn wasm_verify_continuation_root_zk(
     join_rom_hdr_len: usize,
     join_ram_ptr: *const u8,
     join_ram_len: usize,
+    expected_app_rom_digest_ptr: *const u8,
+    expected_app_ram_digest_ptr: *const u8,
     stmt_ptr: *const u8,
     stmt_len: usize,
     proof_ptr: *const u8,
     proof_len: usize,
     out_pub_io_ptr: *mut u8,
 ) -> i32 {
-    if leaf_rom_digest_ptr.is_null() || leaf_ram_digest_ptr.is_null() {
+    if leaf_rom_digest_ptr.is_null()
+        || leaf_ram_digest_ptr.is_null()
+        || expected_app_rom_digest_ptr.is_null()
+        || expected_app_ram_digest_ptr.is_null()
+    {
         return STATUS_BAD_ROM;
     }
     let mut leaf_rom_d = [0u8; 32];
     let mut leaf_ram_d = [0u8; 32];
+    let mut app_rom_d = [0u8; 32];
+    let mut app_ram_d = [0u8; 32];
     leaf_rom_d.copy_from_slice(slice::from_raw_parts(leaf_rom_digest_ptr, 32));
     leaf_ram_d.copy_from_slice(slice::from_raw_parts(leaf_ram_digest_ptr, 32));
+    app_rom_d.copy_from_slice(slice::from_raw_parts(expected_app_rom_digest_ptr, 32));
+    app_ram_d.copy_from_slice(slice::from_raw_parts(expected_app_ram_digest_ptr, 32));
     let rom_hdr_bytes = slice::from_raw_parts(join_rom_hdr_ptr, join_rom_hdr_len);
     let ram_bytes = slice::from_raw_parts(join_ram_ptr, join_ram_len);
     let stmt_bytes = slice::from_raw_parts(stmt_ptr, stmt_len);
@@ -343,6 +398,8 @@ pub unsafe extern "C" fn wasm_verify_continuation_root_zk(
         &leaf_ram_d,
         rom_hdr_bytes,
         ram_bytes,
+        &app_rom_d,
+        &app_ram_d,
         stmt_bytes,
         proof_bytes,
     ) {
@@ -474,10 +531,30 @@ mod tests {
             stmt_digest
         );
         assert_eq!(
-            verify_recursive_root_zk_bytes(&rom_hdr_bytes, &ram_bytes, &stmt_bytes, &c_proof_bytes)
-                .unwrap(),
+            verify_recursive_root_zk_bytes(
+                &rom_hdr_bytes,
+                &ram_bytes,
+                &stmt.app_rom_digest,
+                &stmt.app_init_ram_digest,
+                &stmt_bytes,
+                &c_proof_bytes
+            )
+            .unwrap(),
             stmt.folded_io_digest
         );
+
+        // Reject wrong app_rom_digest -> must reject
+        let mut wrong_app_rom = stmt.app_rom_digest;
+        wrong_app_rom[0] ^= 1;
+        assert!(verify_recursive_root_zk_bytes(
+            &rom_hdr_bytes,
+            &ram_bytes,
+            &wrong_app_rom,
+            &stmt.app_init_ram_digest,
+            &stmt_bytes,
+            &c_proof_bytes
+        )
+        .is_err());
 
         // Tamper statement folded_io_digest -> must reject
         let mut bad_stmt = stmt;
@@ -485,6 +562,8 @@ mod tests {
         assert!(verify_recursive_root_zk_bytes(
             &rom_hdr_bytes,
             &ram_bytes,
+            &stmt.app_rom_digest,
+            &stmt.app_init_ram_digest,
             &encode_recursion_statement(&bad_stmt),
             &c_proof_bytes
         )
@@ -496,6 +575,8 @@ mod tests {
         assert!(verify_recursive_root_zk_bytes(
             &rom_hdr_bytes,
             &ram_bytes,
+            &stmt.app_rom_digest,
+            &stmt.app_init_ram_digest,
             &encode_recursion_statement(&zero_stmt),
             &c_proof_bytes
         )
@@ -557,12 +638,27 @@ mod tests {
                 &leaf_ram_d,
                 &rom_hdr_bytes,
                 &ram_bytes,
+                &cstmt.app_rom_digest,
+                &cstmt.app_init_ram_digest,
                 &cstmt_bytes,
                 &cont_proof_bytes,
             )
             .unwrap(),
             cstmt.pub_io_digest
         );
+
+        // Reject wrong app_rom_digest
+        assert!(verify_continuation_root_zk_bytes(
+            &leaf_rom_d,
+            &leaf_ram_d,
+            &rom_hdr_bytes,
+            &ram_bytes,
+            &wrong_app_rom,
+            &cstmt.app_init_ram_digest,
+            &cstmt_bytes,
+            &cont_proof_bytes,
+        )
+        .is_err());
 
         // Reject unfinalized statement
         let mut unfin = cstmt;
@@ -572,6 +668,8 @@ mod tests {
             &leaf_ram_d,
             &rom_hdr_bytes,
             &ram_bytes,
+            &cstmt.app_rom_digest,
+            &cstmt.app_init_ram_digest,
             &magnetar_fast::guest_wire::encode_continuation_statement(&unfin),
             &cont_proof_bytes,
         )
@@ -585,6 +683,8 @@ mod tests {
             &leaf_ram_d,
             &rom_hdr_bytes,
             &ram_bytes,
+            &cstmt.app_rom_digest,
+            &cstmt.app_init_ram_digest,
             &cstmt_bytes,
             &cont_proof_bytes,
         )
@@ -601,6 +701,8 @@ mod tests {
             std::fs::write(p.join("committed_rom_hdr.bin"), &rom_hdr_bytes).unwrap();
             std::fs::write(p.join("committed_rom_expected_digest.bin"), stmt_digest).unwrap();
             std::fs::write(p.join("committed_rom_zk_proof.bin"), &c_proof_bytes).unwrap();
+            std::fs::write(p.join("app_rom_digest.bin"), stmt.app_rom_digest).unwrap();
+            std::fs::write(p.join("app_init_ram_digest.bin"), stmt.app_init_ram_digest).unwrap();
             std::fs::write(p.join("rec_stmt.bin"), &stmt_bytes).unwrap();
             std::fs::write(p.join("rec_expected_folded.bin"), stmt.folded_io_digest).unwrap();
             std::fs::write(p.join("cont_leaf_rom_d.bin"), leaf_rom_d).unwrap();

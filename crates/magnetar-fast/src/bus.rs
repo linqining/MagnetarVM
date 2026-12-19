@@ -197,10 +197,10 @@ pub(crate) fn prove_grand_product_inner(
             };
 
             let (q0, q1, q2) = if half >= 4096 {
-                (0..half)
+                let nc = half.div_ceil(1024);
+                (0..nc)
                     .into_par_iter()
-                    .chunks(1024)
-                    .map(|c| eval_range(c[0]..c[c.len() - 1] + 1))
+                    .map(|ci| eval_range(ci * 1024..((ci + 1) * 1024).min(half)))
                     .reduce(
                         || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
                         |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
@@ -432,14 +432,16 @@ pub(crate) fn prove_bus_leaf_inner(
     let eq_hi0 = eq_table(&rem0[lo_bits0..]);
     let lo_mask0 = (1usize << lo_bits0) - 1;
 
-    let (q0_0, q1_0, q2_0) = (0..half0)
+    let nc0 = half0.div_ceil(1024);
+    let (q0_0, q1_0, q2_0) = (0..nc0)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(half0);
             let mut s0 = Gf128::ZERO;
             let mut s1 = Gf128::ZERO;
             let mut s2 = Gf128::ZERO;
-            for i in chunk {
+            for i in start..end {
                 let e0 = en_bits[2 * i];
                 let e1 = en_bits[2 * i + 1];
                 if e0 == 0 && e1 == 0 {
@@ -532,10 +534,10 @@ pub(crate) fn prove_bus_leaf_inner(
         };
 
         let (q0, q1, q2) = if half >= 4096 {
-            (0..half)
+            let nc = half.div_ceil(1024);
+            (0..nc)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|c| eval_c(c[0]..c[c.len() - 1] + 1))
+                .map(|ci| eval_c(ci * 1024..((ci + 1) * 1024).min(half)))
                 .reduce(
                     || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
                     |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),

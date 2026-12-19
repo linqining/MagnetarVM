@@ -129,7 +129,7 @@ pub fn decode_compressed(inst: u16) -> Result<Instruction, CompressedError> {
                     let nzimm = (u64::from((inst >> 12) & 1) << 9)
                         | (u64::from((inst >> 6) & 1) << 4)
                         | (u64::from((inst >> 5) & 1) << 6)
-                        | (u64::from((inst >> 4) & 0x3) << 7)
+                        | (u64::from((inst >> 3) & 0x3) << 7)
                         | (u64::from((inst >> 2) & 1) << 5);
                     if nzimm == 0 {
                         return Err(CompressedError::Reserved(inst));
@@ -365,5 +365,35 @@ mod tests {
             decode_compressed(0x2003),
             Err(CompressedError::Unsupported(0x2003))
         );
+        assert_eq!(
+            decode_compressed(0x6101),
+            Err(CompressedError::Reserved(0x6101))
+        );
+    }
+
+    #[test]
+    fn exhaustive_c_addi16sp_all_63_nonzero_immediates() {
+        for k in -32i64..=31 {
+            if k == 0 {
+                continue;
+            }
+            let imm = k * 16;
+            let u = (imm as u64) & 0x3ff;
+            // C.ADDI16SP: funct3=011 (15:13), nzimm[9] (12), rd=2 (11:7),
+            // nzimm[4|6|8:7|5] (6:2), op=01 (1:0).
+            let word: u16 = (0b011 << 13)
+                | ((((u >> 9) & 1) as u16) << 12)
+                | (2u16 << 7)
+                | ((((u >> 4) & 1) as u16) << 6)
+                | ((((u >> 6) & 1) as u16) << 5)
+                | ((((u >> 7) & 0x3) as u16) << 3)
+                | ((((u >> 5) & 1) as u16) << 2)
+                | 0b01;
+            let dec = decode_compressed(word).unwrap_or_else(|e| panic!("k={k} ({word:#06x}): {e:?}"));
+            assert_eq!(dec.op, Op::Addi);
+            assert_eq!(dec.rd, 2);
+            assert_eq!(dec.rs1, 2);
+            assert_eq!(dec.imm, imm, "C.ADDI16SP mismatch for k={k} ({word:#06x})");
+        }
     }
 }

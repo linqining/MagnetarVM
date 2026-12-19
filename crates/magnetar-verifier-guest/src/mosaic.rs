@@ -27,10 +27,15 @@ pub struct GuestMosaicLayout {
 
 impl GuestMosaicLayout {
     pub fn from_log_bits(log_bits_list: &[usize]) -> Result<Self, &'static str> {
+        let max_packed_log = crate::ligerito::LIGERITO_MAX_LOG_SIZE.min((usize::BITS as usize) - 2);
+        let max_words = 1usize << max_packed_log;
         let mut order: Vec<(usize, usize)> = Vec::with_capacity(log_bits_list.len());
         for (id, &lb) in log_bits_list.iter().enumerate() {
             if lb < 7 {
                 return Err("component log_bits must be >= 7");
+            }
+            if lb - 7 > max_packed_log {
+                return Err("component log_bits exceeds target address space");
             }
             order.push((id, lb));
         }
@@ -62,18 +67,30 @@ impl GuestMosaicLayout {
 
         for (id, lb) in order {
             let wlen = 1usize << (lb - 7);
-            let aligned = (cursor_words + wlen - 1) & !(wlen - 1);
+            let aligned = cursor_words
+                .checked_add(wlen - 1)
+                .ok_or("Mosaic layout cursor overflow")?
+                & !(wlen - 1);
+            let next_cursor = aligned
+                .checked_add(wlen)
+                .ok_or("Mosaic layout cursor overflow")?;
+            if next_cursor > max_words {
+                return Err("Mosaic layout exceeds max_packed_log");
+            }
             specs[id] = GuestMosaicComponentSpec {
                 id,
                 log_bits: lb,
                 word_offset: aligned,
                 suffix: aligned >> (lb - 7),
             };
-            cursor_words = aligned + wlen;
+            cursor_words = next_cursor;
         }
 
         let packed_words = cursor_words.max(64).next_power_of_two();
         let packed_log_len = crate::field::ctz64(packed_words as u64);
+        if packed_log_len > max_packed_log {
+            return Err("Mosaic packed_log_len exceeds max_packed_log");
+        }
         let total_log_bits = packed_log_len + 7;
 
         Ok(Self {

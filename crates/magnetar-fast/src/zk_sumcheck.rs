@@ -449,12 +449,14 @@ pub const fn zk_small_dims(log_m: usize) -> (usize, usize, usize) {
 }
 
 /// Optional `log_k`-round masked column-folding sumcheck payload (present iff `log_k > 0`).
+///
+/// Note: `g_eval = g_sc(r_c)` is intentionally NOT sent in the proof (which would unmask the folded
+/// inner product `<M(r_c), W(r_c)>` on the secret committed vector). Instead, `rho * g_sc(r_c)` is
+/// combined directly with `<M(r_c), W(r_c)>` and `lambda_g * g_sum` under a single blinding scalar `s_u`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZkSmallColSumcheck {
     pub g_sum: Gf128,
     pub masked_rounds: SumcheckProof,
-    pub g_eval: Gf128,
-    pub s_ug: Gf128,
     pub z_g: Vec<Gf128>,
 }
 
@@ -487,12 +489,40 @@ pub struct ZkSmallVectorProof {
 fn commit_cols_rs(cols: &[Vec<Gf128>], rs: &BinaryRsCode) -> (Vec<Gf128>, MerkleTree) {
     let k = cols.len();
     let n = rs.block_len();
-    let mut cw_rows = vec![Gf128::ZERO; n * k];
-    let mut cw_col = vec![Gf128::ZERO; n];
-    for (c, col) in cols.iter().enumerate() {
-        rs.encode_into(col, &mut cw_col);
-        for q in 0..n {
-            cw_rows[q * k + c] = cw_col[q];
+    let mut cw_rows: Vec<Gf128> = Vec::with_capacity(n * k);
+    unsafe {
+        cw_rows.set_len(n * k);
+    }
+    if k >= 4 {
+        use rayon::prelude::*;
+        let encoded_cols: Vec<Vec<Gf128>> = cols
+            .par_iter()
+            .map(|col| {
+                let mut cw_col = vec![Gf128::ZERO; n];
+                rs.encode_into(col, &mut cw_col);
+                cw_col
+            })
+            .collect();
+        cw_rows
+            .par_chunks_mut(k * 256)
+            .enumerate()
+            .for_each(|(blk, dst_tile)| {
+                let q0 = blk * 256;
+                let rows = dst_tile.len() / k;
+                for c in 0..k {
+                    let src = &encoded_cols[c][q0..q0 + rows];
+                    for (i, &v) in src.iter().enumerate() {
+                        dst_tile[i * k + c] = v;
+                    }
+                }
+            });
+    } else {
+        let mut cw_col = vec![Gf128::ZERO; n];
+        for (c, col) in cols.iter().enumerate() {
+            rs.encode_into(col, &mut cw_col);
+            for q in 0..n {
+                cw_rows[q * k + c] = cw_col[q];
+            }
         }
     }
     let leaf_bytes = k * 16;
@@ -728,18 +758,14 @@ impl ZkSmallVectorPcs {
             let mut c0 = Gf128::ZERO;
             let mut c2 = Gf128::ZERO;
             for p in 0..half {
-                let m0 = &cur_m[2 * p];
-                let m1 = &cur_m[2 * p + 1];
-                let w0 = &cur_w[2 * p];
-                let w1 = &cur_w[2 * p + 1];
-                for j in 0..d {
-                    let a = m0[j];
-                    let b = m1[j];
-                    let u = w0[j];
-                    let v = w1[j];
-                    c0 += a * u;
-                    c2 += (a + b) * (u + v);
-                }
+                let (s0, s2) = Gf128::product2_sum_disjoint(
+                    &cur_m[2 * p],
+                    &cur_m[2 * p + 1],
+                    &cur_w[2 * p],
+                    &cur_w[2 * p + 1],
+                );
+                c0 += s0;
+                c2 += s2;
             }
             let rj = push_masked_product2_round(
                 c0,
@@ -753,14 +779,19 @@ impl ZkSmallVectorPcs {
                 transcript,
             );
 
+            let fx_rj = crate::field::FixedGf128::new(rj);
             let mut next_m = Vec::with_capacity(half);
             let mut next_w = Vec::with_capacity(half);
             for p in 0..half {
                 let mut nm = vec![Gf128::ZERO; d];
                 let mut nw = vec![Gf128::ZERO; d];
+                let m0 = &cur_m[2 * p];
+                let m1 = &cur_m[2 * p + 1];
+                let w0 = &cur_w[2 * p];
+                let w1 = &cur_w[2 * p + 1];
                 for j in 0..d {
-                    nm[j] = cur_m[2 * p][j] + rj * (cur_m[2 * p][j] + cur_m[2 * p + 1][j]);
-                    nw[j] = cur_w[2 * p][j] + rj * (cur_w[2 * p][j] + cur_w[2 * p + 1][j]);
+                    nm[j] = m0[j] + fx_rj.mul(m0[j] + m1[j]);
+                    nw[j] = w0[j] + fx_rj.mul(w0[j] + w1[j]);
                 }
                 next_m.push(nm);
                 next_w.push(nw);
@@ -768,27 +799,22 @@ impl ZkSmallVectorPcs {
             cur_m = next_m;
             cur_w = next_w;
         }
-        let g_eval = g_sc.eval_at(&r_c);
-        transcript.absorb_gf128(b"zk-small-geval", g_eval);
-
         let lambda_g = transcript.challenge_gf128();
         let w_fold = &cur_w[0];
-        let s_u = Gf128::dot(&u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], w_fold);
-
         let w_gsum = Char2MaskPoly::linear_weights_for_sum(log_k, 2);
         let w_geval = Char2MaskPoly::linear_weights_for_eval(&r_c, 2);
         let w_g: Vec<Gf128> = w_gsum
             .iter()
             .zip(&w_geval)
-            .map(|(&a, &b)| a + lambda_g * b)
+            .map(|(&ws, &we)| lambda_g * ws + rho * we)
             .collect();
-        let s_ug = Gf128::dot(
-            &u_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()],
-            &w_g,
-        );
+        let s_u = Gf128::dot(&u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], w_fold)
+            + Gf128::dot(
+                &u_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()],
+                &w_g,
+            );
 
         transcript.absorb_gf128(b"zk-small-su", s_u);
-        transcript.absorb_gf128(b"zk-small-sug", s_ug);
         let zeta = transcript.challenge_nonzero();
 
         let eq_rc = eq_table(&r_c);
@@ -823,8 +849,6 @@ impl ZkSmallVectorPcs {
                 masked_rounds: SumcheckProof {
                     rounds: masked_rounds,
                 },
-                g_eval,
-                s_ug,
                 z_g,
             }),
             s_u,
@@ -1069,12 +1093,9 @@ where
         transcript,
     )
     .ok_or("ZkSmallVectorPcs col sumcheck failed")?;
-    transcript.absorb_gf128(b"zk-small-geval", sc.g_eval);
-    let v_fold = masked_final + rho * sc.g_eval;
 
     let lambda_g = transcript.challenge_gf128();
     transcript.absorb_gf128(b"zk-small-su", proof.s_u);
-    transcript.absorb_gf128(b"zk-small-sug", sc.s_ug);
     let zeta = transcript.challenge_nonzero();
     transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
     transcript.absorb_gf128_slice(b"zk-small-zg", &sc.z_g);
@@ -1114,24 +1135,20 @@ where
         &proof.m_masked[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d],
         &w_fold,
     );
-    if got_inner != v_fold + zeta * proof.s_u {
-        return Err("ZkSmallVectorPcs inner product mismatch");
-    }
 
     let w_gsum = Char2MaskPoly::linear_weights_for_sum(log_k, 2);
     let w_geval = Char2MaskPoly::linear_weights_for_eval(&r_c, 2);
     let w_g: Vec<Gf128> = w_gsum
         .iter()
         .zip(&w_geval)
-        .map(|(&a, &b)| a + lambda_g * b)
+        .map(|(&ws, &we)| lambda_g * ws + rho * we)
         .collect();
-    let v_g = sc.g_sum + lambda_g * sc.g_eval;
     let got_g = Gf128::dot(
         &sc.z_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()],
         &w_g,
     );
-    if got_g != v_g + zeta * sc.s_ug {
-        return Err("ZkSmallVectorPcs mask inner product mismatch");
+    if got_inner + got_g != (masked_final + lambda_g * sc.g_sum) + zeta * proof.s_u {
+        return Err("ZkSmallVectorPcs combined inner product mismatch");
     }
 
     let mut z_comb = proof.m_masked.clone();
@@ -1590,6 +1607,7 @@ impl ZkProverCtx {
         init_lin: &ZkLinear,
         transcript: &mut Transcript,
     ) -> ZkRoundMasker {
+        assert!(num_vars >= 1, "ZK masked sumcheck requires num_vars >= 1");
         debug_assert_eq!(self.eval_lin(init_lin), plain_init);
         let len = num_vars * (degree + 1);
         let mask_slot = self.alloc_rand(len);
@@ -1780,9 +1798,14 @@ impl<'a> ZkVerifierCtx<'a> {
             return Err("zk_aux log_m out of valid range");
         }
         let m = 1usize << log_m;
-        let needed = ZK_SMALL_BLIND_LEN + num_rand_slots + 6 * num_prods;
-        if needed > m {
-            return Err("zk_aux vector capacity smaller than budget");
+        let prods_slots = num_prods.checked_mul(6).ok_or("zk_aux num_prods overflow")?;
+        let needed = ZK_SMALL_BLIND_LEN
+            .checked_add(num_rand_slots)
+            .and_then(|x| x.checked_add(prods_slots))
+            .ok_or("zk_aux capacity overflow")?;
+        let expected_m = needed.max(512).next_power_of_two();
+        if needed > m || m != expected_m || products.len() > num_prods {
+            return Err("zk_aux vector capacity, log_m, or product count mismatch");
         }
         Ok(Self {
             cm_zk_aux,
@@ -1794,13 +1817,16 @@ impl<'a> ZkVerifierCtx<'a> {
             next_sc: 0,
             sc_masked_inits,
             products,
-            claims: Vec::with_capacity(num_prods * 5 + 64),
+            claims: Vec::with_capacity(products.len().saturating_mul(5).saturating_add(64)),
         })
     }
 
     fn alloc_rand(&mut self, count: usize) -> Result<usize, &'static str> {
         let start = self.next_rand;
-        self.next_rand += count;
+        self.next_rand = self
+            .next_rand
+            .checked_add(count)
+            .ok_or("zk_aux rand slot overflow")?;
         if self.next_rand > self.num_rand_slots {
             return Err("zk_aux rand slot budget exceeded");
         }
@@ -1815,6 +1841,9 @@ impl<'a> ZkVerifierCtx<'a> {
         degree: usize,
         transcript: &mut Transcript,
     ) -> Result<(Vec<Gf128>, ZkLinear), &'static str> {
+        if num_vars == 0 {
+            return Err("ZK sumcheck num_vars must be >= 1");
+        }
         if self.next_sc >= self.sc_masked_inits.len() {
             return Err("missing sc_masked_init entry");
         }
@@ -2303,8 +2332,6 @@ mod tests {
         // Tamper every 2D column-sumcheck field and ensure rejection.
         let cases: Vec<Box<dyn Fn(&mut ZkSmallVectorProof)>> = vec![
             Box::new(|p| p.col_sc.as_mut().unwrap().g_sum += Gf128::ONE),
-            Box::new(|p| p.col_sc.as_mut().unwrap().g_eval += Gf128::ONE),
-            Box::new(|p| p.col_sc.as_mut().unwrap().s_ug += Gf128::ONE),
             Box::new(|p| p.col_sc.as_mut().unwrap().z_g[0] += Gf128::ONE),
             Box::new(|p| p.col_sc.as_mut().unwrap().masked_rounds.rounds[0].coeffs[0] += Gf128::ONE),
             Box::new(|p| p.s_u += Gf128::ONE),
@@ -2318,5 +2345,22 @@ mod tests {
             let mut tv = Transcript::new(b"test-2d-small-pcs");
             assert!(verify_sparse_linear_claims(&cm, pcs.log_m, &claims, &bad, &mut tv).is_err());
         }
+
+        // Regression test (ZK-1): 2-column claim `vals[0] + vals[256] == target` (`vals.len() = 257`)
+        // must verify cleanly without revealing `g_eval` or `v_fold`!
+        let mut vals257 = vec![Gf128::ZERO; 257];
+        vals257[0] = Gf128(0xdead_beef_cafe_babe_1234_5678_9abc_def0);
+        vals257[256] = Gf128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let sum257 = vals257[0] + vals257[256];
+        let pcs257 = ZkSmallVectorPcs::commit(&vals257, &mut rng);
+        let claims257 = vec![ZkSparseLinearClaim {
+            terms: vec![(0, Gf128::ONE), (256, Gf128::ONE)],
+            value: sum257,
+        }];
+        let mut pt257 = Transcript::new(b"zk1-reg");
+        let pr257 = pcs257.open_sparse_linear_claims(&claims257, &mut rng, &mut pt257);
+        assert!(pr257.col_sc.is_some());
+        let mut vt257 = Transcript::new(b"zk1-reg");
+        verify_sparse_linear_claims(&pcs257.commitment(), pcs257.log_m, &claims257, &pr257, &mut vt257).unwrap();
     }
 }

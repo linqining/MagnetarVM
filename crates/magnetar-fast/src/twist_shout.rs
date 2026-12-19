@@ -5,7 +5,8 @@
 //! and emit committed bit-polynomial claims directly into `MosaicPCS`.
 
 use crate::field::{
-    eq_eval, eq_table, fold_lsb_in_place, lt_eval, lt_table, mle_eval, ByteBitLut, Gf128,
+    eq_eval, eq_table, eq_table_scaled, eq_table_scaled_into, fold_lsb_in_place, lt_eval,
+    lt_table, mle_eval, ByteBitLut, FixedGf128, Gf128,
 };
 use crate::sparse_ram::{SparseInitialRam, SplitEqLookup};
 use crate::sumcheck::{verify_sumcheck, RoundPoly, SumcheckProof};
@@ -242,15 +243,17 @@ pub(crate) fn prove_onehot_batch_inner(
     let eq_hi0 = eq_table(&rem0[lo_bits0..]);
     let lo_mask0 = (1usize << lo_bits0) - 1;
 
-    let (q0_0, q1_0, q2_0, q3_0) = (0..half0)
+    let nc0 = half0.div_ceil(1024);
+    let (q0_0, q1_0, q2_0, q3_0) = (0..nc0)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(half0);
             let mut s0 = Gf128::ZERO;
             let mut s1 = Gf128::ZERO;
             let mut s2 = Gf128::ZERO;
             let mut s3 = Gf128::ZERO;
-            for i in chunk {
+            for i in start..end {
                 let w = eq_lo0[i & lo_mask0] * eq_hi0[i >> lo_bits0];
                 let mut t0 = Gf128::ZERO;
                 let mut t1 = Gf128::ZERO;
@@ -320,26 +323,66 @@ pub(crate) fn prove_onehot_batch_inner(
     let mut a_arrs: Vec<Vec<Gf128>> = (0..m)
         .map(|comp| {
             let dig = digits[comp];
-            let mut out = vec![Gf128::ZERO; half0];
-            out.par_iter_mut().enumerate().for_each(|(i, dst)| {
-                let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
-                *dst = eq_r_fold[idx];
-            });
+            let mut out: Vec<Gf128> = Vec::with_capacity(half0);
+            unsafe {
+                out.set_len(half0);
+            }
+            if half0 >= 16_384 {
+                out.par_chunks_mut(16_384)
+                    .enumerate()
+                    .for_each(|(ci, chunk)| {
+                        let base = ci * 16_384;
+                        for (k, dst) in chunk.iter_mut().enumerate() {
+                            let i = base + k;
+                            let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
+                            *dst = eq_r_fold[idx];
+                        }
+                    });
+            } else {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
+                    *dst = eq_r_fold[idx];
+                }
+            }
             out
         })
         .collect();
-    let mut lin_arr = vec![Gf128::ZERO; half0];
-    lin_arr.par_iter_mut().enumerate().for_each(|(i, dst)| {
-        let mut acc = Gf128::ZERO;
-        for comp in 0..m {
-            let dig = digits[comp];
-            let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
-            acc += lin_fold_luts[comp * ww + idx];
+    let mut lin_arr: Vec<Gf128> = Vec::with_capacity(half0);
+    unsafe {
+        lin_arr.set_len(half0);
+    }
+    if half0 >= 16_384 {
+        lin_arr
+            .par_chunks_mut(16_384)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                let base = ci * 16_384;
+                for (k, dst) in chunk.iter_mut().enumerate() {
+                    let i = base + k;
+                    let mut acc = Gf128::ZERO;
+                    for comp in 0..m {
+                        let dig = digits[comp];
+                        let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
+                        acc += lin_fold_luts[comp * ww + idx];
+                    }
+                    *dst = acc;
+                }
+            });
+    } else {
+        for (i, dst) in lin_arr.iter_mut().enumerate() {
+            let mut acc = Gf128::ZERO;
+            for comp in 0..m {
+                let dig = digits[comp];
+                let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
+                acc += lin_fold_luts[comp * ww + idx];
+            }
+            *dst = acc;
         }
-        *dst = acc;
-    });
+    }
 
-    // --- Rounds 1..n (Split-Eq in-place folding, 4 muls/comp instead of 6!) ---
+    let fx_lams: Vec<FixedGf128> = lam.iter().map(|&li| FixedGf128::new(li)).collect();
+
+    // --- Rounds 1..n (Split-Eq in-place folding with 10-instruction FixedGf128!) ---
     for round in 1..n {
         let half = lin_arr.len() / 2;
         let tau_i = tau[round];
@@ -371,11 +414,12 @@ pub(crate) fn prove_onehot_batch_inner(
                     let da = a0 + arr[2 * i + 1];
                     let a0_2 = a0.square();
                     let da_2 = da.square();
-                    let li = lam[comp];
-                    let li_a0 = li * a0;
+                    let fx_li = fx_lams[comp];
+                    let li_a0 = fx_li.mul(a0);
+                    let li_da2 = fx_li.mul(da_2);
                     t0 += li_a0 * a0_2;
-                    t2 += li_a0 * da_2;
-                    t3 += (li * da) * da_2;
+                    t2 += a0 * li_da2;
+                    t3 += da * li_da2;
                     if need_q1 {
                         t1 += li_a0 * (a0 * da);
                     }
@@ -391,10 +435,10 @@ pub(crate) fn prove_onehot_batch_inner(
         };
 
         let (q0, q1, q2, q3) = if half >= 4096 {
-            (0..half)
+            let nc = half.div_ceil(1024);
+            (0..nc)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|c| compute_chunk(c[0]..c[c.len() - 1] + 1))
+                .map(|ci| compute_chunk(ci * 1024..((ci + 1) * 1024).min(half)))
                 .reduce(
                     || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
                     |(a0, a1, a2, a3), (b0, b1, b2, b3)| (a0 + b0, a1 + b1, a2 + b2, a3 + b3),
@@ -1052,14 +1096,55 @@ pub(crate) fn prove_addr_virtualization_inner(
         .map(|i| eq_table(&r_k[i * c_bits..(i + 1) * c_bits]))
         .collect();
 
-    // Build combined weight vector `w_full[j] = sum_g mu_g * eq(r_j^(g), j)`
-    let mut w_full = vec![Gf128::ZERO; t];
-    for (rj, &mu) in r_js.iter().zip(mus.iter()) {
+    // Build combined weight vector `w_full[j] = sum_g mu_g * eq(r_j^(g), j)`:
+    // - O(1) fast path for boolean points (e.g. `entry_mpc` at 0 and `halt_mpc` at T-1 in BytecodeShout)!
+    // - Deduplicate identical non-boolean `r_j` points and initialize `w_full` directly via parallel
+    //   `eq_table_scaled_into` on the first non-boolean group (ZERO extra 64 MiB allocation!).
+    let mut bool_updates: Vec<(usize, Gf128)> = Vec::new();
+    let mut non_bool_groups: Vec<(&[Gf128], Gf128)> = Vec::new();
+    for (&rj, &mu) in r_js.iter().zip(mus.iter()) {
         if mu.is_zero() {
             continue;
         }
-        let eq_g = eq_table(rj);
-        Gf128::axpy_slice(&mut w_full, &eq_g, mu);
+        let mut is_bool = true;
+        let mut b_idx = 0usize;
+        for (bit, &rb) in rj.iter().enumerate() {
+            if rb == Gf128::ONE {
+                b_idx |= 1usize << bit;
+            } else if rb != Gf128::ZERO {
+                is_bool = false;
+                break;
+            }
+        }
+        if is_bool {
+            bool_updates.push((b_idx, mu));
+        } else if let Some(existing) = non_bool_groups.iter_mut().find(|(p, _)| *p == rj) {
+            existing.1 += mu;
+        } else {
+            non_bool_groups.push((rj, mu));
+        }
+    }
+
+    let mut w_full = Vec::new();
+    let mut initialized = false;
+    for &(rj, scale) in &non_bool_groups {
+        if scale.is_zero() {
+            continue;
+        }
+        if !initialized {
+            w_full.reserve_exact(t);
+            eq_table_scaled_into(&mut w_full, rj, scale);
+            initialized = true;
+        } else {
+            let eq_g = eq_table(rj);
+            Gf128::par_axpy_slice(&mut w_full, &eq_g, scale);
+        }
+    }
+    if !initialized {
+        w_full.resize(t, Gf128::ZERO);
+    }
+    for (b_idx, mu) in bool_updates {
+        w_full[b_idx] += mu;
     }
 
     let mut masker = zk
@@ -1072,12 +1157,14 @@ pub(crate) fn prove_addr_virtualization_inner(
     let mut claim = initial_claim;
 
     // --- Round 0 fused on the fly (NO full `T`-length component arrays allocated!) ---
-    let acc0 = (0..half0)
+    let nc0 = half0.div_ceil(1024);
+    let acc0 = (0..nc0)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(half0);
             let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
-            for i in chunk {
+            for i in start..end {
                 let w0 = w_full[2 * i];
                 let dw = w0 + w_full[2 * i + 1];
                 let mut f0 = [Gf128::ZERO; MAX_AV_D];
@@ -1122,11 +1209,27 @@ pub(crate) fn prove_addr_virtualization_inner(
                     pair_lut[(d0 << c_bits) | d1] = a0 + r0 * (a0 + eqk[d1]);
                 }
             }
-            let mut out = vec![Gf128::ZERO; half0];
-            out.par_iter_mut().enumerate().for_each(|(i, dst)| {
-                let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
-                *dst = pair_lut[idx];
-            });
+            let mut out: Vec<Gf128> = Vec::with_capacity(half0);
+            unsafe {
+                out.set_len(half0);
+            }
+            if half0 >= 16_384 {
+                out.par_chunks_mut(16_384)
+                    .enumerate()
+                    .for_each(|(ci, chunk)| {
+                        let base = ci * 16_384;
+                        for (k, dst) in chunk.iter_mut().enumerate() {
+                            let i = base + k;
+                            let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
+                            *dst = pair_lut[idx];
+                        }
+                    });
+            } else {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let idx = ((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize);
+                    *dst = pair_lut[idx];
+                }
+            }
             out
         })
         .collect();
@@ -1151,10 +1254,10 @@ pub(crate) fn prove_addr_virtualization_inner(
             acc
         };
         let acc = if half >= 4096 {
-            (0..half)
+            let nc = half.div_ceil(1024);
+            (0..nc)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|c| eval_chunk(c[0]..c[c.len() - 1] + 1))
+                .map(|ci| eval_chunk(ci * 1024..((ci + 1) * 1024).min(half)))
                 .reduce(
                     || [Gf128::ZERO; MAX_AV_D + 1],
                     |mut a, b| {
@@ -1288,11 +1391,8 @@ pub(crate) fn prove_multi_port_virt_inner(
         .map(|i| eq_table(&r_k[i * c_bits..(i + 1) * c_bits]))
         .collect();
     let mut w_rj = eq_table(r_j);
-    let mut w_wa = vec![Gf128::ZERO; t];
-    Gf128::axpy_slice(&mut w_wa, &w_rj, port_lams[wa_port]);
-    let eq_rjp = eq_table(r_jp);
-    Gf128::axpy_slice(&mut w_wa, &eq_rjp, mu_wa);
-    drop(eq_rjp);
+    let mut w_wa = eq_table_scaled(r_jp, mu_wa);
+    Gf128::par_axpy_slice(&mut w_wa, &w_rj, port_lams[wa_port]);
 
     let mut masker = zk
         .as_deref_mut()
@@ -1302,46 +1402,112 @@ pub(crate) fn prove_multi_port_virt_inner(
     let mut r_out = Vec::with_capacity(n);
     let mut claim = initial_claim;
 
-    // Round 0 fused on the fly!
-    let acc0 = (0..half0)
-        .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
-            let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
-            for i in chunk {
-                let wr0 = w_rj[2 * i];
-                let dwr = wr0 + w_rj[2 * i + 1];
-                for p in 0..p_cnt {
-                    let (w0, dw) = if p == wa_port {
-                        let a = w_wa[2 * i];
-                        (a, a + w_wa[2 * i + 1])
-                    } else {
-                        let lp = port_lams[p];
-                        (lp * wr0, lp * dwr)
-                    };
-                    let mut f0 = [Gf128::ZERO; MAX_AV_D];
-                    let mut df = [Gf128::ZERO; MAX_AV_D];
-                    for c in 0..d {
-                        let dig = comp_digits[p * d + c];
-                        let a0 = eq_ks[c][dig[2 * i] as usize];
-                        let a1 = eq_ks[c][dig[2 * i + 1] as usize];
-                        f0[c] = a0;
-                        df[c] = a0 + a1;
+    let fx_port_lams: Vec<FixedGf128> = port_lams.iter().map(|&lp| FixedGf128::new(lp)).collect();
+
+    // Specialized factored fast path for `d == 2, p_cnt == 3` (`RegTwist`: `rs1, rs2, rd`!):
+    // Factors `wr0`, `dwr`, `wrx` out of read ports `p = 0, 1` -> cuts field muls from 22 to 17 in Round 0
+    // and from 22 to 15 in Rounds 1..n (baking `port_lams[0], port_lams[1]` into `f_arrs[0], f_arrs[2]`)!
+    let nc0 = half0.div_ceil(1024);
+    let acc0 = if d == 2 && p_cnt == 3 {
+        let fx_l0 = fx_port_lams[0];
+        let fx_l1 = fx_port_lams[1];
+        let eqk0 = &eq_ks[0];
+        let eqk1 = &eq_ks[1];
+        let dig00 = comp_digits[0];
+        let dig01 = comp_digits[1];
+        let dig10 = comp_digits[2];
+        let dig11 = comp_digits[3];
+        let dig20 = comp_digits[4];
+        let dig21 = comp_digits[5];
+        (0..nc0)
+            .into_par_iter()
+            .map(|ci| {
+                let start = ci * 1024;
+                let end = (start + 1024).min(half0);
+                let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
+                for i in start..end {
+                    let wr0 = w_rj[2 * i];
+                    let dwr = wr0 + w_rj[2 * i + 1];
+                    let wrx = wr0 + dwr.mul_x();
+
+                    let f00 = fx_l0.mul(eqk0[dig00[2 * i] as usize]);
+                    let df00 = f00 + fx_l0.mul(eqk0[dig00[2 * i + 1] as usize]);
+                    let f01 = eqk1[dig01[2 * i] as usize];
+                    let df01 = f01 + eqk1[dig01[2 * i + 1] as usize];
+
+                    let f10 = fx_l1.mul(eqk0[dig10[2 * i] as usize]);
+                    let df10 = f10 + fx_l1.mul(eqk0[dig10[2 * i + 1] as usize]);
+                    let f11 = eqk1[dig11[2 * i] as usize];
+                    let df11 = f11 + eqk1[dig11[2 * i + 1] as usize];
+
+                    let w20 = w_wa[2 * i];
+                    let dw2 = w20 + w_wa[2 * i + 1];
+                    let w2x = w20 + dw2.mul_x();
+                    let f20 = eqk0[dig20[2 * i] as usize];
+                    let df20 = f20 + eqk0[dig20[2 * i + 1] as usize];
+                    let f21 = eqk1[dig21[2 * i] as usize];
+                    let df21 = f21 + eqk1[dig21[2 * i + 1] as usize];
+
+                    acc[0] += wr0 * (f00 * f01 + f10 * f11) + (w20 * f20) * f21;
+                    acc[MAX_AV_D] += dwr * (df00 * df01 + df10 * df11) + (dw2 * df20) * df21;
+                    acc[1] += wrx
+                        * ((f00 + df00.mul_x()) * (f01 + df01.mul_x())
+                            + (f10 + df10.mul_x()) * (f11 + df11.mul_x()))
+                        + (w2x * (f20 + df20.mul_x())) * (f21 + df21.mul_x());
+                }
+                acc
+            })
+            .reduce(
+                || [Gf128::ZERO; MAX_AV_D + 1],
+                |mut a, b| {
+                    a[0] += b[0];
+                    a[1] += b[1];
+                    a[MAX_AV_D] += b[MAX_AV_D];
+                    a
+                },
+            )
+    } else {
+        (0..nc0)
+            .into_par_iter()
+            .map(|ci| {
+                let start = ci * 1024;
+                let end = (start + 1024).min(half0);
+                let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
+                for i in start..end {
+                    let wr0 = w_rj[2 * i];
+                    let dwr = wr0 + w_rj[2 * i + 1];
+                    for p in 0..p_cnt {
+                        let (w0, dw) = if p == wa_port {
+                            let a = w_wa[2 * i];
+                            (a, a + w_wa[2 * i + 1])
+                        } else {
+                            let fx_lp = fx_port_lams[p];
+                            (fx_lp.mul(wr0), fx_lp.mul(dwr))
+                        };
+                        let mut f0 = [Gf128::ZERO; MAX_AV_D];
+                        let mut df = [Gf128::ZERO; MAX_AV_D];
+                        for c in 0..d {
+                            let dig = comp_digits[p * d + c];
+                            let a0 = eq_ks[c][dig[2 * i] as usize];
+                            let a1 = eq_ks[c][dig[2 * i + 1] as usize];
+                            f0[c] = a0;
+                            df[c] = a0 + a1;
+                        }
+                        accum_addr_virt(&mut acc, d, w0, dw, &f0, &df);
                     }
-                    accum_addr_virt(&mut acc, d, w0, dw, &f0, &df);
                 }
-            }
-            acc
-        })
-        .reduce(
-            || [Gf128::ZERO; MAX_AV_D + 1],
-            |mut a, b| {
-                for i in 0..=MAX_AV_D {
-                    a[i] += b[i];
-                }
-                a
-            },
-        );
+                acc
+            })
+            .reduce(
+                || [Gf128::ZERO; MAX_AV_D + 1],
+                |mut a, b| {
+                    for i in 0..=MAX_AV_D {
+                        a[i] += b[i];
+                    }
+                    a
+                },
+            )
+    };
     let rp0 = round_poly_from_av_acc(d, claim, &acc0);
     let (sent_rp0, r0) =
         ZkRoundMasker::opt_mask_round(masker.as_mut(), 0, rp0.clone(), transcript);
@@ -1365,14 +1531,40 @@ pub(crate) fn prove_multi_port_virt_inner(
             lut
         })
         .collect();
+    let bake_d2_p3 = d == 2 && p_cnt == 3 && !port_lams[0].is_zero() && !port_lams[1].is_zero();
     let mut f_arrs: Vec<Vec<Gf128>> = (0..total_comps)
         .map(|idx| {
             let dig = comp_digits[idx];
-            let lut = &pair_luts[idx % d];
-            let mut out = vec![Gf128::ZERO; half0];
-            out.par_iter_mut().enumerate().for_each(|(i, dst)| {
-                *dst = lut[((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize)];
-            });
+            let base_lut = &pair_luts[idx % d];
+            let owned_scaled;
+            let lut: &[Gf128] = if bake_d2_p3 && idx == 0 {
+                owned_scaled = base_lut.iter().map(|&v| v * port_lams[0]).collect::<Vec<_>>();
+                &owned_scaled
+            } else if bake_d2_p3 && idx == 2 {
+                owned_scaled = base_lut.iter().map(|&v| v * port_lams[1]).collect::<Vec<_>>();
+                &owned_scaled
+            } else {
+                base_lut
+            };
+            let mut out: Vec<Gf128> = Vec::with_capacity(half0);
+            unsafe {
+                out.set_len(half0);
+            }
+            if half0 >= 16_384 {
+                out.par_chunks_mut(16_384)
+                    .enumerate()
+                    .for_each(|(ci, chunk)| {
+                        let base = ci * 16_384;
+                        for (k, dst) in chunk.iter_mut().enumerate() {
+                            let i = base + k;
+                            *dst = lut[((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize)];
+                        }
+                    });
+            } else {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = lut[((dig[2 * i] as usize) << c_bits) | (dig[2 * i + 1] as usize)];
+                }
+            }
             out
         })
         .collect();
@@ -1381,34 +1573,73 @@ pub(crate) fn prove_multi_port_virt_inner(
         let half = w_rj.len() / 2;
         let eval_c = |range: std::ops::Range<usize>| {
             let mut acc = [Gf128::ZERO; MAX_AV_D + 1];
-            for i in range {
-                let wr0 = w_rj[2 * i];
-                let dwr = wr0 + w_rj[2 * i + 1];
-                for p in 0..p_cnt {
-                    let (w0, dw) = if p == wa_port {
-                        let a = w_wa[2 * i];
-                        (a, a + w_wa[2 * i + 1])
-                    } else {
-                        let lp = port_lams[p];
-                        (lp * wr0, lp * dwr)
-                    };
-                    let mut f0 = [Gf128::ZERO; MAX_AV_D];
-                    let mut df = [Gf128::ZERO; MAX_AV_D];
-                    for c in 0..d {
-                        let a0 = f_arrs[p * d + c][2 * i];
-                        f0[c] = a0;
-                        df[c] = a0 + f_arrs[p * d + c][2 * i + 1];
+            if bake_d2_p3 {
+                let fa00 = &f_arrs[0];
+                let fa01 = &f_arrs[1];
+                let fa10 = &f_arrs[2];
+                let fa11 = &f_arrs[3];
+                let fa20 = &f_arrs[4];
+                let fa21 = &f_arrs[5];
+                for i in range {
+                    let wr0 = w_rj[2 * i];
+                    let dwr = wr0 + w_rj[2 * i + 1];
+                    let wrx = wr0 + dwr.mul_x();
+
+                    let f00 = fa00[2 * i];
+                    let df00 = f00 + fa00[2 * i + 1];
+                    let f01 = fa01[2 * i];
+                    let df01 = f01 + fa01[2 * i + 1];
+
+                    let f10 = fa10[2 * i];
+                    let df10 = f10 + fa10[2 * i + 1];
+                    let f11 = fa11[2 * i];
+                    let df11 = f11 + fa11[2 * i + 1];
+
+                    let w20 = w_wa[2 * i];
+                    let dw2 = w20 + w_wa[2 * i + 1];
+                    let w2x = w20 + dw2.mul_x();
+                    let f20 = fa20[2 * i];
+                    let df20 = f20 + fa20[2 * i + 1];
+                    let f21 = fa21[2 * i];
+                    let df21 = f21 + fa21[2 * i + 1];
+
+                    acc[0] += wr0 * (f00 * f01 + f10 * f11) + (w20 * f20) * f21;
+                    acc[MAX_AV_D] += dwr * (df00 * df01 + df10 * df11) + (dw2 * df20) * df21;
+                    acc[1] += wrx
+                        * ((f00 + df00.mul_x()) * (f01 + df01.mul_x())
+                            + (f10 + df10.mul_x()) * (f11 + df11.mul_x()))
+                        + (w2x * (f20 + df20.mul_x())) * (f21 + df21.mul_x());
+                }
+            } else {
+                for i in range {
+                    let wr0 = w_rj[2 * i];
+                    let dwr = wr0 + w_rj[2 * i + 1];
+                    for p in 0..p_cnt {
+                        let (w0, dw) = if p == wa_port {
+                            let a = w_wa[2 * i];
+                            (a, a + w_wa[2 * i + 1])
+                        } else {
+                            let fx_lp = fx_port_lams[p];
+                            (fx_lp.mul(wr0), fx_lp.mul(dwr))
+                        };
+                        let mut f0 = [Gf128::ZERO; MAX_AV_D];
+                        let mut df = [Gf128::ZERO; MAX_AV_D];
+                        for c in 0..d {
+                            let a0 = f_arrs[p * d + c][2 * i];
+                            f0[c] = a0;
+                            df[c] = a0 + f_arrs[p * d + c][2 * i + 1];
+                        }
+                        accum_addr_virt(&mut acc, d, w0, dw, &f0, &df);
                     }
-                    accum_addr_virt(&mut acc, d, w0, dw, &f0, &df);
                 }
             }
             acc
         };
         let acc = if half >= 4096 {
-            (0..half)
+            let nc = half.div_ceil(1024);
+            (0..nc)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|c| eval_c(c[0]..c[c.len() - 1] + 1))
+                .map(|ci| eval_c(ci * 1024..((ci + 1) * 1024).min(half)))
                 .reduce(
                     || [Gf128::ZERO; MAX_AV_D + 1],
                     |mut a, b| {
@@ -1439,7 +1670,11 @@ pub(crate) fn prove_multi_port_virt_inner(
             .unwrap()
             .finish_sumcheck(m_sk, &r_out, claim)
     });
-    let comp_evals: Vec<Gf128> = f_arrs.iter().map(|f| f[0]).collect();
+    let mut comp_evals: Vec<Gf128> = f_arrs.iter().map(|f| f[0]).collect();
+    if bake_d2_p3 {
+        comp_evals[0] *= port_lams[0].inv().unwrap();
+        comp_evals[2] *= port_lams[1].inv().unwrap();
+    }
     let (comp_sent, comp_zvs) = if let Some(z) = zk {
         let (sent, zvs) = z.blind_wires(&comp_evals, b"mpv-comp-evals", transcript);
         let w_rj_eval = eq_eval(r_j, &r_out);
@@ -2294,16 +2529,18 @@ fn rw_round0_and_build_sparse(
     };
 
     // Pass 1: Round 0 (q0, q1, q2) on the fly!
-    let (q0, q1, q2) = (0..half0)
+    let nc0 = half0.div_ceil(1024);
+    let (q0, q1, q2) = (0..nc0)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(half0);
             let mut s0 = Gf128::ZERO;
             let mut s1 = Gf128::ZERO;
             let mut s2 = Gf128::ZERO;
             let mut e0_buf = [(0u32, Gf128::ZERO, 0u64, 0u64); 4];
             let mut e1_buf = [(0u32, Gf128::ZERO, 0u64, 0u64); 4];
-            for i in chunk {
+            for i in start..end {
                 let w = eq_lo0[i & lo_mask0] * eq_hi0[i >> lo_bits0];
                 let l0 = cycle_entries(2 * i, &mut e0_buf);
                 let l1 = cycle_entries(2 * i + 1, &mut e1_buf);
@@ -2972,12 +3209,14 @@ pub(crate) fn prove_binary_twist_inner(
     // For Registers (`has_write_val_claim`), subtract `Inc(r_bit, r_cyc)` from `reg_rd` claim!
     let inc_at_rcyc = if cfg.has_write_val_claim {
         let eq_c = eq_table(r_cyc);
-        let v_inc = (0..t)
+        let nc_t = t.div_ceil(1024);
+        let v_inc = (0..nc_t)
             .into_par_iter()
-            .chunks(1024)
-            .map(|chunk| {
+            .map(|ci| {
+                let start = ci * 1024;
+                let end = (start + 1024).min(t);
                 let mut acc = Gf128::ZERO;
-                for j in chunk {
+                for j in start..end {
                     let w = wa_inc_words[j];
                     if w != 0 {
                         acc += eq_c[j] * bit_lut.eval_u64(w);
@@ -3092,32 +3331,44 @@ pub(crate) fn prove_binary_twist_inner(
                 let mut s0 = Gf128::ZERO;
                 let mut s1 = Gf128::ZERO;
                 let mut s2 = Gf128::ZERO;
-                for p in range {
-                    let w = eq_lo[p & lo_mask] * eq_hi[p >> lo_bits];
-                    let b0 = (2 * p) * k_size;
-                    let b1 = (2 * p + 1) * k_size;
-                    let mut t0 = Gf128::ZERO;
-                    let mut t1 = Gf128::ZERO;
-                    let mut t2 = Gf128::ZERO;
-                    for k in 0..k_size {
-                        let r0 = r_d[b0 + k];
-                        let r1 = r_d[b1 + k];
-                        if r0.is_zero() && r1.is_zero() {
-                            continue;
-                        }
-                        let v0 = v_d[b0 + k];
-                        let v1 = v_d[b1 + k];
-                        let dr = r0 + r1;
-                        let dv = v0 + v1;
-                        t0 += r0 * v0;
-                        t2 += dr * dv;
-                        if need_q1 {
+                if !need_q1 {
+                    for p in range {
+                        let w = eq_lo[p & lo_mask] * eq_hi[p >> lo_bits];
+                        let b0 = (2 * p) * k_size;
+                        let b1 = b0 + k_size;
+                        let (t0, t2) = Gf128::product2_sum_disjoint(
+                            &r_d[b0..b0 + k_size],
+                            &r_d[b1..b1 + k_size],
+                            &v_d[b0..b0 + k_size],
+                            &v_d[b1..b1 + k_size],
+                        );
+                        s0 += w * t0;
+                        s2 += w * t2;
+                    }
+                } else {
+                    for p in range {
+                        let w = eq_lo[p & lo_mask] * eq_hi[p >> lo_bits];
+                        let b0 = (2 * p) * k_size;
+                        let b1 = (2 * p + 1) * k_size;
+                        let mut t0 = Gf128::ZERO;
+                        let mut t1 = Gf128::ZERO;
+                        let mut t2 = Gf128::ZERO;
+                        for k in 0..k_size {
+                            let r0 = r_d[b0 + k];
+                            let r1 = r_d[b1 + k];
+                            if r0.is_zero() && r1.is_zero() {
+                                continue;
+                            }
+                            let v0 = v_d[b0 + k];
+                            let v1 = v_d[b1 + k];
+                            let dr = r0 + r1;
+                            let dv = v0 + v1;
+                            t0 += r0 * v0;
+                            t2 += dr * dv;
                             t1 += r0 * dv + dr * v0;
                         }
-                    }
-                    s0 += w * t0;
-                    s2 += w * t2;
-                    if need_q1 {
+                        s0 += w * t0;
+                        s2 += w * t2;
                         s1 += w * t1;
                     }
                 }
@@ -3125,8 +3376,8 @@ pub(crate) fn prove_binary_twist_inner(
             };
 
             let (q0, q1, q2) = if half * k_size >= 16384 && half >= 4 {
-                let chunk_b = (half / 16).max(1);
-                let nc = (half + chunk_b - 1) / chunk_b;
+                let chunk_b = (half / 32).max(1);
+                let nc = half.div_ceil(chunk_b);
                 (0..nc)
                     .into_par_iter()
                     .map(|c| eval_dense(c * chunk_b..((c + 1) * chunk_b).min(half)))
@@ -3146,38 +3397,69 @@ pub(crate) fn prove_binary_twist_inner(
             rw_cyc_rounds.push(sent_rp);
             r_j.push(rc);
 
-            // Fold dense blocks `(2*p, 2*p+1)` in parallel with coarse Rayon chunks and zero/equal skips!
+            // Fold dense blocks `(2*p, 2*p+1)` in-place via `fold_lsb_in_place`-style dyadic zero-alloc parallel pass!
+            let fx_rc = FixedGf128::new(rc);
             if half * k_size >= 32_768 && half >= 4 {
-                let blocks_per_chunk = (2048 / k_size).max(1);
-                let chunk_elems = blocks_per_chunk * k_size;
-                let mut next_r = vec![Gf128::ZERO; half * k_size];
-                let mut next_v = vec![Gf128::ZERO; half * k_size];
-                next_r
-                    .par_chunks_mut(chunk_elems)
-                    .zip(next_v.par_chunks_mut(chunk_elems))
-                    .enumerate()
-                    .for_each(|(cid, (nr, nv))| {
-                        let p_base = cid * blocks_per_chunk;
-                        let p_cnt_c = nr.len() / k_size;
-                        for dp in 0..p_cnt_c {
-                            let p = p_base + dp;
-                            let dst = dp * k_size;
-                            let s0 = (2 * p) * k_size;
-                            let s1 = (2 * p + 1) * k_size;
-                            for k in 0..k_size {
-                                let ra = r_d[s0 + k];
-                                let rb = r_d[s1 + k];
-                                if !ra.is_zero() || !rb.is_zero() {
-                                    nr[dst + k] = ra + rc * (ra + rb);
+                let base_p = (16_384 / k_size).max(1).min(half);
+                for p in 0..base_p {
+                    let dst = p * k_size;
+                    let s0 = (2 * p) * k_size;
+                    let s1 = s0 + k_size;
+                    for k in 0..k_size {
+                        let ra = r_d[s0 + k];
+                        let rb = r_d[s1 + k];
+                        r_d[dst + k] = if ra.is_zero() && rb.is_zero() {
+                            Gf128::ZERO
+                        } else {
+                            ra + fx_rc.mul(ra + rb)
+                        };
+                        let va = v_d[s0 + k];
+                        let vb = v_d[s1 + k];
+                        v_d[dst + k] = if va == vb { va } else { va + fx_rc.mul(va + vb) };
+                    }
+                }
+                let mut sp = base_p;
+                while sp < half {
+                    let end_p = (sp * 2).min(half);
+                    let cnt_p = end_p - sp;
+                    let (r_left, r_right) = r_d.split_at_mut(2 * sp * k_size);
+                    let (v_left, v_right) = v_d.split_at_mut(2 * sp * k_size);
+                    let nr_all = &mut r_left[sp * k_size..end_p * k_size];
+                    let nv_all = &mut v_left[sp * k_size..end_p * k_size];
+                    let sr_all = &r_right[..2 * cnt_p * k_size];
+                    let sv_all = &v_right[..2 * cnt_p * k_size];
+                    let blocks_per_chunk = (2048 / k_size).max(1);
+                    let chunk_elems = blocks_per_chunk * k_size;
+                    nr_all
+                        .par_chunks_mut(chunk_elems)
+                        .zip(nv_all.par_chunks_mut(chunk_elems))
+                        .enumerate()
+                        .for_each(|(cid, (nr, nv))| {
+                            let p_base = cid * blocks_per_chunk;
+                            let p_cnt_c = nr.len() / k_size;
+                            for dp in 0..p_cnt_c {
+                                let p = p_base + dp;
+                                let dst = dp * k_size;
+                                let s0 = (2 * p) * k_size;
+                                let s1 = s0 + k_size;
+                                for k in 0..k_size {
+                                    let ra = sr_all[s0 + k];
+                                    let rb = sr_all[s1 + k];
+                                    nr[dst + k] = if ra.is_zero() && rb.is_zero() {
+                                        Gf128::ZERO
+                                    } else {
+                                        ra + fx_rc.mul(ra + rb)
+                                    };
+                                    let va = sv_all[s0 + k];
+                                    let vb = sv_all[s1 + k];
+                                    nv[dst + k] = if va == vb { va } else { va + fx_rc.mul(va + vb) };
                                 }
-                                let va = v_d[s0 + k];
-                                let vb = v_d[s1 + k];
-                                nv[dst + k] = if va == vb { va } else { va + rc * (va + vb) };
                             }
-                        }
-                    });
-                *r_d = next_r;
-                *v_d = next_v;
+                        });
+                    sp = end_p;
+                }
+                r_d.truncate(half * k_size);
+                v_d.truncate(half * k_size);
             } else {
                 for p in 0..half {
                     let dst = p * k_size;
@@ -3189,11 +3471,11 @@ pub(crate) fn prove_binary_twist_inner(
                         r_d[dst + k] = if ra.is_zero() && rb.is_zero() {
                             Gf128::ZERO
                         } else {
-                            ra + rc * (ra + rb)
+                            ra + fx_rc.mul(ra + rb)
                         };
                         let va = v_d[s0 + k];
                         let vb = v_d[s1 + k];
-                        v_d[dst + k] = if va == vb { va } else { va + rc * (va + vb) };
+                        v_d[dst + k] = if va == vb { va } else { va + fx_rc.mul(va + vb) };
                     }
                 }
                 r_d.truncate(half * k_size);
@@ -3277,27 +3559,25 @@ pub(crate) fn prove_binary_twist_inner(
         let SplitEqLookup::Flat(ref eq_rk_flat) = eq_rk else {
             unreachable!()
         };
-        let hist = (0..t)
+        let nc_h = t.div_ceil(8192);
+        let hist = (0..nc_h)
             .into_par_iter()
-            .chunks(2048)
-            .fold(
-                || vec![Gf128::ZERO; p_cnt * k_size],
-                |mut h, chunk| {
-                    for j in chunk {
-                        let w = eq_rj[j];
-                        for p in 0..p_cnt {
-                            h[p * k_size + port_addrs[p].get(j) as usize] += w;
-                        }
+            .map(|ci| {
+                let start = ci * 8192;
+                let end = (start + 8192).min(t);
+                let mut h = vec![Gf128::ZERO; p_cnt * k_size];
+                for j in start..end {
+                    let w = eq_rj[j];
+                    for p in 0..p_cnt {
+                        h[p * k_size + port_addrs[p].get(j) as usize] += w;
                     }
-                    h
-                },
-            )
+                }
+                h
+            })
             .reduce(
                 || vec![Gf128::ZERO; p_cnt * k_size],
                 |mut a, b| {
-                    for i in 0..a.len() {
-                        a[i] += b[i];
-                    }
+                    Gf128::xor_assign_slice(&mut a, &b);
                     a
                 },
             );
@@ -3305,15 +3585,17 @@ pub(crate) fn prove_binary_twist_inner(
             .map(|p| Gf128::dot(&hist[p * k_size..(p + 1) * k_size], eq_rk_flat))
             .collect()
     } else {
+        let nc_h = t.div_ceil(2048);
         (0..p_cnt)
             .map(|p| {
                 let addrs = port_addrs[p];
-                (0..t)
+                (0..nc_h)
                     .into_par_iter()
-                    .chunks(2048)
-                    .map(|chunk| {
+                    .map(|ci| {
+                        let start = ci * 2048;
+                        let end = (start + 2048).min(t);
                         let mut acc = Gf128::ZERO;
-                        for j in chunk {
+                        for j in start..end {
                             acc += eq_rj[j] * eq_rk.get(addrs.get(j) as usize);
                         }
                         acc
@@ -3372,14 +3654,16 @@ pub(crate) fn prove_binary_twist_inner(
     let mut r_jp = Vec::with_capacity(n);
 
     // Round 0 fused on the fly (zero-skip on `inc == 0` + `{0, inf, X}` with `mul_x`!)
-    let (p0_0, px_0, pinf_0) = (0..half0)
+    let nc_v0 = half0.div_ceil(1024);
+    let (p0_0, px_0, pinf_0) = (0..nc_v0)
         .into_par_iter()
-        .chunks(1024)
-        .map(|chunk| {
+        .map(|ci| {
+            let start = ci * 1024;
+            let end = (start + 1024).min(half0);
             let mut s0 = Gf128::ZERO;
             let mut sx = Gf128::ZERO;
             let mut sinf = Gf128::ZERO;
-            for i in chunk {
+            for i in start..end {
                 let w_inc0 = wa_inc_words[2 * i];
                 let w_inc1 = wa_inc_words[2 * i + 1];
                 if w_inc0 == 0 && w_inc1 == 0 {
@@ -3456,10 +3740,10 @@ pub(crate) fn prove_binary_twist_inner(
             (s0, sx, sinf)
         };
         let (p0, px, pinf) = if half >= 4096 {
-            (0..half)
+            let nc = half.div_ceil(1024);
+            (0..nc)
                 .into_par_iter()
-                .chunks(1024)
-                .map(|c| eval_c(c[0]..c[c.len() - 1] + 1))
+                .map(|ci| eval_c(ci * 1024..((ci + 1) * 1024).min(half)))
                 .reduce(
                     || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
                     |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
@@ -4067,10 +4351,10 @@ pub(crate) fn prove_binary_shout_ext_inner(
 
     // Build `H_g[k] = sum_j eq(r_j^(g), j) * [mpc[j] == k]` for each group (ZERO muls!).
     // Fast path for ANY boolean cycle point (`j = 0`, `j = T - 1`, `j = active_cycles - 1`, `j = active_cycles`)!
-    let build_h_group = |grp: &ShoutGroup| -> Vec<Gf128> {
+    let build_h_rj = |rj: &[Gf128]| -> Vec<Gf128> {
         let mut is_bool = true;
         let mut bool_idx = 0usize;
-        for (bit, &x) in grp.r_j.iter().enumerate() {
+        for (bit, &x) in rj.iter().enumerate() {
             if x == Gf128::ZERO {
                 // bit = 0
             } else if x == Gf128::ONE {
@@ -4085,23 +4369,24 @@ pub(crate) fn prove_binary_shout_ext_inner(
             h[mpc[bool_idx] as usize] = Gf128::ONE;
             return h;
         }
-        let eq_g = eq_table(&grp.r_j);
+        let eq_g = eq_table(rj);
         if k_size <= 65536 {
-            (0..t)
+            let nc = t.div_ceil(65536);
+            (0..nc)
                 .into_par_iter()
-                .fold(
-                    || vec![Gf128::ZERO; k_size],
-                    |mut acc, j| {
+                .map(|ci| {
+                    let start = ci * 65536;
+                    let end = (start + 65536).min(t);
+                    let mut acc = vec![Gf128::ZERO; k_size];
+                    for j in start..end {
                         acc[mpc[j] as usize] += eq_g[j];
-                        acc
-                    },
-                )
+                    }
+                    acc
+                })
                 .reduce(
                     || vec![Gf128::ZERO; k_size],
                     |mut a, b| {
-                        for k in 0..k_size {
-                            a[k] += b[k];
-                        }
+                        Gf128::xor_assign_slice(&mut a, &b);
                         a
                     },
                 )
@@ -4114,18 +4399,35 @@ pub(crate) fn prove_binary_shout_ext_inner(
             h
         }
     };
-    let mut h_tables: Vec<Vec<Gf128>> = if k_size > 65536 {
-        groups.par_iter().map(build_h_group).collect()
+    // Deduplicate identical `r_j` points across ShoutGroups so we never scan 4M cycles twice for the same point!
+    let mut unique_rjs: Vec<&[Gf128]> = Vec::new();
+    let mut group_to_unique: Vec<usize> = Vec::with_capacity(g_cnt);
+    for grp in groups {
+        if let Some(pos) = unique_rjs.iter().position(|&p| p == grp.r_j.as_slice()) {
+            group_to_unique.push(pos);
+        } else {
+            group_to_unique.push(unique_rjs.len());
+            unique_rjs.push(grp.r_j.as_slice());
+        }
+    }
+    let unique_h: Vec<Vec<Gf128>> = if k_size > 65536 && unique_rjs.len() > 1 {
+        unique_rjs.par_iter().map(|&rj| build_h_rj(rj)).collect()
     } else {
-        groups.iter().map(build_h_group).collect()
+        unique_rjs.iter().map(|&rj| build_h_rj(rj)).collect()
     };
+    let mut h_tables: Vec<Vec<Gf128>> = group_to_unique
+        .into_iter()
+        .map(|uid| unique_h[uid].clone())
+        .collect();
+    drop(unique_h);
 
     let mut v_tables: Vec<Vec<Gf128>> = groups
         .iter()
         .enumerate()
         .map(|(g, grp)| {
-            let lam = lams[g];
-            grp.val_table.iter().map(|&v| v * lam).collect()
+            let mut vt = grp.val_table.to_vec();
+            Gf128::mul_slice_assign(&mut vt, lams[g]);
+            vt
         })
         .collect();
 
@@ -4150,12 +4452,19 @@ pub(crate) fn prove_binary_shout_ext_inner(
         for g in 0..g_cnt {
             let v = &v_tables[g];
             let h = &h_tables[g];
-            for i in 0..half {
-                let v0 = v[2 * i];
-                let h0 = h[2 * i];
-                c0 += v0 * h0;
-                c2 += (v0 + v[2 * i + 1]) * (h0 + h[2 * i + 1]);
-            }
+            let (s0, s2) = if half >= 8192 {
+                v.par_chunks(8192)
+                    .zip(h.par_chunks(8192))
+                    .map(|(vc, hc)| Gf128::product2_sum(vc, hc))
+                    .reduce(
+                        || (Gf128::ZERO, Gf128::ZERO),
+                        |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
+                    )
+            } else {
+                Gf128::product2_sum(v, h)
+            };
+            c0 += s0;
+            c2 += s2;
         }
         let rp = RoundPoly {
             coeffs: vec![c0, c2],
@@ -4594,10 +4903,28 @@ pub fn eval_onehot_digits(digits: &[u8], r_u: &[Gf128], r_j: &[Gf128]) -> Gf128 
 /// Helper: split a `u16` address slice `addrs[0..T]` into `d` digit slices of `c_bits` bits each.
 pub fn split_addr_digits(addrs: &[u16], d: usize, c_bits: usize) -> Vec<Vec<u8>> {
     let mask = ((1u16 << c_bits) - 1) as u16;
+    let n = addrs.len();
     (0..d)
         .map(|c| {
             let shift = c * c_bits;
-            addrs.iter().map(|&a| ((a >> shift) & mask) as u8).collect()
+            let mut out: Vec<u8> = Vec::with_capacity(n);
+            unsafe {
+                out.set_len(n);
+            }
+            if n >= 32_768 {
+                out.par_chunks_mut(16_384)
+                    .zip(addrs.par_chunks(16_384))
+                    .for_each(|(dst, src)| {
+                        for (o, &a) in dst.iter_mut().zip(src.iter()) {
+                            *o = ((a >> shift) & mask) as u8;
+                        }
+                    });
+            } else {
+                for (o, &a) in out.iter_mut().zip(addrs.iter()) {
+                    *o = ((a >> shift) & mask) as u8;
+                }
+            }
+            out
         })
         .collect()
 }
@@ -4605,10 +4932,28 @@ pub fn split_addr_digits(addrs: &[u16], d: usize, c_bits: usize) -> Vec<Vec<u8>>
 /// Helper: split a `u32` address slice `addrs[0..T]` into `d` digit slices of `c_bits` bits each.
 pub fn split_addr_digits_u32(addrs: &[u32], d: usize, c_bits: usize) -> Vec<Vec<u8>> {
     let mask = (1u32 << c_bits) - 1;
+    let n = addrs.len();
     (0..d)
         .map(|c| {
             let shift = c * c_bits;
-            addrs.iter().map(|&a| ((a >> shift) & mask) as u8).collect()
+            let mut out: Vec<u8> = Vec::with_capacity(n);
+            unsafe {
+                out.set_len(n);
+            }
+            if n >= 32_768 {
+                out.par_chunks_mut(16_384)
+                    .zip(addrs.par_chunks(16_384))
+                    .for_each(|(dst, src)| {
+                        for (o, &a) in dst.iter_mut().zip(src.iter()) {
+                            *o = ((a >> shift) & mask) as u8;
+                        }
+                    });
+            } else {
+                for (o, &a) in out.iter_mut().zip(addrs.iter()) {
+                    *o = ((a >> shift) & mask) as u8;
+                }
+            }
+            out
         })
         .collect()
 }
@@ -4618,18 +4963,38 @@ pub fn split_addr_digits_u32(addrs: &[u32], d: usize, c_bits: usize) -> Vec<Vec<
 pub fn pack_onehot_into_bytes(digits: &[u8], c_bits: usize, dst: &mut [u8]) {
     if c_bits == 3 {
         debug_assert_eq!(dst.len(), digits.len());
-        dst.par_iter_mut()
-            .zip(digits.par_iter())
-            .for_each(|(out, &d)| *out = 1u8 << d);
+        if digits.len() >= 32_768 {
+            dst.par_chunks_mut(16_384)
+                .zip(digits.par_chunks(16_384))
+                .for_each(|(out_c, dig_c)| {
+                    for (out, &d) in out_c.iter_mut().zip(dig_c.iter()) {
+                        *out = 1u8 << d;
+                    }
+                });
+        } else {
+            for (out, &d) in dst.iter_mut().zip(digits.iter()) {
+                *out = 1u8 << d;
+            }
+        }
     } else if c_bits == 4 {
         debug_assert_eq!(dst.len(), digits.len() * 2);
-        dst.par_chunks_exact_mut(2)
-            .zip(digits.par_iter())
-            .for_each(|(out, &d)| {
+        if digits.len() >= 32_768 {
+            dst.par_chunks_mut(32_768)
+                .zip(digits.par_chunks(16_384))
+                .for_each(|(out_c, dig_c)| {
+                    for (out, &d) in out_c.chunks_exact_mut(2).zip(dig_c.iter()) {
+                        let mask = 1u16 << d;
+                        out[0] = mask as u8;
+                        out[1] = (mask >> 8) as u8;
+                    }
+                });
+        } else {
+            for (out, &d) in dst.chunks_exact_mut(2).zip(digits.iter()) {
                 let mask = 1u16 << d;
                 out[0] = mask as u8;
                 out[1] = (mask >> 8) as u8;
-            });
+            }
+        }
     } else {
         panic!("unsupported c_bits={c_bits}");
     }

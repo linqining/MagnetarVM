@@ -4,10 +4,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::field::{dot, eq_eval, eq_table};
-use crate::merkle::{hash_leaf_bytes, verify_pruned_owned, GuestPrunedMerkleProof, Hash};
+use crate::merkle::{verify_pruned_owned, GuestPrunedMerkleProof, Hash};
 use crate::ntt::{subspace_evals_for_log_msg, GuestBinaryRsCode};
 use crate::transcript::{verify_sumcheck, GuestSumcheckProof, GuestSumcheckRound};
-use crate::{GuestGf128, GuestSha256, GuestTranscript};
+#[cfg(not(target_endian = "little"))]
+use crate::GuestSha256;
+use crate::{GuestGf128, GuestTranscript};
 
 pub const LIGERITO_LOG_INV_RATE: usize = 2;
 pub const LIGERITO_QUERIES_120BIT: usize = 195;
@@ -31,7 +33,10 @@ impl GuestLigeritoConfig {
     }
 
     pub fn for_log_size_with_queries(log_size: usize, num_queries: usize) -> Self {
-        assert!(log_size >= LIGERITO_MIN_LOG_SIZE);
+        assert!(
+            (LIGERITO_MIN_LOG_SIZE..=LIGERITO_MAX_LOG_SIZE).contains(&log_size),
+            "GuestLigeritoConfig log_size out of range"
+        );
         let initial_k = if log_size >= 24 {
             6
         } else if log_size >= 14 {
@@ -317,21 +322,28 @@ impl VerifierBasis {
 
 pub(crate) fn hash_gf128_row_leaf_into(row: &[GuestGf128], out: &mut Hash) {
     #[cfg(target_endian = "little")]
-    if row.len() >= 4 && (row.len() & 3) == 0 {
+    {
         #[repr(C, align(8))]
         struct AlignedState([u32; 8]);
         #[repr(C, align(8))]
         struct AlignedWords([u64; 8]);
 
         let mut state = AlignedState(crate::merkle::SHA256_LEAF_IV);
-        let num_blocks = row.len() >> 2;
+        let full_blocks = row.len() >> 2;
         let mut ptr = row.as_ptr() as *const u8;
-        for _ in 0..num_blocks {
+        for _ in 0..full_blocks {
             crate::sys_sha256_compress_aligned(&mut state.0, unsafe { &*(ptr as *const [u8; 64]) });
             ptr = unsafe { ptr.add(64) };
         }
+        let rem = row.len() & 3;
+        let mut pad = AlignedWords([0u64; 8]);
+        for (j, elem) in row[full_blocks << 2..].iter().enumerate() {
+            pad.0[2 * j] = elem.0[0];
+            pad.0[2 * j + 1] = elem.0[1];
+        }
+        pad.0[2 * rem] = 0x80u64;
         let total_bits = (row.len() as u64) << 7;
-        let pad = AlignedWords([0x80u64, 0, 0, 0, 0, 0, 0, total_bits.swap_bytes()]);
+        pad.0[7] = total_bits.swap_bytes();
         crate::sys_sha256_compress_aligned(&mut state.0, unsafe {
             &*(pad.0.as_ptr() as *const [u8; 64])
         });
@@ -339,18 +351,14 @@ pub(crate) fn hash_gf128_row_leaf_into(row: &[GuestGf128], out: &mut Hash) {
         return;
     }
 
-    let mut h = GuestSha256::new_with_iv(crate::merkle::SHA256_LEAF_IV);
-    #[cfg(target_endian = "little")]
-    if !row.is_empty() {
-        let raw =
-            unsafe { core::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 16) };
-        h.update(raw);
-    }
     #[cfg(not(target_endian = "little"))]
-    for &elem in row {
-        h.update(&elem.to_le_bytes());
+    {
+        let mut h = GuestSha256::new_with_iv(crate::merkle::SHA256_LEAF_IV);
+        for &elem in row {
+            h.update(&elem.to_le_bytes());
+        }
+        h.finalize_into(out);
     }
-    h.finalize_into(out);
 }
 
 #[inline(never)]
@@ -461,10 +469,10 @@ pub(crate) fn verify_ligerito_final_openings(
         if u_openings.len() != queries.len() {
             return Err("ZK yr_u openings length mismatch");
         }
-        let u_leaves: Vec<Hash> = u_openings
-            .iter()
-            .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
-            .collect();
+        let mut u_leaves = vec![[0u8; 32]; u_openings.len()];
+        for (v, dst) in u_openings.iter().zip(u_leaves.iter_mut()) {
+            hash_gf128_row_leaf_into(core::slice::from_ref(v), dst);
+        }
         if !verify_pruned_owned(cm_yr_u, log_rows_cur, &queries, u_leaves, u_merkle) {
             return Err("ZK yr_u Merkle check failed");
         }
@@ -483,10 +491,10 @@ pub(crate) fn verify_ligerito_final_openings(
         if u_openings.len() != queries.len() {
             return Err("ZK yr_u openings length mismatch");
         }
-        let u_leaves: Vec<Hash> = u_openings
-            .iter()
-            .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
-            .collect();
+        let mut u_leaves = vec![[0u8; 32]; u_openings.len()];
+        for (v, dst) in u_openings.iter().zip(u_leaves.iter_mut()) {
+            hash_gf128_row_leaf_into(core::slice::from_ref(v), dst);
+        }
         if !verify_pruned_owned(cm_yr_u, log_rows_cur, &queries, u_leaves, u_merkle) {
             return Err("ZK yr_u Merkle check failed");
         }
@@ -542,6 +550,9 @@ pub fn verify_multilinear(
     proof: &GuestLigeritoProof,
     transcript: &mut GuestTranscript,
 ) -> Result<(), &'static str> {
+    if !(LIGERITO_MIN_LOG_SIZE..=LIGERITO_MAX_LOG_SIZE).contains(&commitment.log_size) {
+        return Err("Ligerito commitment log_size out of range");
+    }
     let cfg = GuestLigeritoConfig::for_log_size(commitment.log_size);
     verify_multilinear_with_config(&cfg, commitment, point, value, proof, transcript)
 }
@@ -641,7 +652,9 @@ pub(crate) fn verify_multilinear_impl(
     transcript.absorb_gf128(b"ligerito-value", value);
 
     #[cfg(feature = "zk")]
-    let mut mask_off = 0usize;
+    let u0_idx = cfg.initial_k * 3;
+    #[cfg(feature = "zk")]
+    let mut mask_off = u0_idx + 1;
     #[cfg(feature = "zk")]
     let mut sc_claims = Vec::with_capacity(if is_zk { 2 * (steps + 1) } else { 0 });
 
@@ -651,33 +664,55 @@ pub(crate) fn verify_multilinear_impl(
         transcript.absorb_u64(b"ligerito-zk-sc-logm", zp.sc_mask_log_m as u64);
     }
 
-    let (rho_0, col_final) = match any_proof {
+    let (rho_0, mut running_claim) = match any_proof {
         #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
         AnyLigeritoProof::Plain(proof) => {
             let col_sc = GuestSumcheckProof {
                 rounds: proof.col_eval_rounds.clone(),
             };
-            verify_sumcheck(&col_sc, value, cfg.initial_k, 2, transcript)
-                .ok_or("Ligerito column sumcheck failed")?
+            let (rho, col_final) = verify_sumcheck(&col_sc, value, cfg.initial_k, 2, transcript)
+                .ok_or("Ligerito column sumcheck failed")?;
+            let inv_eq_col = eq_eval(r_col, &rho)
+                .inv()
+                .ok_or("degenerate eq(r_col, rho_0)")?;
+            (rho, col_final * inv_eq_col)
         }
         #[cfg(feature = "zk")]
         AnyLigeritoProof::Zk(zp) => {
-            let (rho, cf, _) = crate::zk::verify_masked_sumcheck(
-                &zp.col_eval_sc,
-                value,
+            transcript.absorb_gf128(b"zk-sc-mask-sum", zp.col_eval_sc.mask_sum);
+            let rho_col = transcript.challenge_nonzero();
+            let (rho, masked_col_final) = verify_sumcheck(
+                &zp.col_eval_sc.masked_rounds,
+                value + rho_col * zp.col_eval_sc.mask_sum,
                 cfg.initial_k,
                 2,
                 transcript,
             )
             .ok_or("ZK column sumcheck failed")?;
-            crate::zk::push_sc_mask_claims(&mut sc_claims, &mut mask_off, &rho, &zp.col_eval_sc);
-            (rho, cf)
+            let u0_blind = zp.col_eval_sc.mask_eval;
+            transcript.absorb_gf128(b"zk-sc-mask-eval", u0_blind);
+            let eq_col_val = eq_eval(r_col, &rho);
+            if eq_col_val.is_zero() {
+                return Err("degenerate eq(r_col, rho_0)");
+            }
+            sc_claims.push(crate::zk::GuestZkSmallLinearClaim {
+                offset: 0,
+                weights: crate::zk::mask_linear_weights_for_sum(cfg.initial_k, 2),
+                value: zp.col_eval_sc.mask_sum,
+            });
+            let mut col_eval_w = crate::zk::mask_linear_weights_for_eval(&rho, 2);
+            for w in &mut col_eval_w {
+                crate::sys_gf128_mul(&mut w.0, &rho_col.0);
+            }
+            col_eval_w.push(eq_col_val);
+            sc_claims.push(crate::zk::GuestZkSmallLinearClaim {
+                offset: 0,
+                weights: col_eval_w,
+                value: masked_col_final + eq_col_val * u0_blind,
+            });
+            (rho, u0_blind)
         }
     };
-    let inv_eq_col = eq_eval(r_col, &rho_0)
-        .inv()
-        .ok_or("degenerate eq(r_col, rho_0)")?;
-    let mut running_claim = col_final * inv_eq_col;
 
     let last_dim = *cfg.log_dims.last().unwrap();
     let log_rows0 = cfg.initial_log_m + LIGERITO_LOG_INV_RATE;
@@ -727,24 +762,58 @@ pub(crate) fn verify_multilinear_impl(
             }
             #[cfg(feature = "zk")]
             AnyLigeritoProof::Zk(zp) => {
-                let (ch, step_final, _) = crate::zk::verify_masked_sumcheck(
-                    &zp.step_sumchecks[step],
-                    running_claim,
-                    k,
-                    2,
-                    transcript,
-                )
-                .ok_or("ZK recursive sumcheck failed")?;
+                let (ch, step_final) = if step == 0 {
+                    let s0_sc = &zp.step_sumchecks[0];
+                    let rho_s0 = transcript.challenge_nonzero();
+                    transcript.absorb_gf128(b"zk-sc-mask-sum", s0_sc.mask_sum);
+                    let (ch0, masked_s0_final) = verify_sumcheck(
+                        &s0_sc.masked_rounds,
+                        running_claim + s0_sc.mask_sum,
+                        k,
+                        2,
+                        transcript,
+                    )
+                    .ok_or("ZK recursive sumcheck failed")?;
+                    transcript.absorb_gf128(b"zk-sc-mask-eval", s0_sc.mask_eval);
+                    let mut ws0 = alloc::vec::Vec::with_capacity(1 + 3 * k);
+                    ws0.push(GuestGf128::ONE);
+                    for mut w in crate::zk::mask_linear_weights_for_sum(k, 2) {
+                        crate::sys_gf128_mul(&mut w.0, &rho_s0.0);
+                        ws0.push(w);
+                    }
+                    sc_claims.push(crate::zk::GuestZkSmallLinearClaim {
+                        offset: u0_idx,
+                        weights: ws0,
+                        value: s0_sc.mask_sum,
+                    });
+                    sc_claims.push(crate::zk::GuestZkSmallLinearClaim {
+                        offset: mask_off,
+                        weights: crate::zk::mask_linear_weights_for_eval(&ch0, 2),
+                        value: s0_sc.mask_eval,
+                    });
+                    mask_off += k * 3;
+                    (ch0, masked_s0_final + rho_s0 * s0_sc.mask_eval)
+                } else {
+                    let (ch, sf, _) = crate::zk::verify_masked_sumcheck(
+                        &zp.step_sumchecks[step],
+                        running_claim,
+                        k,
+                        2,
+                        transcript,
+                    )
+                    .ok_or("ZK recursive sumcheck failed")?;
+                    crate::zk::push_sc_mask_claims(
+                        &mut sc_claims,
+                        &mut mask_off,
+                        &ch,
+                        &zp.step_sumchecks[step],
+                    );
+                    (ch, sf)
+                };
                 for &r in &ch {
                     basis.fold(r);
                 }
                 running_claim = step_final;
-                crate::zk::push_sc_mask_claims(
-                    &mut sc_claims,
-                    &mut mask_off,
-                    &ch,
-                    &zp.step_sumchecks[step],
-                );
                 ch
             }
         };

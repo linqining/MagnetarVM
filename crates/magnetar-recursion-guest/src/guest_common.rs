@@ -1,6 +1,9 @@
 
 extern crate alloc;
 
+#[cfg(all(feature = "zk", feature = "nonzk"))]
+compile_error!("features `zk` and `nonzk` in magnetar-recursion-guest are mutually exclusive; pass --no-default-features");
+
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
@@ -16,11 +19,11 @@ use magnetar_verifier_guest::{sys_commit, sys_exit, sys_hint_read};
 
 #[repr(C, align(16))]
 struct AllocHeader {
-    bucket: usize, // 0..24 for size-classed reusable blocks (payload = 16 << bucket), usize::MAX for oversized unpooled
+    bucket: usize, // 0..24 for power-of-two total-size blocks (`32 << bucket` B), usize::MAX for oversized/high-align
     next: *mut AllocHeader,
 }
 
-const NUM_BUCKETS: usize = 24; // 16 B .. 128 MiB
+const NUM_BUCKETS: usize = 24; // total block sizes: 32 B .. 256 MiB
 
 struct FastAllocator {
     initialized: bool,
@@ -66,10 +69,14 @@ impl FastAllocator {
         let size = layout.size().max(16);
 
         if align <= 16 {
+            let total_needed = match size.checked_add(HDR_SIZE) {
+                Some(t) => t,
+                None => return null_mut(),
+            };
             let mut bucket = 0usize;
-            let mut class_bytes = 16usize;
-            while class_bytes < size && bucket < NUM_BUCKETS {
-                class_bytes <<= 1;
+            let mut total = 32usize;
+            while total < total_needed && bucket < NUM_BUCKETS {
+                total <<= 1;
                 bucket += 1;
             }
             if bucket < NUM_BUCKETS {
@@ -78,16 +85,35 @@ impl FastAllocator {
                     self.bins[bucket] = (*head).next;
                     return (head as usize + HDR_SIZE) as *mut u8;
                 }
-                let total = HDR_SIZE + class_bytes;
                 let ptr = self.bump;
-                if ptr.saturating_add(total) > self.end {
-                    return null_mut();
+                if ptr.saturating_add(total) <= self.end {
+                    self.bump = ptr + total;
+                    let hdr = ptr as *mut AllocHeader;
+                    (*hdr).bucket = bucket;
+                    (*hdr).next = null_mut();
+                    return (ptr + HDR_SIZE) as *mut u8;
                 }
-                self.bump = ptr + total;
-                let hdr = ptr as *mut AllocHeader;
-                (*hdr).bucket = bucket;
-                (*hdr).next = null_mut();
-                return (ptr + HDR_SIZE) as *mut u8;
+                // Buddy-split fallback: split a larger free block when bump space is full.
+                let mut hi = bucket + 1;
+                while hi < NUM_BUCKETS {
+                    let big = self.bins[hi];
+                    if !big.is_null() {
+                        self.bins[hi] = (*big).next;
+                        while hi > bucket {
+                            hi -= 1;
+                            let half = 32usize << hi;
+                            let buddy = (big as usize + half) as *mut AllocHeader;
+                            (*buddy).bucket = hi;
+                            (*buddy).next = self.bins[hi];
+                            self.bins[hi] = buddy;
+                        }
+                        (*big).bucket = bucket;
+                        (*big).next = null_mut();
+                        return (big as usize + HDR_SIZE) as *mut u8;
+                    }
+                    hi += 1;
+                }
+                return null_mut();
             }
         }
 
@@ -107,15 +133,25 @@ impl FastAllocator {
     }
 
     #[inline(never)]
-    unsafe fn dealloc_inner(&mut self, ptr: *mut u8) {
+    unsafe fn dealloc_inner(&mut self, ptr: *mut u8, layout: Layout) {
         if ptr.is_null() {
             return;
         }
         let hdr = (ptr as usize - HDR_SIZE) as *mut AllocHeader;
         let bucket = (*hdr).bucket;
         if bucket < NUM_BUCKETS {
-            (*hdr).next = self.bins[bucket];
-            self.bins[bucket] = hdr;
+            let total = 32usize << bucket;
+            if (hdr as usize) + total == self.bump {
+                self.bump = hdr as usize;
+            } else {
+                (*hdr).next = self.bins[bucket];
+                self.bins[bucket] = hdr;
+            }
+        } else {
+            let req_end = (ptr as usize + layout.size().max(16) + 15) & !15;
+            if req_end == self.bump {
+                self.bump = hdr as usize;
+            }
         }
     }
 }
@@ -125,8 +161,8 @@ unsafe impl GlobalAlloc for LockedAlloc {
         (*self.0.get()).alloc_inner(layout)
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        (*self.0.get()).dealloc_inner(ptr);
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        (*self.0.get()).dealloc_inner(ptr, layout);
     }
 }
 

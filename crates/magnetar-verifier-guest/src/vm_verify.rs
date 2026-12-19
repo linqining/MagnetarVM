@@ -1462,7 +1462,7 @@ fn verify_muldiv(
     transcript: &mut GuestTranscript,
 ) -> Result<(GuestGf128, Vec<GuestBitClaim>), &'static str> {
     let log_rows = proof.log_rows;
-    if log_rows < 4 || log_rows > 24 || r_bus_bit.len() != 6 {
+    if log_rows < 4 || log_rows > 27 || r_bus_bit.len() != 6 {
         return Err("invalid MulDiv log_rows or r_bus_bit");
     }
     let tau_cyc = transcript.challenge_vec(log_rows);
@@ -2855,6 +2855,7 @@ pub fn verify_magnetar_guest(
     initial_ram: &GuestSparseInitialRam,
     proof: &GuestMagnetarProof,
 ) -> Result<(), &'static str> {
+    rom.validate()?;
     initial_ram.validate(rom.ram_addr_bits)?;
     let init_ram_digest = sparse_initial_ram_digest(initial_ram, rom.ram_addr_bits);
     let empty_regs = GuestSparseInitialRam::new();
@@ -3056,6 +3057,7 @@ pub fn verify_committed_magnetar_guest(
     initial_ram: &GuestSparseInitialRam,
     committed: &GuestCommittedProof,
 ) -> Result<(), &'static str> {
+    rom.validate()?;
     rom.validate()?;
     initial_ram.validate(rom.ram_addr_bits)?;
     let rom_d = rom_digest(rom);

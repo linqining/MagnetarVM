@@ -253,6 +253,7 @@ pub fn verify_committed_magnetar_zk(
     committed: &CommittedZkProof,
     r1cs: Option<&DualCpuR1cs>,
 ) -> Result<(), RecursionError> {
+    rom.validate().map_err(MagnetarError::InvalidParams)?;
     initial_ram
         .validate(rom.ram_addr_bits)
         .map_err(MagnetarError::InvalidParams)?;
@@ -333,6 +334,7 @@ pub fn verify_committed_magnetar_zk_with_rom_header(
     committed: &CommittedZkProof,
     r1cs: Option<&DualCpuR1cs>,
 ) -> Result<(), RecursionError> {
+    rom_hdr.validate().map_err(MagnetarError::InvalidParams)?;
     initial_ram
         .validate(rom_hdr.ram_addr_bits)
         .map_err(MagnetarError::InvalidParams)?;
@@ -496,6 +498,7 @@ pub fn verify_committed_magnetar(
     if committed.end_regs[0] != 0 {
         return Err(RecursionError::Verify("x0 must be zero"));
     }
+    rom.validate().map_err(MagnetarError::InvalidParams)?;
     initial_ram
         .validate(rom.ram_addr_bits)
         .map_err(MagnetarError::InvalidParams)?;
@@ -563,6 +566,7 @@ pub fn verify_committed_magnetar_with_rom_header(
     if committed.end_regs[0] != 0 {
         return Err(RecursionError::Verify("x0 must be zero"));
     }
+    rom_hdr.validate().map_err(MagnetarError::InvalidParams)?;
     initial_ram
         .validate(rom_hdr.ram_addr_bits)
         .map_err(MagnetarError::InvalidParams)?;
@@ -1138,6 +1142,9 @@ impl RecursiveProver {
         stmt: &RecursionStatement,
         root_proof: &CommittedProof,
     ) -> Result<(), RecursionError> {
+        if stmt.num_verified_proofs == 0 {
+            return Err(RecursionError::Verify("root statement has zero verified proofs"));
+        }
         if stmt.verifier_rom_digest != self.verifier_rom_digest
             || stmt.verifier_init_ram_digest != self.verifier_init_ram_digest
         {
@@ -1560,6 +1567,9 @@ impl RecursiveProver {
         stmt: &RecursionStatement,
         root_proof: &CommittedZkProof,
     ) -> Result<(), RecursionError> {
+        if stmt.num_verified_proofs == 0 {
+            return Err(RecursionError::Verify("root statement has zero verified proofs"));
+        }
         if stmt.verifier_rom_digest != self.verifier_rom_digest
             || stmt.verifier_init_ram_digest != self.verifier_init_ram_digest
         {

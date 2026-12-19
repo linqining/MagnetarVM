@@ -256,8 +256,30 @@ impl DistributedCoordinator {
         if seg_idx >= self.state.segment_proofs.len() {
             return Err(SdkError::Verify("segment proof index out of range"));
         }
+        let expected_root = self
+            .state
+            .segment_commit_roots
+            .get(seg_idx)
+            .and_then(|r| *r)
+            .ok_or(SdkError::Verify(
+                "Pass-1 segment commitment root missing before Pass-2 proof submission",
+            ))?;
+        let expected_boundary = &self.state.plan.segment_jobs[seg_idx].boundary;
         match (&artifact, self.state.plan.zk) {
-            (SegmentProofArtifact::Zk(_), true) | (SegmentProofArtifact::NonZk(_), false) => {}
+            (SegmentProofArtifact::Zk(sp), true) => {
+                if sp.proof.commitment.root != expected_root || &sp.boundary != expected_boundary {
+                    return Err(SdkError::Verify(
+                        "worker Pass-2 ZK proof commitment root or boundary mismatch with Pass-1",
+                    ));
+                }
+            }
+            (SegmentProofArtifact::NonZk(sp), false) => {
+                if sp.proof.commitment.root != expected_root || &sp.boundary != expected_boundary {
+                    return Err(SdkError::Verify(
+                        "worker Pass-2 proof commitment root or boundary mismatch with Pass-1",
+                    ));
+                }
+            }
             _ => {
                 return Err(SdkError::Verify(
                     "segment proof artifact ZK mode mismatch with plan",
@@ -270,8 +292,24 @@ impl DistributedCoordinator {
 
     /// Record the completed Pass-2 `MemScrub` proof artifact.
     pub fn submit_scrub_proof(&mut self, artifact: MemScrubArtifact) -> Result<(), SdkError> {
+        let expected_scrub_root = self.state.scrub_commit_root.ok_or(SdkError::Verify(
+            "Pass-1 scrub commitment root missing before Pass-2 scrub submission",
+        ))?;
         match (&artifact, self.state.plan.zk) {
-            (MemScrubArtifact::Zk(_), true) | (MemScrubArtifact::NonZk(_), false) => {}
+            (MemScrubArtifact::Zk(sp), true) => {
+                if sp.commitment.root != expected_scrub_root {
+                    return Err(SdkError::Verify(
+                        "worker Pass-2 ZK scrub commitment root mismatch with Pass-1",
+                    ));
+                }
+            }
+            (MemScrubArtifact::NonZk(sp), false) => {
+                if sp.commitment.root != expected_scrub_root {
+                    return Err(SdkError::Verify(
+                        "worker Pass-2 scrub commitment root mismatch with Pass-1",
+                    ));
+                }
+            }
             _ => {
                 return Err(SdkError::Verify(
                     "scrub proof artifact ZK mode mismatch with plan",
@@ -499,9 +537,10 @@ mod tests {
         coord.submit_scrub_proof(s_art).unwrap();
         assert!(coord.is_complete());
 
-        // Assemble final 120-bit ZK ProofBundle and verify with ProverClient::verify!
+        // Assemble final ZK-segment ProofBundle and verify with ProverClient::verify!
         let bundle = coord.assemble_bundle().unwrap();
-        assert!(bundle.is_zk());
+        assert!(!bundle.is_zk());
+        assert!(bundle.has_zk_segments());
         assert!(bundle.is_segmented());
         assert_eq!(bundle.public_outputs.as_u64s()[0], 40 * 7);
         client

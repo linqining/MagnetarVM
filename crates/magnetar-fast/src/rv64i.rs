@@ -501,8 +501,8 @@ impl PreprocessedRom {
         if !self.dma_ops.is_empty() && self.dma_ops.len() != self.entries.len() {
             return Err("dma_ops length does not match rom entries");
         }
-        if self.rom_base % 4 != 0 {
-            return Err("rom_base must be 4-byte aligned");
+        if self.rom_base % 2 != 0 {
+            return Err("rom_base must be 2-byte aligned");
         }
         let ram_bytes = 1u64 << (self.ram_addr_bits + 3);
         if self.ram_base & (ram_bytes - 1) != 0 {
@@ -597,7 +597,7 @@ pub enum Rv64Error {
     Trap(u32),
     #[error("RAM base {0:#x} must be aligned to RAM byte size {1:#x}")]
     UnalignedRamBase(u64, u64),
-    #[error("ROM base {0:#x} must be 4-byte aligned")]
+    #[error("ROM base {0:#x} must be 2-byte aligned")]
     UnalignedRomBase(u64),
     #[error("ram_addr_bits {0} must be a multiple of 4 in 4..=28")]
     InvalidRamAddrBits(usize),
@@ -3153,7 +3153,7 @@ fn execute_window_core(
             executed_cycles = cyc;
             halted_recorded = true;
             if target_limit.is_none() {
-                target_limit = Some(cyc.next_power_of_two().max(16));
+                target_limit = Some((cyc + 1).next_power_of_two().max(16));
             }
         }
 
@@ -3318,7 +3318,8 @@ fn execute_window_core(
                         mul32_8_events.push(ev);
                     }
                     (TAG_NTT_BFLY8, 12) => {
-                        let ev = NttBfly8Event::from_dma_words(r2, &dma_in_buf);
+                        let ev = NttBfly8Event::try_from_dma_words(r2, &dma_in_buf)
+                            .ok_or(Rv64Error::Trap(cur_mpc))?;
                         dma_out_buf[0..4].copy_from_slice(&ev.u_out_words);
                         dma_out_buf[4..8].copy_from_slice(&ev.v_out_words);
                         ntt_bfly8_events.push(ev);

@@ -901,8 +901,8 @@ fn validate_segment_boundary(
     proof_log_cycles: usize,
     has_reg_end_link: bool,
 ) -> Result<(GuestVirtualSpartanBoundaries, Hash), &'static str> {
-    if total_segments == 0 || total_segments > u16::MAX as u64 {
-        return Err("total_segments out of range");
+    if total_segments == 0 || total_segments > u16::MAX as u64 || window_log_cycles < 4 || window_log_cycles > 28 {
+        return Err("total_segments or window_log_cycles out of range");
     }
     if b.seg_idx >= total_segments
         || b.log_cycles < 4
@@ -1468,6 +1468,7 @@ pub fn verify_mem_cont_segment_guest(
     }
 
     // 3. Initial RAM binding
+    transcript.absorb_gf128(b"mem-cont-minit", proof.m_init_eval);
     verify_table_m_eval_plain(
         log_rows,
         ram_addr_bits,
@@ -2221,6 +2222,7 @@ pub(crate) fn verify_mem_cont_segment_guest_zk(
     )?;
 
     // 3. Initial RAM binding
+    transcript.absorb_gf128(b"mem-cont-minit", proof.m_init_eval);
     verify_table_m_eval_zk(
         log_rows,
         ram_addr_bits,
@@ -2334,6 +2336,9 @@ pub fn verify_mem_scrub_guest_zk(
 
     transcript.absorb_bytes(b"mem-scrub-root", &proof.commitment.root);
     transcript.absorb_bytes(b"mem-scrub-zk-aux", &proof.cm_zk_aux);
+    transcript.absorb_u64(b"mem-scrub-zk-logm", proof.zk_aux_log_m as u64);
+    transcript.absorb_u64(b"mem-scrub-zk-rand", proof.zk_num_rand_slots as u64);
+    transcript.absorb_u64(b"mem-scrub-zk-prods", proof.zk_num_prods as u64);
     let mut claims = ZkMosaicClaims::new();
 
     verify_mem_table_zk(
@@ -2728,6 +2733,9 @@ pub fn execute_cont_recursion_nonzk_from_reader(
             let ram_addr_bits = r.read_usize();
             let mem_scrub = read_mem_scrub_proof(r);
             r.finish()?;
+            if ram_addr_bits == 0 || ram_addr_bits > 28 || ram_addr_bits % 4 != 0 {
+                return Err("finalize_cont invalid ram_addr_bits");
+            }
             app_init_ram.validate(ram_addr_bits)?;
             if sparse_initial_ram_digest(&app_init_ram, ram_addr_bits)
                 != acc_stmt.app_init_ram_digest
@@ -2932,6 +2940,9 @@ pub fn execute_cont_recursion_zk_from_reader(
             let ram_addr_bits = r.read_usize();
             let mem_scrub = read_mem_scrub_zk_proof(r);
             r.finish()?;
+            if ram_addr_bits == 0 || ram_addr_bits > 28 || ram_addr_bits % 4 != 0 {
+                return Err("finalize_cont_zk invalid ram_addr_bits");
+            }
             app_init_ram.validate(ram_addr_bits)?;
             if sparse_initial_ram_digest(&app_init_ram, ram_addr_bits)
                 != acc_stmt.app_init_ram_digest

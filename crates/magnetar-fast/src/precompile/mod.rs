@@ -133,9 +133,116 @@ impl PrecompileConfig {
     /// register moves) across decoded instructions. If any `ecall` observes a dynamically
     /// computed `a7`, falls back to constants loaded into any register across ROM.
     pub fn auto(program: &ProgramImage) -> Self {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RegVal {
+            Unreached,
+            Const(u64),
+            Ids(u16),
+            Unknown,
+        }
+
+        #[inline]
+        fn id_to_bit(id: u64) -> u16 {
+            match id {
+                0x0101 => 1 << 0,
+                0x0102 => 1 << 1,
+                0x0103 => 1 << 2,
+                0x0104 => 1 << 3,
+                0x0105 => 1 << 4,
+                0x0106 => 1 << 5,
+                0x0107 => 1 << 6,
+                0x0108 => 1 << 7,
+                0x0109 => 1 << 8,
+                0x010B => 1 << 9,
+                63 | 64 | 1000 | 1001 | 1002 | 1003 | 1004 | 0x010A => 1 << 10,
+                _ => 0,
+            }
+        }
+
+        #[inline]
+        fn apply_mask(cfg: &mut PrecompileConfig, mask: u16) {
+            if (mask & (1 << 0)) != 0 {
+                cfg.sha256 = true;
+            }
+            if (mask & (1 << 1)) != 0 {
+                cfg.keccak = true;
+            }
+            if (mask & (1 << 2)) != 0 {
+                cfg.gf128 = true;
+            }
+            if (mask & (1 << 3)) != 0 {
+                cfg.gf128_dot = true;
+            }
+            if (mask & (1 << 4)) != 0 {
+                cfg.mul32_8 = true;
+            }
+            if (mask & (1 << 5)) != 0 {
+                cfg.ntt_bfly8 = true;
+            }
+            if (mask & (1 << 6)) != 0 {
+                cfg.gf128_mul16 = true;
+            }
+            if (mask & (1 << 7)) != 0 {
+                cfg.blake3 = true;
+            }
+            if (mask & (1 << 8)) != 0 {
+                cfg.uint256 = true;
+            }
+            if (mask & (1 << 9)) != 0 {
+                cfg.m31_mul8 = true;
+            }
+            if (mask & (1 << 10)) != 0 {
+                cfg.hint = true;
+            }
+        }
+
+        #[inline]
+        fn meet_val(a: RegVal, b: RegVal) -> RegVal {
+            match (a, b) {
+                (RegVal::Unreached, x) | (x, RegVal::Unreached) => x,
+                (RegVal::Const(x), RegVal::Const(y)) if x == y => RegVal::Const(x),
+                (RegVal::Const(x), RegVal::Const(y)) => {
+                    let mx = id_to_bit(x);
+                    let my = id_to_bit(y);
+                    if mx != 0 && my != 0 {
+                        RegVal::Ids(mx | my)
+                    } else {
+                        RegVal::Unknown
+                    }
+                }
+                (RegVal::Ids(m), RegVal::Const(x)) | (RegVal::Const(x), RegVal::Ids(m)) => {
+                    let mx = id_to_bit(x);
+                    if mx != 0 {
+                        RegVal::Ids(m | mx)
+                    } else {
+                        RegVal::Unknown
+                    }
+                }
+                (RegVal::Ids(m1), RegVal::Ids(m2)) => RegVal::Ids(m1 | m2),
+                _ => RegVal::Unknown,
+            }
+        }
+
+        #[inline]
+        fn merge_regs(dst: &mut [RegVal; 32], src: &[RegVal; 32]) -> bool {
+            let mut changed = false;
+            for r in 1..32 {
+                let m = meet_val(dst[r], src[r]);
+                if m != dst[r] {
+                    dst[r] = m;
+                    changed = true;
+                }
+            }
+            dst[0] = RegVal::Const(0);
+            changed
+        }
+
         let halfs = program.code_halfwords();
+        if halfs.is_empty() {
+            return Self::none();
+        }
+        let mut pos_to_insn = vec![u32::MAX; halfs.len()];
         let mut decoded = Vec::with_capacity(halfs.len() / 2 + 1);
-        let mut is_branch_target = vec![false; halfs.len()];
         let mut pos = 0usize;
         while pos < halfs.len() {
             let lo = halfs[pos];
@@ -148,133 +255,319 @@ impl PrecompileConfig {
                 break;
             };
             if let Some(instr) = instr_opt {
-                let target_off = match instr.op {
-                    magnetar_spec::Op::Jal
-                    | magnetar_spec::Op::Beq
+                pos_to_insn[pos] = decoded.len() as u32;
+                decoded.push((pos, step, instr, u32::MAX));
+            }
+            pos += step;
+        }
+        if decoded.is_empty() {
+            return Self::none();
+        }
+
+        let mut join_slot = vec![u32::MAX; decoded.len()];
+        join_slot[0] = 0;
+        let mut num_joins = 1usize;
+        for i in 0..decoded.len() {
+            let (ipos, _, instr, _) = decoded[i];
+            let target_off = match instr.op {
+                magnetar_spec::Op::Jal
+                | magnetar_spec::Op::Beq
+                | magnetar_spec::Op::Bne
+                | magnetar_spec::Op::Blt
+                | magnetar_spec::Op::Bge
+                | magnetar_spec::Op::Bltu
+                | magnetar_spec::Op::Bgeu => Some(instr.imm),
+                _ => None,
+            };
+            if let Some(off) = target_off {
+                let dst = (ipos as i64).saturating_add(off / 2);
+                if dst >= 0 && (dst as usize) < pos_to_insn.len() {
+                    let tidx = pos_to_insn[dst as usize];
+                    if tidx != u32::MAX {
+                        decoded[i].3 = tidx;
+                        if join_slot[tidx as usize] == u32::MAX {
+                            join_slot[tidx as usize] = num_joins as u32;
+                            num_joins += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut join_states = vec![[RegVal::Unreached; 32]; num_joins];
+        for s in &mut join_states {
+            s[0] = RegVal::Const(0);
+        }
+        join_states[0] = [RegVal::Const(0); 32];
+
+        let mut resolved_mask = 0u16;
+        let mut seen_const_mask = 0u16;
+        let mut seen_a7_mask = 0u16;
+        let mut has_dynamic_ecall = false;
+        let mut seeded_dead_joins = false;
+
+        for _pass in 0..16 {
+            let mut changed = false;
+            let mut regs = [RegVal::Unreached; 32];
+            regs[0] = RegVal::Const(0);
+            let mut reachable = false;
+            let mut expected_pos = 0usize;
+
+            resolved_mask = 0;
+            seen_const_mask = 0;
+            seen_a7_mask = 0;
+            has_dynamic_ecall = false;
+
+            for &(ipos, step, instr, target_insn) in &decoded {
+                let prev_terminated = !reachable || ipos != expected_pos;
+                if ipos != expected_pos {
+                    reachable = false;
+                }
+                expected_pos = ipos + step;
+
+                // Resolve incoming register state at instruction `i`.
+                let slot = join_slot[pos_to_insn[ipos] as usize];
+                if slot != u32::MAX {
+                    let s = slot as usize;
+                    if reachable {
+                        changed |= merge_regs(&mut join_states[s], &regs);
+                    }
+                    if join_states[s][1..].iter().any(|&v| v != RegVal::Unreached) {
+                        regs = join_states[s];
+                        reachable = true;
+                    } else {
+                        reachable = false;
+                    }
+                } else if prev_terminated {
+                    // Root function entry not targeted by any direct branch/jump (e.g. indirect-only fn).
+                    regs = [RegVal::Unknown; 32];
+                    regs[0] = RegVal::Const(0);
+                    reachable = true;
+                }
+
+                if !reachable {
+                    continue;
+                }
+
+                let rd = instr.rd as usize;
+                let rs1 = instr.rs1 as usize;
+                let rs2 = instr.rs2 as usize;
+
+                let mut record_const = |dst_rd: usize, val: u64, regs: &mut [RegVal; 32]| {
+                    regs[dst_rd] = RegVal::Const(val);
+                    let bit = id_to_bit(val);
+                    seen_const_mask |= bit;
+                    if dst_rd == 17 {
+                        seen_a7_mask |= bit;
+                    }
+                };
+
+                match instr.op {
+                    magnetar_spec::Op::Lui if rd != 0 && rd < 32 => {
+                        record_const(rd, instr.imm as u64, &mut regs);
+                    }
+                    magnetar_spec::Op::Addi if rd != 0 && rd < 32 && rs1 < 32 => {
+                        if instr.imm == 0 {
+                            regs[rd] = regs[rs1];
+                            if let RegVal::Const(val) = regs[rd] {
+                                if rd == 17 {
+                                    seen_a7_mask |= id_to_bit(val);
+                                }
+                            }
+                        } else if let RegVal::Const(base) = regs[rs1] {
+                            record_const(rd, base.wrapping_add(instr.imm as u64), &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Addiw if rd != 0 && rd < 32 && rs1 < 32 => {
+                        if let RegVal::Const(base) = regs[rs1] {
+                            let val =
+                                ((base.wrapping_add(instr.imm as u64)) as i32 as i64) as u64;
+                            record_const(rd, val, &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Ori if rd != 0 && rd < 32 && rs1 < 32 => {
+                        if instr.imm == 0 {
+                            regs[rd] = regs[rs1];
+                        } else if let RegVal::Const(base) = regs[rs1] {
+                            record_const(rd, base | (instr.imm as u64), &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Xori if rd != 0 && rd < 32 && rs1 < 32 => {
+                        if instr.imm == 0 {
+                            regs[rd] = regs[rs1];
+                        } else if let RegVal::Const(base) = regs[rs1] {
+                            record_const(rd, base ^ (instr.imm as u64), &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Andi if rd != 0 && rd < 32 && rs1 < 32 => {
+                        if let RegVal::Const(base) = regs[rs1] {
+                            record_const(rd, base & (instr.imm as u64), &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Slli if rd != 0 && rd < 32 && rs1 < 32 => {
+                        if let RegVal::Const(base) = regs[rs1] {
+                            record_const(rd, base << (instr.shamt & 63), &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Srli if rd != 0 && rd < 32 && rs1 < 32 => {
+                        if let RegVal::Const(base) = regs[rs1] {
+                            record_const(rd, base >> (instr.shamt & 63), &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Add if rd != 0 && rd < 32 && rs1 < 32 && rs2 < 32 => {
+                        if rs1 == 0 {
+                            regs[rd] = regs[rs2];
+                        } else if rs2 == 0 {
+                            regs[rd] = regs[rs1];
+                        } else if let (RegVal::Const(a), RegVal::Const(b)) = (regs[rs1], regs[rs2])
+                        {
+                            record_const(rd, a.wrapping_add(b), &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Or if rd != 0 && rd < 32 && rs1 < 32 && rs2 < 32 => {
+                        if rs1 == 0 {
+                            regs[rd] = regs[rs2];
+                        } else if rs2 == 0 {
+                            regs[rd] = regs[rs1];
+                        } else if let (RegVal::Const(a), RegVal::Const(b)) = (regs[rs1], regs[rs2])
+                        {
+                            record_const(rd, a | b, &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Xor if rd != 0 && rd < 32 && rs1 < 32 && rs2 < 32 => {
+                        if rs1 == 0 {
+                            regs[rd] = regs[rs2];
+                        } else if rs2 == 0 {
+                            regs[rd] = regs[rs1];
+                        } else if let (RegVal::Const(a), RegVal::Const(b)) = (regs[rs1], regs[rs2])
+                        {
+                            record_const(rd, a ^ b, &mut regs);
+                        } else {
+                            regs[rd] = RegVal::Unknown;
+                        }
+                    }
+                    magnetar_spec::Op::Beq
                     | magnetar_spec::Op::Bne
                     | magnetar_spec::Op::Blt
                     | magnetar_spec::Op::Bge
                     | magnetar_spec::Op::Bltu
-                    | magnetar_spec::Op::Bgeu => Some(instr.imm),
-                    _ => None,
-                };
-                if let Some(off) = target_off {
-                    let dst = (pos as i64).saturating_add(off / 2);
-                    if dst >= 0 && (dst as usize) < is_branch_target.len() {
-                        is_branch_target[dst as usize] = true;
+                    | magnetar_spec::Op::Bgeu => {
+                        if target_insn != u32::MAX {
+                            let tslot = join_slot[target_insn as usize] as usize;
+                            changed |= merge_regs(&mut join_states[tslot], &regs);
+                        }
+                    }
+                    magnetar_spec::Op::Jal => {
+                        if target_insn != u32::MAX {
+                            let mut out_regs = regs;
+                            if rd != 0 && rd < 32 {
+                                out_regs[rd] = RegVal::Unknown;
+                            }
+                            let tslot = join_slot[target_insn as usize] as usize;
+                            changed |= merge_regs(&mut join_states[tslot], &out_regs);
+                        }
+                        if rd == 0 {
+                            reachable = false;
+                        } else if rd == 5 {
+                            regs[5] = RegVal::Unknown;
+                        } else {
+                            for r in [
+                                1usize, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31,
+                            ] {
+                                regs[r] = RegVal::Unknown;
+                            }
+                            if rd < 32 {
+                                regs[rd] = RegVal::Unknown;
+                            }
+                        }
+                    }
+                    magnetar_spec::Op::Jalr => {
+                        if rd == 0 {
+                            reachable = false;
+                        } else {
+                            for r in [
+                                1usize, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31,
+                            ] {
+                                regs[r] = RegVal::Unknown;
+                            }
+                            if rd < 32 {
+                                regs[rd] = RegVal::Unknown;
+                            }
+                        }
+                    }
+                    magnetar_spec::Op::Ebreak => {
+                        reachable = false;
+                    }
+                    magnetar_spec::Op::Ecall => {
+                        match regs[17] {
+                            RegVal::Const(id) => {
+                                resolved_mask |= id_to_bit(id);
+                                if id == 93 {
+                                    reachable = false;
+                                }
+                            }
+                            RegVal::Ids(m) => {
+                                resolved_mask |= m;
+                            }
+                            RegVal::Unknown | RegVal::Unreached => {
+                                has_dynamic_ecall = true;
+                            }
+                        }
+                        regs[10] = RegVal::Unknown;
+                    }
+                    op if op.writes_rd() && rd != 0 && rd < 32 => {
+                        regs[rd] = RegVal::Unknown;
+                    }
+                    _ => {}
+                }
+            }
+
+            if !changed {
+                if !seeded_dead_joins {
+                    seeded_dead_joins = true;
+                    let mut any_unreached = false;
+                    for s in 0..num_joins {
+                        if join_states[s][1..].iter().all(|&v| v == RegVal::Unreached) {
+                            join_states[s] = [RegVal::Unknown; 32];
+                            join_states[s][0] = RegVal::Const(0);
+                            any_unreached = true;
+                        }
+                    }
+                    if any_unreached {
+                        continue;
                     }
                 }
-                decoded.push((pos, step, instr));
+                break;
             }
-            pos += step;
         }
-
-        let apply_id = |cfg: &mut Self, id: u64| match id {
-            0x0101 => cfg.sha256 = true,
-            0x0102 => cfg.keccak = true,
-            0x0103 => cfg.gf128 = true,
-            0x0104 => cfg.gf128_dot = true,
-            0x0105 => cfg.mul32_8 = true,
-            0x0106 => cfg.ntt_bfly8 = true,
-            0x0107 => cfg.gf128_mul16 = true,
-            0x0108 => cfg.blake3 = true,
-            0x0109 => cfg.uint256 = true,
-            0x010B => cfg.m31_mul8 = true,
-            63 | 64 | 1000 | 1001 | 1002 | 1003 | 1004 | 0x010A => cfg.hint = true,
-            _ => {}
-        };
 
         let mut cfg = Self::none();
-        let mut regs = [Some(0u64); 32];
-        let mut seen_any_const_in_any_reg = Self::none();
-        let mut has_dynamic_ecall = false;
-        let mut expected_next_pos = 0usize;
-
-        for (idx, step, instr) in decoded {
-            if idx != expected_next_pos || is_branch_target[idx] {
-                regs = [None; 32];
-                regs[0] = Some(0);
-            }
-            expected_next_pos = idx + step;
-
-            let rd = instr.rd as usize;
-            let rs1 = instr.rs1 as usize;
-            match instr.op {
-                magnetar_spec::Op::Lui if rd != 0 && rd < 32 => {
-                    let v = instr.imm as u64;
-                    regs[rd] = Some(v);
-                    apply_id(&mut seen_any_const_in_any_reg, v);
-                    if rd == 17 {
-                        apply_id(&mut cfg, v);
-                    }
-                }
-                magnetar_spec::Op::Addi if rd != 0 && rd < 32 && rs1 < 32 => {
-                    let v = regs[rs1].map(|base| base.wrapping_add(instr.imm as u64));
-                    regs[rd] = v;
-                    if let Some(val) = v {
-                        apply_id(&mut seen_any_const_in_any_reg, val);
-                        if rd == 17 {
-                            apply_id(&mut cfg, val);
-                        }
-                    }
-                }
-                magnetar_spec::Op::Addiw if rd != 0 && rd < 32 && rs1 < 32 => {
-                    let v = regs[rs1]
-                        .map(|base| ((base.wrapping_add(instr.imm as u64)) as i32 as i64) as u64);
-                    regs[rd] = v;
-                    if let Some(val) = v {
-                        apply_id(&mut seen_any_const_in_any_reg, val);
-                        if rd == 17 {
-                            apply_id(&mut cfg, val);
-                        }
-                    }
-                }
-                magnetar_spec::Op::Ori if rd != 0 && rd < 32 && rs1 < 32 => {
-                    let v = regs[rs1].map(|base| base | (instr.imm as u64));
-                    regs[rd] = v;
-                    if let Some(val) = v {
-                        apply_id(&mut seen_any_const_in_any_reg, val);
-                        if rd == 17 {
-                            apply_id(&mut cfg, val);
-                        }
-                    }
-                }
-                magnetar_spec::Op::Xori if rd != 0 && rd < 32 && rs1 < 32 => {
-                    regs[rd] = regs[rs1].map(|base| base ^ (instr.imm as u64));
-                }
-                magnetar_spec::Op::Andi if rd != 0 && rd < 32 && rs1 < 32 => {
-                    regs[rd] = regs[rs1].map(|base| base & (instr.imm as u64));
-                }
-                magnetar_spec::Op::Ecall => {
-                    if let Some(id) = regs[17] {
-                        apply_id(&mut cfg, id);
-                    } else {
-                        has_dynamic_ecall = true;
-                    }
-                }
-                magnetar_spec::Op::Jal | magnetar_spec::Op::Jalr => {
-                    regs = [None; 32];
-                    regs[0] = Some(0);
-                }
-                op if op.writes_rd() && rd != 0 && rd < 32 => {
-                    regs[rd] = None;
-                }
-                _ => {}
-            }
-        }
-
+        apply_mask(&mut cfg, resolved_mask);
         if has_dynamic_ecall {
-            cfg.sha256 |= seen_any_const_in_any_reg.sha256;
-            cfg.keccak |= seen_any_const_in_any_reg.keccak;
-            cfg.gf128 |= seen_any_const_in_any_reg.gf128;
-            cfg.gf128_dot |= seen_any_const_in_any_reg.gf128_dot;
-            cfg.gf128_mul16 |= seen_any_const_in_any_reg.gf128_mul16;
-            cfg.mul32_8 |= seen_any_const_in_any_reg.mul32_8;
-            cfg.ntt_bfly8 |= seen_any_const_in_any_reg.ntt_bfly8;
-            cfg.blake3 |= seen_any_const_in_any_reg.blake3;
-            cfg.uint256 |= seen_any_const_in_any_reg.uint256;
-            cfg.m31_mul8 |= seen_any_const_in_any_reg.m31_mul8;
-            cfg.hint |= seen_any_const_in_any_reg.hint;
+            let fallback = if seen_a7_mask != 0 {
+                seen_a7_mask
+            } else {
+                seen_const_mask
+            };
+            apply_mask(&mut cfg, fallback);
         }
         cfg
     }
@@ -417,6 +710,10 @@ pub(crate) fn prove_coproc_r1cs_inner(
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
 ) -> (CoprocR1csProof, BitClaim, Option<ZkBitClaim>) {
+    assert!(
+        (1..=28).contains(&log_rows),
+        "coprocessor log_rows {log_rows} must be in 1..=28"
+    );
     let t_m = 1usize << log_rows;
     let row_words = spec.row_u64_words();
     let c1 = spec.col_const_one();
@@ -2399,5 +2696,66 @@ mod tests {
         let cfg = PrecompileConfig::auto(&prog_wrap);
         assert!(cfg.sha256);
         assert!(!cfg.keccak);
+
+        // 4. Scratch write to x17 (`li a7, 64`) overwritten before bare-metal `ecall` (`li a7, 1`)
+        // must NOT falsely enable `cfg.hint`!
+        let prog_overwritten_a7 = ProgramImage::new(
+            0x1000,
+            vec![
+                enc(Op::Addi, 17, 0, 0, 64),
+                enc(Op::Addi, 17, 0, 0, 1),
+                enc(Op::Ecall, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            PrecompileConfig::auto(&prog_overwritten_a7),
+            PrecompileConfig::none()
+        );
+
+        // 5. Shift-synthesized (`li s0, 1; slli s0, s0, 8; addi a7, s0, 3; ecall`) and
+        // `xori` + `mv` (`add a7, x0, t0`) across a branch target must detect `gf128` and `sha256`!
+        let enc_sh = |op, rd, rs1, shamt| {
+            Instruction { op, rd, rs1, rs2: 0, imm: 0, shamt }.encode()
+        };
+        let prog_shift_and_xori = ProgramImage::new(
+            0x1000,
+            vec![
+                enc(Op::Addi, 8, 0, 0, 1),
+                enc_sh(Op::Slli, 8, 8, 8),
+                enc(Op::Addi, 17, 8, 0, 3), // 0x0103 = SYS_GF128_MUL
+                enc(Op::Ecall, 0, 0, 0, 0),
+                enc(Op::Addi, 5, 0, 0, 0x0100),
+                enc(Op::Xori, 5, 5, 0, 1), // 0x0101 = SYS_SHA256_COMPRESS
+                enc(Op::Jal, 0, 0, 0, 4),
+                enc(Op::Add, 17, 0, 5, 0), // mv a7, t0 after branch target
+                enc(Op::Ecall, 0, 0, 0, 0),
+            ],
+        );
+        let cfg_sx = PrecompileConfig::auto(&prog_shift_and_xori);
+        assert!(cfg_sx.gf128);
+        assert!(cfg_sx.sha256);
+
+        // 6. Loop-hoisted `li a7, 0x0103` across rotated loop (`j .Lcheck; .Lbody: ecall; .Lcheck: bne .Lbody`)
+        // alongside unrelated arithmetic constant `0x0102` (258 = SYS_KECCAK_PERMUTE) in `t2`
+        // MUST resolve `gf128` precisely and MUST NOT falsely enable `keccak`!
+        let prog_hoisted_loop = ProgramImage::new(
+            0x1000,
+            vec![
+                enc(Op::Addi, 7, 0, 0, 0x0102), // unrelated constant 258 in t2
+                enc(Op::Addi, 6, 0, 0, 4),      // loop counter in t1
+                enc(Op::Addi, 17, 0, 0, 0x0103), // hoisted SYS_GF128_MUL in a7
+                enc(Op::Jal, 0, 0, 0, 12),      // j .Lcheck (+3 insns = +12 bytes)
+                // .Lbody:
+                enc(Op::Ecall, 0, 0, 0, 0),
+                enc(Op::Addi, 6, 6, 0, -1),
+                // .Lcheck:
+                enc(Op::Bne, 0, 6, 0, -8),      // bne x0, t1, .Lbody (-2 insns = -8 bytes)
+                enc(Op::Addi, 17, 0, 0, 93),
+                enc(Op::Ecall, 0, 0, 0, 0),
+            ],
+        );
+        let cfg_loop = PrecompileConfig::auto(&prog_hoisted_loop);
+        assert!(cfg_loop.gf128);
+        assert!(!cfg_loop.keccak, "unrelated 0x0102 in t2 must not falsely enable keccak");
     }
 }

@@ -624,8 +624,6 @@ fn write_zk_small_vector(w: &mut WireWriter, p: &ZkSmallVectorProof) {
             w.write_bool(true);
             w.write_gf128(sc.g_sum);
             write_sumcheck(w, &sc.masked_rounds);
-            w.write_gf128(sc.g_eval);
-            w.write_gf128(sc.s_ug);
             w.write_gf128_slice(&sc.z_g);
         }
     }
