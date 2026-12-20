@@ -152,6 +152,7 @@ mod cuda_impl {
         ws_poly: (CUdeviceptr, usize),
         ws_group_cols: (CUdeviceptr, usize),
         ws_nodes: (CUdeviceptr, usize),
+        ws_sc: (CUdeviceptr, usize),
     }
 
     impl DeviceState {
@@ -300,6 +301,7 @@ mod cuda_impl {
                     ws_poly: (0, 0),
                     ws_group_cols: (0, 0),
                     ws_nodes: (0, 0),
+                    ws_sc: (0, 0),
                     api,
                     ctx,
                     module,
@@ -1296,18 +1298,26 @@ mod cuda_impl {
             let poly_bytes = poly.len() * 16;
 
             const MAX_PERSISTENT_COLS_BYTES: usize = 256 * 1024 * 1024;
-            let s = &mut *st;
-            let d_poly_ptr = DeviceState::ensure_ws(&s.api, &mut s.ws_poly, poly_bytes)?;
+            let (d_poly_ptr, d_cols_ws_ptr, d_nodes_ptr) = {
+                let s = &mut *st;
+                let dp = DeviceState::ensure_ws(&s.api, &mut s.ws_poly, poly_bytes)?;
+                let dc = if cols_bytes > MAX_PERSISTENT_COLS_BYTES {
+                    0
+                } else {
+                    DeviceState::ensure_ws(&s.api, &mut s.ws_group_cols, cols_bytes)?
+                };
+                let dn = DeviceState::ensure_ws(&s.api, &mut s.ws_nodes, nodes_bytes)?;
+                (dp, dc, dn)
+            };
             let tmp_cols = if cols_bytes > MAX_PERSISTENT_COLS_BYTES {
-                Some(DevBuf::alloc(&s.api, cols_bytes)?)
+                Some(DevBuf::alloc(&st.api, cols_bytes)?)
             } else {
                 None
             };
             let d_cols_ptr = match &tmp_cols {
                 Some(b) => b.ptr,
-                None => DeviceState::ensure_ws(&s.api, &mut s.ws_group_cols, cols_bytes)?,
+                None => d_cols_ws_ptr,
             };
-            let d_nodes_ptr = DeviceState::ensure_ws(&s.api, &mut s.ws_nodes, nodes_bytes)?;
             let d_leaves_ptr = d_nodes_ptr + (block as u64) * 32;
 
             if (st.api.cuMemcpyHtoD_v2)(d_poly_ptr, poly.as_ptr() as *const c_void, poly_bytes)
@@ -1634,7 +1644,7 @@ mod cuda_impl {
             return None;
         }
         let engine = CudaEngine::get()?;
-        let st = engine.state.lock().ok()?;
+        let mut st = engine.state.lock().ok()?;
         let mut local_transcript = transcript.clone();
         unsafe {
             if !ensure_ctx(&st) {
@@ -1645,15 +1655,32 @@ mod cuda_impl {
             let max_grid = 1024usize;
             let block_dim = 256u32;
 
-            let d_f0 = DevBuf::alloc(&st.api, bytes)?;
-            let d_g0 = DevBuf::alloc(&st.api, bytes)?;
-            let d_f1 = DevBuf::alloc(&st.api, half_bytes)?;
-            let d_g1 = DevBuf::alloc(&st.api, half_bytes)?;
-            let d_c0 = DevBuf::alloc(&st.api, max_grid * 16)?;
-            let d_c2 = DevBuf::alloc(&st.api, max_grid * 16)?;
-            let d_pair = DevBuf::alloc(&st.api, 32)?;
+            // Carve all buffers from one persistent grow-only VRAM workspace (0 cuMemAlloc per call!).
+            let off_f0 = 0usize;
+            let off_g0 = off_f0 + bytes;
+            let off_f1 = off_g0 + bytes;
+            let off_g1 = off_f1 + half_bytes;
+            let off_c0 = off_g1 + half_bytes;
+            let off_c2 = off_c0 + max_grid * 16;
+            let off_pair = off_c2 + max_grid * 16;
+            let total_ws = off_pair + 32;
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            let d_f0_ptr = base_ptr + off_f0 as u64;
+            let d_g0_ptr = base_ptr + off_g0 as u64;
+            let d_f1_ptr = base_ptr + off_f1 as u64;
+            let d_g1_ptr = base_ptr + off_g1 as u64;
+            let d_c0_ptr = base_ptr + off_c0 as u64;
+            let d_c2_ptr = base_ptr + off_c2 as u64;
+            let d_pair_ptr = base_ptr + off_pair as u64;
 
-            if !d_f0.upload(f) || !d_g0.upload(g) {
+            if (st.api.cuMemcpyHtoD_v2)(d_f0_ptr, f.as_ptr() as *const c_void, bytes)
+                != CUDA_SUCCESS
+                || (st.api.cuMemcpyHtoD_v2)(d_g0_ptr, g.as_ptr() as *const c_void, bytes)
+                    != CUDA_SUCCESS
+            {
                 return None;
             }
 
@@ -1672,12 +1699,12 @@ mod cuda_impl {
                 let half = cur_len / 2;
                 let grid = ((half + block_dim as usize - 1) / block_dim as usize).min(max_grid) as u32;
                 let (mut pf_src, mut pg_src, mut pf_dst, mut pg_dst) = if src_is_0 {
-                    (d_f0.ptr, d_g0.ptr, d_f1.ptr, d_g1.ptr)
+                    (d_f0_ptr, d_g0_ptr, d_f1_ptr, d_g1_ptr)
                 } else {
-                    (d_f1.ptr, d_g1.ptr, d_f0.ptr, d_g0.ptr)
+                    (d_f1_ptr, d_g1_ptr, d_f0_ptr, d_g0_ptr)
                 };
-                let mut pc0 = d_c0.ptr;
-                let mut pc2 = d_c2.ptr;
+                let mut pc0 = d_c0_ptr;
+                let mut pc2 = d_c2_ptr;
                 let mut h = half as u64;
                 let mut params: [*mut c_void; 5] = [
                     &mut pf_src as *mut _ as *mut c_void,
@@ -1702,7 +1729,7 @@ mod cuda_impl {
                 {
                     return None;
                 }
-                let mut p_out = d_pair.ptr;
+                let mut p_out = d_pair_ptr;
                 let mut cnt = grid;
                 let mut fparams: [*mut c_void; 4] = [
                     &mut pc0 as *mut _ as *mut c_void,
@@ -1726,7 +1753,13 @@ mod cuda_impl {
                 {
                     return None;
                 }
-                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS || !d_pair.download(&mut pair_host) {
+                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(
+                        pair_host.as_mut_ptr() as *mut c_void,
+                        d_pair_ptr,
+                        32,
+                    ) != CUDA_SUCCESS
+                {
                     return None;
                 }
 
@@ -1774,9 +1807,9 @@ mod cuda_impl {
                 return None;
             }
             let (f_ptr, g_ptr) = if src_is_0 {
-                (d_f0.ptr, d_g0.ptr)
+                (d_f0_ptr, d_g0_ptr)
             } else {
-                (d_f1.ptr, d_g1.ptr)
+                (d_f1_ptr, d_g1_ptr)
             };
             let mut f_out = vec![Gf128::ZERO; cur_len];
             let mut g_out = vec![Gf128::ZERO; cur_len];
@@ -1793,7 +1826,6 @@ mod cuda_impl {
             {
                 return None;
             }
-            drop((d_f0, d_g0, d_f1, d_g1, d_c0, d_c2, d_pair));
             drop(st);
             // Commit transcript only after all GPU rounds and D2H succeeded.
             *transcript = local_transcript;
@@ -1831,7 +1863,7 @@ mod cuda_impl {
             return None;
         }
         let engine = CudaEngine::get()?;
-        let st = engine.state.lock().ok()?;
+        let mut st = engine.state.lock().ok()?;
         let mut local_transcript = transcript.clone();
         unsafe {
             if !ensure_ctx(&st) {
@@ -1841,22 +1873,47 @@ mod cuda_impl {
             let half_bytes = bytes / 2;
             let max_grid = 1024usize;
             let block_dim = 256u32;
-
-            let d_a0 = DevBuf::alloc(&st.api, bytes)?;
-            let d_b0 = DevBuf::alloc(&st.api, bytes)?;
-            let d_c0 = DevBuf::alloc(&st.api, bytes)?;
-            let d_a1 = DevBuf::alloc(&st.api, half_bytes)?;
-            let d_b1 = DevBuf::alloc(&st.api, half_bytes)?;
-            let d_c1 = DevBuf::alloc(&st.api, half_bytes)?;
             let max_eq_len = 1usize << ((num_rounds + 1) / 2);
-            let d_eq_lo = DevBuf::alloc(&st.api, max_eq_len * 16)?;
-            let d_eq_hi = DevBuf::alloc(&st.api, max_eq_len * 16)?;
-            let d_q0 = DevBuf::alloc(&st.api, max_grid * 16)?;
-            let d_q1 = DevBuf::alloc(&st.api, max_grid * 16)?;
-            let d_q2 = DevBuf::alloc(&st.api, max_grid * 16)?;
-            let d_triple = DevBuf::alloc(&st.api, 48)?;
+            let max_eq_bytes = max_eq_len * 16;
 
-            if !d_a0.upload(a) || !d_b0.upload(b) || !d_c0.upload(c) {
+            // Carve all buffers from one persistent grow-only VRAM workspace (0 cuMemAlloc per call!).
+            let off_a0 = 0usize;
+            let off_b0 = off_a0 + bytes;
+            let off_c0 = off_b0 + bytes;
+            let off_a1 = off_c0 + bytes;
+            let off_b1 = off_a1 + half_bytes;
+            let off_c1 = off_b1 + half_bytes;
+            let off_eq_lo = off_c1 + half_bytes;
+            let off_eq_hi = off_eq_lo + max_eq_bytes;
+            let off_q0 = off_eq_hi + max_eq_bytes;
+            let off_q1 = off_q0 + max_grid * 16;
+            let off_q2 = off_q1 + max_grid * 16;
+            let off_triple = off_q2 + max_grid * 16;
+            let total_ws = off_triple + 48;
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            let d_a0_ptr = base_ptr + off_a0 as u64;
+            let d_b0_ptr = base_ptr + off_b0 as u64;
+            let d_c0_ptr = base_ptr + off_c0 as u64;
+            let d_a1_ptr = base_ptr + off_a1 as u64;
+            let d_b1_ptr = base_ptr + off_b1 as u64;
+            let d_c1_ptr = base_ptr + off_c1 as u64;
+            let d_eq_lo_ptr = base_ptr + off_eq_lo as u64;
+            let d_eq_hi_ptr = base_ptr + off_eq_hi as u64;
+            let d_q0_ptr = base_ptr + off_q0 as u64;
+            let d_q1_ptr = base_ptr + off_q1 as u64;
+            let d_q2_ptr = base_ptr + off_q2 as u64;
+            let d_triple_ptr = base_ptr + off_triple as u64;
+
+            if (st.api.cuMemcpyHtoD_v2)(d_a0_ptr, a.as_ptr() as *const c_void, bytes)
+                != CUDA_SUCCESS
+                || (st.api.cuMemcpyHtoD_v2)(d_b0_ptr, b.as_ptr() as *const c_void, bytes)
+                    != CUDA_SUCCESS
+                || (st.api.cuMemcpyHtoD_v2)(d_c0_ptr, c.as_ptr() as *const c_void, bytes)
+                    != CUDA_SUCCESS
+            {
                 return None;
             }
 
@@ -1880,22 +1937,32 @@ mod cuda_impl {
                 let lo_bits = rem.len() / 2;
                 let eq_lo = crate::field::eq_table(&rem[..lo_bits]);
                 let eq_hi = crate::field::eq_table(&rem[lo_bits..]);
-                if !d_eq_lo.upload(&eq_lo) || !d_eq_hi.upload(&eq_hi) {
+                if (st.api.cuMemcpyHtoD_v2)(
+                    d_eq_lo_ptr,
+                    eq_lo.as_ptr() as *const c_void,
+                    eq_lo.len() * 16,
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyHtoD_v2)(
+                        d_eq_hi_ptr,
+                        eq_hi.as_ptr() as *const c_void,
+                        eq_hi.len() * 16,
+                    ) != CUDA_SUCCESS
+                {
                     return None;
                 }
 
                 let need_q1: u32 = if tau_i.is_zero() { 1 } else { 0 };
                 let grid = ((half + block_dim as usize - 1) / block_dim as usize).min(max_grid) as u32;
                 let (mut pa_s, mut pb_s, mut pc_s, mut pa_d, mut pb_d, mut pc_d) = if src_is_0 {
-                    (d_a0.ptr, d_b0.ptr, d_c0.ptr, d_a1.ptr, d_b1.ptr, d_c1.ptr)
+                    (d_a0_ptr, d_b0_ptr, d_c0_ptr, d_a1_ptr, d_b1_ptr, d_c1_ptr)
                 } else {
-                    (d_a1.ptr, d_b1.ptr, d_c1.ptr, d_a0.ptr, d_b0.ptr, d_c0.ptr)
+                    (d_a1_ptr, d_b1_ptr, d_c1_ptr, d_a0_ptr, d_b0_ptr, d_c0_ptr)
                 };
-                let mut pe_lo = d_eq_lo.ptr;
-                let mut pe_hi = d_eq_hi.ptr;
-                let mut pq0 = d_q0.ptr;
-                let mut pq1 = d_q1.ptr;
-                let mut pq2 = d_q2.ptr;
+                let mut pe_lo = d_eq_lo_ptr;
+                let mut pe_hi = d_eq_hi_ptr;
+                let mut pq0 = d_q0_ptr;
+                let mut pq1 = d_q1_ptr;
+                let mut pq2 = d_q2_ptr;
                 let mut h = half as u64;
                 let mut lb = lo_bits as u32;
                 let mut nq1 = need_q1;
@@ -1928,7 +1995,7 @@ mod cuda_impl {
                 {
                     return None;
                 }
-                let mut pt = d_triple.ptr;
+                let mut pt = d_triple_ptr;
                 let mut cnt = grid;
                 let mut fparams: [*mut c_void; 5] = [
                     &mut pq0 as *mut _ as *mut c_void,
@@ -1953,7 +2020,12 @@ mod cuda_impl {
                 {
                     return None;
                 }
-                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS || !d_triple.download(&mut triple_host)
+                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(
+                        triple_host.as_mut_ptr() as *mut c_void,
+                        d_triple_ptr,
+                        48,
+                    ) != CUDA_SUCCESS
                 {
                     return None;
                 }
@@ -2017,9 +2089,9 @@ mod cuda_impl {
                 return None;
             }
             let (ap, bp, cp) = if src_is_0 {
-                (d_a0.ptr, d_b0.ptr, d_c0.ptr)
+                (d_a0_ptr, d_b0_ptr, d_c0_ptr)
             } else {
-                (d_a1.ptr, d_b1.ptr, d_c1.ptr)
+                (d_a1_ptr, d_b1_ptr, d_c1_ptr)
             };
             let mut a_rem = vec![Gf128::ZERO; cur_len];
             let mut b_rem = vec![Gf128::ZERO; cur_len];
@@ -2033,9 +2105,6 @@ mod cuda_impl {
             {
                 return None;
             }
-            drop((
-                d_a0, d_b0, d_c0, d_a1, d_b1, d_c1, d_eq_lo, d_eq_hi, d_q0, d_q1, d_q2, d_triple,
-            ));
             drop(st);
             // Commit transcript only after all GPU rounds and D2H succeeded.
             *transcript = local_transcript;
@@ -2049,25 +2118,41 @@ mod cuda_impl {
                 let eq_hi = crate::field::eq_table(&rem[lo_bits..]);
                 let lo_mask = (1usize << lo_bits) - 1;
                 let need_q1 = tau_i.is_zero();
-                let mut q0 = Gf128::ZERO;
-                let mut q1_dir = Gf128::ZERO;
-                let mut q2 = Gf128::ZERO;
-                for i in 0..half {
-                    let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
-                    let av0 = a_rem[2 * i];
-                    let av1 = a_rem[2 * i + 1];
-                    let bv0 = b_rem[2 * i];
-                    let bv1 = b_rem[2 * i + 1];
-                    let cv0 = c_rem[2 * i];
-                    let da = av0 + av1;
-                    let db = bv0 + bv1;
-                    q0 += w * (av0 * bv0 + cv0);
-                    q2 += w * (da * db);
-                    if need_q1 {
-                        let cv1 = c_rem[2 * i + 1];
-                        q1_dir += w * (av0 * db + da * bv0 + cv0 + cv1);
+                let eval_range = |start: usize, end: usize| {
+                    let mut q0 = Gf128::ZERO;
+                    let mut q1_dir = Gf128::ZERO;
+                    let mut q2 = Gf128::ZERO;
+                    for i in start..end {
+                        let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
+                        let av0 = a_rem[2 * i];
+                        let av1 = a_rem[2 * i + 1];
+                        let bv0 = b_rem[2 * i];
+                        let bv1 = b_rem[2 * i + 1];
+                        let cv0 = c_rem[2 * i];
+                        let da = av0 + av1;
+                        let db = bv0 + bv1;
+                        q0 += w * (av0 * bv0 + cv0);
+                        q2 += w * (da * db);
+                        if need_q1 {
+                            let cv1 = c_rem[2 * i + 1];
+                            q1_dir += w * (av0 * db + da * bv0 + cv0 + cv1);
+                        }
                     }
-                }
+                    (q0, q1_dir, q2)
+                };
+                let (q0, q1_dir, q2) = if half >= 4096 {
+                    use rayon::prelude::*;
+                    let nc = half.div_ceil(1024);
+                    (0..nc)
+                        .into_par_iter()
+                        .map(|ci| eval_range(ci * 1024, ((ci + 1) * 1024).min(half)))
+                        .reduce(
+                            || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                            |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                        )
+                } else {
+                    eval_range(0, half)
+                };
                 let q0 = q0 * eq_prefix;
                 let q2 = q2 * eq_prefix;
                 let q1 = if need_q1 {
@@ -2082,8 +2167,8 @@ mod cuda_impl {
                 let rp = RoundPoly {
                     coeffs: vec![c0, c2, c3],
                 };
-                local_transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-                let r = local_transcript.challenge_gf128();
+                transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                let r = transcript.challenge_gf128();
                 claim = rp.eval_at(claim, r);
                 eq_prefix *= Gf128::ONE + tau_i + r;
                 rounds.push(rp);

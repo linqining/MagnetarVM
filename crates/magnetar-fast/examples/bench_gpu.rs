@@ -55,8 +55,8 @@ fn main() {
             .zip(g.iter())
             .fold(Gf128::ZERO, |acc, (&x, &y)| acc + x * y);
 
+        let mut gt = Transcript::new(b"sc-prod2-bench");
         if let Some((rounds, challenges, f_out, g_out)) = {
-            let mut gt = Transcript::new(b"sc-prod2-bench");
             let tg = Instant::now();
             let res = prove_product2_rounds_cuda(&f, &g, log_n, &mut gt);
             let ms = tg.elapsed().as_secs_f64() * 1000.0;
@@ -70,6 +70,7 @@ fn main() {
             let (v_ch, v_claim) =
                 verify_sumcheck(&proof, initial_claim, log_n, 2, &mut vt).expect("verify failed");
             assert_eq!(v_ch, challenges, "prod2 challenges mismatch!");
+            assert_eq!(gt.challenge_gf128(), vt.challenge_gf128(), "prod2 post-call transcript mismatch!");
             assert_eq!(f_out.len(), 1);
             assert_eq!(g_out.len(), 1);
             assert_eq!(v_claim, f_out[0] * g_out[0], "prod2 final claim mismatch!");
@@ -105,8 +106,8 @@ fn main() {
             .collect();
         let claim = Gf128::ZERO;
 
+        let mut gt = Transcript::new(b"sc-gruen-bench");
         if let Some((proof, ch, a0, b0, c0)) = {
-            let mut gt = Transcript::new(b"sc-gruen-bench");
             let tg = Instant::now();
             let res = prove_eq_r1cs_gruen_cuda(&av, &bv, &cv, &tau, claim, &mut gt);
             let ms = tg.elapsed().as_secs_f64() * 1000.0;
@@ -119,6 +120,7 @@ fn main() {
             let (v_ch, v_claim) =
                 verify_sumcheck(&proof, claim, log_n, 3, &mut vt).expect("gruen verify failed");
             assert_eq!(v_ch, ch, "gruen challenges mismatch!");
+            assert_eq!(gt.challenge_gf128(), vt.challenge_gf128(), "gruen post-call transcript mismatch!");
             let eq_r = magnetar_fast::field::eq_eval(&tau, &ch);
             assert_eq!(v_claim, eq_r * (a0 * b0 + c0), "gruen final claim mismatch!");
             println!("  [VERIFIED: eq*(a*b+c)={:016x}..]", (v_claim.0 as u64));
