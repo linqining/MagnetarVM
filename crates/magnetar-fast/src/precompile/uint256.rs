@@ -174,18 +174,6 @@ impl<'a> U256Circuit<'a> {
         }
     }
 
-    fn for_witness(w: &'a mut [u64]) -> Self {
-        Self {
-            next_bit: U256_HEADER_WORDS * 64,
-            col_c1: (1usize << UINT256_ROW_LOG_BITS) as u32,
-            witness: Some(w),
-            s1: None,
-            s2: None,
-            s2_buf_terms: Vec::new(),
-            s2_buf_bits: 0,
-        }
-    }
-
     #[inline(always)]
     fn alloc(&mut self, n: usize) -> u32 {
         let off = self.next_bit;
@@ -546,6 +534,12 @@ impl<'a> U256Circuit<'a> {
     }
 }
 
+/// Cached static `CoprocSpec` for `SYS_UINT256_MODMUL`.
+pub fn uint256_coproc_spec_cached() -> &'static CoprocSpec {
+    static CACHE: std::sync::OnceLock<CoprocSpec> = std::sync::OnceLock::new();
+    CACHE.get_or_init(uint256_coproc_spec)
+}
+
 /// Build the static Dual-R1CS + GKR-Bus schema for `SYS_UINT256_MODMUL`.
 pub fn uint256_coproc_spec() -> CoprocSpec {
     let mut c = U256Circuit::for_spec();
@@ -582,27 +576,354 @@ pub fn uint256_coproc_spec() -> CoprocSpec {
         out_log_beats: 2,
         out_beat_valid: vec![1u8; 4],
         out_beat_word_cols: (W_U256_R..W_U256_R + 4).map(Some).collect(),
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
+    }
+}
+
+/// Compiled witness-generation opcode derived directly from `U256Circuit` so
+/// 64-way bit-sliced packing is 100% guaranteed bit-exact with `uint256_coproc_spec()`.
+#[derive(Clone, Copy)]
+enum U256WitOp {
+    /// `col[dst] = col[a] & col[b]`
+    And { dst: u32, a: u32, b: u32 },
+    /// `col[cout] = maj(col[a], col[b], col[c])`
+    Carry { dst: u32, a: u32, b: u32, c: u32 },
+    /// `col[dst] = col[a] ^ col[b] ^ col[c]`
+    Xor3 { dst: u32, a: u32, b: u32, c: u32 },
+    /// `diff = a - b - borrow` (`borrow` stored in `U256WitProg::borrow_reg`, reset by `SubStart`).
+    SubStart,
+    SubBit { dst: u32, a: u32, b: u32 },
+}
+
+struct U256WitCompiler {
+    next_bit: usize,
+    ops: Vec<U256WitOp>,
+}
+
+impl U256WitCompiler {
+    fn new() -> Self {
+        Self {
+            next_bit: U256_HEADER_WORDS * 64,
+            ops: Vec::with_capacity(300_000),
+        }
+    }
+
+    #[inline(always)]
+    fn alloc(&mut self, n: usize) -> u32 {
+        let off = self.next_bit;
+        self.next_bit += n;
+        debug_assert!(self.next_bit <= (1usize << UINT256_ROW_LOG_BITS));
+        off as u32
+    }
+
+    #[inline(always)]
+    fn emit_and(&mut self, x: u32, y: u32) -> u32 {
+        let out = self.alloc(1);
+        self.ops.push(U256WitOp::And { dst: out, a: x, b: y });
+        out
+    }
+
+    #[inline(always)]
+    fn emit_carry(&mut self, x: u32, y: u32, cin: u32, cout: u32) {
+        if cout != u32::MAX {
+            self.ops.push(U256WitOp::Carry {
+                dst: cout,
+                a: x,
+                b: y,
+                c: cin,
+            });
+        }
+    }
+
+    fn emit_add_general(
+        &mut self,
+        a: &[u32],
+        b: &[u32],
+        b_shift: usize,
+        cin_init: u32,
+        width: usize,
+        keep_cout: bool,
+        target: Option<&[u32]>,
+    ) -> (u32, usize) {
+        let sum_bits = if keep_cout { width - 1 } else { width };
+        let out_base = match target {
+            Some(_) => u32::MAX,
+            None => self.alloc(width),
+        };
+        let mut cin = cin_init;
+        for i in 0..sum_bits {
+            let ai = if i < a.len() { a[i] } else { u32::MAX };
+            let bi = if i >= b_shift && i - b_shift < b.len() {
+                b[i - b_shift]
+            } else {
+                u32::MAX
+            };
+            let non_zero_inputs = (ai != u32::MAX) as usize
+                + (bi != u32::MAX) as usize
+                + (cin != u32::MAX) as usize;
+            let next_c = if i + 1 == sum_bits && !keep_cout {
+                u32::MAX
+            } else if non_zero_inputs >= 2 {
+                let c_col = if i + 1 == sum_bits && keep_cout {
+                    match target {
+                        Some(tgt) => tgt[width - 1],
+                        None => out_base + (width - 1) as u32,
+                    }
+                } else {
+                    self.alloc(1)
+                };
+                self.emit_carry(ai, bi, cin, c_col);
+                c_col
+            } else {
+                u32::MAX
+            };
+            if target.is_none() {
+                self.ops.push(U256WitOp::Xor3 {
+                    dst: out_base + i as u32,
+                    a: ai,
+                    b: bi,
+                    c: cin,
+                });
+            }
+            cin = next_c;
+        }
+        (out_base, width)
+    }
+
+    fn emit_schoolbook_mul(&mut self, x: &[u32], y: &[u32], out_buf: &mut Vec<u32>) {
+        let wx = x.len();
+        let wy = y.len();
+        let mut flat: Vec<u32> = Vec::with_capacity(wx * wy * 2);
+        let mut rows: Vec<(usize, usize, usize)> = Vec::with_capacity(wy);
+        for j in 0..wy {
+            let off = flat.len();
+            let yj = y[j];
+            for i in 0..wx {
+                flat.push(self.emit_and(x[i], yj));
+            }
+            rows.push((j, off, wx));
+        }
+
+        let mut next_rows: Vec<(usize, usize, usize)> = Vec::with_capacity((wy + 1) / 2);
+        let mut r0_tmp = Vec::with_capacity(wx + wy);
+        let mut r1_tmp = Vec::with_capacity(wx + wy);
+        while rows.len() > 1 {
+            next_rows.clear();
+            let mut idx = 0usize;
+            while idx + 1 < rows.len() {
+                let (sh0, off0, len0) = rows[idx];
+                let (sh1, off1, len1) = rows[idx + 1];
+                let rel_shift = sh1 - sh0;
+                let natural_w = (len1 + rel_shift).max(len0) + 1;
+                let sum_w = natural_w.min(wx + wy - sh0);
+                let keep_cout = sum_w == natural_w;
+                r0_tmp.clear();
+                r0_tmp.extend_from_slice(&flat[off0..off0 + len0]);
+                r1_tmp.clear();
+                r1_tmp.extend_from_slice(&flat[off1..off1 + len1]);
+                let (base, wlen) = self.emit_add_general(
+                    &r0_tmp,
+                    &r1_tmp,
+                    rel_shift,
+                    u32::MAX,
+                    sum_w,
+                    keep_cout,
+                    None,
+                );
+                let off = flat.len();
+                for k in 0..wlen {
+                    flat.push(base + k as u32);
+                }
+                next_rows.push((sh0, off, wlen));
+                idx += 2;
+            }
+            if idx < rows.len() {
+                next_rows.push(rows[idx]);
+            }
+            core::mem::swap(&mut rows, &mut next_rows);
+        }
+        let (sh, off, len) = rows[0];
+        debug_assert_eq!(sh, 0);
+        debug_assert_eq!(len, wx + wy);
+        out_buf.clear();
+        out_buf.extend_from_slice(&flat[off..off + wx + wy]);
+    }
+
+    fn emit_karatsuba_mul(&mut self, x: &[u32], y: &[u32], out_buf: &mut Vec<u32>) {
+        let w = x.len();
+        debug_assert_eq!(y.len(), w);
+        if w <= 36 {
+            self.emit_schoolbook_mul(x, y, out_buf);
+            return;
+        }
+        let lo = w / 2;
+        let hi = w - lo;
+        let (x_lo, x_hi) = x.split_at(lo);
+        let (y_lo, y_hi) = y.split_at(lo);
+
+        let (sx_b, sx_w) = self.emit_add_general(x_lo, x_hi, 0, u32::MAX, hi + 1, true, None);
+        let sx: Vec<u32> = (0..sx_w).map(|i| sx_b + i as u32).collect();
+        let (sy_b, sy_w) = self.emit_add_general(y_lo, y_hi, 0, u32::MAX, hi + 1, true, None);
+        let sy: Vec<u32> = (0..sy_w).map(|i| sy_b + i as u32).collect();
+
+        let mut p0 = Vec::with_capacity(2 * lo);
+        self.emit_karatsuba_mul(x_lo, y_lo, &mut p0);
+        let mut p2 = Vec::with_capacity(2 * hi);
+        self.emit_karatsuba_mul(x_hi, y_hi, &mut p2);
+        let mut p1 = Vec::with_capacity(2 * (hi + 1));
+        self.emit_karatsuba_mul(&sx, &sy, &mut p1);
+
+        let (s02_b, s02_w) = self.emit_add_general(&p0, &p2, 0, u32::MAX, 2 * hi + 1, true, None);
+        let s02: Vec<u32> = (0..s02_w).map(|i| s02_b + i as u32).collect();
+        let mid_len = w + 1;
+        let mid_base = self.alloc(mid_len);
+        let mid: Vec<u32> = (0..mid_len).map(|i| mid_base + i as u32).collect();
+
+        self.ops.push(U256WitOp::SubStart);
+        for i in 0..p1.len() {
+            let s02i = if i < s02.len() { s02[i] } else { u32::MAX };
+            let dst = if i < mid_len { mid[i] } else { u32::MAX };
+            self.ops.push(U256WitOp::SubBit {
+                dst,
+                a: p1[i],
+                b: s02i,
+            });
+        }
+        self.emit_add_general(&s02, &mid, 0, u32::MAX, p1.len(), false, Some(&p1));
+
+        let mut p02_hi = Vec::with_capacity(2 * w - lo);
+        p02_hi.extend_from_slice(&p0[lo..]);
+        p02_hi.extend_from_slice(&p2);
+        let (out_hi_b, out_hi_w) =
+            self.emit_add_general(&p02_hi, &mid, 0, u32::MAX, 2 * w - lo, false, None);
+
+        out_buf.clear();
+        out_buf.extend_from_slice(&p0[..lo]);
+        for i in 0..out_hi_w {
+            out_buf.push(out_hi_b + i as u32);
+        }
+    }
+
+    fn compile() -> Vec<U256WitOp> {
+        let mut c = Self::new();
+        let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u32;
+        let a_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_A * 64 + i) as u32);
+        let b_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_B * 64 + i) as u32);
+        let m_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_M * 64 + i) as u32);
+        let r_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_R * 64 + i) as u32);
+        let q_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_Q * 64 + i) as u32);
+        let diff_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_DIFF * 64 + i) as u32);
+
+        let mut prod_ab = Vec::with_capacity(512);
+        let mut prod_qm = Vec::with_capacity(512);
+        c.emit_karatsuba_mul(&a_cols, &b_cols, &mut prod_ab);
+        c.emit_karatsuba_mul(&q_cols, &m_cols, &mut prod_qm);
+        c.emit_add_general(&prod_qm, &r_cols, 0, u32::MAX, 512, false, Some(&prod_ab));
+        c.emit_add_general(&r_cols, &diff_cols, 0, col_en, 256, false, Some(&m_cols));
+        c.ops
+    }
+}
+
+#[inline]
+fn uint256_wit_prog() -> &'static [U256WitOp] {
+    static PROG: std::sync::OnceLock<Vec<U256WitOp>> = std::sync::OnceLock::new();
+    PROG.get_or_init(U256WitCompiler::compile)
+}
+
+/// Execute the compiled witness program bit-sliced across up to 64 `Uint256Event`s at once!
+fn pack_uint256_chunk64(events: &[Uint256Event], out_rows: &mut [u64]) {
+    let chunk_len = events.len();
+    debug_assert!(chunk_len <= 64);
+    debug_assert_eq!(out_rows.len(), chunk_len * UINT256_ROW_WORDS);
+    let prog = uint256_wit_prog();
+    let row_bits = 1usize << UINT256_ROW_LOG_BITS;
+    let mut cols = vec![0u64; row_bits];
+
+    // Write header words (0..26) bit-sliced into `cols[0..26*64]`.
+    for (local_j, ev) in events.iter().enumerate() {
+        let bit_j = 1u64 << local_j;
+        let m_minus_1 = u256_sub(ev.m, [1, 0, 0, 0]);
+        let diff = u256_sub(m_minus_1, ev.r);
+        let mut hdr = [0u64; U256_HEADER_WORDS];
+        hdr[W_COPROC_CTRL] = 1u64 << BIT_COPROC_EN;
+        hdr[W_COPROC_CID] = ev.call_id;
+        hdr[W_U256_A..W_U256_A + 4].copy_from_slice(&ev.a);
+        hdr[W_U256_B..W_U256_B + 4].copy_from_slice(&ev.b);
+        hdr[W_U256_M..W_U256_M + 4].copy_from_slice(&ev.m);
+        hdr[W_U256_R..W_U256_R + 4].copy_from_slice(&ev.r);
+        hdr[W_U256_Q..W_U256_Q + 4].copy_from_slice(&ev.q);
+        hdr[W_U256_DIFF..W_U256_DIFF + 4].copy_from_slice(&diff);
+
+        for (wi, &word) in hdr.iter().enumerate() {
+            let mut x = word;
+            let base = wi * 64;
+            while x != 0 {
+                let b = x.trailing_zeros() as usize;
+                cols[base + b] |= bit_j;
+                x &= x - 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn load(cols: &[u64], idx: u32) -> u64 {
+        if idx == u32::MAX {
+            0
+        } else {
+            cols[idx as usize]
+        }
+    }
+
+    let mut borrow = 0u64;
+    for &op in prog {
+        match op {
+            U256WitOp::And { dst, a, b } => {
+                cols[dst as usize] = load(&cols, a) & load(&cols, b);
+            }
+            U256WitOp::Carry { dst, a, b, c } => {
+                let av = load(&cols, a);
+                let bv = load(&cols, b);
+                let cv = load(&cols, c);
+                cols[dst as usize] = (av & bv) | (av & cv) | (bv & cv);
+            }
+            U256WitOp::Xor3 { dst, a, b, c } => {
+                cols[dst as usize] = load(&cols, a) ^ load(&cols, b) ^ load(&cols, c);
+            }
+            U256WitOp::SubStart => {
+                borrow = 0;
+            }
+            U256WitOp::SubBit { dst, a, b } => {
+                let av = load(&cols, a);
+                let bv = load(&cols, b);
+                let axb = av ^ bv;
+                if dst != u32::MAX {
+                    cols[dst as usize] = axb ^ borrow;
+                }
+                borrow = ((!av) & bv) | ((!axb) & borrow);
+            }
+        }
+    }
+
+    // Transpose `cols[0..row_bits]` back to `out_rows` (64x64 bit transpose per word!).
+    out_rows.fill(0);
+    for wi in 0..UINT256_ROW_WORDS {
+        let base = wi * 64;
+        for b in 0..64 {
+            let mut m = cols[base + b];
+            let bit_b = 1u64 << b;
+            while m != 0 {
+                let local_j = m.trailing_zeros() as usize;
+                out_rows[local_j * UINT256_ROW_WORDS + wi] |= bit_b;
+                m &= m - 1;
+            }
+        }
     }
 }
 
 /// Populate one 4,096-word (`262,144`-bit) witness row for a single `Uint256Event`.
 pub fn pack_uint256_row(ev: &Uint256Event, w: &mut [u64]) {
-    debug_assert_eq!(w.len(), UINT256_ROW_WORDS);
-    w.fill(0);
-    w[W_COPROC_CTRL] = 1u64 << BIT_COPROC_EN;
-    w[W_COPROC_CID] = ev.call_id;
-    w[W_U256_A..W_U256_A + 4].copy_from_slice(&ev.a);
-    w[W_U256_B..W_U256_B + 4].copy_from_slice(&ev.b);
-    w[W_U256_M..W_U256_M + 4].copy_from_slice(&ev.m);
-    w[W_U256_R..W_U256_R + 4].copy_from_slice(&ev.r);
-    w[W_U256_Q..W_U256_Q + 4].copy_from_slice(&ev.q);
-    // `diff = m - 1 - r` (guaranteed >= 0 because `r < m`).
-    let m_minus_1 = u256_sub(ev.m, [1, 0, 0, 0]);
-    let diff = u256_sub(m_minus_1, ev.r);
-    w[W_U256_DIFF..W_U256_DIFF + 4].copy_from_slice(&diff);
-
-    let mut c = U256Circuit::for_witness(w);
-    c.run_full();
+    pack_uint256_chunk64(core::slice::from_ref(ev), w);
 }
 
 /// Pack `events` into `2^log_rows` flat witness rows (`2^log_rows * 4,096` `u64`s).
@@ -610,9 +931,11 @@ pub fn pack_uint256_rows(events: &[Uint256Event], log_rows: usize) -> Vec<u64> {
     let t_m = 1usize << log_rows;
     assert!(events.len() <= t_m);
     let mut flat = vec![0u64; t_m * UINT256_ROW_WORDS];
-    flat.par_chunks_mut(UINT256_ROW_WORDS)
-        .zip(events.par_iter())
-        .for_each(|(row, ev)| pack_uint256_row(ev, row));
+    let active_words = events.len() * UINT256_ROW_WORDS;
+    flat[..active_words]
+        .par_chunks_mut(64 * UINT256_ROW_WORDS)
+        .zip(events.par_chunks(64))
+        .for_each(|(out_chunk, ev_chunk)| pack_uint256_chunk64(ev_chunk, out_chunk));
     flat
 }
 

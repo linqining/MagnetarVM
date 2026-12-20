@@ -32,23 +32,31 @@ use crate::muldiv::{
     build_muldiv_r1cs, pack_muldiv_component, prove_muldiv, prove_muldiv_inner, verify_muldiv,
     verify_muldiv_inner, MulDivError, MulDivProof, MULDIV_ROW_LOG_BITS,
 };
-use crate::precompile::blake3::{blake3_coproc_spec, pack_blake3_rows, BLAKE3_ROW_LOG_BITS};
+use crate::precompile::blake3::{
+    blake3_coproc_spec_cached, pack_blake3_rows, BLAKE3_ROW_LOG_BITS,
+};
 use crate::precompile::gf128::{
-    gf128_coproc_spec, gf128_dot_coproc_spec, gf128_mul16_coproc_spec, pack_gf128_dot_rows,
-    pack_gf128_mul16_rows, pack_gf128_rows, GF128_DOT_ROW_LOG_BITS, GF128_MUL16_ROW_LOG_BITS,
-    GF128_ROW_LOG_BITS,
+    gf128_coproc_spec_cached, gf128_dot_coproc_spec_cached, gf128_mul16_coproc_spec_cached,
+    pack_gf128_dot_rows, pack_gf128_mul16_rows, pack_gf128_rows, GF128_DOT_ROW_LOG_BITS,
+    GF128_MUL16_ROW_LOG_BITS, GF128_ROW_LOG_BITS,
 };
-use crate::precompile::keccak::{keccak_coproc_spec, pack_keccak_rows, KECCAK_ROW_LOG_BITS};
+use crate::precompile::keccak::{
+    keccak_coproc_spec_cached, pack_keccak_rows, KECCAK_ROW_LOG_BITS,
+};
 use crate::precompile::m31_mul::{
-    m31_mul8_coproc_spec, pack_m31_mul8_rows, M31_MUL8_ROW_LOG_BITS,
+    m31_mul8_coproc_spec_cached, pack_m31_mul8_rows, M31_MUL8_ROW_LOG_BITS,
 };
-use crate::precompile::mul32::{mul32_8_coproc_spec, pack_mul32_8_rows, MUL32_8_ROW_LOG_BITS};
+use crate::precompile::mul32::{
+    mul32_8_coproc_spec_cached, pack_mul32_8_rows, MUL32_8_ROW_LOG_BITS,
+};
 use crate::precompile::ntt_bfly::{
-    ntt_bfly8_coproc_spec, pack_ntt_bfly8_rows, NTT_BFLY8_ROW_LOG_BITS,
+    ntt_bfly8_coproc_spec_cached, pack_ntt_bfly8_rows, NTT_BFLY8_ROW_LOG_BITS,
 };
-use crate::precompile::sha256::{pack_sha256_rows, sha256_coproc_spec, SHA256_ROW_LOG_BITS};
+use crate::precompile::sha256::{
+    pack_sha256_rows, sha256_coproc_spec_cached, SHA256_ROW_LOG_BITS,
+};
 use crate::precompile::uint256::{
-    pack_uint256_rows, uint256_coproc_spec, UINT256_ROW_LOG_BITS,
+    pack_uint256_rows, uint256_coproc_spec_cached, UINT256_ROW_LOG_BITS,
 };
 use crate::precompile::{
     pack_coproc_component, prove_coproc_bus, prove_coproc_bus_inner, verify_coproc_bus,
@@ -61,8 +69,10 @@ use crate::router::{
     verify_store_router, verify_store_router_inner, RouterError, ShiftRouterClaims,
     ShiftRouterProof, StoreRouterClaims, StoreRouterProof,
 };
+#[cfg(test)]
+use crate::rv64i::build_dual_cpu_r1cs;
 use crate::rv64i::{
-    build_dual_cpu_r1cs, cycle_witness_words, decode_dma_op, BytecodeEntry, CompactTrace,
+    cached_dual_cpu_r1cs, cycle_witness_words, decode_dma_op, BytecodeEntry, CompactTrace,
     DualCpuR1cs, PreprocessedRom, ShiftOp, StoreKind, F_IS_JALR, F_RD_MULDIV, MAX_ROM_ADDR_BITS,
     REG_ADDR_BITS,
 };
@@ -1572,25 +1582,25 @@ pub(crate) struct MagnetarCommittedSegment {
     pub committed: MosaicCommitted,
     pub commitment: LigeritoCommitment,
     pub md_rows: Option<Vec<[u64; 256]>>,
-    pub sha_spec: Option<crate::precompile::CoprocSpec>,
+    pub sha_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub sha_flat: Option<Vec<u64>>,
-    pub kec_spec: Option<crate::precompile::CoprocSpec>,
+    pub kec_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub kec_flat: Option<Vec<u64>>,
-    pub gf_spec: Option<crate::precompile::CoprocSpec>,
+    pub gf_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub gf_flat: Option<Vec<u64>>,
-    pub gf_dot_spec: Option<crate::precompile::CoprocSpec>,
+    pub gf_dot_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub gf_dot_flat: Option<Vec<u64>>,
-    pub gf_mul16_spec: Option<crate::precompile::CoprocSpec>,
+    pub gf_mul16_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub gf_mul16_flat: Option<Vec<u64>>,
-    pub mul32_8_spec: Option<crate::precompile::CoprocSpec>,
+    pub mul32_8_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub mul32_8_flat: Option<Vec<u64>>,
-    pub ntt_bfly8_spec: Option<crate::precompile::CoprocSpec>,
+    pub ntt_bfly8_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub ntt_bfly8_flat: Option<Vec<u64>>,
-    pub blake3_spec: Option<crate::precompile::CoprocSpec>,
+    pub blake3_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub blake3_flat: Option<Vec<u64>>,
-    pub uint256_spec: Option<crate::precompile::CoprocSpec>,
+    pub uint256_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub uint256_flat: Option<Vec<u64>>,
-    pub m31_mul8_spec: Option<crate::precompile::CoprocSpec>,
+    pub m31_mul8_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub m31_mul8_flat: Option<Vec<u64>>,
 }
 
@@ -2216,14 +2226,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let sha_spec = if p_cfg.sha256 {
-        Some(sha256_coproc_spec())
+        Some(sha256_coproc_spec_cached())
     } else {
         None
     };
     let sha_flat: Option<Vec<u64>> = if let (Some(sl), Some(cid), Some(ref sp)) = (
         coproc_layout.sha256_log_rows,
         comp_sha256,
-        sha_spec.as_ref(),
+        sha_spec.as_deref(),
     ) {
         let flat = pack_sha256_rows(&trace.sha256_events, sl);
         let lspec = &layout.components[cid];
@@ -2238,14 +2248,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let kec_spec = if p_cfg.keccak {
-        Some(keccak_coproc_spec())
+        Some(keccak_coproc_spec_cached())
     } else {
         None
     };
     let kec_flat: Option<Vec<u64>> = if let (Some(kl), Some(cid), Some(ref sp)) = (
         coproc_layout.keccak_log_rows,
         comp_keccak,
-        kec_spec.as_ref(),
+        kec_spec.as_deref(),
     ) {
         let flat = pack_keccak_rows(&trace.keccak_events, kl);
         let lspec = &layout.components[cid];
@@ -2260,12 +2270,12 @@ fn commit_magnetar_segment_inner(
         None
     };
     let gf_spec = if p_cfg.gf128 {
-        Some(gf128_coproc_spec())
+        Some(gf128_coproc_spec_cached())
     } else {
         None
     };
     let gf_flat: Option<Vec<u64>> = if let (Some(gl), Some(cid), Some(ref sp)) =
-        (coproc_layout.gf128_log_rows, comp_gf128, gf_spec.as_ref())
+        (coproc_layout.gf128_log_rows, comp_gf128, gf_spec.as_deref())
     {
         let flat = pack_gf128_rows(&trace.gf128_events, gl);
         let lspec = &layout.components[cid];
@@ -2280,14 +2290,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let gf_dot_spec = if p_cfg.gf128_dot {
-        Some(gf128_dot_coproc_spec())
+        Some(gf128_dot_coproc_spec_cached())
     } else {
         None
     };
     let gf_dot_flat: Option<Vec<u64>> = if let (Some(dl), Some(cid), Some(ref sp)) = (
         coproc_layout.gf128_dot_log_rows,
         comp_gf128_dot,
-        gf_dot_spec.as_ref(),
+        gf_dot_spec.as_deref(),
     ) {
         let flat = pack_gf128_dot_rows(&trace.gf128_dot_events, dl);
         let lspec = &layout.components[cid];
@@ -2302,14 +2312,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let gf_mul16_spec = if p_cfg.gf128_mul16 {
-        Some(gf128_mul16_coproc_spec())
+        Some(gf128_mul16_coproc_spec_cached())
     } else {
         None
     };
     let gf_mul16_flat: Option<Vec<u64>> = if let (Some(ml), Some(cid), Some(ref sp)) = (
         coproc_layout.gf128_mul16_log_rows,
         comp_gf128_mul16,
-        gf_mul16_spec.as_ref(),
+        gf_mul16_spec.as_deref(),
     ) {
         let flat = pack_gf128_mul16_rows(&trace.gf128_mul16_events, ml);
         let lspec = &layout.components[cid];
@@ -2324,14 +2334,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let mul32_8_spec = if p_cfg.mul32_8 {
-        Some(mul32_8_coproc_spec())
+        Some(mul32_8_coproc_spec_cached())
     } else {
         None
     };
     let mul32_8_flat: Option<Vec<u64>> = if let (Some(ml), Some(cid), Some(ref sp)) = (
         coproc_layout.mul32_8_log_rows,
         comp_mul32_8,
-        mul32_8_spec.as_ref(),
+        mul32_8_spec.as_deref(),
     ) {
         let flat = pack_mul32_8_rows(&trace.mul32_8_events, ml);
         let lspec = &layout.components[cid];
@@ -2346,14 +2356,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let ntt_bfly8_spec = if p_cfg.ntt_bfly8 {
-        Some(ntt_bfly8_coproc_spec())
+        Some(ntt_bfly8_coproc_spec_cached())
     } else {
         None
     };
     let ntt_bfly8_flat: Option<Vec<u64>> = if let (Some(nl), Some(cid), Some(ref sp)) = (
         coproc_layout.ntt_bfly8_log_rows,
         comp_ntt_bfly8,
-        ntt_bfly8_spec.as_ref(),
+        ntt_bfly8_spec.as_deref(),
     ) {
         let flat = pack_ntt_bfly8_rows(&trace.ntt_bfly8_events, nl);
         let lspec = &layout.components[cid];
@@ -2368,14 +2378,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let blake3_spec = if p_cfg.blake3 {
-        Some(blake3_coproc_spec())
+        Some(blake3_coproc_spec_cached())
     } else {
         None
     };
     let blake3_flat: Option<Vec<u64>> = if let (Some(bl), Some(cid), Some(ref sp)) = (
         coproc_layout.blake3_log_rows,
         comp_blake3,
-        blake3_spec.as_ref(),
+        blake3_spec.as_deref(),
     ) {
         let flat = pack_blake3_rows(&trace.blake3_events, bl);
         let lspec = &layout.components[cid];
@@ -2390,14 +2400,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let uint256_spec = if p_cfg.uint256 {
-        Some(uint256_coproc_spec())
+        Some(uint256_coproc_spec_cached())
     } else {
         None
     };
     let uint256_flat: Option<Vec<u64>> = if let (Some(ul), Some(cid), Some(ref sp)) = (
         coproc_layout.uint256_log_rows,
         comp_uint256,
-        uint256_spec.as_ref(),
+        uint256_spec.as_deref(),
     ) {
         let flat = pack_uint256_rows(&trace.uint256_events, ul);
         let lspec = &layout.components[cid];
@@ -2412,14 +2422,14 @@ fn commit_magnetar_segment_inner(
         None
     };
     let m31_mul8_spec = if p_cfg.m31_mul8 {
-        Some(m31_mul8_coproc_spec())
+        Some(m31_mul8_coproc_spec_cached())
     } else {
         None
     };
     let m31_mul8_flat: Option<Vec<u64>> = if let (Some(m31l), Some(cid), Some(ref sp)) = (
         coproc_layout.m31_mul8_log_rows,
         comp_m31_mul8,
-        m31_mul8_spec.as_ref(),
+        m31_mul8_spec.as_deref(),
     ) {
         let flat = pack_m31_mul8_rows(&trace.m31_mul8_events, m31l);
         let lspec = &layout.components[cid];
@@ -2540,8 +2550,8 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
     let r1cs = match r1cs {
         Some(r) => r,
         None => {
-            owned_r1cs = build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
-            &owned_r1cs
+            owned_r1cs = cached_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
+            owned_r1cs.as_ref()
         }
     };
     let MagnetarCommittedSegment {
@@ -3293,7 +3303,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
         let mut expected_out_root = Gf128::ONE;
 
         let sha256_proof = if let (Some(ref sp), Some(ref flat), Some(sl), Some(cid)) = (
-            sha_spec.as_ref(),
+            sha_spec.as_deref(),
             sha_flat.as_ref(),
             coproc_layout.sha256_log_rows,
             comp_sha256,
@@ -3319,7 +3329,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let keccak_proof = if let (Some(ref sp), Some(ref flat), Some(kl), Some(cid)) = (
-            kec_spec.as_ref(),
+            kec_spec.as_deref(),
             kec_flat.as_ref(),
             coproc_layout.keccak_log_rows,
             comp_keccak,
@@ -3345,7 +3355,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let gf128_proof = if let (Some(ref sp), Some(ref flat), Some(gl), Some(cid)) = (
-            gf_spec.as_ref(),
+            gf_spec.as_deref(),
             gf_flat.as_ref(),
             coproc_layout.gf128_log_rows,
             comp_gf128,
@@ -3371,7 +3381,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let gf128_dot_proof = if let (Some(ref sp), Some(ref flat), Some(dl), Some(cid)) = (
-            gf_dot_spec.as_ref(),
+            gf_dot_spec.as_deref(),
             gf_dot_flat.as_ref(),
             coproc_layout.gf128_dot_log_rows,
             comp_gf128_dot,
@@ -3397,7 +3407,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let gf128_mul16_proof = if let (Some(ref sp), Some(ref flat), Some(ml), Some(cid)) = (
-            gf_mul16_spec.as_ref(),
+            gf_mul16_spec.as_deref(),
             gf_mul16_flat.as_ref(),
             coproc_layout.gf128_mul16_log_rows,
             comp_gf128_mul16,
@@ -3423,7 +3433,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let mul32_8_proof = if let (Some(ref sp), Some(ref flat), Some(ml), Some(cid)) = (
-            mul32_8_spec.as_ref(),
+            mul32_8_spec.as_deref(),
             mul32_8_flat.as_ref(),
             coproc_layout.mul32_8_log_rows,
             comp_mul32_8,
@@ -3449,7 +3459,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let ntt_bfly8_proof = if let (Some(ref sp), Some(ref flat), Some(nl), Some(cid)) = (
-            ntt_bfly8_spec.as_ref(),
+            ntt_bfly8_spec.as_deref(),
             ntt_bfly8_flat.as_ref(),
             coproc_layout.ntt_bfly8_log_rows,
             comp_ntt_bfly8,
@@ -3475,7 +3485,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let blake3_proof = if let (Some(ref sp), Some(ref flat), Some(bl), Some(cid)) = (
-            blake3_spec.as_ref(),
+            blake3_spec.as_deref(),
             blake3_flat.as_ref(),
             coproc_layout.blake3_log_rows,
             comp_blake3,
@@ -3501,7 +3511,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let uint256_proof = if let (Some(ref sp), Some(ref flat), Some(ul), Some(cid)) = (
-            uint256_spec.as_ref(),
+            uint256_spec.as_deref(),
             uint256_flat.as_ref(),
             coproc_layout.uint256_log_rows,
             comp_uint256,
@@ -3527,7 +3537,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
         let m31_mul8_proof = if let (Some(ref sp), Some(ref flat), Some(m31l), Some(cid)) = (
-            m31_mul8_spec.as_ref(),
+            m31_mul8_spec.as_deref(),
             m31_mul8_flat.as_ref(),
             coproc_layout.m31_mul8_log_rows,
             comp_m31_mul8,
@@ -4409,7 +4419,7 @@ fn verify_magnetar_before_open_inner(
         let mut expected_out_root = Gf128::ONE;
 
         if let (Some(ref cp), Some(cid)) = (pre.sha256_proof.as_ref(), comp_sha256) {
-            let sp = sha256_coproc_spec();
+            let sp = sha256_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4427,7 +4437,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.keccak_proof.as_ref(), comp_keccak) {
-            let sp = keccak_coproc_spec();
+            let sp = keccak_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4445,7 +4455,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.gf128_proof.as_ref(), comp_gf128) {
-            let sp = gf128_coproc_spec();
+            let sp = gf128_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4463,7 +4473,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.gf128_dot_proof.as_ref(), comp_gf128_dot) {
-            let sp = gf128_dot_coproc_spec();
+            let sp = gf128_dot_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4481,7 +4491,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.gf128_mul16_proof.as_ref(), comp_gf128_mul16) {
-            let sp = gf128_mul16_coproc_spec();
+            let sp = gf128_mul16_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4499,7 +4509,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.mul32_8_proof.as_ref(), comp_mul32_8) {
-            let sp = mul32_8_coproc_spec();
+            let sp = mul32_8_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4517,7 +4527,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.ntt_bfly8_proof.as_ref(), comp_ntt_bfly8) {
-            let sp = ntt_bfly8_coproc_spec();
+            let sp = ntt_bfly8_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4535,7 +4545,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.blake3_proof.as_ref(), comp_blake3) {
-            let sp = blake3_coproc_spec();
+            let sp = blake3_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4553,7 +4563,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.uint256_proof.as_ref(), comp_uint256) {
-            let sp = uint256_coproc_spec();
+            let sp = uint256_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4571,7 +4581,7 @@ fn verify_magnetar_before_open_inner(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.m31_mul8_proof.as_ref(), comp_m31_mul8) {
-            let sp = m31_mul8_coproc_spec();
+            let sp = m31_mul8_coproc_spec_cached();
             let (in_r, out_r, cls) = verify_coproc_bus(
                 &sp,
                 cid,
@@ -4848,8 +4858,8 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
     let r1cs = match r1cs {
         Some(r) => r,
         None => {
-            owned_r1cs = build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
-            &owned_r1cs
+            owned_r1cs = cached_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
+            owned_r1cs.as_ref()
         }
     };
     let MagnetarCommittedSegment {
@@ -5702,7 +5712,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         let mut out_roots = Vec::with_capacity(4);
 
         let sha256_proof = if let (Some(ref sp), Some(ref flat), Some(sl), Some(cid)) = (
-            sha_spec.as_ref(),
+            sha_spec.as_deref(),
             sha_flat.as_ref(),
             coproc_layout.sha256_log_rows,
             comp_sha256,
@@ -5730,7 +5740,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let keccak_proof = if let (Some(ref sp), Some(ref flat), Some(kl), Some(cid)) = (
-            kec_spec.as_ref(),
+            kec_spec.as_deref(),
             kec_flat.as_ref(),
             coproc_layout.keccak_log_rows,
             comp_keccak,
@@ -5758,7 +5768,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let gf128_proof = if let (Some(ref sp), Some(ref flat), Some(gl), Some(cid)) = (
-            gf_spec.as_ref(),
+            gf_spec.as_deref(),
             gf_flat.as_ref(),
             coproc_layout.gf128_log_rows,
             comp_gf128,
@@ -5786,7 +5796,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let gf128_dot_proof = if let (Some(ref sp), Some(ref flat), Some(dl), Some(cid)) = (
-            gf_dot_spec.as_ref(),
+            gf_dot_spec.as_deref(),
             gf_dot_flat.as_ref(),
             coproc_layout.gf128_dot_log_rows,
             comp_gf128_dot,
@@ -5814,7 +5824,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let gf128_mul16_proof = if let (Some(ref sp), Some(ref flat), Some(ml), Some(cid)) = (
-            gf_mul16_spec.as_ref(),
+            gf_mul16_spec.as_deref(),
             gf_mul16_flat.as_ref(),
             coproc_layout.gf128_mul16_log_rows,
             comp_gf128_mul16,
@@ -5842,7 +5852,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let mul32_8_proof = if let (Some(ref sp), Some(ref flat), Some(ml), Some(cid)) = (
-            mul32_8_spec.as_ref(),
+            mul32_8_spec.as_deref(),
             mul32_8_flat.as_ref(),
             coproc_layout.mul32_8_log_rows,
             comp_mul32_8,
@@ -5870,7 +5880,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let ntt_bfly8_proof = if let (Some(ref sp), Some(ref flat), Some(nl), Some(cid)) = (
-            ntt_bfly8_spec.as_ref(),
+            ntt_bfly8_spec.as_deref(),
             ntt_bfly8_flat.as_ref(),
             coproc_layout.ntt_bfly8_log_rows,
             comp_ntt_bfly8,
@@ -5898,7 +5908,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let blake3_proof = if let (Some(ref sp), Some(ref flat), Some(bl), Some(cid)) = (
-            blake3_spec.as_ref(),
+            blake3_spec.as_deref(),
             blake3_flat.as_ref(),
             coproc_layout.blake3_log_rows,
             comp_blake3,
@@ -5926,7 +5936,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let uint256_proof = if let (Some(ref sp), Some(ref flat), Some(ul), Some(cid)) = (
-            uint256_spec.as_ref(),
+            uint256_spec.as_deref(),
             uint256_flat.as_ref(),
             coproc_layout.uint256_log_rows,
             comp_uint256,
@@ -5954,7 +5964,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
         let m31_mul8_proof = if let (Some(ref sp), Some(ref flat), Some(m31l), Some(cid)) = (
-            m31_mul8_spec.as_ref(),
+            m31_mul8_spec.as_deref(),
             m31_mul8_flat.as_ref(),
             coproc_layout.m31_mul8_log_rows,
             comp_m31_mul8,
@@ -6566,8 +6576,8 @@ fn verify_magnetar_zk_before_open_inner<'a>(
     let r1cs = match r1cs {
         Some(r) => r,
         None => {
-            owned_r1cs = build_dual_cpu_r1cs(meta.rom_base, meta.ram_base);
-            &owned_r1cs
+            owned_r1cs = cached_dual_cpu_r1cs(meta.rom_base, meta.ram_base);
+            owned_r1cs.as_ref()
         }
     };
 
@@ -6957,7 +6967,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
         let mut out_roots = Vec::with_capacity(4);
 
         if let (Some(ref cp), Some(cid)) = (pre.sha256_proof.as_ref(), comp_sha256) {
-            let sp = sha256_coproc_spec();
+            let sp = sha256_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -6977,7 +6987,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.keccak_proof.as_ref(), comp_keccak) {
-            let sp = keccak_coproc_spec();
+            let sp = keccak_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -6997,7 +7007,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.gf128_proof.as_ref(), comp_gf128) {
-            let sp = gf128_coproc_spec();
+            let sp = gf128_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -7017,7 +7027,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.gf128_dot_proof.as_ref(), comp_gf128_dot) {
-            let sp = gf128_dot_coproc_spec();
+            let sp = gf128_dot_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -7037,7 +7047,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.gf128_mul16_proof.as_ref(), comp_gf128_mul16) {
-            let sp = gf128_mul16_coproc_spec();
+            let sp = gf128_mul16_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -7057,7 +7067,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.mul32_8_proof.as_ref(), comp_mul32_8) {
-            let sp = mul32_8_coproc_spec();
+            let sp = mul32_8_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -7077,7 +7087,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.ntt_bfly8_proof.as_ref(), comp_ntt_bfly8) {
-            let sp = ntt_bfly8_coproc_spec();
+            let sp = ntt_bfly8_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -7097,7 +7107,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.blake3_proof.as_ref(), comp_blake3) {
-            let sp = blake3_coproc_spec();
+            let sp = blake3_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -7117,7 +7127,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.uint256_proof.as_ref(), comp_uint256) {
-            let sp = uint256_coproc_spec();
+            let sp = uint256_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
@@ -7137,7 +7147,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             mosaic_claims.extend(cls);
         }
         if let (Some(ref cp), Some(cid)) = (pre.m31_mul8_proof.as_ref(), comp_m31_mul8) {
-            let sp = m31_mul8_coproc_spec();
+            let sp = m31_mul8_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,

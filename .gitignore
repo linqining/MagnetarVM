@@ -18,6 +18,7 @@
 /benchmarks/stark_comparison/sp1_bench/.cache
 /benchmarks/stark_comparison/risc0_bench/target
 /benchmarks/stark_comparison/risc0_bench/guest/target
+/benchmarks/ethproofs_csp/guests/target
 /patches/*/target
 /patches/*/Cargo.lock
 

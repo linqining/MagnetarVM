@@ -46,6 +46,12 @@ impl Gf128Event {
     }
 }
 
+/// Cached static `CoprocSpec` for `SYS_GF128_MUL`.
+pub fn gf128_coproc_spec_cached() -> &'static CoprocSpec {
+    static CACHE: std::sync::OnceLock<CoprocSpec> = std::sync::OnceLock::new();
+    CACHE.get_or_init(gf128_coproc_spec)
+}
+
 /// Build the static `CoprocSpec` for `SYS_GF128_MUL`.
 pub fn gf128_coproc_spec() -> CoprocSpec {
     let col_const_one = 1usize << GF128_ROW_LOG_BITS;
@@ -107,6 +113,8 @@ pub fn gf128_coproc_spec() -> CoprocSpec {
         out_log_beats: 1,
         out_beat_valid: vec![1, 1],
         out_beat_word_cols: vec![Some(6), Some(7)],
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 
@@ -197,6 +205,12 @@ impl Gf128DotEvent {
 /// - `16` rows: `A_i * B_i = P_i`
 /// - `1` row: `en * (Acc_in + sum_{i=0..15} P_i) = Acc_out`
 /// - `2` rows: `(1 + en) * Acc_in = 0`, `(1 + en) * Acc_out = 0`
+/// Cached static `CoprocSpec` for `SYS_GF128_DOT16`.
+pub fn gf128_dot_coproc_spec_cached() -> &'static CoprocSpec {
+    static CACHE: std::sync::OnceLock<CoprocSpec> = std::sync::OnceLock::new();
+    CACHE.get_or_init(gf128_dot_coproc_spec)
+}
+
 pub fn gf128_dot_coproc_spec() -> CoprocSpec {
     let col_const_one = 1usize << GF128_DOT_ROW_LOG_BITS;
     let c1 = col_const_one as u16;
@@ -268,6 +282,8 @@ pub fn gf128_dot_coproc_spec() -> CoprocSpec {
         out_log_beats: 1,
         out_beat_valid: vec![1, 1],
         out_beat_word_cols: vec![Some(100), Some(101)],
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 
@@ -344,6 +360,12 @@ impl Gf128Mul16Event {
 /// - `16` `s2` rows (`s2_log_rows = 4`, `0` `s1` rows): `A_i * B_i = C_i` for `i = 0..16`.
 /// - `in`: 64 beats (`a` words `2..34`, `b` words `34..66`, `in_log_beats = 6`).
 /// - `out`: 32 beats (`c` words `66..98`, `out_log_beats = 5`).
+/// Cached static `CoprocSpec` for `SYS_GF128_MUL16`.
+pub fn gf128_mul16_coproc_spec_cached() -> &'static CoprocSpec {
+    static CACHE: std::sync::OnceLock<CoprocSpec> = std::sync::OnceLock::new();
+    CACHE.get_or_init(gf128_mul16_coproc_spec)
+}
+
 pub fn gf128_mul16_coproc_spec() -> CoprocSpec {
     let pack_128 = |start_word: usize| -> Vec<(u16, Gf128)> {
         let mut terms = Vec::with_capacity(128);
@@ -385,6 +407,8 @@ pub fn gf128_mul16_coproc_spec() -> CoprocSpec {
         out_log_beats: 5,
         out_beat_valid,
         out_beat_word_cols,
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 

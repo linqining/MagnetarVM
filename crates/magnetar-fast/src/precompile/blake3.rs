@@ -323,6 +323,12 @@ impl Blake3Builder {
 /// - `w[10..18]`: `block_in` (`16 x u32` LE, IN beats `8..16`)
 /// - `w[18..26]`: `state_out` (`16 x u32` LE, OUT beats `0..8`)
 /// - `bits 1664..22832`: 56 G-calls (`378` bits each = `21,168` bits)
+/// Cached static `CoprocSpec` for `SYS_BLAKE3_COMPRESS`.
+pub fn blake3_coproc_spec_cached() -> &'static CoprocSpec {
+    static CACHE: std::sync::OnceLock<CoprocSpec> = std::sync::OnceLock::new();
+    CACHE.get_or_init(blake3_coproc_spec)
+}
+
 pub fn blake3_coproc_spec() -> CoprocSpec {
     let row_bits = 1usize << BLAKE3_ROW_LOG_BITS;
     let c1 = row_bits as u16;
@@ -397,6 +403,8 @@ pub fn blake3_coproc_spec() -> CoprocSpec {
         out_log_beats: 3,
         out_beat_valid: vec![1u8; 8],
         out_beat_word_cols: (18..26).map(Some).collect(),
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 

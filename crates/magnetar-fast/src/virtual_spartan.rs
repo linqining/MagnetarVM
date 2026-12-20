@@ -24,8 +24,11 @@ use crate::field::{
     eq_eval, eq_eval_bool, eq_table, fold_lsb_in_place, inc_eval, mle_u32_bits,
     pack32_point_and_scale, ByteBitLut, Gf128,
 };
+#[cfg(test)]
+use crate::rv64i::build_dual_cpu_r1cs;
 use crate::rv64i::{
-    build_dual_cpu_r1cs, eval_s1_cycle_bits, eval_s2_a_mask_and_c, eval_s2_cycle_u64, CompactTrace,
+    cached_dual_cpu_r1cs, eval_s1_cycle_bits, eval_s2_a_mask_and_c, eval_s2_cycle_u64,
+    CompactTrace,
     DualCpuR1cs, PreprocessedRom, COL_CONST_ONE, F_BR_GES, F_BR_NOT_CARRY, F_CIN, F_IS_JAL,
     F_IS_JALR, ROM_PAGE_BITS, S1_LOG_ROWS, S1_NUM_ROWS, S2_C_ROWS, S2_LIVE_ROWS, S2_LOG_ROWS,
     S2_NUM_ROWS,
@@ -2877,8 +2880,8 @@ fn verify_virtual_spartan_with_boundaries_inner(
             r
         }
         None => {
-            owned_r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
-            &owned_r1cs
+            owned_r1cs = cached_dual_cpu_r1cs(rom_base, ram_base);
+            owned_r1cs.as_ref()
         }
     };
 

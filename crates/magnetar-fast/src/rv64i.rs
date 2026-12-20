@@ -3804,6 +3804,20 @@ fn mask_bits_gf128(from_bit: usize, to_bit: usize) -> Gf128 {
 }
 
 /// Build the public Dual SIMD R1CS base matrices `(s1, s2)` for the RV64I CPU.
+/// Process-wide cache for `DualCpuR1cs` keyed by `(rom_base, ram_base)`.
+pub fn cached_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> std::sync::Arc<DualCpuR1cs> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), Arc<DualCpuR1cs>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry((rom_base, ram_base))
+            .or_insert_with(|| Arc::new(build_dual_cpu_r1cs(rom_base, ram_base))),
+    )
+}
+
 pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
     let one = Gf128::ONE;
     let c1 = COL_CONST_ONE as u16;

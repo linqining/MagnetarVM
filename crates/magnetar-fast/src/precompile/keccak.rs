@@ -121,6 +121,12 @@ fn round_word_base(rnd: usize) -> usize {
     }
 }
 
+/// Cached static `CoprocSpec` for `SYS_KECCAK_PERMUTE`.
+pub fn keccak_coproc_spec_cached() -> &'static CoprocSpec {
+    static CACHE: std::sync::OnceLock<CoprocSpec> = std::sync::OnceLock::new();
+    CACHE.get_or_init(keccak_coproc_spec)
+}
+
 /// Build the static `CoprocSpec` for `SYS_KECCAK_PERMUTE`.
 pub fn keccak_coproc_spec() -> CoprocSpec {
     let col_const_one = 1u32 << KECCAK_ROW_LOG_BITS;
@@ -251,6 +257,8 @@ pub fn keccak_coproc_spec() -> CoprocSpec {
         out_log_beats: 5,
         out_beat_valid,
         out_beat_word_cols,
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 

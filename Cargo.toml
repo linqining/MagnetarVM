@@ -21,6 +21,7 @@ exclude = [
     "patches/tiny-keccak",
     "patches/blake3",
     "patches/stwo",
+    "benchmarks/ethproofs_csp/guests",
 ]
 
 [workspace.package]

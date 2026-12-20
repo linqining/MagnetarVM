@@ -322,6 +322,12 @@ impl M31TreeBuilder {
     }
 }
 
+/// Cached static `CoprocSpec` for `SYS_M31_MUL8`.
+pub fn m31_mul8_coproc_spec_cached() -> &'static CoprocSpec {
+    static CACHE: std::sync::OnceLock<CoprocSpec> = std::sync::OnceLock::new();
+    CACHE.get_or_init(m31_mul8_coproc_spec)
+}
+
 /// Build the static `CoprocSpec` for `SYS_M31_MUL8`.
 pub fn m31_mul8_coproc_spec() -> CoprocSpec {
     let col_const_one = (1usize << M31_MUL8_ROW_LOG_BITS) as u16;
@@ -392,6 +398,8 @@ pub fn m31_mul8_coproc_spec() -> CoprocSpec {
         out_log_beats: 2, // 4 output words: c[0..4]
         out_beat_valid: vec![1; 4],
         out_beat_word_cols: (W_C_BASE..W_C_BASE + 4).map(Some).collect(),
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 

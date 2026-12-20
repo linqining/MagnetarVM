@@ -596,6 +596,12 @@ impl<'a> BflyBuilder<'a> {
     }
 }
 
+/// Cached static `CoprocSpec` for `SYS_NTT_BFLY8`.
+pub fn ntt_bfly8_coproc_spec_cached() -> &'static CoprocSpec {
+    static CACHE: std::sync::OnceLock<CoprocSpec> = std::sync::OnceLock::new();
+    CACHE.get_or_init(ntt_bfly8_coproc_spec)
+}
+
 /// Build the static `CoprocSpec` for `SYS_NTT_BFLY8`.
 pub fn ntt_bfly8_coproc_spec() -> CoprocSpec {
     let mut b = BflyBuilder::new_spec();
@@ -733,6 +739,8 @@ pub fn ntt_bfly8_coproc_spec() -> CoprocSpec {
         out_log_beats: 3,
         out_beat_valid: vec![1; 8],
         out_beat_word_cols: (W_UOUT_BASE..W_VOUT_BASE + 4).map(Some).collect(),
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 

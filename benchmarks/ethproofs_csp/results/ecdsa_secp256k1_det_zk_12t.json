@@ -1,0 +1,3 @@
+[
+  {"name":"magnetar","feat":"secp256k1-det","target":"ecdsa","input_size":32,"proof_duration":5826721625,"verify_duration":52618666,"cycles":496405,"padded_cycles":524288,"precompile_calls":3613,"proof_size":865774,"preprocessing_size":49680,"num_constraints":0,"peak_memory":2660925440,"acceleration":"precompile","proving_system":"Magnetar","field_curve":"F2^128","iop":"Twist & Shout + Virtual Spartan","pcs":"MosaicPCS + Ligerito","arithm":"R1CS","is_zkvm":true,"is_zk":true,"security_bits":128,"is_pq":true,"is_maintained":true,"is_audited":"not_audited","isa":"RISC-V RV64IMAC"}
+]

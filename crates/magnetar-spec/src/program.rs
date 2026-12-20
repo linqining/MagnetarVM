@@ -1,4 +1,4 @@
-use crate::{decode, decode_compressed, Addr, Instruction, Word};
+use crate::{decode, decode_compressed, Addr, Instruction, Op, Word};
 
 /// One decoded instruction from a mixed 16-bit (RVC) / 32-bit (RV64IMA) ROM stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +94,14 @@ impl ProgramImage {
         while pos < halfs.len() {
             let lo = halfs[pos];
             if (lo & 0x3) != 0x3 {
-                let instr = decode_compressed(lo).map_err(|e| (pos, e.to_string()))?;
+                let instr = if lo == 0x0000 {
+                    // RISC-V compressed `c.unimp` (permanently reserved illegal trap),
+                    // emitted by LLVM `llvm.trap()` on RV64C targets after `noreturn` calls.
+                    // Maps to `Op::Ebreak` (unprovable self-looping trap), matching 32-bit `unimp` (0xc000_1073).
+                    Instruction::new(Op::Ebreak)
+                } else {
+                    decode_compressed(lo).map_err(|e| (pos, e.to_string()))?
+                };
                 out.push(DecodedInstruction {
                     half_idx: pos,
                     byte_len: 2,
@@ -149,5 +156,16 @@ mod tests {
         let image = image.with_data(vec![7, 8]);
         assert_eq!(image.data, vec![7, 8]);
         assert!(ProgramImage::new(0x1000, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn decode_stream_maps_c_unimp_to_ebreak() {
+        let image = ProgramImage::from_halfwords(0x1000, vec![0x0001, 0x0000]);
+        let decoded = image.decode_stream().expect("decode_stream should succeed");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].byte_len, 2);
+        assert_eq!(decoded[0].instr.op, Op::Addi);
+        assert_eq!(decoded[1].byte_len, 2);
+        assert_eq!(decoded[1].instr.op, Op::Ebreak);
     }
 }

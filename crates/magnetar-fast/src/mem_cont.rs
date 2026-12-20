@@ -404,6 +404,8 @@ pub fn build_mem_table_spec(ram_addr_bits: usize, ts_bound: u16) -> CoprocSpec {
         out_log_beats: 0,
         out_beat_valid: Vec::new(),
         out_beat_word_cols: Vec::new(),
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 

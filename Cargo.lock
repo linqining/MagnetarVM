@@ -202,6 +202,7 @@ dependencies = [
  "bincode",
  "bytemuck",
  "libc",
+ "magnetar-guest",
  "magnetar-spec",
  "rayon",
  "serde",

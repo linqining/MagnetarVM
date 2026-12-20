@@ -23,6 +23,7 @@ extern crate alloc;
 pub mod alloc_rt;
 pub mod ec;
 pub mod io;
+pub mod poseidon;
 pub mod precompile;
 pub mod syscall;
 
