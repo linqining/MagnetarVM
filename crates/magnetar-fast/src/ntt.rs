@@ -90,6 +90,20 @@ impl BinaryRsCode {
         1usize << self.log_block
     }
 
+    /// Flatten `basis_eval[k][t]` into split `(lo, hi)` `30 * 30` arrays for CUDA constant memory.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn basis_eval_split_u64(&self) -> (Vec<u64>, Vec<u64>) {
+        let mut lo = vec![0u64; 30 * 30];
+        let mut hi = vec![0u64; 30 * 30];
+        for (k, row) in self.basis_eval.iter().enumerate() {
+            for (t, &v) in row.iter().enumerate() {
+                lo[k * 30 + t] = v.0 as u64;
+                hi[k * 30 + t] = (v.0 >> 64) as u64;
+            }
+        }
+        (lo, hi)
+    }
+
     /// Compute the `log_msg` normalized subspace evaluations
     /// `a[j] = s_hat_j(omega_q)` for query index `q in 0..block_len()`.
     #[inline]

@@ -743,6 +743,17 @@ pub struct PrunedMerkleProof {
 }
 
 impl MerkleTree {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_raw_nodes(num_leaves: usize, nodes: Vec<Hash>) -> Self {
+        assert!(num_leaves.is_power_of_two());
+        assert_eq!(nodes.len(), 2 * num_leaves);
+        Self {
+            num_leaves,
+            log_leaves: num_leaves.trailing_zeros() as usize,
+            nodes,
+        }
+    }
+
     pub fn from_leaves(leaves: Vec<Hash>) -> Self {
         let num_leaves = leaves.len();
         assert!(num_leaves.is_power_of_two());

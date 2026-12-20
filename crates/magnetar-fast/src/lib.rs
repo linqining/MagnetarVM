@@ -4,6 +4,7 @@ pub mod bus;
 pub mod continuation;
 pub mod elf;
 pub mod field;
+pub mod gpu;
 pub mod guest_wire;
 pub mod ligerito;
 pub mod magnetar;

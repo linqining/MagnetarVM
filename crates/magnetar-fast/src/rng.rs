@@ -37,6 +37,30 @@ impl ZkRng {
                 return Self::from_seed(seed);
             }
         }
+        #[cfg(windows)]
+        {
+            #[link(name = "bcrypt")]
+            extern "system" {
+                fn BCryptGenRandom(
+                    h_algorithm: *mut core::ffi::c_void,
+                    pb_buffer: *mut u8,
+                    cb_buffer: u32,
+                    dw_flags: u32,
+                ) -> i32;
+            }
+            const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+            let status = unsafe {
+                BCryptGenRandom(
+                    core::ptr::null_mut(),
+                    seed.as_mut_ptr(),
+                    seed.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status == 0 {
+                return Self::from_seed(seed);
+            }
+        }
         panic!("OS CSPRNG source unavailable for ZkRng::from_os");
     }
 

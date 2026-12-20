@@ -267,19 +267,42 @@ pub struct LigeritoProverState {
     num_rows: usize,
     num_cols: usize,
     flip_rows: bool,
-    tree: MerkleTree,
+    tree: Option<MerkleTree>,
+    #[cfg(feature = "cuda")]
+    gpu_commit: Option<std::sync::Arc<crate::gpu::GpuCommit>>,
 }
 
 impl LigeritoProverState {
     #[inline]
     pub fn commitment(&self) -> LigeritoCommitment {
         LigeritoCommitment {
-            root: self.tree.root(),
+            root: self.root(),
             log_size: self.config.log_size,
         }
     }
 
+    #[inline]
+    fn root(&self) -> Hash {
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu) = self.gpu_commit {
+            return gpu.root();
+        }
+        self.tree.as_ref().expect("tree or gpu_commit present").root()
+    }
+
+    fn prove_merkle(&self, queries: &[usize]) -> PrunedMerkleProof {
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu) = self.gpu_commit {
+            return gpu.prove_merkle(queries);
+        }
+        self.tree.as_ref().expect("tree or gpu_commit present").prove(queries)
+    }
+
     fn extract_rows(&self, poly: &[Gf128], queries: &[usize]) -> Vec<Vec<Gf128>> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu) = self.gpu_commit {
+            return gpu.extract_rows(queries);
+        }
         if let Some(ref cols) = self.cols {
             return queries
                 .iter()
@@ -408,6 +431,11 @@ fn commit_matrix_streaming(
     debug_assert_eq!(poly.len(), m * n);
     debug_assert_eq!(rs.msg_len(), m);
     debug_assert!(n >= 4 && n % 4 == 0);
+
+    #[cfg(feature = "cuda")]
+    if let Some(tree) = crate::gpu::commit_matrix_streaming_cuda(poly, m, n, rs, flip_rows) {
+        return tree;
+    }
 
     let t0 = std::time::Instant::now();
     let row_mask = if flip_rows { m - 1 } else { 0 };
@@ -571,6 +599,11 @@ fn commit_matrix_opt(
     debug_assert_eq!(rs.msg_len(), m);
     let row_mask = if flip_rows { m - 1 } else { 0 };
 
+    #[cfg(feature = "cuda")]
+    if let Some(res) = crate::gpu::commit_matrix_opt_cuda(poly, m, n, rs, flip_rows) {
+        return res;
+    }
+
     let t_alloc = std::time::Instant::now();
     // Allocate uninitialized column-major encoded buffer (every element is overwritten
     // in steps 1 & 2 below in parallel before any read — avoids single-threaded 2 GiB memset!).
@@ -679,6 +712,19 @@ fn commit_with_config_and_threshold(
     let n0 = 1usize << config.initial_k;
     let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
     let block0 = rs0.block_len();
+    #[cfg(feature = "cuda")]
+    if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m0, n0, &rs0, false) {
+        return Ok(LigeritoProverState {
+            config,
+            rs0,
+            cols: None,
+            num_rows: block0,
+            num_cols: n0,
+            flip_rows: false,
+            tree: None,
+            gpu_commit: Some(std::sync::Arc::new(gpu)),
+        });
+    }
     let (cols, tree) = if n0 * block0 > streaming_threshold_elems && n0 >= 4 && n0 % 4 == 0 {
         (None, commit_matrix_streaming(poly, m0, n0, &rs0, false))
     } else {
@@ -692,7 +738,9 @@ fn commit_with_config_and_threshold(
         num_rows: block0,
         num_cols: n0,
         flip_rows: false,
-        tree,
+        tree: Some(tree),
+        #[cfg(feature = "cuda")]
+        gpu_commit: None,
     })
 }
 
@@ -832,7 +880,7 @@ fn open_multilinear_inner(
 
     // Absorb config, commitment, point, and claimed value into transcript.
     cfg.absorb_into(transcript);
-    let cm0 = state_ref.tree.root();
+    let cm0 = state_ref.root();
     transcript.absorb_hash(b"ligerito-cm0", &cm0);
     transcript.absorb_gf128_slice(b"ligerito-point", point);
     transcript.absorb_gf128(b"ligerito-value", value);
@@ -884,7 +932,7 @@ fn open_multilinear_inner(
     let queries0 = transcript.challenge_distinct_queries(state_ref.num_rows, cfg.num_queries);
     let alphas0 = transcript.challenge_vec(queries0.len());
     let opened_rows0 = state_ref.extract_rows(poly, &queries0);
-    let merkle_proof0 = state_ref.tree.prove(&queries0);
+    let merkle_proof0 = state_ref.prove_merkle(&queries0);
     let (b0, initial_s) =
         induce_sumcheck_poly(&state_ref.rs0, &opened_rows0, &rho_0, &queries0, &alphas0);
     // Free owned Level-0 codeword and Merkle tree right away!
@@ -1388,6 +1436,19 @@ fn commit_zk_with_threshold(
     let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
     let block0 = rs0.block_len();
     // Flip rows so tail random rows `m0 - 256 .. m0` sit at low-degree basis rows `0 .. 256`!
+    #[cfg(feature = "cuda")]
+    if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m0, n0, &rs0, true) {
+        return Ok(LigeritoProverState {
+            config,
+            rs0,
+            cols: None,
+            num_rows: block0,
+            num_cols: n0,
+            flip_rows: true,
+            tree: None,
+            gpu_commit: Some(std::sync::Arc::new(gpu)),
+        });
+    }
     let (cols, tree) = if n0 * block0 > streaming_threshold_elems && n0 >= 4 && n0 % 4 == 0 {
         (None, commit_matrix_streaming(poly, m0, n0, &rs0, true))
     } else {
@@ -1401,7 +1462,9 @@ fn commit_zk_with_threshold(
         num_rows: block0,
         num_cols: n0,
         flip_rows: true,
-        tree,
+        tree: Some(tree),
+        #[cfg(feature = "cuda")]
+        gpu_commit: None,
     })
 }
 
@@ -1506,7 +1569,7 @@ pub fn open_multilinear_zk_with_ctx(
     let r_row_flip: Vec<Gf128> = r_row.iter().map(|&r| Gf128::ONE + r).collect();
 
     cfg.absorb_into(transcript);
-    let cm0 = state.tree.root();
+    let cm0 = state.root();
     transcript.absorb_hash(b"ligerito-cm0", &cm0);
     transcript.absorb_gf128_slice(b"ligerito-point", point);
     transcript.absorb_gf128(b"ligerito-value", value);
@@ -1650,7 +1713,7 @@ pub fn open_multilinear_zk_with_ctx(
     let queries0 = transcript.challenge_distinct_queries(state.num_rows, cfg.num_queries);
     let alphas0 = transcript.challenge_vec(queries0.len());
     let opened_rows0 = state.extract_rows(poly, &queries0);
-    let merkle_proof0 = state.tree.prove(&queries0);
+    let merkle_proof0 = state.prove_merkle(&queries0);
     let (b0, initial_s) =
         induce_sumcheck_poly(&state.rs0, &opened_rows0, &rho_0, &queries0, &alphas0);
     drop(state);
