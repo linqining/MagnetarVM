@@ -903,16 +903,20 @@ impl RecursiveProver {
     }
 
     fn default_tree_concurrency() -> (usize, usize) {
+        let max_par = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .max(1);
         let leaf_par = std::env::var("MAGNETAR_TREE_LEAF_PARALLEL")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(2)
-            .max(1);
+            .clamp(1, max_par);
         let merge_par = std::env::var("MAGNETAR_TREE_MERGE_PARALLEL")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1)
-            .max(1);
+            .clamp(1, max_par);
         (leaf_par, merge_par)
     }
 

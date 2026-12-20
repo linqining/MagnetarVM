@@ -13,8 +13,8 @@ use crate::{GuestGf128, GuestTranscript};
 
 pub const LIGERITO_LOG_INV_RATE: usize = 3;
 pub const LIGERITO_POW_BITS: u32 = 20;
-pub const LIGERITO_QUERIES_120BIT: usize = 136;
-pub const LIGERITO_QUERIES_128BIT: usize = 136;
+pub const LIGERITO_QUERIES_120BIT: usize = 146;
+pub const LIGERITO_QUERIES_128BIT: usize = 146;
 pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
 pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 
@@ -40,8 +40,8 @@ impl GuestLigeritoConfig {
         );
         let initial_k = if log_size >= 24 {
             6
-        } else if log_size == 23 {
-            4
+        } else if log_size >= 22 {
+            5
         } else if log_size >= 14 {
             3
         } else {
@@ -119,6 +119,8 @@ impl GuestLigeritoConfig {
         transcript.absorb_u64(b"ligerito-cfg-init-m", self.initial_log_m as u64);
         transcript.absorb_u64(b"ligerito-cfg-init-k", self.initial_k as u64);
         transcript.absorb_u64(b"ligerito-cfg-queries", self.num_queries as u64);
+        transcript.absorb_u64(b"ligerito-cfg-inv-rate", LIGERITO_LOG_INV_RATE as u64);
+        transcript.absorb_u64(b"ligerito-cfg-pow-bits", LIGERITO_POW_BITS as u64);
         transcript.absorb_u64(b"ligerito-cfg-steps", self.log_dims.len() as u64);
         for (&lm, &k) in self.log_dims.iter().zip(&self.ks) {
             transcript.absorb_u64(b"ligerito-cfg-step", ((lm as u64) << 32) | (k as u64));
@@ -641,6 +643,9 @@ pub(crate) fn verify_multilinear_impl(
         AnyLigeritoProof::_Phantom(_) => unreachable!(),
         #[cfg(feature = "zk")]
         AnyLigeritoProof::Zk { proof: zp, .. } => {
+            if cfg.num_queries < LIGERITO_QUERIES_120BIT {
+                return Err("num_queries below 120-bit security minimum");
+            }
             if zp.recursive_commitments.len() != steps
                 || zp.recursive_proofs.len() != steps - 1
                 || zp.recursive_s.len() != steps - 1
@@ -690,6 +695,9 @@ pub(crate) fn verify_multilinear_impl(
             let base = zk_ctx.alloc_rand_slots(total_sc_mask_len)?;
             if zp.sc_mask_proof.is_some() {
                 return Err("unexpected standalone sc_mask_proof in shared ZK mode");
+            }
+            if zp.cm_sc_mask != [0u8; 32] || zp.sc_mask_log_m != 0 {
+                return Err("non-zero sc_mask metadata in shared ZK mode");
             }
             shared_sc_mask_base = Some(base);
         } else {

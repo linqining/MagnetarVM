@@ -523,7 +523,9 @@ mod cuda_impl {
 
     impl Drop for GpuCommit {
         fn drop(&mut self) {
-            if let Some(engine) = CudaEngine::get() {
+            // Bypass `MAGNETAR_NO_GPU` env check so VRAM is always freed even if the env var
+            // was toggled after commit.
+            if let Some(engine) = ENGINE.get().and_then(|o| o.as_ref()) {
                 if let Ok(st) = engine.state.lock() {
                     unsafe {
                         let _ = (st.api.cuCtxSetCurrent)(st.ctx);
@@ -549,58 +551,81 @@ mod cuda_impl {
             if queries.is_empty() {
                 return Vec::new();
             }
+            for &q in queries {
+                assert!(
+                    q < self.num_leaves,
+                    "GpuCommit::extract_rows query {q} out of bounds (num_leaves = {})",
+                    self.num_leaves
+                );
+            }
             let nq = queries.len();
             let total = nq * self.num_cols;
             let mut flat = vec![Gf128::ZERO; total];
             let q_u32: Vec<u32> = queries.iter().map(|&q| q as u32).collect();
 
-            if let Some(engine) = CudaEngine::get() {
-                if let Ok(st) = engine.state.lock() {
-                    unsafe {
-                        if ensure_ctx(&st) {
-                            if let (Some(d_q), Some(d_out)) = (
-                                DevBuf::alloc(&st.api, nq * 4),
-                                DevBuf::alloc(&st.api, total * 16),
-                            ) {
-                                if d_q.upload(&q_u32) {
-                                    let block_dim = 256u32;
-                                    let grid = ((total as u32) + block_dim - 1) / block_dim;
-                                    let mut pc = self.d_cols;
-                                    let mut pq = d_q.ptr;
-                                    let mut po = d_out.ptr;
-                                    let mut nq_a = nq as u32;
-                                    let mut nc_a = self.num_cols as u32;
-                                    let mut nl_a = self.num_leaves as u32;
-                                    let mut params: [*mut c_void; 6] = [
-                                        &mut pc as *mut _ as *mut c_void,
-                                        &mut pq as *mut _ as *mut c_void,
-                                        &mut po as *mut _ as *mut c_void,
-                                        &mut nq_a as *mut _ as *mut c_void,
-                                        &mut nc_a as *mut _ as *mut c_void,
-                                        &mut nl_a as *mut _ as *mut c_void,
-                                    ];
-                                    if (st.api.cuLaunchKernel)(
-                                        st.fn_gather_rows,
-                                        grid,
-                                        1,
-                                        1,
-                                        block_dim,
-                                        1,
-                                        1,
-                                        0,
-                                        ptr::null_mut(),
-                                        params.as_mut_ptr(),
-                                        ptr::null_mut(),
-                                    ) == CUDA_SUCCESS
-                                        && (st.api.cuCtxSynchronize)() == CUDA_SUCCESS
-                                    {
-                                        let _ = d_out.download(&mut flat);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            let engine = ENGINE
+                .get()
+                .and_then(|o| o.as_ref())
+                .expect("GpuCommit::extract_rows: CUDA engine unavailable");
+            let st = engine
+                .state
+                .lock()
+                .expect("GpuCommit::extract_rows: CUDA state mutex poisoned");
+            unsafe {
+                assert!(
+                    ensure_ctx(&st),
+                    "GpuCommit::extract_rows: cuCtxSetCurrent failed"
+                );
+                let d_q = DevBuf::alloc(&st.api, nq * 4)
+                    .expect("GpuCommit::extract_rows: failed to allocate query buffer");
+                let d_out = DevBuf::alloc(&st.api, total * 16)
+                    .expect("GpuCommit::extract_rows: failed to allocate output buffer");
+                assert!(
+                    d_q.upload(&q_u32),
+                    "GpuCommit::extract_rows: failed to upload query indices"
+                );
+                let block_dim = 256u32;
+                let grid = ((total as u32) + block_dim - 1) / block_dim;
+                let mut pc = self.d_cols;
+                let mut pq = d_q.ptr;
+                let mut po = d_out.ptr;
+                let mut nq_a = nq as u32;
+                let mut nc_a = self.num_cols as u32;
+                let mut nl_a = self.num_leaves as u32;
+                let mut params: [*mut c_void; 6] = [
+                    &mut pc as *mut _ as *mut c_void,
+                    &mut pq as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut nq_a as *mut _ as *mut c_void,
+                    &mut nc_a as *mut _ as *mut c_void,
+                    &mut nl_a as *mut _ as *mut c_void,
+                ];
+                let launch = (st.api.cuLaunchKernel)(
+                    st.fn_gather_rows,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                );
+                assert!(
+                    launch == CUDA_SUCCESS,
+                    "GpuCommit::extract_rows: cuLaunchKernel failed ({launch})"
+                );
+                let sync = (st.api.cuCtxSynchronize)();
+                assert!(
+                    sync == CUDA_SUCCESS,
+                    "GpuCommit::extract_rows: cuCtxSynchronize failed ({sync})"
+                );
+                assert!(
+                    d_out.download(&mut flat),
+                    "GpuCommit::extract_rows: D2H download failed"
+                );
             }
             flat.chunks_exact(self.num_cols)
                 .map(|c| c.to_vec())
@@ -613,8 +638,16 @@ mod cuda_impl {
                     siblings: Vec::new(),
                 };
             }
-            debug_assert!(queries.windows(2).all(|w| w[0] < w[1]));
-            debug_assert!(*queries.last().unwrap() < self.num_leaves);
+            assert!(
+                queries.windows(2).all(|w| w[0] < w[1]),
+                "GpuCommit::prove_merkle: queries must be strictly sorted"
+            );
+            assert!(
+                *queries.last().unwrap() < self.num_leaves,
+                "GpuCommit::prove_merkle: query {} out of bounds (num_leaves = {})",
+                *queries.last().unwrap(),
+                self.num_leaves
+            );
 
             let mut sibling_indices: Vec<u32> = Vec::new();
             let mut current: Vec<usize> = queries.iter().map(|&q| q + self.num_leaves).collect();
@@ -642,49 +675,65 @@ mod cuda_impl {
             if count == 0 {
                 return PrunedMerkleProof { siblings };
             }
-            if let Some(engine) = CudaEngine::get() {
-                if let Ok(st) = engine.state.lock() {
-                    unsafe {
-                        if ensure_ctx(&st) {
-                            if let (Some(d_idx), Some(d_out)) = (
-                                DevBuf::alloc(&st.api, count * 4),
-                                DevBuf::alloc(&st.api, count * 32),
-                            ) {
-                                if d_idx.upload(&sibling_indices) {
-                                    let block_dim = 256u32;
-                                    let grid = ((count as u32) + block_dim - 1) / block_dim;
-                                    let mut pn = self.d_nodes;
-                                    let mut pi = d_idx.ptr;
-                                    let mut po = d_out.ptr;
-                                    let mut cnt = count as u32;
-                                    let mut params: [*mut c_void; 4] = [
-                                        &mut pn as *mut _ as *mut c_void,
-                                        &mut pi as *mut _ as *mut c_void,
-                                        &mut po as *mut _ as *mut c_void,
-                                        &mut cnt as *mut _ as *mut c_void,
-                                    ];
-                                    if (st.api.cuLaunchKernel)(
-                                        st.fn_gather_hashes,
-                                        grid,
-                                        1,
-                                        1,
-                                        block_dim,
-                                        1,
-                                        1,
-                                        0,
-                                        ptr::null_mut(),
-                                        params.as_mut_ptr(),
-                                        ptr::null_mut(),
-                                    ) == CUDA_SUCCESS
-                                        && (st.api.cuCtxSynchronize)() == CUDA_SUCCESS
-                                    {
-                                        let _ = d_out.download(&mut siblings);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            let engine = ENGINE
+                .get()
+                .and_then(|o| o.as_ref())
+                .expect("GpuCommit::prove_merkle: CUDA engine unavailable");
+            let st = engine
+                .state
+                .lock()
+                .expect("GpuCommit::prove_merkle: CUDA state mutex poisoned");
+            unsafe {
+                assert!(
+                    ensure_ctx(&st),
+                    "GpuCommit::prove_merkle: cuCtxSetCurrent failed"
+                );
+                let d_idx = DevBuf::alloc(&st.api, count * 4)
+                    .expect("GpuCommit::prove_merkle: failed to allocate index buffer");
+                let d_out = DevBuf::alloc(&st.api, count * 32)
+                    .expect("GpuCommit::prove_merkle: failed to allocate output buffer");
+                assert!(
+                    d_idx.upload(&sibling_indices),
+                    "GpuCommit::prove_merkle: failed to upload sibling indices"
+                );
+                let block_dim = 256u32;
+                let grid = ((count as u32) + block_dim - 1) / block_dim;
+                let mut pn = self.d_nodes;
+                let mut pi = d_idx.ptr;
+                let mut po = d_out.ptr;
+                let mut cnt = count as u32;
+                let mut params: [*mut c_void; 4] = [
+                    &mut pn as *mut _ as *mut c_void,
+                    &mut pi as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                let launch = (st.api.cuLaunchKernel)(
+                    st.fn_gather_hashes,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                );
+                assert!(
+                    launch == CUDA_SUCCESS,
+                    "GpuCommit::prove_merkle: cuLaunchKernel failed ({launch})"
+                );
+                let sync = (st.api.cuCtxSynchronize)();
+                assert!(
+                    sync == CUDA_SUCCESS,
+                    "GpuCommit::prove_merkle: cuCtxSynchronize failed ({sync})"
+                );
+                assert!(
+                    d_out.download(&mut siblings),
+                    "GpuCommit::prove_merkle: D2H download failed"
+                );
             }
             PrunedMerkleProof { siblings }
         }
@@ -1019,6 +1068,13 @@ mod cuda_impl {
             let poly_bytes = poly.len() * 16;
             let group_bytes = GROUP_COLS * block * 16;
             let nodes_bytes = 2 * block * 32;
+            if poly_bytes
+                .saturating_add(group_bytes)
+                .saturating_add(nodes_bytes)
+                > 4usize * 1024 * 1024 * 1024
+            {
+                return None;
+            }
 
             let s = &mut *st;
             let d_poly_ptr = DeviceState::ensure_ws(&s.api, &mut s.ws_poly, poly_bytes)?;
@@ -1186,8 +1242,7 @@ mod cuda_impl {
             }
             let t_merkle = t0.elapsed().as_secs_f64() * 1000.0;
 
-            let mut nodes: Vec<Hash> = Vec::with_capacity(2 * block);
-            nodes.set_len(2 * block);
+            let mut nodes: Vec<Hash> = vec![[0u8; 32]; 2 * block];
             if (st.api.cuMemcpyDtoH_v2)(
                 nodes.as_mut_ptr() as *mut c_void,
                 d_nodes_ptr,
@@ -1240,9 +1295,18 @@ mod cuda_impl {
             let total_row_bytes = (n * 16) as u64;
             let poly_bytes = poly.len() * 16;
 
+            const MAX_PERSISTENT_COLS_BYTES: usize = 256 * 1024 * 1024;
             let s = &mut *st;
             let d_poly_ptr = DeviceState::ensure_ws(&s.api, &mut s.ws_poly, poly_bytes)?;
-            let d_cols_ptr = DeviceState::ensure_ws(&s.api, &mut s.ws_group_cols, cols_bytes)?;
+            let tmp_cols = if cols_bytes > MAX_PERSISTENT_COLS_BYTES {
+                Some(DevBuf::alloc(&s.api, cols_bytes)?)
+            } else {
+                None
+            };
+            let d_cols_ptr = match &tmp_cols {
+                Some(b) => b.ptr,
+                None => DeviceState::ensure_ws(&s.api, &mut s.ws_group_cols, cols_bytes)?,
+            };
             let d_nodes_ptr = DeviceState::ensure_ws(&s.api, &mut s.ws_nodes, nodes_bytes)?;
             let d_leaves_ptr = d_nodes_ptr + (block as u64) * 32;
 
@@ -1401,10 +1465,8 @@ mod cuda_impl {
             }
             let t_merkle = t0.elapsed().as_secs_f64() * 1000.0;
 
-            let mut cols: Vec<Gf128> = Vec::with_capacity(n * block);
-            cols.set_len(n * block);
-            let mut nodes: Vec<Hash> = Vec::with_capacity(2 * block);
-            nodes.set_len(2 * block);
+            let mut cols: Vec<Gf128> = vec![Gf128::ZERO; n * block];
+            let mut nodes: Vec<Hash> = vec![[0u8; 32]; 2 * block];
             if (st.api.cuMemcpyDtoH_v2)(cols.as_mut_ptr() as *mut c_void, d_cols_ptr, cols_bytes)
                 != CUDA_SUCCESS
                 || (st.api.cuMemcpyDtoH_v2)(
@@ -1563,11 +1625,17 @@ mod cuda_impl {
         transcript: &mut Transcript,
     ) -> Option<(Vec<RoundPoly>, Vec<Gf128>, Vec<Gf128>, Vec<Gf128>)> {
         let n = f.len();
-        if n != g.len() || n < (1 << 16) || num_rounds == 0 {
+        if n != g.len()
+            || !n.is_power_of_two()
+            || n < (1 << 16)
+            || num_rounds == 0
+            || num_rounds > n.trailing_zeros() as usize
+        {
             return None;
         }
         let engine = CudaEngine::get()?;
         let st = engine.state.lock().ok()?;
+        let mut local_transcript = transcript.clone();
         unsafe {
             if !ensure_ctx(&st) {
                 return None;
@@ -1665,8 +1733,8 @@ mod cuda_impl {
                 let rp = RoundPoly {
                     coeffs: vec![pair_host[0], pair_host[1]],
                 };
-                transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-                let r = transcript.challenge_gf128();
+                local_transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                let r = local_transcript.challenge_gf128();
                 rounds.push(rp);
                 challenges.push(r);
 
@@ -1727,6 +1795,8 @@ mod cuda_impl {
             }
             drop((d_f0, d_g0, d_f1, d_g1, d_c0, d_c2, d_pair));
             drop(st);
+            // Commit transcript only after all GPU rounds and D2H succeeded.
+            *transcript = local_transcript;
             // Finish tail rounds (`<= 4096` elems) on CPU with zero GPU sync overhead!
             if rounds_done < num_rounds {
                 let (tail_rounds, tail_chals) =
@@ -1762,6 +1832,7 @@ mod cuda_impl {
         }
         let engine = CudaEngine::get()?;
         let st = engine.state.lock().ok()?;
+        let mut local_transcript = transcript.clone();
         unsafe {
             if !ensure_ctx(&st) {
                 return None;
@@ -1797,7 +1868,7 @@ mod cuda_impl {
             let mut challenges = Vec::with_capacity(num_rounds);
             let mut triple_host = [Gf128::ZERO; 3];
             let mut rounds_done = 0usize;
-            const GPU_GRUEN_MIN_LEN: usize = 1 << 12;
+            const GPU_GRUEN_MIN_LEN: usize = 1 << 15;
 
             for round in 0..num_rounds {
                 if cur_len <= GPU_GRUEN_MIN_LEN {
@@ -1901,8 +1972,8 @@ mod cuda_impl {
                 let rp = RoundPoly {
                     coeffs: vec![c0, c2, c3],
                 };
-                transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-                let r = transcript.challenge_gf128();
+                local_transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                let r = local_transcript.challenge_gf128();
                 claim = rp.eval_at(claim, r);
                 eq_prefix *= Gf128::ONE + tau_i + r;
                 rounds.push(rp);
@@ -1966,7 +2037,9 @@ mod cuda_impl {
                 d_a0, d_b0, d_c0, d_a1, d_b1, d_c1, d_eq_lo, d_eq_hi, d_q0, d_q1, d_q2, d_triple,
             ));
             drop(st);
-            // Finish tail rounds (`<= 4096` elems) on CPU with exact `eq_prefix` and transcript!
+            // Commit transcript only after all GPU rounds and D2H succeeded.
+            *transcript = local_transcript;
+            // Finish tail rounds (`<= 32768` elems) on CPU with exact `eq_prefix` and transcript!
             for round in rounds_done..num_rounds {
                 let half = a_rem.len() / 2;
                 let tau_i = tau[round];
@@ -2009,8 +2082,8 @@ mod cuda_impl {
                 let rp = RoundPoly {
                     coeffs: vec![c0, c2, c3],
                 };
-                transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
-                let r = transcript.challenge_gf128();
+                local_transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                let r = local_transcript.challenge_gf128();
                 claim = rp.eval_at(claim, r);
                 eq_prefix *= Gf128::ONE + tau_i + r;
                 rounds.push(rp);

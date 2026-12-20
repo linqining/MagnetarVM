@@ -529,7 +529,7 @@ __device__ __forceinline__ void sha256_compress(uint32_t st[8], const uint32_t w
 extern "C" __global__ void sha256_leaves_init_kernel(uint32_t* __restrict__ states, uint32_t num_leaves) {
     uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= num_leaves) return;
-    uint32_t base = r * 8;
+    uint64_t base = (uint64_t)r * 8ULL;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         states[base + i] = c_leaf_iv[i];
@@ -556,7 +556,7 @@ extern "C" __global__ void sha256_leaves_update4_kernel(
     }
 
     uint32_t st[8];
-    uint32_t sbase = r * 8;
+    uint64_t sbase = (uint64_t)r * 8ULL;
     #pragma unroll
     for (int i = 0; i < 8; ++i) st[i] = states[sbase + i];
 
@@ -584,7 +584,7 @@ extern "C" __global__ void sha256_leaves_finalize_kernel(
     w[15] = (uint32_t)(bit_len & 0xffffffffULL);
 
     uint32_t st[8];
-    uint32_t sbase = r * 8;
+    uint64_t sbase = (uint64_t)r * 8ULL;
     #pragma unroll
     for (int i = 0; i < 8; ++i) st[i] = states[sbase + i];
 

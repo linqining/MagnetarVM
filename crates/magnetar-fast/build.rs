@@ -2,6 +2,14 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
+fn parse_numeric_version(name: &str) -> Vec<u64> {
+    name.trim_start_matches(['v', 'V'])
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
 fn find_nvcc() -> PathBuf {
     if let Ok(explicit) = env::var("NVCC") {
         let p = PathBuf::from(explicit);
@@ -26,7 +34,15 @@ fn find_nvcc() -> PathBuf {
                 .map(|e| e.path().join("bin").join("nvcc.exe"))
                 .filter(|p| p.exists())
                 .collect();
-            versions.sort();
+            versions.sort_by_key(|p| {
+                let ver = p
+                    .parent()
+                    .and_then(|b| b.parent())
+                    .and_then(|v| v.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                parse_numeric_version(ver)
+            });
             if let Some(latest) = versions.pop() {
                 return latest;
             }
@@ -59,7 +75,16 @@ fn find_msvc_bin() -> Option<PathBuf> {
                 .map(|e| e.path().join("bin").join("Hostx64").join("x64"))
                 .filter(|p| p.join("cl.exe").exists())
                 .collect();
-            versions.sort();
+            versions.sort_by_key(|p| {
+                let ver = p
+                    .parent()
+                    .and_then(|b| b.parent())
+                    .and_then(|h| h.parent())
+                    .and_then(|v| v.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                parse_numeric_version(ver)
+            });
             if let Some(latest) = versions.pop() {
                 return Some(latest);
             }
@@ -83,7 +108,7 @@ fn main() {
     let cu_path = PathBuf::from("cuda/magnetar_kernels.cu");
     let ptx_path = out_dir.join("magnetar_kernels.ptx");
 
-    let arch = env::var("MAGNETAR_CUDA_ARCH").unwrap_or_else(|_| "compute_80".to_string());
+    let arch = env::var("MAGNETAR_CUDA_ARCH").unwrap_or_else(|_| "compute_75".to_string());
 
     let mut cmd = Command::new(&nvcc);
     cmd.arg("-O3")

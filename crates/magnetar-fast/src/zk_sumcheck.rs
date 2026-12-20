@@ -11,13 +11,14 @@ use crate::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B = 256 > Q = 136`).
+/// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B = 256 > Q = 146`).
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
 pub const ZK_SMALL_LOG_INV_RATE: usize = 3;
 pub const ZK_SMALL_POW_BITS: u32 = 20;
-/// Rate `1/8` (`accept = 9/16`) with `20`-bit Fiat-Shamir PoW grinding:
-/// `(9/16)^136 * 2^(-20) = 2^(-132.89)` soundness error (`> 130.8` bits across 4 levels).
-pub const ZK_SMALL_QUERIES_120BIT: usize = 136;
+/// Rate `1/8` (`accept = 9/16`) with `20`-bit Fiat-Shamir PoW grinding and `Q = 146`:
+/// - Classical: `(9/16)^146 * 2^(-20) = 2^(-141.19)`.
+/// - Post-quantum (Grover): `(9/16)^146 * 2^(-10) = 2^(-131.19)` (`> 128.6` across 6 levels).
+pub const ZK_SMALL_QUERIES_120BIT: usize = 146;
 
 // ============================================================================
 // 1. Characteristic-2 Libra Mask Polynomial & Masked Sumcheck
@@ -433,17 +434,17 @@ pub struct ZkSparseLinearClaim {
 
 /// Deterministic 2D matrix dimensions `(log_r, log_data, log_k)` for `ZkSmallVectorPcs`
 /// from `log_m in 9..=22`:
-/// - `R = 1 << log_r` (`512` for `log_m <= 12`, `1024` for `log_m >= 13`)
-/// - `D = 1 << log_data` payload slots per column (`256` or `512`, placed at rows `256..256+D`)
+/// - `R = 1 << log_r` (`512` for `log_m <= 11`, `1024` for `12..=13`, `2048` for `>= 14`)
+/// - `D = 1 << log_data` payload slots per column (`256`, `512`, or `1024`, placed at rows `256..256+D`)
 /// - `K = 1 << log_k` interleaved columns (`1` when `log_m == 9`, `D * K >= (1 << log_m) - 256`)
 ///
-/// Every column starts with `ZK_SMALL_BLIND_LEN = 256 > Q = 182` independent uniform random
-/// low-degree basis elements, preserving exact 120-bit HVZK while keeping the verifier NTT
-/// fixed at `R <= 1024` and Merkle height at `<= 12` regardless of total vector length.
+/// Every column starts with `ZK_SMALL_BLIND_LEN = 256 > Q = 146` independent uniform random
+/// low-degree basis elements, preserving exact 120-bit HVZK while keeping proof size optimal
+/// (notably avoiding NTT/Merkle blowup at `log_m = 10..=11`).
 #[inline]
 pub const fn zk_small_dims(log_m: usize) -> (usize, usize, usize) {
-    if log_m <= 9 {
-        (9, 8, 0)
+    if log_m <= 11 {
+        (9, 8, log_m - 8)
     } else if log_m <= 13 {
         (10, 9, log_m - 9)
     } else {
@@ -611,6 +612,9 @@ impl ZkSmallVectorPcs {
 
         transcript.absorb_hash(b"zk-small-cm", &cm_m);
         transcript.absorb_u64(b"zk-small-log-m", self.log_m as u64);
+        transcript.absorb_u64(b"zk-small-inv-rate", ZK_SMALL_LOG_INV_RATE as u64);
+        transcript.absorb_u64(b"zk-small-pow-bits", ZK_SMALL_POW_BITS as u64);
+        transcript.absorb_u64(b"zk-small-queries", ZK_SMALL_QUERIES_120BIT as u64);
         transcript.absorb_u64(b"zk-small-nclaims", claims.len() as u64);
         for c in claims {
             assert!(
@@ -648,6 +652,9 @@ impl ZkSmallVectorPcs {
 
         transcript.absorb_hash(b"zk-small-cm", &cm_m);
         transcript.absorb_u64(b"zk-small-log-m", self.log_m as u64);
+        transcript.absorb_u64(b"zk-small-inv-rate", ZK_SMALL_LOG_INV_RATE as u64);
+        transcript.absorb_u64(b"zk-small-pow-bits", ZK_SMALL_POW_BITS as u64);
+        transcript.absorb_u64(b"zk-small-queries", ZK_SMALL_QUERIES_120BIT as u64);
         transcript.absorb_u64(b"zk-small-nclaims", claims.len() as u64);
         let mut h = Sha256::new();
         h.update(b"zk-small-sparse-claims-v1");
@@ -888,6 +895,9 @@ pub fn verify_small_linear_claims(
 
     transcript.absorb_hash(b"zk-small-cm", cm_m);
     transcript.absorb_u64(b"zk-small-log-m", log_m as u64);
+    transcript.absorb_u64(b"zk-small-inv-rate", ZK_SMALL_LOG_INV_RATE as u64);
+    transcript.absorb_u64(b"zk-small-pow-bits", ZK_SMALL_POW_BITS as u64);
+    transcript.absorb_u64(b"zk-small-queries", ZK_SMALL_QUERIES_120BIT as u64);
     transcript.absorb_u64(b"zk-small-nclaims", claims.len() as u64);
     for c in claims {
         if c.offset
@@ -955,6 +965,9 @@ pub fn verify_sparse_linear_claims(
 
     transcript.absorb_hash(b"zk-small-cm", cm_m);
     transcript.absorb_u64(b"zk-small-log-m", log_m as u64);
+    transcript.absorb_u64(b"zk-small-inv-rate", ZK_SMALL_LOG_INV_RATE as u64);
+    transcript.absorb_u64(b"zk-small-pow-bits", ZK_SMALL_POW_BITS as u64);
+    transcript.absorb_u64(b"zk-small-queries", ZK_SMALL_QUERIES_120BIT as u64);
     transcript.absorb_u64(b"zk-small-nclaims", claims.len() as u64);
     let mut h = Sha256::new();
     h.update(b"zk-small-sparse-claims-v1");

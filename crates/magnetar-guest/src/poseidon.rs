@@ -892,17 +892,20 @@ pub fn poseidon_permute(state: &mut [U256; 3]) {
     poseidon_mds(state);
 }
 
-/// Rate-2 BN254 Fr Poseidon sponge over `inputs` (`2, 4, 8, 12, 16` elements).
+/// Rate-2 BN254 Fr Poseidon sponge over an even, non-empty slice of `inputs`
+/// (e.g., `2, 4, 8, 12, 16` elements) to avoid unpadded odd-length / empty-input collisions.
 pub fn poseidon_hash_fr(inputs: &[U256]) -> U256 {
+    assert!(
+        !inputs.is_empty() && inputs.len() % 2 == 0,
+        "poseidon_hash_fr requires a non-empty even number of inputs"
+    );
     let mut state = [U256_ZERO, U256_ZERO, U256_ZERO];
     let mut i = 0usize;
     while i < inputs.len() {
         let x0 = reduce_mod(inputs[i], BN254_FR);
         state[1] = fr_add(state[1], x0);
-        if i + 1 < inputs.len() {
-            let x1 = reduce_mod(inputs[i + 1], BN254_FR);
-            state[2] = fr_add(state[2], x1);
-        }
+        let x1 = reduce_mod(inputs[i + 1], BN254_FR);
+        state[2] = fr_add(state[2], x1);
         poseidon_permute(&mut state);
         i += 2;
     }
@@ -911,15 +914,17 @@ pub fn poseidon_hash_fr(inputs: &[U256]) -> U256 {
 
 /// Convenience wrapper returning big-endian 32-byte digest for `poseidon_hash_fr`.
 pub fn poseidon_hash_bytes(inputs: &[[u8; 32]]) -> [u8; 32] {
+    assert!(
+        !inputs.is_empty() && inputs.len() % 2 == 0,
+        "poseidon_hash_bytes requires a non-empty even number of inputs"
+    );
     let mut state = [U256_ZERO, U256_ZERO, U256_ZERO];
     let mut i = 0usize;
     while i < inputs.len() {
         let x0 = reduce_mod(from_be_bytes(&inputs[i]), BN254_FR);
         state[1] = fr_add(state[1], x0);
-        if i + 1 < inputs.len() {
-            let x1 = reduce_mod(from_be_bytes(&inputs[i + 1]), BN254_FR);
-            state[2] = fr_add(state[2], x1);
-        }
+        let x1 = reduce_mod(from_be_bytes(&inputs[i + 1]), BN254_FR);
+        state[2] = fr_add(state[2], x1);
         poseidon_permute(&mut state);
         i += 2;
     }
@@ -973,17 +978,20 @@ pub fn poseidon2_permute(state: &mut [U256; 3]) {
     }
 }
 
-/// Rate-2 BN254 Fr Poseidon2 sponge over `inputs` (`2, 4, 8, 12, 16` elements).
+/// Rate-2 BN254 Fr Poseidon2 sponge over an even, non-empty slice of `inputs`
+/// (e.g., `2, 4, 8, 12, 16` elements) to avoid unpadded odd-length / empty-input collisions.
 pub fn poseidon2_hash_fr(inputs: &[U256]) -> U256 {
+    assert!(
+        !inputs.is_empty() && inputs.len() % 2 == 0,
+        "poseidon2_hash_fr requires a non-empty even number of inputs"
+    );
     let mut state = [U256_ZERO, U256_ZERO, U256_ZERO];
     let mut i = 0usize;
     while i < inputs.len() {
         let x0 = reduce_mod(inputs[i], BN254_FR);
         state[1] = fr_add(state[1], x0);
-        if i + 1 < inputs.len() {
-            let x1 = reduce_mod(inputs[i + 1], BN254_FR);
-            state[2] = fr_add(state[2], x1);
-        }
+        let x1 = reduce_mod(inputs[i + 1], BN254_FR);
+        state[2] = fr_add(state[2], x1);
         poseidon2_permute(&mut state);
         i += 2;
     }
@@ -992,15 +1000,17 @@ pub fn poseidon2_hash_fr(inputs: &[U256]) -> U256 {
 
 /// Convenience wrapper returning big-endian 32-byte digest for `poseidon2_hash_fr`.
 pub fn poseidon2_hash_bytes(inputs: &[[u8; 32]]) -> [u8; 32] {
+    assert!(
+        !inputs.is_empty() && inputs.len() % 2 == 0,
+        "poseidon2_hash_bytes requires a non-empty even number of inputs"
+    );
     let mut state = [U256_ZERO, U256_ZERO, U256_ZERO];
     let mut i = 0usize;
     while i < inputs.len() {
         let x0 = reduce_mod(from_be_bytes(&inputs[i]), BN254_FR);
         state[1] = fr_add(state[1], x0);
-        if i + 1 < inputs.len() {
-            let x1 = reduce_mod(from_be_bytes(&inputs[i + 1]), BN254_FR);
-            state[2] = fr_add(state[2], x1);
-        }
+        let x1 = reduce_mod(from_be_bytes(&inputs[i + 1]), BN254_FR);
+        state[2] = fr_add(state[2], x1);
         poseidon2_permute(&mut state);
         i += 2;
     }

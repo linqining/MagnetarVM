@@ -1,12 +1,16 @@
 //! Multilinear Ligerito Polynomial Commitment Scheme over `Gf128`.
 //!
-//! Configured for **120-bit provable security** using only proven Reed–Solomon
-//! proximity gaps within the unique-decoding radius (`inv_rate = 4`, `Q = 178`
-//! queries => `(5/8)^178 < 2^(-120.7)` per level) and SHA-256 Merkle trees.
+//! Configured for **128-bit classical and post-quantum (Grover-adjusted) query soundness**
+//! under unique-decoding radius (`inv_rate = 8`, `Q = 146`, `pow_bits = 20`:
+//! classical `146 * log2(16/9) + 20 = 141.19` bits/level; Grover PQ `146 * log2(16/9) + 10 = 131.19`
+//! bits/level, `> 128.6` bits even union-bounded across 6 levels at `log_size = 34`).
+//! Note: Under BCIKS20 proximity gaps over `GF(2^128)`, the additive field-size term `O(N_0) / 2^128`
+//! gives ~104–110 bits of provable UDR soundness at `log_size = 20..25`.
+//! Uses SHA-256 Merkle trees.
 //!
 //! Supports direct multilinear point evaluations `P_tilde(r) = v` for arbitrary
 //! `r in K^log_size` via rank-1 tensor reduction:
-//! 1. Commit `P` as an `m_0 x n_0` row-contiguous matrix (columns RS-encoded at rate 1/4,
+//! 1. Commit `P` as an `m_0 x n_0` row-contiguous matrix (columns RS-encoded at rate 1/8,
 //!    rows SHA-256 Merkle-committed).
 //! 2. Given `(r_col, r_row)` and `v`, compute `u[col] = sum_row P[row, col] * eq(r_row, row)`
 //!    and run `log(n_0)` sumcheck rounds on `<u, eq(r_col)> = v` to obtain fresh
@@ -33,22 +37,24 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Rate `1/8` (`log_inv_rate = 3`) => unique-decoding radius `delta/2 = 7/16`.
-/// With `LIGERITO_POW_BITS = 20` Fiat-Shamir PoW grinding and `Q = 136` queries:
-/// `136 * log2(16/9) + 20 = 132.89` bits per level, so even union-bounded across
-/// 4 recursive levels, query soundness error is `< 2^(-130.89) < 2^(-128)` (strict NIST Level 1),
-/// while reducing opened rows by 15% compared to `Q = 160` (`-30%` vs rate `1/4`).
+/// Rate `1/8` (`log_inv_rate = 3`) => unique-decoding radius `delta/2 = 7/16` (accept `9/16`).
+/// With `LIGERITO_POW_BITS = 20` Fiat-Shamir PoW grinding and `Q = 146` queries:
+/// - Classical query soundness: `146 * log2(16/9) + 20 = 141.19` bits/level (`> 138.6` across 6 levels).
+/// - Post-quantum (Grover) query soundness: `146 * log2(16/9) + 20/2 = 131.19` bits/level
+///   (`129.19` across 4 levels, `128.61 > 128` across 6 levels at `log_size = 34`).
+/// Note: Under BCIKS20 over `GF(2^128)`, the additive field-size term `O(N_0) / 2^128` caps
+/// strict provable UDR soundness to ~104–110 bits for `log_size = 20..25`.
 pub const LIGERITO_LOG_INV_RATE: usize = 3;
 pub const LIGERITO_POW_BITS: u32 = 20;
-pub const LIGERITO_QUERIES_120BIT: usize = 136;
-pub const LIGERITO_QUERIES_128BIT: usize = 136;
+pub const LIGERITO_QUERIES_120BIT: usize = 146;
+pub const LIGERITO_QUERIES_128BIT: usize = 146;
 pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
 pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 /// Number of independent uniform random rows prepended in low-degree basis positions
-/// (`0..256 > Q = 195`) in ZK-Ligerito for information-theoretic query blinding.
+/// (`0..256 > Q = 146`) in ZK-Ligerito for information-theoretic query blinding.
 pub const LIGERITO_ZK_BLIND_ROWS: usize = 256;
 /// Minimum `log_size` (`11` => `n_0 >= 4` columns => `1024` blind `Gf128` words = `131,072` bits)
-/// so `(256 - 195) * n_0 = 244 > 130` spare `Gf128` words remain even when `MosaicZkProof` sends
+/// so `(256 - 146) * n_0 = 440 > 130` spare `Gf128` words remain even when `MosaicZkProof` sends
 /// 128 unblinded ring-switching bit-plane sums (`rs_partials`).
 pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 11;
 
@@ -89,12 +95,11 @@ impl LigeritoConfig {
             "Ligerito log_size {log_size} exceeds LIGERITO_MAX_LOG_SIZE ({LIGERITO_MAX_LOG_SIZE})"
         );
         // Choose `initial_k` so Level-0 Merkle tree memory, NTT coset size, and proof size
-        // stay balanced across scales: 64 cols (1 KiB/row) for 2^21..2^22 halves the Merkle
-        // tree RAM (256 MiB -> 128 MiB at 2^22) and saves 1 NTT layer!
+        // stay balanced across scales: avoid 8x Merkle leaf blowup at `log_size = 22..=23` under rate 1/8.
         let initial_k = if log_size >= 24 {
             6 // 64 Gf128s = 1024 B/row
-        } else if log_size == 23 {
-            4 // 16 Gf128s = 256 B/row
+        } else if log_size >= 22 {
+            5 // 32 Gf128s = 512 B/row
         } else if log_size >= 14 {
             3 // 8 Gf128s = 128 B/row (optimal proof-size sweet spot for M2 <= 300 KiB)
         } else {
@@ -135,7 +140,7 @@ impl LigeritoConfig {
         }
     }
 
-    /// Plan balanced ZK-Ligerito dimensions for `log_size >= 10` with `m_0 >= 512`
+    /// Plan balanced ZK-Ligerito dimensions for `log_size >= LIGERITO_ZK_MIN_LOG_SIZE` with `m_0 >= 512`
     /// (`>= 2 * LIGERITO_ZK_BLIND_ROWS`) and `m_last > recursive_steps * Q` for full 120-bit ZK.
     pub fn for_log_size_zk(log_size: usize) -> Self {
         Self::for_log_size_zk_with_queries(log_size, LIGERITO_QUERIES_120BIT)
@@ -152,8 +157,8 @@ impl LigeritoConfig {
         );
         let initial_k = if log_size >= 24 {
             6
-        } else if log_size == 23 {
-            4
+        } else if log_size >= 22 {
+            5
         } else if log_size >= 14 {
             3
         } else {
@@ -229,6 +234,8 @@ impl LigeritoConfig {
         transcript.absorb_u64(b"ligerito-cfg-init-m", self.initial_log_m as u64);
         transcript.absorb_u64(b"ligerito-cfg-init-k", self.initial_k as u64);
         transcript.absorb_u64(b"ligerito-cfg-queries", self.num_queries as u64);
+        transcript.absorb_u64(b"ligerito-cfg-inv-rate", LIGERITO_LOG_INV_RATE as u64);
+        transcript.absorb_u64(b"ligerito-cfg-pow-bits", LIGERITO_POW_BITS as u64);
         transcript.absorb_u64(b"ligerito-cfg-steps", self.log_dims.len() as u64);
         for (&lm, &k) in self.log_dims.iter().zip(&self.ks) {
             transcript.absorb_u64(b"ligerito-cfg-step", ((lm as u64) << 32) | (k as u64));
@@ -244,25 +251,20 @@ pub struct LigeritoCommitment {
 }
 
 /// Codeword size threshold (in `Gf128` elements) above which Level 0 uses streaming
-/// column-group NTT + incremental SHA-256 leaf hashing and drops the 4x codeword buffer
-/// immediately after committing:
-/// - `<= 1 << 27` (`<= 2 GiB` codeword = `<= 512 MiB` poly, covering `2^16..2^22` Non-ZK & ZK):
-///   retains Level-0 codeword in RAM so `open` extracts queried rows in O(Q) without re-running NTT!
-/// - `> 1 << 27` (`2^25..2^26` recursion, `8..16 GiB` codeword): uses zero-codeword streaming commit
-///   + query-pruned subtree NTT opening so 18 GB RAM peak RSS stays well below 8.5 GiB!
+/// column-group NTT + incremental SHA-256 leaf hashing and drops the 8x codeword buffer
+/// immediately after committing (`1 << 27` elems = 2 GiB codeword).
 const LIGERITO_STREAMING_THRESHOLD_ELEMS: usize = 1usize << 27;
 
 /// Prover state retained between Step 1 (Commit) and Step 7 (Open).
 ///
-/// For small polynomials (`<= 16 MiB` codeword), retains the Level-0 encoded codeword
-/// column-major (`cols = Some(...)`). For large polynomials (`> 16 MiB`), `cols` is
-/// `None` (saving 4x polynomial size in peak & retained RAM!) and the `Q` queried rows
-/// are recomputed directly from `poly` in parallel during Step 7 opening.
+/// When codeword size is `<= LIGERITO_STREAMING_THRESHOLD_ELEMS` (2 GiB), retains the Level-0
+/// encoded codeword column-major (`cols = Some(...)`). Above the threshold, `cols` is `None`
+/// and the `Q` queried rows are recomputed directly from `poly` in parallel during opening.
 #[derive(Clone)]
 pub struct LigeritoProverState {
     pub config: LigeritoConfig,
     pub rs0: BinaryRsCode,
-    /// Optional column-major encoded codeword: `n_0` columns of `4 * m_0` elements.
+    /// Optional column-major encoded codeword: `n_0` columns of `8 * m_0` elements.
     cols: Option<Vec<Gf128>>,
     num_rows: usize,
     num_cols: usize,
@@ -1208,6 +1210,7 @@ pub fn verify_multilinear_with_config(
     if !expected_cfg.is_valid()
         || cfg != expected_cfg
         || cfg.log_size != commitment.log_size
+        || cfg.num_queries < LIGERITO_QUERIES_120BIT
     {
         return Err(LigeritoError::Verify("invalid or mismatched Ligerito config"));
     }
@@ -2051,6 +2054,11 @@ pub fn verify_multilinear_zk_with_ctx(
         if proof.sc_mask_proof.is_some() {
             return Err(LigeritoError::Verify(
                 "unexpected standalone sc_mask_proof in shared ZK mode",
+            ));
+        }
+        if proof.cm_sc_mask != [0u8; 32] || proof.sc_mask_log_m != 0 {
+            return Err(LigeritoError::Verify(
+                "non-zero sc_mask metadata in shared ZK mode",
             ));
         }
         Some(base)

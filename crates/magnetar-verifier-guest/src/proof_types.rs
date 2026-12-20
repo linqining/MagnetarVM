@@ -1077,7 +1077,7 @@ fn read_merkle_proof(r: &mut WireReader<'_>) -> GuestPrunedMerkleProof {
 
 #[inline(never)]
 fn read_level_proof(r: &mut WireReader<'_>) -> GuestLevelProof {
-    let num_rows = r.read_count(4096);
+    let num_rows = r.read_count_min_bytes(4096, 8);
     let mut opened_rows = Vec::with_capacity(num_rows);
     for _ in 0..num_rows {
         opened_rows.push(r.read_gf128_vec());
@@ -1745,7 +1745,7 @@ fn read_ligerito_zk_from(r: &mut WireReader<'_>) -> crate::zk::GuestLigeritoZkPr
     let recursive_commitments = r.read_hash_vec();
     let initial_proof = read_level_proof(r);
     let initial_s = r.read_gf128();
-    let n_rp = r.read_count_shift(MAX_VEC_ELEMS, 4);
+    let n_rp = r.read_count_min_bytes(32, 32);
     let mut recursive_proofs = Vec::with_capacity(n_rp);
     for _ in 0..n_rp {
         if r.err.is_some() {

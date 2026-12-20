@@ -1087,8 +1087,8 @@ pub mod secp256k1 {
         };
         let k2 = [k2_w[0], k2_w[1], k2_w[2], k2_w[3]];
 
-        debug_assert!(k1[3] == 0 && (k1[2] >> 2) == 0);
-        debug_assert!(k2[3] == 0 && (k2[2] >> 2) == 0);
+        assert!(k1[3] == 0 && (k1[2] >> 2) == 0, "glv_split: k1 exceeds 130 bits");
+        assert!(k2[3] == 0 && (k2[2] >> 2) == 0, "glv_split: k2 exceeds 130 bits");
         let sk1 = if neg1 { neg_mod(k1, N) } else { k1 };
         let sk2 = if neg2 { neg_mod(k2, N) } else { k2 };
         assert_eq!(add_mod(sk1, mul_mod(sk2, GLV_LAMBDA, N), N), k);
@@ -1309,6 +1309,9 @@ pub mod secp256k1 {
     }
 
     /// Ultra-fast sound ECDSA verification using prover-supplied `s^-1` + affine slopes (`~920` modmuls).
+    ///
+    /// Note: Matches SEC1 / FIPS 186-4 and accepts both `(r, s)` and `(r, N - s)`.
+    /// Protocols requiring non-malleable signatures (e.g., Ethereum EIP-2) must enforce `s <= N / 2`.
     pub fn ecdsa_verify_prehashed_with_hints(
         msg_hash: &[u8; 32],
         r_bytes: &[u8; 32],

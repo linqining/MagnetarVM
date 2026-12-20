@@ -53,7 +53,7 @@ pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 11;
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
 pub const ZK_SMALL_LOG_INV_RATE: usize = 3;
 pub const ZK_SMALL_POW_BITS: u32 = 20;
-pub const ZK_SMALL_QUERIES_120BIT: usize = 136;
+pub const ZK_SMALL_QUERIES_120BIT: usize = 146;
 
 // ============================================================================
 // Proof Types
@@ -68,8 +68,8 @@ pub struct GuestZkSumcheckProof {
 
 #[inline]
 pub(crate) const fn zk_small_dims(log_m: usize) -> (usize, usize, usize) {
-    if log_m <= 9 {
-        (9, 8, 0)
+    if log_m <= 11 {
+        (9, 8, log_m - 8)
     } else if log_m <= 13 {
         (10, 9, log_m - 9)
     } else {
@@ -329,6 +329,9 @@ fn verify_small_vec_prefix(
     }
     transcript.absorb_hash(b"zk-small-cm", cm_m);
     transcript.absorb_u64(b"zk-small-log-m", log_m as u64);
+    transcript.absorb_u64(b"zk-small-inv-rate", ZK_SMALL_LOG_INV_RATE as u64);
+    transcript.absorb_u64(b"zk-small-pow-bits", ZK_SMALL_POW_BITS as u64);
+    transcript.absorb_u64(b"zk-small-queries", ZK_SMALL_QUERIES_120BIT as u64);
     transcript.absorb_u64(b"zk-small-nclaims", nclaims as u64);
     Ok((m, log_r, log_data, log_k))
 }
@@ -1198,8 +1201,8 @@ pub fn ligerito_config_for_log_size_zk(log_size: usize) -> Result<GuestLigeritoC
     }
     let initial_k = if log_size >= 24 {
         6
-    } else if log_size == 23 {
-        4
+    } else if log_size >= 22 {
+        5
     } else if log_size >= 14 {
         3
     } else {

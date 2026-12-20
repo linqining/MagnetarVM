@@ -843,6 +843,10 @@ fn pack_uint256_chunk64(events: &[Uint256Event], out_rows: &mut [u64]) {
     // Write header words (0..26) bit-sliced into `cols[0..26*64]`.
     for (local_j, ev) in events.iter().enumerate() {
         let bit_j = 1u64 << local_j;
+        assert!(
+            !ev.m.iter().all(|&w| w == 0) && !u256_ge(&ev.r, &ev.m),
+            "invalid Uint256Event: modulus must be non-zero and r < m"
+        );
         let m_minus_1 = u256_sub(ev.m, [1, 0, 0, 0]);
         let diff = u256_sub(m_minus_1, ev.r);
         let mut hdr = [0u64; U256_HEADER_WORDS];

@@ -73,7 +73,7 @@ impl GuestTranscript {
         seen
     }
 
-    /// Verify a `pow_bits`-bit Fiat-Shamir PoW nonce (`SHA-256(state || 0x03 || nonce_le)`)
+    /// Verify a `pow_bits`-bit Fiat-Shamir PoW nonce (`SHA-256(state || 0x03 || pow_bits_le || nonce_le)`)
     /// and absorb it into the transcript, matching `magnetar_fast::transcript::Transcript::verify_pow`.
     pub fn verify_pow(&mut self, nonce: u64, pow_bits: u32) -> bool {
         if pow_bits > 32 {
@@ -83,6 +83,7 @@ impl GuestTranscript {
             let mut h = crate::GuestSha256::new();
             h.update(&self.state);
             h.update(&[0x03]);
+            h.update(&pow_bits.to_le_bytes());
             h.update(&nonce.to_le_bytes());
             let out = h.finalize();
             let word = u32::from_be_bytes([out[0], out[1], out[2], out[3]]);

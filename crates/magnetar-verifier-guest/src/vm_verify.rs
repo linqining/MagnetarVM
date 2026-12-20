@@ -3058,7 +3058,6 @@ pub fn verify_committed_magnetar_guest(
     committed: &GuestCommittedProof,
 ) -> Result<(), &'static str> {
     rom.validate()?;
-    rom.validate()?;
     initial_ram.validate(rom.ram_addr_bits)?;
     let rom_d = rom_digest(rom);
     let init_ram_d = sparse_initial_ram_digest(initial_ram, rom.ram_addr_bits);

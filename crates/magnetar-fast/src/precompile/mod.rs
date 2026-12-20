@@ -1495,14 +1495,15 @@ pub(crate) fn prove_coproc_r1cs_inner(
                 let eq_r = eq_table(&r_row);
                 let b_shift = round - 3;
                 let stride = 1usize << b_shift;
-                let mut byte_luts = vec![vec![Gf128::ZERO; 256]; stride];
+                let mut byte_luts = vec![Gf128::ZERO; stride * 256];
                 for s_off in 0..stride {
+                    let lut = &mut byte_luts[s_off * 256..(s_off + 1) * 256];
                     for b in 0..8usize {
                         let w = eq_r[(s_off << 3) + b];
                         let bit = 1usize << b;
                         for byte in 0..256usize {
                             if (byte & bit) != 0 {
-                                byte_luts[s_off][byte] += w;
+                                lut[byte] += w;
                             }
                         }
                     }
@@ -1510,7 +1511,7 @@ pub(crate) fn prove_coproc_r1cs_inner(
                 let eval_slice = |bytes: &[u8], off: usize| -> Gf128 {
                     let mut acc = Gf128::ZERO;
                     for s_off in 0..stride {
-                        acc += byte_luts[s_off][bytes[off + s_off] as usize];
+                        acc += byte_luts[(s_off << 8) + bytes[off + s_off] as usize];
                     }
                     acc
                 };

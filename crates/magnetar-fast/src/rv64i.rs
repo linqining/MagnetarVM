@@ -3804,18 +3804,31 @@ fn mask_bits_gf128(from_bit: usize, to_bit: usize) -> Gf128 {
 }
 
 /// Build the public Dual SIMD R1CS base matrices `(s1, s2)` for the RV64I CPU.
-/// Process-wide cache for `DualCpuR1cs` keyed by `(rom_base, ram_base)`.
+/// Process-wide bounded cache for `DualCpuR1cs` keyed by `(rom_base, ram_base)`.
+/// Builds new entries outside the mutex and bounds cache size to prevent unbounded memory growth.
 pub fn cached_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> std::sync::Arc<DualCpuR1cs> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
+    const MAX_CACHED_R1CS: usize = 32;
     static CACHE: OnceLock<Mutex<HashMap<(u64, u64), Arc<DualCpuR1cs>>>> = OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = map
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(rom_base, ram_base))
+        .cloned()
+    {
+        return hit;
+    }
+    let built = Arc::new(build_dual_cpu_r1cs(rom_base, ram_base));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        guard
-            .entry((rom_base, ram_base))
-            .or_insert_with(|| Arc::new(build_dual_cpu_r1cs(rom_base, ram_base))),
-    )
+    if let Some(hit) = guard.get(&(rom_base, ram_base)).cloned() {
+        return hit;
+    }
+    if guard.len() < MAX_CACHED_R1CS {
+        guard.insert((rom_base, ram_base), Arc::clone(&built));
+    }
+    built
 }
 
 pub fn build_dual_cpu_r1cs(rom_base: u64, ram_base: u64) -> DualCpuR1cs {
