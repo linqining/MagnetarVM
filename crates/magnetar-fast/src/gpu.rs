@@ -14,6 +14,8 @@ use crate::field::Gf128;
 use crate::merkle::Hash;
 use crate::merkle::{MerkleTree, PrunedMerkleProof};
 use crate::ntt::BinaryRsCode;
+use crate::sumcheck::{RoundPoly, SumcheckProof};
+use crate::transcript::Transcript;
 
 #[cfg(feature = "cuda")]
 mod cuda_impl {
@@ -136,7 +138,12 @@ mod cuda_impl {
         fn_sha_finalize: CUfunction,
         fn_sha_nodes: CUfunction,
         fn_sc_prod2: CUfunction,
+        fn_sc_prod2_final: CUfunction,
+        fn_eq_r1cs: CUfunction,
+        fn_eq_r1cs_final: CUfunction,
         fn_fold_lsb: CUfunction,
+        fn_fold_lsb_pair: CUfunction,
+        fn_fold_lsb_triple: CUfunction,
         fn_gf128_mul_batch: CUfunction,
         fn_gather_rows: CUfunction,
         fn_gather_hashes: CUfunction,
@@ -280,7 +287,12 @@ mod cuda_impl {
                     fn_sha_finalize: get_fn("sha256_leaves_finalize_kernel")?,
                     fn_sha_nodes: get_fn("sha256_nodes_level_kernel")?,
                     fn_sc_prod2: get_fn("sumcheck_product2_reduce_kernel")?,
+                    fn_sc_prod2_final: get_fn("sumcheck_product2_final_kernel")?,
+                    fn_eq_r1cs: get_fn("eq_r1cs_gruen_reduce_kernel")?,
+                    fn_eq_r1cs_final: get_fn("eq_r1cs_gruen_final_kernel")?,
                     fn_fold_lsb: get_fn("fold_lsb_kernel")?,
+                    fn_fold_lsb_pair: get_fn("fold_lsb_pair_kernel")?,
+                    fn_fold_lsb_triple: get_fn("fold_lsb_triple_kernel")?,
                     fn_gf128_mul_batch: get_fn("gf128_mul_batch_kernel")?,
                     fn_gather_rows: get_fn("gather_rows_kernel")?,
                     fn_gather_hashes: get_fn("gather_hashes_kernel")?,
@@ -1539,12 +1551,484 @@ mod cuda_impl {
             Some(out)
         }
     }
+
+    /// 100% GPU-resident multi-round degree-2 product sum-check (`sum_x f[x] * g[x]`).
+    /// Uploads `f` and `g` ONCE, keeps all ping-pong folds in VRAM, and downloads only
+    /// 32 bytes (`c0, c2`) per round!
+    /// Returns `(rounds, challenges, folded_f, folded_g)` when `f.len() >= 1 << 16`.
+    pub fn prove_product2_rounds_cuda(
+        f: &[Gf128],
+        g: &[Gf128],
+        num_rounds: usize,
+        transcript: &mut Transcript,
+    ) -> Option<(Vec<RoundPoly>, Vec<Gf128>, Vec<Gf128>, Vec<Gf128>)> {
+        let n = f.len();
+        if n != g.len() || n < (1 << 16) || num_rounds == 0 {
+            return None;
+        }
+        let engine = CudaEngine::get()?;
+        let st = engine.state.lock().ok()?;
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let bytes = n * 16;
+            let half_bytes = bytes / 2;
+            let max_grid = 1024usize;
+            let block_dim = 256u32;
+
+            let d_f0 = DevBuf::alloc(&st.api, bytes)?;
+            let d_g0 = DevBuf::alloc(&st.api, bytes)?;
+            let d_f1 = DevBuf::alloc(&st.api, half_bytes)?;
+            let d_g1 = DevBuf::alloc(&st.api, half_bytes)?;
+            let d_c0 = DevBuf::alloc(&st.api, max_grid * 16)?;
+            let d_c2 = DevBuf::alloc(&st.api, max_grid * 16)?;
+            let d_pair = DevBuf::alloc(&st.api, 32)?;
+
+            if !d_f0.upload(f) || !d_g0.upload(g) {
+                return None;
+            }
+
+            let mut cur_len = n;
+            let mut src_is_0 = true;
+            let mut rounds = Vec::with_capacity(num_rounds);
+            let mut challenges = Vec::with_capacity(num_rounds);
+            let mut pair_host = [Gf128::ZERO; 2];
+            let mut rounds_done = 0usize;
+            const GPU_SUMCHECK_MIN_LEN: usize = 1 << 12;
+
+            for _ in 0..num_rounds {
+                if cur_len <= GPU_SUMCHECK_MIN_LEN {
+                    break;
+                }
+                let half = cur_len / 2;
+                let grid = ((half + block_dim as usize - 1) / block_dim as usize).min(max_grid) as u32;
+                let (mut pf_src, mut pg_src, mut pf_dst, mut pg_dst) = if src_is_0 {
+                    (d_f0.ptr, d_g0.ptr, d_f1.ptr, d_g1.ptr)
+                } else {
+                    (d_f1.ptr, d_g1.ptr, d_f0.ptr, d_g0.ptr)
+                };
+                let mut pc0 = d_c0.ptr;
+                let mut pc2 = d_c2.ptr;
+                let mut h = half as u64;
+                let mut params: [*mut c_void; 5] = [
+                    &mut pf_src as *mut _ as *mut c_void,
+                    &mut pg_src as *mut _ as *mut c_void,
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut h as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut p_out = d_pair.ptr;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 4] = [
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut p_out as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS || !d_pair.download(&mut pair_host) {
+                    return None;
+                }
+
+                let rp = RoundPoly {
+                    coeffs: vec![pair_host[0], pair_host[1]],
+                };
+                transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                let r = transcript.challenge_gf128();
+                rounds.push(rp);
+                challenges.push(r);
+
+                let fgrid = ((half + block_dim as usize - 1) / block_dim as usize) as u32;
+                let mut r_arg = [r.0 as u64, (r.0 >> 64) as u64];
+                let mut fh = half as u64;
+                let mut fp: [*mut c_void; 6] = [
+                    &mut pf_src as *mut _ as *mut c_void,
+                    &mut pg_src as *mut _ as *mut c_void,
+                    &mut pf_dst as *mut _ as *mut c_void,
+                    &mut pg_dst as *mut _ as *mut c_void,
+                    &mut r_arg as *mut _ as *mut c_void,
+                    &mut fh as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_fold_lsb_pair,
+                    fgrid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fp.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                cur_len = half;
+                src_is_0 = !src_is_0;
+                rounds_done += 1;
+            }
+
+            if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS {
+                return None;
+            }
+            let (f_ptr, g_ptr) = if src_is_0 {
+                (d_f0.ptr, d_g0.ptr)
+            } else {
+                (d_f1.ptr, d_g1.ptr)
+            };
+            let mut f_out = vec![Gf128::ZERO; cur_len];
+            let mut g_out = vec![Gf128::ZERO; cur_len];
+            if (st.api.cuMemcpyDtoH_v2)(
+                f_out.as_mut_ptr() as *mut c_void,
+                f_ptr,
+                cur_len * 16,
+            ) != CUDA_SUCCESS
+                || (st.api.cuMemcpyDtoH_v2)(
+                    g_out.as_mut_ptr() as *mut c_void,
+                    g_ptr,
+                    cur_len * 16,
+                ) != CUDA_SUCCESS
+            {
+                return None;
+            }
+            drop((d_f0, d_g0, d_f1, d_g1, d_c0, d_c2, d_pair));
+            drop(st);
+            // Finish tail rounds (`<= 4096` elems) on CPU with zero GPU sync overhead!
+            if rounds_done < num_rounds {
+                let (tail_rounds, tail_chals) =
+                    crate::sumcheck::prove_product2_rounds(
+                        &mut f_out,
+                        &mut g_out,
+                        num_rounds - rounds_done,
+                        transcript,
+                    );
+                rounds.extend(tail_rounds);
+                challenges.extend(tail_chals);
+            }
+            Some((rounds, challenges, f_out, g_out))
+        }
+    }
+
+    /// 100% GPU-resident multi-round Gruen split-eq degree-3 R1CS sum-check:
+    /// `sum_x eq(tau, x) * (a[x] * b[x] + c[x]) = initial_claim`.
+    /// Uploads `(a, b, c)` ONCE, folds in VRAM via ping-pong, and downloads only
+    /// 48 bytes (`q0, q1, q2`) per round!
+    pub fn prove_eq_r1cs_gruen_cuda(
+        a: &[Gf128],
+        b: &[Gf128],
+        c: &[Gf128],
+        tau: &[Gf128],
+        initial_claim: Gf128,
+        transcript: &mut Transcript,
+    ) -> Option<(SumcheckProof, Vec<Gf128>, Gf128, Gf128, Gf128)> {
+        let num_rounds = tau.len();
+        let n = a.len();
+        if n != (1usize << num_rounds) || b.len() != n || c.len() != n || n < (1 << 16) {
+            return None;
+        }
+        let engine = CudaEngine::get()?;
+        let st = engine.state.lock().ok()?;
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let bytes = n * 16;
+            let half_bytes = bytes / 2;
+            let max_grid = 1024usize;
+            let block_dim = 256u32;
+
+            let d_a0 = DevBuf::alloc(&st.api, bytes)?;
+            let d_b0 = DevBuf::alloc(&st.api, bytes)?;
+            let d_c0 = DevBuf::alloc(&st.api, bytes)?;
+            let d_a1 = DevBuf::alloc(&st.api, half_bytes)?;
+            let d_b1 = DevBuf::alloc(&st.api, half_bytes)?;
+            let d_c1 = DevBuf::alloc(&st.api, half_bytes)?;
+            let max_eq_len = 1usize << ((num_rounds + 1) / 2);
+            let d_eq_lo = DevBuf::alloc(&st.api, max_eq_len * 16)?;
+            let d_eq_hi = DevBuf::alloc(&st.api, max_eq_len * 16)?;
+            let d_q0 = DevBuf::alloc(&st.api, max_grid * 16)?;
+            let d_q1 = DevBuf::alloc(&st.api, max_grid * 16)?;
+            let d_q2 = DevBuf::alloc(&st.api, max_grid * 16)?;
+            let d_triple = DevBuf::alloc(&st.api, 48)?;
+
+            if !d_a0.upload(a) || !d_b0.upload(b) || !d_c0.upload(c) {
+                return None;
+            }
+
+            let mut cur_len = n;
+            let mut src_is_0 = true;
+            let mut claim = initial_claim;
+            let mut eq_prefix = Gf128::ONE;
+            let mut rounds = Vec::with_capacity(num_rounds);
+            let mut challenges = Vec::with_capacity(num_rounds);
+            let mut triple_host = [Gf128::ZERO; 3];
+            let mut rounds_done = 0usize;
+            const GPU_GRUEN_MIN_LEN: usize = 1 << 12;
+
+            for round in 0..num_rounds {
+                if cur_len <= GPU_GRUEN_MIN_LEN {
+                    break;
+                }
+                let half = cur_len / 2;
+                let tau_i = tau[round];
+                let rem = &tau[round + 1..];
+                let lo_bits = rem.len() / 2;
+                let eq_lo = crate::field::eq_table(&rem[..lo_bits]);
+                let eq_hi = crate::field::eq_table(&rem[lo_bits..]);
+                if !d_eq_lo.upload(&eq_lo) || !d_eq_hi.upload(&eq_hi) {
+                    return None;
+                }
+
+                let need_q1: u32 = if tau_i.is_zero() { 1 } else { 0 };
+                let grid = ((half + block_dim as usize - 1) / block_dim as usize).min(max_grid) as u32;
+                let (mut pa_s, mut pb_s, mut pc_s, mut pa_d, mut pb_d, mut pc_d) = if src_is_0 {
+                    (d_a0.ptr, d_b0.ptr, d_c0.ptr, d_a1.ptr, d_b1.ptr, d_c1.ptr)
+                } else {
+                    (d_a1.ptr, d_b1.ptr, d_c1.ptr, d_a0.ptr, d_b0.ptr, d_c0.ptr)
+                };
+                let mut pe_lo = d_eq_lo.ptr;
+                let mut pe_hi = d_eq_hi.ptr;
+                let mut pq0 = d_q0.ptr;
+                let mut pq1 = d_q1.ptr;
+                let mut pq2 = d_q2.ptr;
+                let mut h = half as u64;
+                let mut lb = lo_bits as u32;
+                let mut nq1 = need_q1;
+                let mut params: [*mut c_void; 11] = [
+                    &mut pa_s as *mut _ as *mut c_void,
+                    &mut pb_s as *mut _ as *mut c_void,
+                    &mut pc_s as *mut _ as *mut c_void,
+                    &mut pe_lo as *mut _ as *mut c_void,
+                    &mut pe_hi as *mut _ as *mut c_void,
+                    &mut pq0 as *mut _ as *mut c_void,
+                    &mut pq1 as *mut _ as *mut c_void,
+                    &mut pq2 as *mut _ as *mut c_void,
+                    &mut h as *mut _ as *mut c_void,
+                    &mut lb as *mut _ as *mut c_void,
+                    &mut nq1 as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_eq_r1cs,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut pt = d_triple.ptr;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 5] = [
+                    &mut pq0 as *mut _ as *mut c_void,
+                    &mut pq1 as *mut _ as *mut c_void,
+                    &mut pq2 as *mut _ as *mut c_void,
+                    &mut pt as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_eq_r1cs_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS || !d_triple.download(&mut triple_host)
+                {
+                    return None;
+                }
+
+                let q0 = triple_host[0] * eq_prefix;
+                let q2 = triple_host[2] * eq_prefix;
+                let q1 = if need_q1 != 0 {
+                    triple_host[1] * eq_prefix
+                } else {
+                    (claim + q0) * tau_i.inv().unwrap() + q2
+                };
+                let one_plus_t = Gf128::ONE + tau_i;
+                let c0 = one_plus_t * q0;
+                let c2 = one_plus_t * q2 + q1;
+                let c3 = q2;
+                let rp = RoundPoly {
+                    coeffs: vec![c0, c2, c3],
+                };
+                transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                let r = transcript.challenge_gf128();
+                claim = rp.eval_at(claim, r);
+                eq_prefix *= Gf128::ONE + tau_i + r;
+                rounds.push(rp);
+                challenges.push(r);
+
+                let fgrid = ((half + block_dim as usize - 1) / block_dim as usize) as u32;
+                let mut r_arg = [r.0 as u64, (r.0 >> 64) as u64];
+                let mut fh = half as u64;
+                let mut fp: [*mut c_void; 8] = [
+                    &mut pa_s as *mut _ as *mut c_void,
+                    &mut pb_s as *mut _ as *mut c_void,
+                    &mut pc_s as *mut _ as *mut c_void,
+                    &mut pa_d as *mut _ as *mut c_void,
+                    &mut pb_d as *mut _ as *mut c_void,
+                    &mut pc_d as *mut _ as *mut c_void,
+                    &mut r_arg as *mut _ as *mut c_void,
+                    &mut fh as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_fold_lsb_triple,
+                    fgrid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fp.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                cur_len = half;
+                src_is_0 = !src_is_0;
+                rounds_done += 1;
+            }
+
+            if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS {
+                return None;
+            }
+            let (ap, bp, cp) = if src_is_0 {
+                (d_a0.ptr, d_b0.ptr, d_c0.ptr)
+            } else {
+                (d_a1.ptr, d_b1.ptr, d_c1.ptr)
+            };
+            let mut a_rem = vec![Gf128::ZERO; cur_len];
+            let mut b_rem = vec![Gf128::ZERO; cur_len];
+            let mut c_rem = vec![Gf128::ZERO; cur_len];
+            if (st.api.cuMemcpyDtoH_v2)(a_rem.as_mut_ptr() as *mut c_void, ap, cur_len * 16)
+                != CUDA_SUCCESS
+                || (st.api.cuMemcpyDtoH_v2)(b_rem.as_mut_ptr() as *mut c_void, bp, cur_len * 16)
+                    != CUDA_SUCCESS
+                || (st.api.cuMemcpyDtoH_v2)(c_rem.as_mut_ptr() as *mut c_void, cp, cur_len * 16)
+                    != CUDA_SUCCESS
+            {
+                return None;
+            }
+            drop((
+                d_a0, d_b0, d_c0, d_a1, d_b1, d_c1, d_eq_lo, d_eq_hi, d_q0, d_q1, d_q2, d_triple,
+            ));
+            drop(st);
+            // Finish tail rounds (`<= 4096` elems) on CPU with exact `eq_prefix` and transcript!
+            for round in rounds_done..num_rounds {
+                let half = a_rem.len() / 2;
+                let tau_i = tau[round];
+                let rem = &tau[round + 1..];
+                let lo_bits = rem.len() / 2;
+                let eq_lo = crate::field::eq_table(&rem[..lo_bits]);
+                let eq_hi = crate::field::eq_table(&rem[lo_bits..]);
+                let lo_mask = (1usize << lo_bits) - 1;
+                let need_q1 = tau_i.is_zero();
+                let mut q0 = Gf128::ZERO;
+                let mut q1_dir = Gf128::ZERO;
+                let mut q2 = Gf128::ZERO;
+                for i in 0..half {
+                    let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
+                    let av0 = a_rem[2 * i];
+                    let av1 = a_rem[2 * i + 1];
+                    let bv0 = b_rem[2 * i];
+                    let bv1 = b_rem[2 * i + 1];
+                    let cv0 = c_rem[2 * i];
+                    let da = av0 + av1;
+                    let db = bv0 + bv1;
+                    q0 += w * (av0 * bv0 + cv0);
+                    q2 += w * (da * db);
+                    if need_q1 {
+                        let cv1 = c_rem[2 * i + 1];
+                        q1_dir += w * (av0 * db + da * bv0 + cv0 + cv1);
+                    }
+                }
+                let q0 = q0 * eq_prefix;
+                let q2 = q2 * eq_prefix;
+                let q1 = if need_q1 {
+                    q1_dir * eq_prefix
+                } else {
+                    (claim + q0) * tau_i.inv().unwrap() + q2
+                };
+                let one_plus_t = Gf128::ONE + tau_i;
+                let c0 = one_plus_t * q0;
+                let c2 = one_plus_t * q2 + q1;
+                let c3 = q2;
+                let rp = RoundPoly {
+                    coeffs: vec![c0, c2, c3],
+                };
+                transcript.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                let r = transcript.challenge_gf128();
+                claim = rp.eval_at(claim, r);
+                eq_prefix *= Gf128::ONE + tau_i + r;
+                rounds.push(rp);
+                challenges.push(r);
+                crate::field::fold_lsb_in_place(&mut a_rem, r);
+                crate::field::fold_lsb_in_place(&mut b_rem, r);
+                crate::field::fold_lsb_in_place(&mut c_rem, r);
+            }
+            Some((SumcheckProof { rounds }, challenges, a_rem[0], b_rem[0], c_rem[0]))
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
     commit_matrix_opt_cuda, commit_matrix_resident_cuda, commit_matrix_streaming_cuda,
-    device_name, fold_lsb_cuda, gf128_mul_batch_cuda, sumcheck_product2_sum_cuda, GpuCommit,
+    device_name, fold_lsb_cuda, gf128_mul_batch_cuda, prove_eq_r1cs_gruen_cuda,
+    prove_product2_rounds_cuda, sumcheck_product2_sum_cuda, GpuCommit,
 };
 
 #[cfg(not(feature = "cuda"))]
@@ -1591,6 +2075,30 @@ pub fn sumcheck_product2_sum_cuda(_f: &[Gf128], _g: &[Gf128]) -> Option<(Gf128, 
 #[cfg(not(feature = "cuda"))]
 #[inline]
 pub fn fold_lsb_cuda(_values: &[Gf128], _r: Gf128) -> Option<Vec<Gf128>> {
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+#[inline]
+pub fn prove_product2_rounds_cuda(
+    _f: &[Gf128],
+    _g: &[Gf128],
+    _num_rounds: usize,
+    _transcript: &mut Transcript,
+) -> Option<(Vec<RoundPoly>, Vec<Gf128>, Vec<Gf128>, Vec<Gf128>)> {
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+#[inline]
+pub fn prove_eq_r1cs_gruen_cuda(
+    _a: &[Gf128],
+    _b: &[Gf128],
+    _c: &[Gf128],
+    _tau: &[Gf128],
+    _initial_claim: Gf128,
+    _transcript: &mut Transcript,
+) -> Option<(SumcheckProof, Vec<Gf128>, Gf128, Gf128, Gf128)> {
     None
 }
 

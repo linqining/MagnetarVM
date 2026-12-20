@@ -175,6 +175,13 @@ pub fn prove_product2(
     debug_assert_eq!(f.len(), g.len());
     debug_assert_eq!(f.len(), 1usize << num_rounds);
 
+    #[cfg(feature = "cuda")]
+    if let Some((rounds, challenges, f_out, g_out)) =
+        crate::gpu::prove_product2_rounds_cuda(&f, &g, num_rounds, transcript)
+    {
+        return (SumcheckProof { rounds }, challenges, f_out[0], g_out[0]);
+    }
+
     let mut rounds = Vec::with_capacity(num_rounds);
     let mut challenges = Vec::with_capacity(num_rounds);
 
@@ -216,6 +223,15 @@ pub fn prove_product2_rounds(
     transcript: &mut Transcript,
 ) -> (Vec<RoundPoly>, Vec<Gf128>) {
     debug_assert_eq!(f.len(), g.len());
+    #[cfg(feature = "cuda")]
+    if let Some((rounds, challenges, f_out, g_out)) =
+        crate::gpu::prove_product2_rounds_cuda(f, g, num_rounds, transcript)
+    {
+        *f = f_out;
+        *g = g_out;
+        return (rounds, challenges);
+    }
+
     let mut rounds = Vec::with_capacity(num_rounds);
     let mut challenges = Vec::with_capacity(num_rounds);
 
@@ -293,6 +309,13 @@ pub fn prove_eq_r1cs_gruen(
     debug_assert_eq!(a.len(), 1usize << n);
     debug_assert_eq!(b.len(), 1usize << n);
     debug_assert_eq!(c.len(), 1usize << n);
+
+    #[cfg(feature = "cuda")]
+    if let Some(res) =
+        crate::gpu::prove_eq_r1cs_gruen_cuda(&a, &b, &c, tau, initial_claim, transcript)
+    {
+        return res;
+    }
 
     let mut rounds = Vec::with_capacity(n);
     let mut challenges = Vec::with_capacity(n);

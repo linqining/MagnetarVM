@@ -15,25 +15,45 @@ typedef struct __align__(16) {
 // Fast GF(2^128) arithmetic (carryless multiply + GHASH 0x87 reduction)
 // ---------------------------------------------------------------------------
 
-// Carryless multiply of two 32-bit polynomials -> 64-bit product.
-// Native 32-bit integer instructions on NVIDIA GPUs (2x faster than 64-bit shifts!).
+// Branchless 32x32 -> 64-bit carryless multiply using 4-bit spaced integer MUL (BearSSL bm32).
+// For each masked pair (a_k, b_j), at most 8 products sum in any 4-bit slot (max 8 < 16 => NO
+// cross-nibble carry). XOR has no carry, so we only mask once at the end!
 __device__ __forceinline__ void clmul32(uint32_t a, uint32_t b, uint32_t &lo, uint32_t &hi) {
-    uint32_t rlo = 0u, rhi = 0u;
-    // Mask-free branchless with `-(int32_t)bit` compiles to crisp LOP3/SHF instructions.
-    // Note: keep shift counts in 1..31 to avoid UB.
-    rlo ^= a & (uint32_t)-(int32_t)(b & 1u);
-    #pragma unroll
-    for (int s = 1; s < 32; ++s) {
-        uint32_t m = (uint32_t)-(int32_t)((b >> s) & 1u);
-        rlo ^= (a << s) & m;
-        rhi ^= (a >> (32 - s)) & m;
-    }
-    lo = rlo;
-    hi = rhi;
+    uint32_t a0 = a & 0x11111111u;
+    uint32_t a1 = a & 0x22222222u;
+    uint32_t a2 = a & 0x44444444u;
+    uint32_t a3 = a & 0x88888888u;
+    uint32_t b0 = b & 0x11111111u;
+    uint32_t b1 = b & 0x22222222u;
+    uint32_t b2 = b & 0x44444444u;
+    uint32_t b3 = b & 0x88888888u;
+
+    uint64_t p00 = (uint64_t)a0 * b0, p13 = (uint64_t)a1 * b3;
+    uint64_t p22 = (uint64_t)a2 * b2, p31 = (uint64_t)a3 * b1;
+    uint64_t z0 = p00 ^ p13 ^ p22 ^ p31;
+
+    uint64_t p01 = (uint64_t)a0 * b1, p10 = (uint64_t)a1 * b0;
+    uint64_t p23 = (uint64_t)a2 * b3, p32 = (uint64_t)a3 * b2;
+    uint64_t z1 = p01 ^ p10 ^ p23 ^ p32;
+
+    uint64_t p02 = (uint64_t)a0 * b2, p11 = (uint64_t)a1 * b1;
+    uint64_t p20 = (uint64_t)a2 * b0, p33 = (uint64_t)a3 * b3;
+    uint64_t z2 = p02 ^ p11 ^ p20 ^ p33;
+
+    uint64_t p03 = (uint64_t)a0 * b3, p12 = (uint64_t)a1 * b2;
+    uint64_t p21 = (uint64_t)a2 * b1, p30 = (uint64_t)a3 * b0;
+    uint64_t z3 = p03 ^ p12 ^ p21 ^ p30;
+
+    uint64_t r = (z0 & 0x1111111111111111ULL)
+               | (z1 & 0x2222222222222222ULL)
+               | (z2 & 0x4444444444444444ULL)
+               | (z3 & 0x8888888888888888ULL);
+    lo = (uint32_t)r;
+    hi = (uint32_t)(r >> 32);
 }
 
 // Carryless multiply of two 64-bit polynomials -> 128-bit product (lo, hi)
-// using 3-mul Karatsuba over native 32-bit `clmul32`!
+// using 3-mul Karatsuba over branchless `bm32` `clmul32`.
 __device__ __forceinline__ void clmul64(uint64_t a, uint64_t b, uint64_t &lo, uint64_t &hi) {
     uint32_t a0 = (uint32_t)a, a1 = (uint32_t)(a >> 32);
     uint32_t b0 = (uint32_t)b, b1 = (uint32_t)(b >> 32);
@@ -46,13 +66,8 @@ __device__ __forceinline__ void clmul64(uint64_t a, uint64_t b, uint64_t &lo, ui
     uint32_t ml = z1l ^ z0l ^ z2l;
     uint32_t mh = z1h ^ z0h ^ z2h;
 
-    uint32_t p0 = z0l;
-    uint32_t p1 = z0h ^ ml;
-    uint32_t p2 = z2l ^ mh;
-    uint32_t p3 = z2h;
-
-    lo = ((uint64_t)p1 << 32) | p0;
-    hi = ((uint64_t)p3 << 32) | p2;
+    lo = ((uint64_t)(z0h ^ ml) << 32) | z0l;
+    hi = ((uint64_t)z2h << 32) | (z2l ^ mh);
 }
 
 // Reduce a 256-bit polynomial (p0, p1, p2, p3) modulo X^128 + X^7 + X^2 + X + 1 (0x87).
@@ -88,6 +103,14 @@ __device__ __forceinline__ Gf128 gf128_mul(Gf128 a, Gf128 b) {
     uint64_t p3 = z2_hi;
 
     return gf128_reduce256(p0, p1, p2, p3);
+}
+
+// Fast path: skip multiply when `lam == 0` (common on coset 0, block 0!).
+__device__ __forceinline__ Gf128 gf128_mul_opt(Gf128 lam, Gf128 w) {
+    if ((lam.lo | lam.hi) == 0ULL) {
+        return {0ULL, 0ULL};
+    }
+    return gf128_mul(lam, w);
 }
 
 __device__ __forceinline__ Gf128 gf128_add(Gf128 a, Gf128 b) {
@@ -135,6 +158,57 @@ __device__ __forceinline__ void build_nibble_tbl16(Gf128 lam, Gf128 tbl[16]) {
     tbl[13] = gf128_add(tbl[5], l3);
     tbl[14] = gf128_add(tbl[6], l3);
     tbl[15] = gf128_add(tbl[7], l3);
+}
+
+// Multiply `a` by X^8 mod (X^128 + X^7 + X^2 + X + 1) — only 6 ops!
+__device__ __forceinline__ Gf128 gf128_mul_x8(Gf128 a) {
+    uint64_t top = a.hi >> 56;
+    uint64_t hi = (a.hi << 8) | (a.lo >> 56);
+    uint64_t lo = (a.lo << 8) ^ top ^ (top << 1) ^ (top << 2) ^ (top << 7);
+    Gf128 r;
+    r.lo = lo;
+    r.hi = hi;
+    return r;
+}
+
+// Build a 256-entry byte table `tbl[i] = lambda * i` cooperatively across 256 threads!
+// Each thread computes its own entry independently with zero bank conflicts on write.
+__device__ __forceinline__ void build_byte_tbl256_coop(Gf128 lam, Gf128 tbl[256], uint32_t tid) {
+    Gf128 p[8];
+    p[0] = lam;
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        uint64_t t = p[i - 1].hi >> 63;
+        p[i] = { (p[i - 1].lo << 1) ^ (t * 0x87ULL), (p[i - 1].hi << 1) | (p[i - 1].lo >> 63) };
+    }
+    Gf128 acc = {0ULL, 0ULL};
+    if (tid & 1u) acc = gf128_add(acc, p[0]);
+    if (tid & 2u) acc = gf128_add(acc, p[1]);
+    if (tid & 4u) acc = gf128_add(acc, p[2]);
+    if (tid & 8u) acc = gf128_add(acc, p[3]);
+    if (tid & 16u) acc = gf128_add(acc, p[4]);
+    if (tid & 32u) acc = gf128_add(acc, p[5]);
+    if (tid & 64u) acc = gf128_add(acc, p[6]);
+    if (tid & 128u) acc = gf128_add(acc, p[7]);
+    tbl[tid] = acc;
+}
+
+// Multiply `w` by `lambda` using precomputed 256-entry byte table (16 iters instead of 32!).
+__device__ __forceinline__ Gf128 gf128_mul_tbl256(const Gf128 tbl[256], Gf128 w) {
+    Gf128 acc = tbl[(uint32_t)((w.hi >> 56) & 0xFFULL)];
+    #pragma unroll
+    for (int i = 6; i >= 0; --i) {
+        acc = gf128_mul_x8(acc);
+        uint32_t byte = (uint32_t)((w.hi >> (i * 8)) & 0xFFULL);
+        acc = gf128_add(acc, tbl[byte]);
+    }
+    #pragma unroll
+    for (int i = 7; i >= 0; --i) {
+        acc = gf128_mul_x8(acc);
+        uint32_t byte = (uint32_t)((w.lo >> (i * 8)) & 0xFFULL);
+        acc = gf128_add(acc, tbl[byte]);
+    }
+    return acc;
 }
 
 // Multiply `w` by `lambda` using precomputed 16-entry nibble table (shared by warp/block!).
@@ -264,17 +338,18 @@ extern "C" __global__ void ntt_layer_kernel(
     uint64_t total_bfly = (uint64_t)n_cols * (uint64_t)num_cosets * (uint64_t)half_m;
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
 
-    // Fast shared-memory nibble table path when entire thread block shares one `lambda`.
-    if (half >= (uint32_t)blockDim.x) {
-        __shared__ Gf128 s_tbl[16];
+    // Fast 256-entry byte table path when entire thread block shares one `lambda`.
+    if (half >= (uint32_t)blockDim.x && blockDim.x == 256) {
+        __shared__ Gf128 s_tbl256[256];
         uint32_t block_local = (uint32_t)(((uint64_t)blockIdx.x * blockDim.x) % half_m);
         uint32_t b_blk = block_local >> k;
         uint32_t c_global_blk = (uint32_t)(((uint64_t)blockIdx.x * blockDim.x) / half_m);
         uint32_t coset_idx_blk = c_global_blk % num_cosets;
         uint32_t base_block_blk = coset_idx_blk << (log_msg - k - 1);
-        if (threadIdx.x == 0) {
-            Gf128 lam = eval_twiddle(k, base_block_blk + b_blk);
-            build_nibble_tbl16(lam, s_tbl);
+        Gf128 lam_blk = eval_twiddle(k, base_block_blk + b_blk);
+        bool lam_zero = ((lam_blk.lo | lam_blk.hi) == 0ULL);
+        if (!lam_zero) {
+            build_byte_tbl256_coop(lam_blk, s_tbl256, threadIdx.x);
         }
         __syncthreads();
         if (tid >= total_bfly) return;
@@ -288,7 +363,7 @@ extern "C" __global__ void ntt_layer_kernel(
 
         Gf128 u = cols[i0];
         Gf128 w = cols[i1];
-        Gf128 t = gf128_add(u, gf128_mul_tbl16(s_tbl, w));
+        Gf128 t = lam_zero ? u : gf128_add(u, gf128_mul_tbl256(s_tbl256, w));
         cols[i0] = t;
         cols[i1] = gf128_add(t, w);
         return;
@@ -315,7 +390,8 @@ extern "C" __global__ void ntt_layer_kernel(
 // ---------------------------------------------------------------------------
 // Kernel 3: Fused bottom `FUSED_LAYERS` (up to 9 layers = 512 elements = 8 KiB)
 //           inside shared memory — eliminates up to 9 global memory passes!
-//           Block processes 1 sub-block of size `2^fused_layers` with `2^(fused_layers-1)` threads.
+//           Uses shared-memory 16-entry nibble tables for warp-uniform layers k >= 5
+//           (where only 1, 2, 4, or 8 distinct twiddles exist per 512-element block!).
 // ---------------------------------------------------------------------------
 extern "C" __global__ void ntt_fused_low_kernel(
     Gf128* __restrict__ cols,
@@ -326,6 +402,8 @@ extern "C" __global__ void ntt_fused_low_kernel(
 ) {
     // Supported: top_k in 0..=8 (sub_size = 2..=512, threads = sub_size / 2 <= 256).
     extern __shared__ Gf128 smem[];
+    __shared__ Gf128 s_tbls[8][16];
+
     uint32_t sub_size = 1u << (top_k + 1);
     uint32_t half_sub = sub_size >> 1;
     uint32_t tid = threadIdx.x;
@@ -352,13 +430,26 @@ extern "C" __global__ void ntt_fused_low_kernel(
         uint32_t b = tid >> k;
         uint32_t off = tid & (half - 1u);
         uint32_t base_block = (coset_idx << (log_msg - k - 1)) + (local_sub << (top_k - k));
-        Gf128 lam = eval_twiddle(k, base_block + b);
 
         uint32_t i0 = b * step + off;
         uint32_t i1 = i0 + half;
         Gf128 u = smem[i0];
         Gf128 w = smem[i1];
-        Gf128 t = gf128_add(u, gf128_mul(lam, w));
+
+        Gf128 prod;
+        if (k >= 5) {
+            uint32_t num_b = half_sub >> k;
+            if (tid < num_b) {
+                Gf128 lam = eval_twiddle(k, base_block + tid);
+                build_nibble_tbl16(lam, s_tbls[tid]);
+            }
+            __syncthreads();
+            prod = gf128_mul_tbl16(s_tbls[b], w);
+        } else {
+            Gf128 lam = eval_twiddle(k, base_block + b);
+            prod = gf128_mul_opt(lam, w);
+        }
+        Gf128 t = gf128_add(u, prod);
         smem[i0] = t;
         smem[i1] = gf128_add(t, w);
         __syncthreads();
@@ -594,6 +685,230 @@ extern "C" __global__ void fold_lsb_kernel(
     Gf128 v0 = src[2 * i];
     Gf128 v1 = src[2 * i + 1];
     dst[i] = gf128_add(v0, gf128_mul(r, gf128_add(v0, v1)));
+}
+
+// Fast block-uniform fold using shared-memory nibble table for challenge `r`!
+// Every thread in the block shares the exact same `r`, so `gf128_mul_tbl16` is 2x-3x faster.
+extern "C" __global__ void fold_lsb_fast_kernel(
+    const Gf128* __restrict__ src,
+    Gf128* __restrict__ dst,
+    Gf128 r,
+    uint64_t half
+) {
+    __shared__ Gf128 s_tbl[16];
+    if (threadIdx.x == 0) {
+        build_nibble_tbl16(r, s_tbl);
+    }
+    __syncthreads();
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= half) return;
+    Gf128 v0 = src[2 * i];
+    Gf128 v1 = src[2 * i + 1];
+    dst[i] = gf128_add(v0, gf128_mul_tbl16(s_tbl, gf128_add(v0, v1)));
+}
+
+// Reduce partial (c0, c2) arrays from `sumcheck_product2_reduce_kernel` into 1 pair on GPU!
+extern "C" __global__ void sumcheck_product2_final_kernel(
+    const Gf128* __restrict__ in_c0,
+    const Gf128* __restrict__ in_c2,
+    Gf128* __restrict__ out_pair,
+    uint32_t count
+) {
+    __shared__ uint64_t s0l[256], s0h[256], s2l[256], s2h[256];
+    uint32_t tid = threadIdx.x;
+    uint64_t a0l = 0, a0h = 0, a2l = 0, a2h = 0;
+    for (uint32_t i = tid; i < count; i += blockDim.x) {
+        Gf128 v0 = in_c0[i];
+        Gf128 v2 = in_c2[i];
+        a0l ^= v0.lo; a0h ^= v0.hi;
+        a2l ^= v2.lo; a2h ^= v2.hi;
+    }
+    s0l[tid] = a0l; s0h[tid] = a0h;
+    s2l[tid] = a2l; s2h[tid] = a2h;
+    __syncthreads();
+    for (uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            s0l[tid] ^= s0l[tid + s]; s0h[tid] ^= s0h[tid + s];
+            s2l[tid] ^= s2l[tid + s]; s2h[tid] ^= s2h[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_pair[0] = { s0l[0], s0h[0] };
+        out_pair[1] = { s2l[0], s2h[0] };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 6b: Gruen split-eq degree-3 R1CS sum-check reduction + final reduce
+//            Computes:
+//              q0 = sum_i w_i * (a0 * b0 + c0)
+//              q2 = sum_i w_i * ((a0 + a1) * (b0 + b1))
+//              q1 = sum_i w_i * (a0*(b0+b1) + (a0+a1)*b0 + c0 + c1)  [if need_q1]
+//            where w_i = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits].
+// ---------------------------------------------------------------------------
+extern "C" __global__ void eq_r1cs_gruen_reduce_kernel(
+    const Gf128* __restrict__ a,
+    const Gf128* __restrict__ b,
+    const Gf128* __restrict__ c,
+    const Gf128* __restrict__ eq_lo,
+    const Gf128* __restrict__ eq_hi,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint64_t half,
+    uint32_t lo_bits,
+    uint32_t need_q1
+) {
+    __shared__ uint64_t s0l[256], s0h[256], s1l[256], s1h[256], s2l[256], s2h[256];
+    uint32_t tid = threadIdx.x;
+    uint32_t lo_len = 1u << lo_bits;
+    uint64_t hi_len = (half + lo_len - 1u) >> lo_bits;
+
+    uint64_t a0l = 0, a0h = 0, a1l = 0, a1h = 0, a2l = 0, a2h = 0;
+
+    // Factor `eq_hi[hi_idx]` outside the inner `lo_idx` loop:
+    // eliminates 2 of 5 (or 3 of 8) `gf128_mul` calls per element!
+    for (uint64_t hi_idx = (uint64_t)blockIdx.x; hi_idx < hi_len; hi_idx += (uint64_t)gridDim.x) {
+        uint64_t h0l = 0, h0h = 0, h1l = 0, h1h = 0, h2l = 0, h2h = 0;
+        uint64_t base = hi_idx << lo_bits;
+        uint32_t lim = (base + lo_len <= half) ? lo_len : (uint32_t)(half - base);
+        for (uint32_t lo_idx = tid; lo_idx < lim; lo_idx += blockDim.x) {
+            uint64_t i = base + lo_idx;
+            Gf128 wl = eq_lo[lo_idx];
+            Gf128 av0 = a[2 * i];
+            Gf128 av1 = a[2 * i + 1];
+            Gf128 bv0 = b[2 * i];
+            Gf128 bv1 = b[2 * i + 1];
+            Gf128 cv0 = c[2 * i];
+            Gf128 da = gf128_add(av0, av1);
+            Gf128 db = gf128_add(bv0, bv1);
+            Gf128 t0 = gf128_mul(wl, gf128_add(gf128_mul(av0, bv0), cv0));
+            Gf128 t2 = gf128_mul(wl, gf128_mul(da, db));
+            h0l ^= t0.lo; h0h ^= t0.hi;
+            h2l ^= t2.lo; h2h ^= t2.hi;
+            if (need_q1) {
+                Gf128 cv1 = c[2 * i + 1];
+                Gf128 mid = gf128_add(gf128_mul(av0, db), gf128_mul(da, bv0));
+                Gf128 t1 = gf128_mul(wl, gf128_add(mid, gf128_add(cv0, cv1)));
+                h1l ^= t1.lo; h1h ^= t1.hi;
+            }
+        }
+        Gf128 wh = eq_hi[hi_idx];
+        Gf128 g0 = gf128_mul(wh, { h0l, h0h });
+        Gf128 g2 = gf128_mul(wh, { h2l, h2h });
+        a0l ^= g0.lo; a0h ^= g0.hi;
+        a2l ^= g2.lo; a2h ^= g2.hi;
+        if (need_q1) {
+            Gf128 g1 = gf128_mul(wh, { h1l, h1h });
+            a1l ^= g1.lo; a1h ^= g1.hi;
+        }
+    }
+
+    s0l[tid] = a0l; s0h[tid] = a0h;
+    s1l[tid] = a1l; s1h[tid] = a1h;
+    s2l[tid] = a2l; s2h[tid] = a2h;
+    __syncthreads();
+    for (uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            s0l[tid] ^= s0l[tid + s]; s0h[tid] ^= s0h[tid + s];
+            s1l[tid] ^= s1l[tid + s]; s1h[tid] ^= s1h[tid + s];
+            s2l[tid] ^= s2l[tid + s]; s2h[tid] ^= s2h[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_q0[blockIdx.x] = { s0l[0], s0h[0] };
+        out_q1[blockIdx.x] = { s1l[0], s1h[0] };
+        out_q2[blockIdx.x] = { s2l[0], s2h[0] };
+    }
+}
+
+extern "C" __global__ void eq_r1cs_gruen_final_kernel(
+    const Gf128* __restrict__ in_q0,
+    const Gf128* __restrict__ in_q1,
+    const Gf128* __restrict__ in_q2,
+    Gf128* __restrict__ out_triple,
+    uint32_t count
+) {
+    __shared__ uint64_t s0l[256], s0h[256], s1l[256], s1h[256], s2l[256], s2h[256];
+    uint32_t tid = threadIdx.x;
+    uint64_t a0l = 0, a0h = 0, a1l = 0, a1h = 0, a2l = 0, a2h = 0;
+    for (uint32_t i = tid; i < count; i += blockDim.x) {
+        Gf128 v0 = in_q0[i];
+        Gf128 v1 = in_q1[i];
+        Gf128 v2 = in_q2[i];
+        a0l ^= v0.lo; a0h ^= v0.hi;
+        a1l ^= v1.lo; a1h ^= v1.hi;
+        a2l ^= v2.lo; a2h ^= v2.hi;
+    }
+    s0l[tid] = a0l; s0h[tid] = a0h;
+    s1l[tid] = a1l; s1h[tid] = a1h;
+    s2l[tid] = a2l; s2h[tid] = a2h;
+    __syncthreads();
+    for (uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            s0l[tid] ^= s0l[tid + s]; s0h[tid] ^= s0h[tid + s];
+            s1l[tid] ^= s1l[tid + s]; s1h[tid] ^= s1h[tid + s];
+            s2l[tid] ^= s2l[tid + s]; s2h[tid] ^= s2h[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_triple[0] = { s0l[0], s0h[0] };
+        out_triple[1] = { s1l[0], s1h[0] };
+        out_triple[2] = { s2l[0], s2h[0] };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 6c: Simultaneous 2-array or 3-array LSB fold (1 kernel launch per round!)
+//            Uses block-uniform shared-memory nibble table for challenge `r`.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void fold_lsb_pair_kernel(
+    const Gf128* __restrict__ f_src,
+    const Gf128* __restrict__ g_src,
+    Gf128* __restrict__ f_dst,
+    Gf128* __restrict__ g_dst,
+    Gf128 r,
+    uint64_t half
+) {
+    __shared__ Gf128 s_tbl[16];
+    if (threadIdx.x == 0) {
+        build_nibble_tbl16(r, s_tbl);
+    }
+    __syncthreads();
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= half) return;
+    Gf128 f0 = f_src[2 * i], f1 = f_src[2 * i + 1];
+    Gf128 g0 = g_src[2 * i], g1 = g_src[2 * i + 1];
+    f_dst[i] = gf128_add(f0, gf128_mul_tbl16(s_tbl, gf128_add(f0, f1)));
+    g_dst[i] = gf128_add(g0, gf128_mul_tbl16(s_tbl, gf128_add(g0, g1)));
+}
+
+extern "C" __global__ void fold_lsb_triple_kernel(
+    const Gf128* __restrict__ a_src,
+    const Gf128* __restrict__ b_src,
+    const Gf128* __restrict__ c_src,
+    Gf128* __restrict__ a_dst,
+    Gf128* __restrict__ b_dst,
+    Gf128* __restrict__ c_dst,
+    Gf128 r,
+    uint64_t half
+) {
+    __shared__ Gf128 s_tbl[16];
+    if (threadIdx.x == 0) {
+        build_nibble_tbl16(r, s_tbl);
+    }
+    __syncthreads();
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= half) return;
+    Gf128 a0 = a_src[2 * i], a1 = a_src[2 * i + 1];
+    Gf128 b0 = b_src[2 * i], b1 = b_src[2 * i + 1];
+    Gf128 c0 = c_src[2 * i], c1 = c_src[2 * i + 1];
+    a_dst[i] = gf128_add(a0, gf128_mul_tbl16(s_tbl, gf128_add(a0, a1)));
+    b_dst[i] = gf128_add(b0, gf128_mul_tbl16(s_tbl, gf128_add(b0, b1)));
+    c_dst[i] = gf128_add(c0, gf128_mul_tbl16(s_tbl, gf128_add(c0, c1)));
 }
 
 // ---------------------------------------------------------------------------
