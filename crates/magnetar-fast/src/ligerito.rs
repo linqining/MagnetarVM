@@ -33,15 +33,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Rate `1/4` (`log_inv_rate = 2`) => unique-decoding radius `delta/2 = 3/8`.
-/// `Q = 195` queries gives `(5/8)^195 = 2^(-132.23)` per level, so even union-bounded
-/// across 4 recursive levels, query soundness error is `< 2^(-130.2) < 2^(-128)` (strict NIST Level 1).
-/// Note on BCIKS20 proven UDR proximity gap over `GF(2^128)`: the additive field-size
-/// term `k_0 * (3/8) * N_0 / 2^128` yields ~104–110 bits of *strictly provable* UDR
-/// soundness at `log_size = 20..25` alongside >130-bit query soundness.
-pub const LIGERITO_LOG_INV_RATE: usize = 2;
-pub const LIGERITO_QUERIES_120BIT: usize = 195;
-pub const LIGERITO_QUERIES_128BIT: usize = 195;
+/// Rate `1/8` (`log_inv_rate = 3`) => unique-decoding radius `delta/2 = 7/16`.
+/// With `LIGERITO_POW_BITS = 20` Fiat-Shamir PoW grinding and `Q = 136` queries:
+/// `136 * log2(16/9) + 20 = 132.89` bits per level, so even union-bounded across
+/// 4 recursive levels, query soundness error is `< 2^(-130.89) < 2^(-128)` (strict NIST Level 1),
+/// while reducing opened rows by 15% compared to `Q = 160` (`-30%` vs rate `1/4`).
+pub const LIGERITO_LOG_INV_RATE: usize = 3;
+pub const LIGERITO_POW_BITS: u32 = 20;
+pub const LIGERITO_QUERIES_120BIT: usize = 136;
+pub const LIGERITO_QUERIES_128BIT: usize = 136;
 pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
 pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 /// Number of independent uniform random rows prepended in low-degree basis positions
@@ -93,8 +93,10 @@ impl LigeritoConfig {
         // tree RAM (256 MiB -> 128 MiB at 2^22) and saves 1 NTT layer!
         let initial_k = if log_size >= 24 {
             6 // 64 Gf128s = 1024 B/row
+        } else if log_size == 23 {
+            4 // 16 Gf128s = 256 B/row
         } else if log_size >= 14 {
-            5 // 32 Gf128s = 512 B/row
+            3 // 8 Gf128s = 128 B/row (optimal proof-size sweet spot for M2 <= 300 KiB)
         } else {
             3.min(log_size - 3)
         };
@@ -150,13 +152,15 @@ impl LigeritoConfig {
         );
         let initial_k = if log_size >= 24 {
             6
+        } else if log_size == 23 {
+            4
         } else if log_size >= 14 {
-            5
+            3
         } else {
             log_size - 9
         };
         let initial_log_m = log_size - initial_k; // always >= 9
-        let target_last = if initial_log_m <= 12 { 8 } else { 10 };
+        let target_last = if initial_log_m <= 16 { 8 } else { 10 };
 
         let mut log_dims = Vec::new();
         let mut ks = Vec::new();
@@ -514,6 +518,7 @@ impl MerkleProfileExt for MerkleTree {}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LevelProof {
+    pub pow_nonce: u64,
     pub opened_rows: Vec<Vec<Gf128>>,
     pub merkle_proof: PrunedMerkleProof,
 }
@@ -875,6 +880,7 @@ fn open_multilinear_inner(
     transcript.absorb_hash(b"ligerito-cm", &cm1);
 
     // Step 3: Level-0 Ligero queries + induce `b_0` and `s_0`, then DROP Level-0 state!
+    let pow_nonce0 = transcript.grind_pow(LIGERITO_POW_BITS);
     let queries0 = transcript.challenge_distinct_queries(state_ref.num_rows, cfg.num_queries);
     let alphas0 = transcript.challenge_vec(queries0.len());
     let opened_rows0 = state_ref.extract_rows(poly, &queries0);
@@ -886,6 +892,7 @@ fn open_multilinear_inner(
 
     transcript.absorb_gf128(b"ligerito-s0", initial_s);
     let initial_proof = LevelProof {
+        pow_nonce: pow_nonce0,
         opened_rows: opened_rows0,
         merkle_proof: merkle_proof0,
     };
@@ -910,6 +917,7 @@ fn open_multilinear_inner(
 
         if step == steps - 1 {
             transcript.absorb_gf128_slice(b"ligerito-yr", &v);
+            let pow_nonce = transcript.grind_pow(LIGERITO_POW_BITS);
             let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
             let n_cur = 1usize << cfg.ks[step];
             let opened_rows: Vec<Vec<Gf128>> = queries
@@ -922,6 +930,7 @@ fn open_multilinear_inner(
                 .collect();
             let merkle_proof = tree_prev.prove(&queries);
             let final_proof = LevelProof {
+                pow_nonce,
                 opened_rows,
                 merkle_proof,
             };
@@ -952,6 +961,7 @@ fn open_multilinear_inner(
         transcript.absorb_hash(b"ligerito-cm", &cm_next);
 
         // Open previous level (`step`).
+        let pow_nonce = transcript.grind_pow(LIGERITO_POW_BITS);
         let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
         let alphas = transcript.challenge_vec(queries.len());
         let n_cur = 1usize << cfg.ks[step];
@@ -968,6 +978,7 @@ fn open_multilinear_inner(
             induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, &alphas);
         transcript.absorb_gf128(b"ligerito-s", s_step);
         recursive_proofs.push(LevelProof {
+            pow_nonce,
             opened_rows,
             merkle_proof,
         });
@@ -1186,6 +1197,9 @@ pub fn verify_multilinear_with_config(
 
     // Step 2: Verify Level-0 Ligero queries.
     let log_rows0 = cfg.initial_log_m + LIGERITO_LOG_INV_RATE;
+    if !transcript.verify_pow(proof.initial_proof.pow_nonce, LIGERITO_POW_BITS) {
+        return Err(LigeritoError::Verify("level 0 invalid PoW nonce"));
+    }
     let queries0 = transcript.challenge_distinct_queries(1usize << log_rows0, cfg.num_queries);
     let alphas0 = transcript.challenge_vec(queries0.len());
     if !verify_level_openings(
@@ -1245,6 +1259,9 @@ pub fn verify_multilinear_with_config(
                 return Err(LigeritoError::Verify("yr length mismatch"));
             }
             transcript.absorb_gf128_slice(b"ligerito-yr", &proof.yr);
+            if !transcript.verify_pow(proof.final_proof.pow_nonce, LIGERITO_POW_BITS) {
+                return Err(LigeritoError::Verify("final invalid PoW nonce"));
+            }
             let queries =
                 transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
             if !verify_level_openings(
@@ -1280,6 +1297,9 @@ pub fn verify_multilinear_with_config(
         let cm_next = &proof.recursive_commitments[step + 1];
         transcript.absorb_hash(b"ligerito-cm", cm_next);
 
+        if !transcript.verify_pow(proof.recursive_proofs[step].pow_nonce, LIGERITO_POW_BITS) {
+            return Err(LigeritoError::Verify("recursive invalid PoW nonce"));
+        }
         let queries =
             transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
         let alphas = transcript.challenge_vec(queries.len());
@@ -1339,7 +1359,9 @@ pub struct LigeritoZkProof {
     pub yr_u_openings: Vec<Gf128>,
     pub yr_u_merkle: PrunedMerkleProof,
     pub final_proof: LevelProof,
-    pub sc_mask_proof: ZkSmallVectorProof,
+    /// Present only for standalone `open_multilinear_zk`; `None` when sumcheck masks
+    /// share the caller's `ZkProverCtx` (`cm_zk_aux`), saving ~52 KiB per proof.
+    pub sc_mask_proof: Option<ZkSmallVectorProof>,
 }
 
 /// Commit to a zero-knowledge multilinear polynomial `poly` (`2^log_size`, `log_size >= 10`)
@@ -1448,6 +1470,21 @@ pub fn open_multilinear_zk(
     rng: &mut ZkRng,
     transcript: &mut Transcript,
 ) -> Result<LigeritoZkProof, LigeritoError> {
+    open_multilinear_zk_with_ctx(state, poly, point, value, None, rng, transcript)
+}
+
+/// Open a committed polynomial `poly` at `point` in strict zero-knowledge, optionally
+/// allocating all Libra sumcheck masks inside a shared `ZkProverCtx` (`cm_zk_aux`) to
+/// eliminate the standalone `sc_mask_proof` (~52 KiB saved).
+pub fn open_multilinear_zk_with_ctx(
+    state: LigeritoProverState,
+    poly: &[Gf128],
+    point: &[Gf128],
+    value: Gf128,
+    mut zk: Option<&mut crate::zk_sumcheck::ZkProverCtx>,
+    rng: &mut ZkRng,
+    transcript: &mut Transcript,
+) -> Result<LigeritoZkProof, LigeritoError> {
     let cfg = state.config.clone();
     if cfg.log_size < LIGERITO_ZK_MIN_LOG_SIZE || poly.len() != (1usize << cfg.log_size) {
         return Err(LigeritoError::LengthMismatch {
@@ -1474,27 +1511,51 @@ pub fn open_multilinear_zk(
     transcript.absorb_gf128_slice(b"ligerito-point", point);
     transcript.absorb_gf128(b"ligerito-value", value);
 
-    // Pre-sample & commit all Libra sumcheck masks in one tiny ZkSmallVectorPcs!
-    let col_mask = Char2MaskPoly::random(cfg.initial_k, 2, rng);
-    let step_masks: Vec<Char2MaskPoly> = cfg
-        .ks
-        .iter()
-        .map(|&k| Char2MaskPoly::random(k, 2, rng))
-        .collect();
-    let m_u0 = rng.next_gf128();
-    let mut sc_mask_vals = col_mask.coeffs.clone();
-    let u0_idx = sc_mask_vals.len();
-    sc_mask_vals.push(m_u0);
+    // Pre-sample Libra sumcheck masks either from the shared `ZkProverCtx` or a standalone PCS.
+    let col_len = cfg.initial_k * 3;
+    let total_sc_mask_len = col_len + 1 + cfg.ks.iter().map(|&k| k * 3).sum::<usize>();
+    let (col_mask, m_u0, step_masks, shared_base, sc_mask_pcs, cm_sc_mask, sc_mask_log_m) =
+        if let Some(zk_ctx) = zk.as_deref_mut() {
+            let (base, vals) = zk_ctx.alloc_rand_vals(total_sc_mask_len);
+            let col_mask = Char2MaskPoly::from_coeffs(cfg.initial_k, 2, vals[..col_len].to_vec());
+            let m_u0 = vals[col_len];
+            let mut off = col_len + 1;
+            let mut step_masks = Vec::with_capacity(steps);
+            for &k in &cfg.ks {
+                let len = k * 3;
+                step_masks.push(Char2MaskPoly::from_coeffs(k, 2, vals[off..off + len].to_vec()));
+                off += len;
+            }
+            (col_mask, m_u0, step_masks, Some(base), None, [0u8; 32], 0usize)
+        } else {
+            let col_mask = Char2MaskPoly::random(cfg.initial_k, 2, rng);
+            let step_masks: Vec<Char2MaskPoly> = cfg
+                .ks
+                .iter()
+                .map(|&k| Char2MaskPoly::random(k, 2, rng))
+                .collect();
+            let m_u0 = rng.next_gf128();
+            let mut sc_mask_vals = col_mask.coeffs.clone();
+            sc_mask_vals.push(m_u0);
+            for sm in &step_masks {
+                sc_mask_vals.extend_from_slice(&sm.coeffs);
+            }
+            let sc_mask_pcs = ZkSmallVectorPcs::commit(&sc_mask_vals, rng);
+            let cm_sc_mask = sc_mask_pcs.commitment();
+            let sc_mask_log_m = sc_mask_pcs.log_m;
+            transcript.absorb_hash(b"ligerito-zk-sc-cm", &cm_sc_mask);
+            transcript.absorb_u64(b"ligerito-zk-sc-logm", sc_mask_log_m as u64);
+            (col_mask, m_u0, step_masks, None, Some(sc_mask_pcs), cm_sc_mask, sc_mask_log_m)
+        };
+    let u0_idx = col_len;
     let mut step_mask_offsets = Vec::with_capacity(steps);
-    for sm in &step_masks {
-        step_mask_offsets.push(sc_mask_vals.len());
-        sc_mask_vals.extend_from_slice(&sm.coeffs);
+    {
+        let mut off = col_len + 1;
+        for &k in &cfg.ks {
+            step_mask_offsets.push(off);
+            off += k * 3;
+        }
     }
-    let sc_mask_pcs = ZkSmallVectorPcs::commit(&sc_mask_vals, rng);
-    let cm_sc_mask = sc_mask_pcs.commitment();
-    let sc_mask_log_m = sc_mask_pcs.log_m;
-    transcript.absorb_hash(b"ligerito-zk-sc-cm", &cm_sc_mask);
-    transcript.absorb_u64(b"ligerito-zk-sc-logm", sc_mask_log_m as u64);
 
     // Step 1: Masked column sumcheck `<u, eq(r_col)> = value`, keeping `u(rho_0)` blinded by `m_u0`
     // (`col_eval_sc.mask_eval = u0_blind = u(rho_0) + m_u0`) so even structured `point`s with zero
@@ -1585,6 +1646,7 @@ pub fn open_multilinear_zk(
     transcript.absorb_hash(b"ligerito-cm", &cm1);
 
     // Step 3: Level-0 queries + induce `(b0, initial_s)`, then DROP Level-0 state!
+    let pow_nonce0 = transcript.grind_pow(LIGERITO_POW_BITS);
     let queries0 = transcript.challenge_distinct_queries(state.num_rows, cfg.num_queries);
     let alphas0 = transcript.challenge_vec(queries0.len());
     let opened_rows0 = state.extract_rows(poly, &queries0);
@@ -1595,6 +1657,7 @@ pub fn open_multilinear_zk(
 
     transcript.absorb_gf128(b"ligerito-s0", initial_s);
     let initial_proof = LevelProof {
+        pow_nonce: pow_nonce0,
         opened_rows: opened_rows0,
         merkle_proof: merkle_proof0,
     };
@@ -1695,6 +1758,7 @@ pub fn open_multilinear_zk(
             Gf128::axpy_slice(&mut yr_masked, &yr_u, zeta);
             transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", &yr_masked);
 
+            let pow_nonce = transcript.grind_pow(LIGERITO_POW_BITS);
             let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
             let n_cur = 1usize << k;
             let opened_rows: Vec<Vec<Gf128>> = queries
@@ -1703,12 +1767,25 @@ pub fn open_multilinear_zk(
                 .collect();
             let merkle_proof = tree_prev.prove(&queries);
             let final_proof = LevelProof {
+                pow_nonce,
                 opened_rows,
                 merkle_proof,
             };
             let yr_u_openings: Vec<Gf128> = queries.iter().map(|&q| cw_yr_u[q]).collect();
             let yr_u_merkle = tree_yr_u.prove(&queries);
-            let sc_mask_proof = sc_mask_pcs.open_linear_claims(&sc_claims, rng, transcript);
+            let sc_mask_proof = if let Some(base) = shared_base {
+                let zk_ctx = zk.as_deref_mut().expect("shared_base requires zk_ctx");
+                for c in &sc_claims {
+                    zk_ctx.push_shifted_linear_claim(base, c);
+                }
+                None
+            } else {
+                Some(
+                    sc_mask_pcs
+                        .expect("standalone requires sc_mask_pcs")
+                        .open_linear_claims(&sc_claims, rng, transcript),
+                )
+            };
 
             return Ok(LigeritoZkProof {
                 config: cfg,
@@ -1743,6 +1820,7 @@ pub fn open_multilinear_zk(
         recursive_commitments.push(cm_next);
         transcript.absorb_hash(b"ligerito-cm", &cm_next);
 
+        let pow_nonce = transcript.grind_pow(LIGERITO_POW_BITS);
         let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
         let alphas = transcript.challenge_vec(queries.len());
         let n_cur = 1usize << k;
@@ -1755,6 +1833,7 @@ pub fn open_multilinear_zk(
             induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, &alphas);
         transcript.absorb_gf128(b"ligerito-s", s_step);
         recursive_proofs.push(LevelProof {
+            pow_nonce,
             opened_rows,
             merkle_proof,
         });
@@ -1856,6 +1935,19 @@ pub fn verify_multilinear_zk(
     proof: &LigeritoZkProof,
     transcript: &mut Transcript,
 ) -> Result<(), LigeritoError> {
+    verify_multilinear_zk_with_ctx(commitment, point, value, proof, None, transcript)
+}
+
+/// Verify a zero-knowledge multilinear Ligerito opening, optionally checking Libra
+/// sumcheck masks inside a shared `ZkVerifierCtx` (`cm_zk_aux`).
+pub fn verify_multilinear_zk_with_ctx(
+    commitment: &LigeritoCommitment,
+    point: &[Gf128],
+    value: Gf128,
+    proof: &LigeritoZkProof,
+    mut zk: Option<&mut crate::zk_sumcheck::ZkVerifierCtx<'_>>,
+    transcript: &mut Transcript,
+) -> Result<(), LigeritoError> {
     if commitment.log_size < LIGERITO_ZK_MIN_LOG_SIZE
         || commitment.log_size > LIGERITO_MAX_LOG_SIZE
     {
@@ -1887,8 +1979,23 @@ pub fn verify_multilinear_zk(
     transcript.absorb_gf128_slice(b"ligerito-point", point);
     transcript.absorb_gf128(b"ligerito-value", value);
 
-    transcript.absorb_hash(b"ligerito-zk-sc-cm", &proof.cm_sc_mask);
-    transcript.absorb_u64(b"ligerito-zk-sc-logm", proof.sc_mask_log_m as u64);
+    let shared_base = if let Some(zk_ctx) = zk.as_deref_mut() {
+        let total_sc_mask_len =
+            cfg.initial_k * 3 + 1 + cfg.ks.iter().map(|&k| k * 3).sum::<usize>();
+        let base = zk_ctx
+            .alloc_rand_slots(total_sc_mask_len)
+            .map_err(LigeritoError::Verify)?;
+        if proof.sc_mask_proof.is_some() {
+            return Err(LigeritoError::Verify(
+                "unexpected standalone sc_mask_proof in shared ZK mode",
+            ));
+        }
+        Some(base)
+    } else {
+        transcript.absorb_hash(b"ligerito-zk-sc-cm", &proof.cm_sc_mask);
+        transcript.absorb_u64(b"ligerito-zk-sc-logm", proof.sc_mask_log_m as u64);
+        None
+    };
 
     // Step 1: Masked column sumcheck `<u, eq(r_col)> = value` with blinded `u0_blind = u(rho_0) + m_u0`.
     transcript.absorb_gf128(b"zk-sc-mask-sum", proof.col_eval_sc.mask_sum);
@@ -1932,6 +2039,9 @@ pub fn verify_multilinear_zk(
 
     // Step 2: Level-0 Ligero queries.
     let log_rows0 = cfg.initial_log_m + LIGERITO_LOG_INV_RATE;
+    if !transcript.verify_pow(proof.initial_proof.pow_nonce, LIGERITO_POW_BITS) {
+        return Err(LigeritoError::Verify("ZK level 0 invalid PoW nonce"));
+    }
     let queries0 = transcript.challenge_distinct_queries(1usize << log_rows0, cfg.num_queries);
     let alphas0 = transcript.challenge_vec(queries0.len());
     if !verify_level_openings(
@@ -2037,6 +2147,9 @@ pub fn verify_multilinear_zk(
             let zeta = transcript.challenge_nonzero();
             transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", &proof.yr_masked);
 
+            if !transcript.verify_pow(proof.final_proof.pow_nonce, LIGERITO_POW_BITS) {
+                return Err(LigeritoError::Verify("ZK final invalid PoW nonce"));
+            }
             let queries =
                 transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
             if !verify_level_openings(
@@ -2086,14 +2199,25 @@ pub fn verify_multilinear_zk(
                 }
             }
 
-            verify_small_linear_claims(
-                &proof.cm_sc_mask,
-                proof.sc_mask_log_m,
-                &sc_claims,
-                &proof.sc_mask_proof,
-                transcript,
-            )
-            .map_err(LigeritoError::Verify)?;
+            if let Some(base) = shared_base {
+                let zk_ctx = zk.as_deref_mut().expect("shared_base requires zk_ctx");
+                for c in &sc_claims {
+                    zk_ctx.push_shifted_linear_claim(base, c);
+                }
+            } else {
+                let sm = proof
+                    .sc_mask_proof
+                    .as_ref()
+                    .ok_or(LigeritoError::Verify("missing standalone sc_mask_proof"))?;
+                verify_small_linear_claims(
+                    &proof.cm_sc_mask,
+                    proof.sc_mask_log_m,
+                    &sc_claims,
+                    sm,
+                    transcript,
+                )
+                .map_err(LigeritoError::Verify)?;
+            }
 
             return Ok(());
         }
@@ -2101,6 +2225,9 @@ pub fn verify_multilinear_zk(
         let cm_next = &proof.recursive_commitments[step + 1];
         transcript.absorb_hash(b"ligerito-cm", cm_next);
 
+        if !transcript.verify_pow(proof.recursive_proofs[step].pow_nonce, LIGERITO_POW_BITS) {
+            return Err(LigeritoError::Verify("ZK recursive invalid PoW nonce"));
+        }
         let queries =
             transcript.challenge_distinct_queries(1usize << log_rows_cur, cfg.num_queries);
         let alphas = transcript.challenge_vec(queries.len());

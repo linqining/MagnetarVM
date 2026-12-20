@@ -1083,9 +1083,11 @@ fn read_level_proof(r: &mut WireReader<'_>) -> GuestLevelProof {
         opened_rows.push(r.read_gf128_vec());
     }
     let merkle_proof = read_merkle_proof(r);
+    let pow_nonce = r.read_u64();
     GuestLevelProof {
         opened_rows,
         merkle_proof,
+        pow_nonce,
     }
 }
 
@@ -1705,6 +1707,7 @@ pub(crate) fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::Gu
         m_merkle: read_merkle_proof(r),
         u_openings: r.read_gf128_vec(),
         u_merkle: read_merkle_proof(r),
+        pow_nonce: r.read_u64(),
     }
 }
 
@@ -1765,7 +1768,11 @@ fn read_ligerito_zk_from(r: &mut WireReader<'_>) -> crate::zk::GuestLigeritoZkPr
     let yr_u_openings = r.read_gf128_vec();
     let yr_u_merkle = read_merkle_proof(r);
     let final_proof = read_level_proof(r);
-    let sc_mask_proof = read_zk_small_vector_from(r);
+    let sc_mask_proof = if r.read_bool() {
+        Some(read_zk_small_vector_from(r))
+    } else {
+        None
+    };
     crate::zk::GuestLigeritoZkProof {
         config,
         cm_sc_mask,

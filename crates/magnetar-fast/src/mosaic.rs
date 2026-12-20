@@ -25,7 +25,8 @@ use crate::field::{
 };
 use crate::ligerito::{
     commit, commit_zk, open_multilinear, open_multilinear_ref, open_multilinear_zk,
-    verify_multilinear, verify_multilinear_zk, LigeritoCommitment, LigeritoConfig, LigeritoError,
+    open_multilinear_zk_with_ctx, verify_multilinear, verify_multilinear_zk,
+    verify_multilinear_zk_with_ctx, LigeritoCommitment, LigeritoConfig, LigeritoError,
     LigeritoProof, LigeritoProverState, LigeritoZkProof, LIGERITO_MAX_LOG_SIZE,
     LIGERITO_ZK_BLIND_ROWS, LIGERITO_ZK_MIN_LOG_SIZE,
 };
@@ -2959,11 +2960,12 @@ pub fn open_mosaic_zk_with_ctx(
     zk.assert_eq(&rs_final_zv.lin, &ZkLinear::public(v_star * a_star));
     transcript.absorb_gf128(b"rs-vstar", v_star);
 
-    let ligerito_proof = open_multilinear_zk(
+    let ligerito_proof = open_multilinear_zk_with_ctx(
         committed.ligerito,
         &committed.packed,
         &r_star,
         v_star,
+        Some(zk),
         rng,
         transcript,
     )?;
@@ -3092,11 +3094,12 @@ pub fn verify_mosaic_zk_with_ctx(
     zk.assert_eq(&rs_final_lin, &ZkLinear::public(proof.v_star * a_at_rstar));
     transcript.absorb_gf128(b"rs-vstar", proof.v_star);
 
-    verify_multilinear_zk(
+    verify_multilinear_zk_with_ctx(
         commitment,
         &r_star,
         proof.v_star,
         &proof.ligerito_proof,
+        Some(zk),
         transcript,
     )?;
 

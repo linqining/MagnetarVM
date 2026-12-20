@@ -11,10 +11,13 @@ use crate::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B = 256 > Q = 195`).
+/// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B = 256 > Q = 136`).
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
-pub const ZK_SMALL_LOG_INV_RATE: usize = 2;
-pub const ZK_SMALL_QUERIES_120BIT: usize = 195;
+pub const ZK_SMALL_LOG_INV_RATE: usize = 3;
+pub const ZK_SMALL_POW_BITS: u32 = 20;
+/// Rate `1/8` (`accept = 9/16`) with `20`-bit Fiat-Shamir PoW grinding:
+/// `(9/16)^136 * 2^(-20) = 2^(-132.89)` soundness error (`> 130.8` bits across 4 levels).
+pub const ZK_SMALL_QUERIES_120BIT: usize = 136;
 
 // ============================================================================
 // 1. Characteristic-2 Libra Mask Polynomial & Masked Sumcheck
@@ -441,10 +444,10 @@ pub struct ZkSparseLinearClaim {
 pub const fn zk_small_dims(log_m: usize) -> (usize, usize, usize) {
     if log_m <= 9 {
         (9, 8, 0)
-    } else if log_m <= 12 {
-        (9, 8, log_m - 8)
-    } else {
+    } else if log_m <= 13 {
         (10, 9, log_m - 9)
+    } else {
+        (11, 10, log_m - 10)
     }
 }
 
@@ -484,6 +487,7 @@ pub struct ZkSmallVectorProof {
     pub m_merkle: PrunedMerkleProof,
     pub u_openings: Vec<Gf128>,
     pub u_merkle: PrunedMerkleProof,
+    pub pow_nonce: u64,
 }
 
 fn commit_cols_rs(cols: &[Vec<Gf128>], rs: &BinaryRsCode) -> (Vec<Gf128>, MerkleTree) {
@@ -702,6 +706,7 @@ impl ZkSmallVectorPcs {
             Gf128::axpy_slice(&mut m_masked, &u_m, zeta);
             transcript.absorb_gf128_slice(b"zk-small-zm", &m_masked);
 
+            let pow_nonce = transcript.grind_pow(ZK_SMALL_POW_BITS);
             let queries = transcript
                 .challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
@@ -719,6 +724,7 @@ impl ZkSmallVectorPcs {
                 m_merkle,
                 u_openings,
                 u_merkle,
+                pow_nonce,
             };
         }
 
@@ -830,6 +836,7 @@ impl ZkSmallVectorPcs {
         transcript.absorb_gf128_slice(b"zk-small-zm", &m_masked);
         transcript.absorb_gf128_slice(b"zk-small-zg", &z_g);
         let _eta = transcript.challenge_gf128();
+        let pow_nonce = transcript.grind_pow(ZK_SMALL_POW_BITS);
         let queries = transcript
             .challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
@@ -857,6 +864,7 @@ impl ZkSmallVectorPcs {
             m_merkle,
             u_openings,
             u_merkle,
+            pow_nonce,
         }
     }
 }
@@ -1026,6 +1034,9 @@ where
         let zeta = transcript.challenge_nonzero();
         transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
 
+        if !transcript.verify_pow(proof.pow_nonce, ZK_SMALL_POW_BITS) {
+            return Err("ZkSmallVectorPcs invalid PoW nonce");
+        }
         let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
         if proof.m_openings.len() != queries.len() || proof.u_openings.len() != queries.len() {
             return Err("ZkSmallVectorPcs query opening count mismatch");
@@ -1100,6 +1111,9 @@ where
     transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
     transcript.absorb_gf128_slice(b"zk-small-zg", &sc.z_g);
     let eta = transcript.challenge_gf128();
+    if !transcript.verify_pow(proof.pow_nonce, ZK_SMALL_POW_BITS) {
+        return Err("ZkSmallVectorPcs invalid PoW nonce");
+    }
     let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
     if proof.m_openings.len() != queries.len() * k || proof.u_openings.len() != queries.len() * 3 {
@@ -1599,6 +1613,24 @@ impl ZkProverCtx {
         start
     }
 
+    pub fn alloc_rand_vals(&mut self, count: usize) -> (usize, Vec<Gf128>) {
+        let start = self.alloc_rand(count);
+        (start, self.aux[start..start + count].to_vec())
+    }
+
+    pub fn push_shifted_linear_claim(&mut self, base_slot: usize, claim: &ZkSmallLinearClaim) {
+        let terms = claim
+            .weights
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &w)| (!w.is_zero()).then_some((base_slot + claim.offset + i, w)))
+            .collect();
+        self.claims.push(ZkSparseLinearClaim {
+            terms,
+            value: claim.value,
+        });
+    }
+
     pub fn begin_sumcheck(
         &mut self,
         num_vars: usize,
@@ -1831,6 +1863,23 @@ impl<'a> ZkVerifierCtx<'a> {
             return Err("zk_aux rand slot budget exceeded");
         }
         Ok(start)
+    }
+
+    pub fn alloc_rand_slots(&mut self, count: usize) -> Result<usize, &'static str> {
+        self.alloc_rand(count)
+    }
+
+    pub fn push_shifted_linear_claim(&mut self, base_slot: usize, claim: &ZkSmallLinearClaim) {
+        let terms = claim
+            .weights
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &w)| (!w.is_zero()).then_some((base_slot + claim.offset + i, w)))
+            .collect();
+        self.claims.push(ZkSparseLinearClaim {
+            terms,
+            value: claim.value,
+        });
     }
 
     pub fn verify_sumcheck(

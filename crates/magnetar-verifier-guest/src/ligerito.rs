@@ -11,9 +11,10 @@ use crate::transcript::{verify_sumcheck, GuestSumcheckProof, GuestSumcheckRound}
 use crate::GuestSha256;
 use crate::{GuestGf128, GuestTranscript};
 
-pub const LIGERITO_LOG_INV_RATE: usize = 2;
-pub const LIGERITO_QUERIES_120BIT: usize = 195;
-pub const LIGERITO_QUERIES_128BIT: usize = 195;
+pub const LIGERITO_LOG_INV_RATE: usize = 3;
+pub const LIGERITO_POW_BITS: u32 = 20;
+pub const LIGERITO_QUERIES_120BIT: usize = 136;
+pub const LIGERITO_QUERIES_128BIT: usize = 136;
 pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
 pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 
@@ -39,8 +40,10 @@ impl GuestLigeritoConfig {
         );
         let initial_k = if log_size >= 24 {
             6
+        } else if log_size == 23 {
+            4
         } else if log_size >= 14 {
-            5
+            3
         } else {
             3.min(log_size - 3)
         };
@@ -131,6 +134,7 @@ pub struct GuestLigeritoCommitment {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestLevelProof {
+    pub pow_nonce: u64,
     pub opened_rows: Vec<Vec<GuestGf128>>,
     pub merkle_proof: GuestPrunedMerkleProof,
 }
@@ -404,6 +408,9 @@ pub(crate) fn verify_ligerito_queries_step(
     if let Some(cm) = cm_next {
         transcript.absorb_hash(b"ligerito-cm", cm);
     }
+    if !transcript.verify_pow(level_proof.pow_nonce, LIGERITO_POW_BITS) {
+        return Err("invalid PoW nonce");
+    }
     let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
     let alphas = transcript.challenge_vec(queries.len());
     if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, level_proof) {
@@ -462,6 +469,9 @@ pub(crate) fn verify_ligerito_final_openings(
         transcript.absorb_gf128(b"ligerito-zk-yrsu", yr_s_u);
         let zeta = transcript.challenge_nonzero();
         transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", yr);
+        if !transcript.verify_pow(final_proof.pow_nonce, LIGERITO_POW_BITS) {
+            return Err("invalid PoW nonce");
+        }
         let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
         if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
             return Err("ZK final Merkle check failed");
@@ -484,6 +494,9 @@ pub(crate) fn verify_ligerito_final_openings(
         transcript.absorb_gf128(b"ligerito-zk-yrsu", yr_s_u);
         let zeta = transcript.challenge_nonzero();
         transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", yr);
+        if !transcript.verify_pow(final_proof.pow_nonce, LIGERITO_POW_BITS) {
+            return Err("invalid PoW nonce");
+        }
         let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
         if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
             return Err("ZK final Merkle check failed");
@@ -501,6 +514,9 @@ pub(crate) fn verify_ligerito_final_openings(
         (zeta, running_claim + zeta * yr_s_u, Some((queries, u_openings)))
     } else {
         transcript.absorb_gf128_slice(b"ligerito-yr", yr);
+        if !transcript.verify_pow(final_proof.pow_nonce, LIGERITO_POW_BITS) {
+            return Err("invalid PoW nonce");
+        }
         let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
         if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
             return Err("final Merkle check failed");
@@ -558,15 +574,19 @@ pub fn verify_multilinear(
 }
 
 #[cfg(feature = "zk")]
-pub(crate) enum AnyLigeritoProof<'a> {
+pub(crate) enum AnyLigeritoProof<'a, 'b> {
     #[cfg(not(all(feature = "inline_rom_only", not(feature = "nonzk"))))]
     Plain(&'a GuestLigeritoProof),
-    Zk(&'a crate::zk::GuestLigeritoZkProof),
+    Zk {
+        proof: &'a crate::zk::GuestLigeritoZkProof,
+        zk: Option<&'a mut crate::zk::GuestZkVerifierCtx<'b>>,
+    },
 }
 
 #[cfg(not(feature = "zk"))]
-pub(crate) enum AnyLigeritoProof<'a> {
+pub(crate) enum AnyLigeritoProof<'a, 'b> {
     Plain(&'a GuestLigeritoProof),
+    _Phantom(core::marker::PhantomData<&'b ()>),
 }
 
 #[inline(never)]
@@ -575,13 +595,13 @@ pub(crate) fn verify_multilinear_impl(
     commitment: &GuestLigeritoCommitment,
     point: &[GuestGf128],
     value: GuestGf128,
-    any_proof: AnyLigeritoProof<'_>,
+    mut any_proof: AnyLigeritoProof<'_, '_>,
     transcript: &mut GuestTranscript,
 ) -> Result<(), &'static str> {
     #[cfg(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk")))]
     let is_zk = true;
     #[cfg(all(feature = "zk", not(all(feature = "inline_rom_only", not(feature = "nonzk")))))]
-    let is_zk = matches!(any_proof, AnyLigeritoProof::Zk(_));
+    let is_zk = matches!(any_proof, AnyLigeritoProof::Zk { .. });
     #[cfg(not(feature = "zk"))]
     let is_zk = false;
 
@@ -617,8 +637,10 @@ pub(crate) fn verify_multilinear_impl(
                 &proof.final_proof,
             )
         }
+        #[cfg(not(feature = "zk"))]
+        AnyLigeritoProof::_Phantom(_) => unreachable!(),
         #[cfg(feature = "zk")]
-        AnyLigeritoProof::Zk(zp) => {
+        AnyLigeritoProof::Zk { proof: zp, .. } => {
             if zp.recursive_commitments.len() != steps
                 || zp.recursive_proofs.len() != steps - 1
                 || zp.recursive_s.len() != steps - 1
@@ -659,9 +681,21 @@ pub(crate) fn verify_multilinear_impl(
     let mut sc_claims = Vec::with_capacity(if is_zk { 2 * (steps + 1) } else { 0 });
 
     #[cfg(feature = "zk")]
-    if let AnyLigeritoProof::Zk(zp) = any_proof {
-        transcript.absorb_hash(b"ligerito-zk-sc-cm", &zp.cm_sc_mask);
-        transcript.absorb_u64(b"ligerito-zk-sc-logm", zp.sc_mask_log_m as u64);
+    let mut shared_sc_mask_base: Option<usize> = None;
+    #[cfg(feature = "zk")]
+    if let AnyLigeritoProof::Zk { proof: zp, ref mut zk } = any_proof {
+        if let Some(zk_ctx) = zk.as_deref_mut() {
+            let total_sc_mask_len =
+                cfg.initial_k * 3 + 1 + cfg.ks.iter().map(|&k| k * 3).sum::<usize>();
+            let base = zk_ctx.alloc_rand_slots(total_sc_mask_len)?;
+            if zp.sc_mask_proof.is_some() {
+                return Err("unexpected standalone sc_mask_proof in shared ZK mode");
+            }
+            shared_sc_mask_base = Some(base);
+        } else {
+            transcript.absorb_hash(b"ligerito-zk-sc-cm", &zp.cm_sc_mask);
+            transcript.absorb_u64(b"ligerito-zk-sc-logm", zp.sc_mask_log_m as u64);
+        }
     }
 
     let (rho_0, mut running_claim) = match any_proof {
@@ -677,8 +711,10 @@ pub(crate) fn verify_multilinear_impl(
                 .ok_or("degenerate eq(r_col, rho_0)")?;
             (rho, col_final * inv_eq_col)
         }
+        #[cfg(not(feature = "zk"))]
+        AnyLigeritoProof::_Phantom(_) => unreachable!(),
         #[cfg(feature = "zk")]
-        AnyLigeritoProof::Zk(zp) => {
+        AnyLigeritoProof::Zk { proof: zp, .. } => {
             transcript.absorb_gf128(b"zk-sc-mask-sum", zp.col_eval_sc.mask_sum);
             let rho_col = transcript.challenge_nonzero();
             let (rho, masked_col_final) = verify_sumcheck(
@@ -760,8 +796,10 @@ pub(crate) fn verify_multilinear_impl(
                 sc_cursor += k;
                 ch
             }
+            #[cfg(not(feature = "zk"))]
+            AnyLigeritoProof::_Phantom(_) => unreachable!(),
             #[cfg(feature = "zk")]
-            AnyLigeritoProof::Zk(zp) => {
+            AnyLigeritoProof::Zk { proof: zp, .. } => {
                 let (ch, step_final) = if step == 0 {
                     let s0_sc = &zp.step_sumchecks[0];
                     let rho_s0 = transcript.challenge_nonzero();
@@ -832,8 +870,10 @@ pub(crate) fn verify_multilinear_impl(
                     }
                     (proof.yr.as_slice(), None)
                 }
+                #[cfg(not(feature = "zk"))]
+                AnyLigeritoProof::_Phantom(_) => unreachable!(),
                 #[cfg(feature = "zk")]
-                AnyLigeritoProof::Zk(zp) => (
+                AnyLigeritoProof::Zk { proof: zp, .. } => (
                     zp.yr_masked.as_slice(),
                     Some((
                         &zp.cm_yr_u,
@@ -861,12 +901,23 @@ pub(crate) fn verify_multilinear_impl(
                 transcript,
             )?;
             #[cfg(feature = "zk")]
-            if let AnyLigeritoProof::Zk(zp) = any_proof {
+            if let AnyLigeritoProof::Zk { proof: zp, zk } = any_proof {
+                if let Some(base) = shared_sc_mask_base {
+                    let zk_ctx = zk.ok_or("missing shared zk_ctx")?;
+                    for c in &sc_claims {
+                        zk_ctx.push_shifted_linear_claim(base, c);
+                    }
+                    return Ok(());
+                }
+                let sm = zp
+                    .sc_mask_proof
+                    .as_ref()
+                    .ok_or("missing standalone sc_mask_proof")?;
                 return crate::zk::verify_small_linear_claims(
                     &zp.cm_sc_mask,
                     zp.sc_mask_log_m,
                     &sc_claims,
-                    &zp.sc_mask_proof,
+                    sm,
                     transcript,
                 );
             }

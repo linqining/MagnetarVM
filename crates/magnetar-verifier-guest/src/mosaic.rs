@@ -595,11 +595,12 @@ pub(crate) fn verify_mosaic_impl<'a, 'b>(
             transcript,
         ),
         #[cfg(feature = "zk")]
-        AnyMosaic::Zk { proof, .. } => crate::zk::verify_multilinear_zk(
+        AnyMosaic::Zk { proof, zk, .. } => crate::zk::verify_multilinear_zk_with_ctx(
             commitment,
             &r_star,
             v_star,
             &proof.ligerito_proof,
+            Some(zk),
             transcript,
         ),
         #[cfg(not(feature = "zk"))]

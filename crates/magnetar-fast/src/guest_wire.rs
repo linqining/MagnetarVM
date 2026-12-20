@@ -123,6 +123,7 @@ fn write_level_proof(w: &mut WireWriter, lp: &LevelProof) {
         w.write_gf128_slice(row);
     }
     write_merkle_proof(w, &lp.merkle_proof);
+    w.write_u64(lp.pow_nonce);
 }
 
 fn write_ligerito_proof(w: &mut WireWriter, p: &LigeritoProof) {
@@ -633,6 +634,7 @@ fn write_zk_small_vector(w: &mut WireWriter, p: &ZkSmallVectorProof) {
     write_merkle_proof(w, &p.m_merkle);
     w.write_gf128_slice(&p.u_openings);
     write_merkle_proof(w, &p.u_merkle);
+    w.write_u64(p.pow_nonce);
 }
 
 fn write_blinded_product(w: &mut WireWriter, p: &BlindedProductProof) {
@@ -678,7 +680,7 @@ fn write_ligerito_zk_proof(w: &mut WireWriter, p: &LigeritoZkProof) {
     w.write_gf128_slice(&p.yr_u_openings);
     write_merkle_proof(w, &p.yr_u_merkle);
     write_level_proof(w, &p.final_proof);
-    write_zk_small_vector(w, &p.sc_mask_proof);
+    w.write_option(&p.sc_mask_proof, write_zk_small_vector);
 }
 
 fn write_mosaic_zk_shared(w: &mut WireWriter, mp: &MosaicZkSharedProof) {

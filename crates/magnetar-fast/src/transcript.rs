@@ -140,4 +140,87 @@ impl Transcript {
         }
         seen.into_iter().collect()
     }
+
+    /// Compute the PoW hash `SHA-256(state || 0x03 || nonce_le)` and return its leading zero bits.
+    #[inline]
+    pub fn pow_leading_zeros(state: &[u8; 32], nonce: u64) -> u32 {
+        let mut buf = [0u8; 41];
+        buf[..32].copy_from_slice(state);
+        buf[32] = 0x03;
+        buf[33..41].copy_from_slice(&nonce.to_le_bytes());
+        let out = Sha256::digest(&buf);
+        u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros()
+    }
+
+    /// Find a `pow_bits`-bit Fiat-Shamir PoW nonce (parallelized for `pow_bits >= 14`),
+    /// absorb it into the transcript, and return the nonce.
+    pub fn grind_pow(&mut self, pow_bits: u32) -> u64 {
+        if pow_bits == 0 {
+            self.absorb_u64(b"pow-nonce", 0);
+            return 0;
+        }
+        assert!(pow_bits <= 32, "pow_bits must be <= 32");
+        let state = self.state;
+        let nonce = if pow_bits >= 14 {
+            use rayon::prelude::*;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            const CHUNK: u64 = 16_384;
+            let mut base = 0u64;
+            let waves = rayon::current_num_threads().max(1) as u64 * 4;
+            let found_flag = AtomicBool::new(false);
+            loop {
+                if let Some(found) = (0..waves).into_par_iter().find_map_any(|w| {
+                    let mut buf = [0u8; 41];
+                    buf[..32].copy_from_slice(&state);
+                    buf[32] = 0x03;
+                    let start = base.wrapping_add(w.wrapping_mul(CHUNK));
+                    for off in 0..CHUNK {
+                        if (off & 0xff) == 0 && found_flag.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let cand = start.wrapping_add(off);
+                        buf[33..41].copy_from_slice(&cand.to_le_bytes());
+                        let out = Sha256::digest(&buf);
+                        if u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros()
+                            >= pow_bits
+                        {
+                            found_flag.store(true, Ordering::Relaxed);
+                            return Some(cand);
+                        }
+                    }
+                    None
+                }) {
+                    break found;
+                }
+                base = base.wrapping_add(waves.wrapping_mul(CHUNK));
+            }
+        } else {
+            let mut buf = [0u8; 41];
+            buf[..32].copy_from_slice(&state);
+            buf[32] = 0x03;
+            let mut cand = 0u64;
+            loop {
+                buf[33..41].copy_from_slice(&cand.to_le_bytes());
+                let out = Sha256::digest(&buf);
+                if u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros() >= pow_bits {
+                    break cand;
+                }
+                cand = cand.wrapping_add(1);
+            }
+        };
+        self.absorb_u64(b"pow-nonce", nonce);
+        nonce
+    }
+
+    /// Verify a `pow_bits`-bit Fiat-Shamir PoW nonce and absorb it into the transcript.
+    pub fn verify_pow(&mut self, nonce: u64, pow_bits: u32) -> bool {
+        if pow_bits > 32 {
+            return false;
+        }
+        if pow_bits > 0 && Self::pow_leading_zeros(&self.state, nonce) < pow_bits {
+            return false;
+        }
+        self.absorb_u64(b"pow-nonce", nonce);
+        true
+    }
 }

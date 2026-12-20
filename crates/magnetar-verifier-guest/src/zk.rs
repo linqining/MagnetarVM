@@ -51,8 +51,9 @@ use crate::{GuestGf128, GuestSha256, GuestTranscript};
 pub const LIGERITO_ZK_BLIND_ROWS: usize = 256;
 pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 11;
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
-pub const ZK_SMALL_LOG_INV_RATE: usize = 2;
-pub const ZK_SMALL_QUERIES_120BIT: usize = 195;
+pub const ZK_SMALL_LOG_INV_RATE: usize = 3;
+pub const ZK_SMALL_POW_BITS: u32 = 20;
+pub const ZK_SMALL_QUERIES_120BIT: usize = 136;
 
 // ============================================================================
 // Proof Types
@@ -69,10 +70,10 @@ pub struct GuestZkSumcheckProof {
 pub(crate) const fn zk_small_dims(log_m: usize) -> (usize, usize, usize) {
     if log_m <= 9 {
         (9, 8, 0)
-    } else if log_m <= 12 {
-        (9, 8, log_m - 8)
-    } else {
+    } else if log_m <= 13 {
         (10, 9, log_m - 9)
+    } else {
+        (11, 10, log_m - 10)
     }
 }
 
@@ -93,6 +94,7 @@ pub struct GuestZkSmallVectorProof {
     pub m_merkle: GuestPrunedMerkleProof,
     pub u_openings: Vec<GuestGf128>,
     pub u_merkle: GuestPrunedMerkleProof,
+    pub pow_nonce: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +112,7 @@ pub struct GuestLigeritoZkProof {
     pub sc_mask_log_m: usize,
     pub col_eval_sc: GuestZkSumcheckProof,
     pub step_sumchecks: Vec<GuestZkSumcheckProof>,
-    pub sc_mask_proof: GuestZkSmallVectorProof,
+    pub sc_mask_proof: Option<GuestZkSmallVectorProof>,
     pub initial_proof: GuestLevelProof,
     pub initial_s: GuestGf128,
     pub recursive_commitments: Vec<Hash>,
@@ -407,6 +409,9 @@ fn verify_weighted_2d(
         (masked_final + lambda_g * sc.g_sum, zeta, eta, r_c, Some((sc, rho, lambda_g)))
     };
 
+    if !transcript.verify_pow(proof.pow_nonce, ZK_SMALL_POW_BITS) {
+        return Err("ZkSmallVectorPcs invalid PoW nonce");
+    }
     let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
     if proof.m_openings.len() != queries.len() * k || proof.u_openings.len() != queries.len() * u_row_len {
         return Err("ZkSmallVectorPcs query opening count mismatch");
@@ -1134,6 +1139,31 @@ impl<'a> GuestZkVerifierCtx<'a> {
         Ok(self.push_blinded(p.c_blind, off + 5))
     }
 
+    pub(crate) fn alloc_rand_slots(&mut self, count: usize) -> Result<usize, &'static str> {
+        self.alloc_rand(count)
+    }
+
+    pub(crate) fn push_shifted_linear_claim(
+        &mut self,
+        base_slot: usize,
+        claim: &GuestZkSmallLinearClaim,
+    ) {
+        let start = self.arena_slots.len() as u32;
+        let mut len = 0u32;
+        for (i, &w) in claim.weights.iter().enumerate() {
+            if !w.is_zero() {
+                self.arena_slots.push((base_slot + claim.offset + i) as u32);
+                self.arena_weights.push(w);
+                len += 1;
+            }
+        }
+        self.claims.push(ZkLin {
+            pub_offset: claim.value,
+            start,
+            len,
+        });
+    }
+
     #[inline(never)]
     pub(crate) fn finish(
         &self,
@@ -1168,13 +1198,15 @@ pub fn ligerito_config_for_log_size_zk(log_size: usize) -> Result<GuestLigeritoC
     }
     let initial_k = if log_size >= 24 {
         6
+    } else if log_size == 23 {
+        4
     } else if log_size >= 14 {
-        5
+        3
     } else {
         log_size - 9
     };
     let initial_log_m = log_size - initial_k;
-    let target_last = if initial_log_m <= 12 { 8 } else { 10 };
+    let target_last = if initial_log_m <= 16 { 8 } else { 10 };
 
     let mut log_dims = Vec::new();
     let mut ks = Vec::new();
@@ -1232,6 +1264,18 @@ pub fn verify_multilinear_zk(
     proof: &GuestLigeritoZkProof,
     transcript: &mut GuestTranscript,
 ) -> Result<(), &'static str> {
+    verify_multilinear_zk_with_ctx(commitment, point, value, proof, None, transcript)
+}
+
+#[inline(never)]
+pub(crate) fn verify_multilinear_zk_with_ctx(
+    commitment: &GuestLigeritoCommitment,
+    point: &[GuestGf128],
+    value: GuestGf128,
+    proof: &GuestLigeritoZkProof,
+    zk: Option<&mut GuestZkVerifierCtx<'_>>,
+    transcript: &mut GuestTranscript,
+) -> Result<(), &'static str> {
     if !(LIGERITO_ZK_MIN_LOG_SIZE..=LIGERITO_MAX_LOG_SIZE).contains(&commitment.log_size) {
         return Err("ZK commitment log_size out of range");
     }
@@ -1244,7 +1288,7 @@ pub fn verify_multilinear_zk(
         commitment,
         point,
         value,
-        crate::ligerito::AnyLigeritoProof::Zk(proof),
+        crate::ligerito::AnyLigeritoProof::Zk { proof, zk },
         transcript,
     )
 }
@@ -1289,16 +1333,16 @@ fn guest_zk_aux_budget(
     let n = log_cycles;
     let ram_d = ram_addr_bits / 4;
     let bc_d = bc_addr_bits / 4;
-    let mut rand = 512
-        + (76 + ram_d + bc_d) * n
+    let mut rand = 448
+        + (69 + ram_d + bc_d) * n
         + 3 * (ram_addr_bits + bc_addr_bits)
-        + 3 * (layout.total_log_bits + layout.packed_log_len);
-    let mut prods = 40 + 4 * ram_d + 4 * bc_d;
-    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 8 * l + 32, l + 4) };
+        + 3 * (layout.total_log_bits + 2 * layout.packed_log_len);
+    let mut prods = 32 + 4 * ram_d + 4 * bc_d;
+    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 4 * l + 24, l + 3) };
     if let Some(ml) = coproc.muldiv_log_rows {
         let (r0, p0) = gp_cost(n);
         let (r1, p1) = gp_cost(ml);
-        rand += r0 + r1 + 4 * ml + 224;
+        rand += r0 + r1 + 4 * ml + 160;
         prods += p0 + p1 + 4;
     }
     let mut any_coproc = false;
@@ -1318,7 +1362,7 @@ fn guest_zk_aux_budget(
             any_coproc = true;
             let (ri, pi) = gp_cost(pl + in_b);
             let (ro, po) = gp_cost(pl + out_b);
-            rand += ri + ro + 4 * pl + 320;
+            rand += ri + ro + 4 * pl + 192;
             prods += pi + po + 6;
         }
     }

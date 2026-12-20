@@ -496,15 +496,15 @@ pub fn zk_aux_budget(
     let ram_d = ram_addr_bits / 4;
     let bc_d = bc_addr_bits / 4;
 
-    // Base non-GP cost (VirtualSpartan + RegTwist/Idx + RamTwist/AB + Routers + Shout + RomOpen + DeltaLink + Mosaic):
-    // Exact per-n sumcheck mask coefficient is (69 + ram_d + bc_d); use (76 + ram_d + bc_d) for headroom.
-    let mut rand = 512
-        + (76 + ram_d + bc_d) * n
+    // Base non-GP cost (VirtualSpartan + RegTwist/Idx + RamTwist/AB + Routers + Shout + RomOpen + DeltaLink + Mosaic + shared Ligerito sc_mask):
+    // Exact per-n sumcheck mask coefficient is (69 + ram_d + bc_d).
+    let mut rand = 448
+        + (69 + ram_d + bc_d) * n
         + 3 * (ram_addr_bits + bc_addr_bits)
-        + 3 * (layout.total_log_bits + layout.packed_log_len);
-    let mut prods = 40 + 4 * ram_d + 4 * bc_d;
+        + 3 * (layout.total_log_bits + 2 * layout.packed_log_len);
+    let mut prods = 32 + 4 * ram_d + 4 * bc_d;
 
-    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 8 * l + 32, l + 4) };
+    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 4 * l + 24, l + 3) };
 
     if let Some(ml) = coproc.muldiv_log_rows {
         let (r, p) = gp_cost(n);
@@ -513,7 +513,7 @@ pub fn zk_aux_budget(
         let (r, p) = gp_cost(ml);
         rand += r;
         prods += p;
-        rand += 4 * ml + 224;
+        rand += 4 * ml + 160;
         prods += 4;
     }
     for (opt_l, in_b, out_b) in [
@@ -535,7 +535,7 @@ pub fn zk_aux_budget(
             let (r, p) = gp_cost(pl + out_b);
             rand += r;
             prods += p;
-            rand += 4 * pl + 320;
+            rand += 4 * pl + 192;
             prods += 6;
         }
     }

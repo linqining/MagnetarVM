@@ -72,6 +72,27 @@ impl GuestTranscript {
         }
         seen
     }
+
+    /// Verify a `pow_bits`-bit Fiat-Shamir PoW nonce (`SHA-256(state || 0x03 || nonce_le)`)
+    /// and absorb it into the transcript, matching `magnetar_fast::transcript::Transcript::verify_pow`.
+    pub fn verify_pow(&mut self, nonce: u64, pow_bits: u32) -> bool {
+        if pow_bits > 32 {
+            return false;
+        }
+        if pow_bits > 0 {
+            let mut h = crate::GuestSha256::new();
+            h.update(&self.state);
+            h.update(&[0x03]);
+            h.update(&nonce.to_le_bytes());
+            let out = h.finalize();
+            let word = u32::from_be_bytes([out[0], out[1], out[2], out[3]]);
+            if word.leading_zeros() < pow_bits {
+                return false;
+            }
+        }
+        self.absorb_u64(b"pow-nonce", nonce);
+        true
+    }
 }
 
 /// Compact sum-check round polynomial storing `[c_0, c_2, ..., c_d]` (`c_1 = claim + sum c_{>=2}`).

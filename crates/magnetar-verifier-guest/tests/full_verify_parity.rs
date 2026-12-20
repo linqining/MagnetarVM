@@ -667,6 +667,7 @@ fn to_guest_level(l: &LevelProof) -> GuestLevelProof {
     GuestLevelProof {
         opened_rows: l.opened_rows.iter().map(|r| to_guest_vec(r)).collect(),
         merkle_proof: to_guest_merkle(&l.merkle_proof),
+        pow_nonce: l.pow_nonce,
     }
 }
 
@@ -686,6 +687,7 @@ fn to_guest_small_vec(p: &ZkSmallVectorProof) -> GuestZkSmallVectorProof {
         m_merkle: to_guest_merkle(&p.m_merkle),
         u_openings: to_guest_vec(&p.u_openings),
         u_merkle: to_guest_merkle(&p.u_merkle),
+        pow_nonce: p.pow_nonce,
     }
 }
 
@@ -703,7 +705,7 @@ fn to_guest_ligerito_zk(p: &LigeritoZkProof) -> GuestLigeritoZkProof {
         sc_mask_log_m: p.sc_mask_log_m,
         col_eval_sc: to_guest_zk_sc(&p.col_eval_sc),
         step_sumchecks: p.step_sumchecks.iter().map(to_guest_zk_sc).collect(),
-        sc_mask_proof: to_guest_small_vec(&p.sc_mask_proof),
+        sc_mask_proof: p.sc_mask_proof.as_ref().map(to_guest_small_vec),
         initial_proof: to_guest_level(&p.initial_proof),
         initial_s: GuestGf128::from_u128(p.initial_s.0),
         recursive_commitments: p.recursive_commitments.clone(),
@@ -735,6 +737,7 @@ fn to_guest_magnetar_zk(p: &MagnetarZkProof) -> GuestMagnetarZkProof {
         merkle_proof: PrunedMerkleProof {
             siblings: Vec::new(),
         },
+        pow_nonce: 0,
     };
     let dummy_mosaic = MosaicProof {
         batch_sumcheck: SumcheckProof { rounds: Vec::new() },
