@@ -24,6 +24,18 @@ pub struct ZkRng {
     buf_pos: usize,
 }
 
+impl Drop for ZkRng {
+    fn drop(&mut self) {
+        for b in &mut self.key {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        for b in &mut self.buf {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        unsafe { core::ptr::write_volatile(&mut self.counter, 0) };
+    }
+}
+
 impl ZkRng {
     /// Seed a fresh CSPRNG from OS randomness (`/dev/urandom` on Unix).
     pub fn from_os() -> Self {

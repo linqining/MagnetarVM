@@ -1415,7 +1415,7 @@ pub struct LigeritoZkProof {
     pub sc_mask_proof: Option<ZkSmallVectorProof>,
 }
 
-/// Commit to a zero-knowledge multilinear polynomial `poly` (`2^log_size`, `log_size >= 10`)
+/// Commit to a zero-knowledge multilinear polynomial `poly` (`2^log_size`, `log_size >= 11`)
 /// whose tail `LIGERITO_ZK_BLIND_ROWS * n_0` elements are uniform random blinding words.
 pub fn commit_zk(poly: &[Gf128]) -> Result<LigeritoProverState, LigeritoError> {
     commit_zk_with_threshold(poly, LIGERITO_STREAMING_THRESHOLD_ELEMS)

@@ -339,7 +339,7 @@ impl DistributedCoordinator {
     pub fn load_checkpoint(path: &Path) -> Result<Self, SdkError> {
         let bytes =
             fs::read(path).map_err(|_| SdkError::Verify("failed to read checkpoint file"))?;
-        let state: CoordinatorCheckpoint = bincode::deserialize(&bytes)?;
+        let state: CoordinatorCheckpoint = crate::bincode_deserialize_limited(&bytes)?;
         Ok(Self { state })
     }
 

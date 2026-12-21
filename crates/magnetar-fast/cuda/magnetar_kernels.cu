@@ -1,4 +1,4 @@
-// MagnetarVM CUDA acceleration kernels for RTX 4060 / RTX 5090 (SM 8.0+).
+// MagnetarVM CUDA acceleration kernels for RTX 4060 / RTX 5090 (SM 7.5+).
 //
 // Primary binary field: GF(2^128) = F_2[X] / (X^128 + X^7 + X^2 + X + 1)
 // Representation: little-endian (lo, hi) = uint2/ulonglong2, matching Rust `Gf128(u128)`.
@@ -685,26 +685,6 @@ extern "C" __global__ void fold_lsb_kernel(
     Gf128 v0 = src[2 * i];
     Gf128 v1 = src[2 * i + 1];
     dst[i] = gf128_add(v0, gf128_mul(r, gf128_add(v0, v1)));
-}
-
-// Fast block-uniform fold using shared-memory nibble table for challenge `r`!
-// Every thread in the block shares the exact same `r`, so `gf128_mul_tbl16` is 2x-3x faster.
-extern "C" __global__ void fold_lsb_fast_kernel(
-    const Gf128* __restrict__ src,
-    Gf128* __restrict__ dst,
-    Gf128 r,
-    uint64_t half
-) {
-    __shared__ Gf128 s_tbl[16];
-    if (threadIdx.x == 0) {
-        build_nibble_tbl16(r, s_tbl);
-    }
-    __syncthreads();
-    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= half) return;
-    Gf128 v0 = src[2 * i];
-    Gf128 v1 = src[2 * i + 1];
-    dst[i] = gf128_add(v0, gf128_mul_tbl16(s_tbl, gf128_add(v0, v1)));
 }
 
 // Reduce partial (c0, c2) arrays from `sumcheck_product2_reduce_kernel` into 1 pair on GPU!

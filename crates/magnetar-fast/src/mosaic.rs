@@ -179,7 +179,7 @@ impl MosaicLayout {
     }
 
     /// Zero-knowledge layout reserving `LIGERITO_ZK_BLIND_ROWS * 2^initial_k` unused tail words
-    /// for 120-bit ZK query blinding (`packed_log_len >= 10`).
+    /// for 120-bit ZK query blinding (`packed_log_len >= 11`).
     pub fn from_log_bits_zk(log_bits_list: &[usize]) -> Result<Self, MosaicError> {
         let max_packed_log = LIGERITO_MAX_LOG_SIZE.min((usize::BITS as usize) - 2);
         let base = Self::from_log_bits(log_bits_list)?;
@@ -1694,7 +1694,7 @@ pub fn commit_mosaic_zk(
 ) -> Result<MosaicCommitted, MosaicError> {
     assert_eq!(packed.len(), layout.packed_len());
     if layout.packed_log_len < LIGERITO_ZK_MIN_LOG_SIZE {
-        return Err(MosaicError::Verify("ZK-Mosaic packed_log_len < 10"));
+        return Err(MosaicError::Verify("ZK-Mosaic packed_log_len < 11"));
     }
     let cfg = LigeritoConfig::for_log_size_zk(layout.packed_log_len);
     let blind_words = LIGERITO_ZK_BLIND_ROWS * (1usize << cfg.initial_k);

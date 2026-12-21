@@ -710,9 +710,12 @@ fn read_mem_scrub_zk_proof(r: &mut WireReader<'_>) -> GuestMemScrubZkProof {
     let zk_num_rand_slots = r.read_usize();
     let zk_num_prods = r.read_usize();
     let zk_sc_inits = r.read_gf128_vec();
-    let n_prod = r.read_count(1 << 20);
+    let n_prod = r.read_count_shift(1 << 20, 6);
     let mut zk_products = Vec::with_capacity(n_prod);
     for _ in 0..n_prod {
+        if r.err.is_some() {
+            break;
+        }
         zk_products.push(read_blinded_product_from(r));
     }
     let table = read_mem_table(r);

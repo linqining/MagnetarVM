@@ -304,6 +304,19 @@ impl<'de> Deserialize<'de> for VerifyingKey {
     }
 }
 
+const MAX_DESERIALIZE_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn bincode_deserialize_limited<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, bincode::Error> {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_DESERIALIZE_BYTES)
+        .deserialize(bytes)
+}
+
 impl VerifyingKey {
     /// 32-byte SHA-256 digest of the preprocessed ROM.
     pub fn rom_digest(&self) -> [u8; 32] {
@@ -343,7 +356,7 @@ impl VerifyingKey {
 
     /// Deserialize a verifying key from bytes (`bincode`) and validate its digests.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SdkError> {
-        let vk: Self = bincode::deserialize(bytes)?;
+        let vk: Self = bincode_deserialize_limited(bytes)?;
         if rom_digest(&vk.rom) != vk.rom_digest {
             return Err(SdkError::Verify("verifying key ROM digest mismatch"));
         }
@@ -444,7 +457,7 @@ impl RecursiveVerifyingKey {
 
     /// Deserialize a recursive verifying key from bytes (`bincode`) and validate its digests.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SdkError> {
-        let rvk: Self = bincode::deserialize(bytes)?;
+        let rvk: Self = bincode_deserialize_limited(bytes)?;
         if committed_rom_digest(&rvk.verifier_rom_hdr) != rvk.verifier_rom_digest {
             return Err(SdkError::Verify(
                 "recursive verifying key ROM digest mismatch",
@@ -565,7 +578,7 @@ impl ContinuationVerifyingKey {
 
     /// Deserialize a continuation verifying key from bytes (`bincode`) and validate its digests.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SdkError> {
-        let cvk: Self = bincode::deserialize(bytes)?;
+        let cvk: Self = bincode_deserialize_limited(bytes)?;
         if committed_rom_digest(&cvk.join_verifier_rom_hdr) != cvk.join_verifier_rom_digest {
             return Err(SdkError::Verify(
                 "continuation verifying key join ROM digest mismatch",
@@ -676,7 +689,7 @@ impl ComposedProof {
 
     /// Deserialize a composed proof bundle from bytes (`bincode`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SdkError> {
-        Ok(bincode::deserialize(bytes)?)
+        Ok(bincode_deserialize_limited(bytes)?)
     }
 }
 
@@ -818,7 +831,7 @@ impl ProofBundle {
 
     /// Deserialize a proof bundle from bytes (`bincode`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SdkError> {
-        Ok(bincode::deserialize(bytes)?)
+        Ok(bincode_deserialize_limited(bytes)?)
     }
 }
 

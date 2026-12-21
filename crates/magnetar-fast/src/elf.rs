@@ -65,6 +65,12 @@ pub enum ElfError {
     SegmentOverflow { vaddr: u64, memsz: u64 },
     #[error("executable segment cannot be writable without Harvard separation")]
     WritableCodeSegment { vaddr: u64 },
+    #[error("executable segments overlap: [{prev_vaddr:#x}, {prev_end:#x}) and {vaddr:#x}")]
+    OverlappingCodeSegment {
+        prev_vaddr: u64,
+        prev_end: u64,
+        vaddr: u64,
+    },
     #[error("entry point {entry:#x} is outside executable ROM [{rom_base:#x}, {rom_end:#x})")]
     EntryOutOfRom { entry: u64, rom_base: u64, rom_end: u64 },
     #[error("RAM segment [{vaddr:#x}, {end:#x}) does not fit in {ram_addr_bits}-bit word RAM starting at {ram_base:#x} ({ram_bytes} bytes)")]
@@ -401,6 +407,16 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
         return Err(ElfError::NoCodeSegment);
     }
     code_segs.sort_by_key(|s| s.vaddr);
+    for pair in code_segs.windows(2) {
+        let prev_end = pair[0].vaddr.saturating_add(pair[0].data.len() as u64);
+        if prev_end > pair[1].vaddr {
+            return Err(ElfError::OverlappingCodeSegment {
+                prev_vaddr: pair[0].vaddr,
+                prev_end,
+                vaddr: pair[1].vaddr,
+            });
+        }
+    }
 
     let rom_base = code_segs[0].vaddr;
     let rom_end = code_segs
@@ -408,6 +424,19 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
         .map(|s| s.vaddr + s.data.len() as u64)
         .max()
         .unwrap();
+    let rom_span = rom_end - rom_base;
+    // Cap ROM span to a single 16 MiB page before allocating to prevent OOM DoS
+    // from sparse far-apart PF_X segments.
+    const MAX_ROM_SPAN_BYTES: u64 = 1u64 << crate::rv64i::ROM_PAGE_BITS;
+    if rom_span > MAX_ROM_SPAN_BYTES
+        || ((rom_end - 1) >> crate::rv64i::ROM_PAGE_BITS)
+            != (rom_base >> crate::rv64i::ROM_PAGE_BITS)
+    {
+        return Err(ElfError::SegmentOverflow {
+            vaddr: rom_base,
+            memsz: rom_span,
+        });
+    }
     if e_entry < rom_base || e_entry >= rom_end || (e_entry - rom_base) % 2 != 0 {
         return Err(ElfError::EntryOutOfRom {
             entry: e_entry,

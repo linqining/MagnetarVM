@@ -11,8 +11,8 @@
 
 use crate::field::Gf128;
 #[cfg(feature = "cuda")]
-use crate::merkle::Hash;
-use crate::merkle::{MerkleTree, PrunedMerkleProof};
+use crate::merkle::{Hash, PrunedMerkleProof};
+use crate::merkle::MerkleTree;
 use crate::ntt::BinaryRsCode;
 use crate::sumcheck::{RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
@@ -755,11 +755,17 @@ mod cuda_impl {
         if n < 4 || n % 4 != 0 || m < 1024 || rs.log_block > 30 {
             return None;
         }
-        let cols_bytes = n * block * 16;
-        let nodes_bytes = 2 * block * 32;
-        if cols_bytes + nodes_bytes + poly.len() * 16 > 4usize * 1024 * 1024 * 1024 {
+        let cols_bytes = n.checked_mul(block)?.checked_mul(16)?;
+        let nodes_bytes = 2usize.checked_mul(block)?.checked_mul(32)?;
+        let poly_bytes = poly.len().checked_mul(16)?;
+        let total_vram = cols_bytes.checked_add(nodes_bytes)?.checked_add(poly_bytes)?;
+        if total_vram > 4usize * 1024 * 1024 * 1024 {
             return None;
         }
+        let m_u32 = u32::try_from(m).ok()?;
+        let n_u32 = u32::try_from(n).ok()?;
+        let block_u32 = u32::try_from(block).ok()?;
+        let num_cosets_u32 = u32::try_from(num_cosets).ok()?;
 
         let engine = CudaEngine::get()?;
         let mut st = engine.state.lock().ok()?;
@@ -809,10 +815,10 @@ mod cuda_impl {
                 let grid = ((total + block_dim as u64 - 1) / block_dim as u64) as u32;
                 let mut p_in = d_poly_ptr;
                 let mut p_out = d_cols_ptr;
-                let mut m_arg = m as u32;
-                let mut n_arg = n as u32;
-                let mut b_arg = block as u32;
-                let mut cs_arg = num_cosets as u32;
+                let mut m_arg = m_u32;
+                let mut n_arg = n_u32;
+                let mut b_arg = block_u32;
+                let mut cs_arg = num_cosets_u32;
                 let mut rm_arg = row_mask;
                 let mut params: [*mut c_void; 7] = [
                     &mut p_in as *mut _ as *mut c_void,
@@ -1279,11 +1285,17 @@ mod cuda_impl {
             return None;
         }
         // Keep VRAM safe on 8 GiB cards (limit to ~4 GiB for cols + nodes)
-        let cols_bytes = n * block * 16;
-        let nodes_bytes = 2 * block * 32;
-        if cols_bytes + nodes_bytes + poly.len() * 16 > 4usize * 1024 * 1024 * 1024 {
+        let cols_bytes = n.checked_mul(block)?.checked_mul(16)?;
+        let nodes_bytes = 2usize.checked_mul(block)?.checked_mul(32)?;
+        let poly_bytes = poly.len().checked_mul(16)?;
+        let total_vram = cols_bytes.checked_add(nodes_bytes)?.checked_add(poly_bytes)?;
+        if total_vram > 4usize * 1024 * 1024 * 1024 {
             return None;
         }
+        let m_u32 = u32::try_from(m).ok()?;
+        let n_u32 = u32::try_from(n).ok()?;
+        let block_u32 = u32::try_from(block).ok()?;
+        let num_cosets_u32 = u32::try_from(num_cosets).ok()?;
 
         let engine = CudaEngine::get()?;
         let mut st = engine.state.lock().ok()?;
@@ -1338,10 +1350,10 @@ mod cuda_impl {
                 let grid = ((total + block_dim as u64 - 1) / block_dim as u64) as u32;
                 let mut p_in = d_poly_ptr;
                 let mut p_out = d_cols_ptr;
-                let mut m_arg = m as u32;
-                let mut n_arg = n as u32;
-                let mut b_arg = block as u32;
-                let mut cs_arg = num_cosets as u32;
+                let mut m_arg = m_u32;
+                let mut n_arg = n_u32;
+                let mut b_arg = block_u32;
+                let mut cs_arg = num_cosets_u32;
                 let mut rm_arg = row_mask;
                 let mut params: [*mut c_void; 7] = [
                     &mut p_in as *mut _ as *mut c_void,
@@ -1753,12 +1765,11 @@ mod cuda_impl {
                 {
                     return None;
                 }
-                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS
-                    || (st.api.cuMemcpyDtoH_v2)(
-                        pair_host.as_mut_ptr() as *mut c_void,
-                        d_pair_ptr,
-                        32,
-                    ) != CUDA_SUCCESS
+                if (st.api.cuMemcpyDtoH_v2)(
+                    pair_host.as_mut_ptr() as *mut c_void,
+                    d_pair_ptr,
+                    32,
+                ) != CUDA_SUCCESS
                 {
                     return None;
                 }
@@ -2020,12 +2031,11 @@ mod cuda_impl {
                 {
                     return None;
                 }
-                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS
-                    || (st.api.cuMemcpyDtoH_v2)(
-                        triple_host.as_mut_ptr() as *mut c_void,
-                        d_triple_ptr,
-                        48,
-                    ) != CUDA_SUCCESS
+                if (st.api.cuMemcpyDtoH_v2)(
+                    triple_host.as_mut_ptr() as *mut c_void,
+                    d_triple_ptr,
+                    48,
+                ) != CUDA_SUCCESS
                 {
                     return None;
                 }

@@ -1064,7 +1064,7 @@ pub(crate) fn read_sumcheck(r: &mut WireReader<'_>) -> GuestSumcheckProof {
 
 #[inline(never)]
 fn read_merkle_proof(r: &mut WireReader<'_>) -> GuestPrunedMerkleProof {
-    let n = r.read_count(1 << 16);
+    let n = r.read_count_shift(1 << 16, 5);
     r.align_to_8();
     let mut siblings = Vec::with_capacity(n);
     if n > 0 && r.read_bytes_into(siblings.as_mut_ptr() as *mut u8, n * 32) {
@@ -1820,9 +1820,12 @@ pub(crate) fn read_magnetar_zk_proof_from(r: &mut WireReader<'_>) -> crate::zk::
     let zk_num_rand_slots = r.read_usize();
     let zk_num_prods = r.read_usize();
     let sc_masked_inits = r.read_gf128_vec();
-    let n_prod = r.read_count(MAX_VEC_ELEMS);
+    let n_prod = r.read_count_shift(MAX_VEC_ELEMS, 6);
     let mut zk_products = Vec::with_capacity(n_prod);
     for _ in 0..n_prod {
+        if r.err.is_some() {
+            break;
+        }
         zk_products.push(read_blinded_product_from(r));
     }
     let core = read_magnetar_core_from(r);

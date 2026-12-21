@@ -416,6 +416,12 @@ impl Gf128 {
                 return unsafe { product2_sum_disjoint_neon(f0, f1, g0, g1) };
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("pclmulqdq") {
+                return unsafe { product2_sum_disjoint_x86(f0, f1, g0, g1) };
+            }
+        }
         #[allow(unreachable_code)]
         {
             let mut s0 = Self::ZERO;
@@ -1222,6 +1228,63 @@ unsafe fn product2_sum_x86(f: &[Gf128], g: &[Gf128]) -> (Gf128, Gf128) {
             _mm_xor_si128(
                 _mm_clmulepi64_si128(f01v, g01v, 0x01),
                 _mm_clmulepi64_si128(f01v, g01v, 0x10),
+            ),
+        );
+    }
+
+    let lo0: u128 = core::mem::transmute(_mm_xor_si128(s0_z0, _mm_slli_si128(s0_z1, 8)));
+    let hi0: u128 = core::mem::transmute(_mm_xor_si128(s0_z2, _mm_srli_si128(s0_z1, 8)));
+    let lo2: u128 = core::mem::transmute(_mm_xor_si128(s2_z0, _mm_slli_si128(s2_z1, 8)));
+    let hi2: u128 = core::mem::transmute(_mm_xor_si128(s2_z2, _mm_srli_si128(s2_z1, 8)));
+    (Gf128(reduce_gf128(lo0, hi0)), Gf128(reduce_gf128(lo2, hi2)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2")]
+unsafe fn product2_sum_disjoint_x86(
+    f0: &[Gf128],
+    f1: &[Gf128],
+    g0: &[Gf128],
+    g1: &[Gf128],
+) -> (Gf128, Gf128) {
+    use core::arch::x86_64::*;
+    let len = f0.len();
+    let mut s0_z0 = _mm_setzero_si128();
+    let mut s0_z1 = _mm_setzero_si128();
+    let mut s0_z2 = _mm_setzero_si128();
+    let mut s2_z0 = _mm_setzero_si128();
+    let mut s2_z1 = _mm_setzero_si128();
+    let mut s2_z2 = _mm_setzero_si128();
+
+    for i in 0..len {
+        let a0 = f0[i].0;
+        let a1 = f1[i].0;
+        let b0 = g0[i].0;
+        let b1 = g1[i].0;
+        let a01 = a0 ^ a1;
+        let b01 = b0 ^ b1;
+
+        let a0v = _mm_set_epi64x((a0 >> 64) as i64, a0 as i64);
+        let b0v = _mm_set_epi64x((b0 >> 64) as i64, b0 as i64);
+        s0_z0 = _mm_xor_si128(s0_z0, _mm_clmulepi64_si128(a0v, b0v, 0x00));
+        s0_z2 = _mm_xor_si128(s0_z2, _mm_clmulepi64_si128(a0v, b0v, 0x11));
+        s0_z1 = _mm_xor_si128(
+            s0_z1,
+            _mm_xor_si128(
+                _mm_clmulepi64_si128(a0v, b0v, 0x01),
+                _mm_clmulepi64_si128(a0v, b0v, 0x10),
+            ),
+        );
+
+        let a01v = _mm_set_epi64x((a01 >> 64) as i64, a01 as i64);
+        let b01v = _mm_set_epi64x((b01 >> 64) as i64, b01 as i64);
+        s2_z0 = _mm_xor_si128(s2_z0, _mm_clmulepi64_si128(a01v, b01v, 0x00));
+        s2_z2 = _mm_xor_si128(s2_z2, _mm_clmulepi64_si128(a01v, b01v, 0x11));
+        s2_z1 = _mm_xor_si128(
+            s2_z1,
+            _mm_xor_si128(
+                _mm_clmulepi64_si128(a01v, b01v, 0x01),
+                _mm_clmulepi64_si128(a01v, b01v, 0x10),
             ),
         );
     }

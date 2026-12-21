@@ -244,6 +244,9 @@ pub unsafe extern "C" fn wasm_verify_zk(
     proof_len: usize,
     out_digest_ptr: *mut u8,
 ) -> i32 {
+    if rom_ptr.is_null() || ram_ptr.is_null() || proof_ptr.is_null() {
+        return STATUS_BAD_PROOF;
+    }
     let rom_bytes = slice::from_raw_parts(rom_ptr, rom_len);
     let ram_bytes = slice::from_raw_parts(ram_ptr, ram_len);
     let proof_bytes = slice::from_raw_parts(proof_ptr, proof_len);
@@ -278,6 +281,9 @@ pub unsafe extern "C" fn wasm_verify_zk_committed_rom(
     proof_len: usize,
     out_digest_ptr: *mut u8,
 ) -> i32 {
+    if rom_hdr_ptr.is_null() || ram_ptr.is_null() || proof_ptr.is_null() {
+        return STATUS_BAD_PROOF;
+    }
     let rom_hdr_bytes = slice::from_raw_parts(rom_hdr_ptr, rom_hdr_len);
     let ram_bytes = slice::from_raw_parts(ram_ptr, ram_len);
     let proof_bytes = slice::from_raw_parts(proof_ptr, proof_len);
@@ -323,6 +329,13 @@ pub unsafe extern "C" fn wasm_verify_recursive_root_zk(
     let mut app_ram_d = [0u8; 32];
     app_rom_d.copy_from_slice(slice::from_raw_parts(expected_app_rom_digest_ptr, 32));
     app_ram_d.copy_from_slice(slice::from_raw_parts(expected_app_ram_digest_ptr, 32));
+    if verifier_rom_hdr_ptr.is_null()
+        || verifier_ram_ptr.is_null()
+        || stmt_ptr.is_null()
+        || proof_ptr.is_null()
+    {
+        return STATUS_BAD_PROOF;
+    }
     let rom_hdr_bytes = slice::from_raw_parts(verifier_rom_hdr_ptr, verifier_rom_hdr_len);
     let ram_bytes = slice::from_raw_parts(verifier_ram_ptr, verifier_ram_len);
     let stmt_bytes = slice::from_raw_parts(stmt_ptr, stmt_len);
@@ -388,6 +401,13 @@ pub unsafe extern "C" fn wasm_verify_continuation_root_zk(
     leaf_ram_d.copy_from_slice(slice::from_raw_parts(leaf_ram_digest_ptr, 32));
     app_rom_d.copy_from_slice(slice::from_raw_parts(expected_app_rom_digest_ptr, 32));
     app_ram_d.copy_from_slice(slice::from_raw_parts(expected_app_ram_digest_ptr, 32));
+    if join_rom_hdr_ptr.is_null()
+        || join_ram_ptr.is_null()
+        || stmt_ptr.is_null()
+        || proof_ptr.is_null()
+    {
+        return STATUS_BAD_PROOF;
+    }
     let rom_hdr_bytes = slice::from_raw_parts(join_rom_hdr_ptr, join_rom_hdr_len);
     let ram_bytes = slice::from_raw_parts(join_ram_ptr, join_ram_len);
     let stmt_bytes = slice::from_raw_parts(stmt_ptr, stmt_len);

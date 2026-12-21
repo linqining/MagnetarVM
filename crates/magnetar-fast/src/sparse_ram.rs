@@ -133,7 +133,10 @@ impl SparseInitialRam {
 
     /// Validate strictly ascending, unique non-zero invariant (used by verifier).
     pub fn validate(&self, ram_addr_bits: usize) -> Result<(), &'static str> {
-        let limit = 1u64 << ram_addr_bits;
+        let limit = u32::try_from(ram_addr_bits)
+            .ok()
+            .and_then(|b| 1u64.checked_shl(b))
+            .ok_or("ram_addr_bits must be <= 63")?;
         let mut prev: Option<u32> = None;
         for &(idx, w) in &self.entries {
             if w == 0 {

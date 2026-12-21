@@ -517,6 +517,24 @@ impl PreprocessedRom {
         if self.halt_mpc == self.trap_mpc {
             return Err("halt_mpc must differ from trap_mpc");
         }
+        for e in &self.entries {
+            if (e.rs1 as usize) >= NUM_VIRTUAL_REGS
+                || (e.rs2 as usize) >= NUM_VIRTUAL_REGS
+                || (e.rd as usize) >= NUM_VIRTUAL_REGS
+            {
+                return Err("rom entry register index out of bounds");
+            }
+        }
+        for &code in &self.dma_ops {
+            if let Some((tag, is_out, beat)) = decode_dma_op(code) {
+                if tag != TAG_HINT {
+                    let limit = if is_out { 32u8 } else { 66u8 };
+                    if beat >= limit {
+                        return Err("dma_op beat index out of bounds");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3270,7 +3288,10 @@ fn execute_window_core(
                     _ => Some(0),
                 }
             } else if !is_out {
-                dma_in_buf[beat as usize] = r_old;
+                let slot = dma_in_buf
+                    .get_mut(beat as usize)
+                    .ok_or(Rv64Error::Trap(cur_mpc))?;
+                *slot = r_old;
                 match (tag, beat) {
                     (TAG_SHA256, 11) => {
                         let ev = Sha256Event::eval(
@@ -3350,7 +3371,11 @@ fn execute_window_core(
                 }
                 None
             } else {
-                Some(dma_out_buf[beat as usize])
+                Some(
+                    *dma_out_buf
+                        .get(beat as usize)
+                        .ok_or(Rv64Error::Trap(cur_mpc))?,
+                )
             }
         } else {
             None
