@@ -1360,6 +1360,7 @@ fn guest_zk_aux_budget(
         (coproc.blake3_log_rows, 4usize, 3usize),
         (coproc.uint256_log_rows, 4usize, 2usize),
         (coproc.m31_mul8_log_rows, 3usize, 2usize),
+        (coproc.gfb254_mul_log_rows, 3usize, 2usize),
     ] {
         if let Some(pl) = opt_l {
             any_coproc = true;
@@ -1372,7 +1373,7 @@ fn guest_zk_aux_budget(
     if any_coproc {
         let (r, p) = gp_cost(n);
         rand += 2 * r;
-        prods += 2 * p + 18;
+        prods += 2 * p + 20;
     }
     if let Some(mc_l) = coproc.mem_cont_log_rows {
         let (r, p) = gp_cost(mc_l);
@@ -1474,6 +1475,7 @@ pub fn magnetar_mosaic_layout_zk(
         (coproc.blake3_log_rows, GuestCoprocKind::Blake3.row_log_bits()),
         (coproc.uint256_log_rows, GuestCoprocKind::Uint256.row_log_bits()),
         (coproc.m31_mul8_log_rows, GuestCoprocKind::M31Mul8.row_log_bits()),
+        (coproc.gfb254_mul_log_rows, GuestCoprocKind::Gfb254Mul.row_log_bits()),
     ];
     for &(opt, row_bits) in &coproc_specs {
         if let Some(l) = opt {
@@ -3426,8 +3428,8 @@ fn verify_step_precompiles_zk(
         &mut cpu_out,
     )?;
 
-    let mut in_roots = [ZkLin::ZERO; 10];
-    let mut out_roots = [ZkLin::ZERO; 10];
+    let mut in_roots = [ZkLin::ZERO; 11];
+    let mut out_roots = [ZkLin::ZERO; 11];
     let mut nc = 0usize;
     for (opt_cp, opt_cid, kind) in [
         (&pre.sha256_proof, ids.sha256, GuestCoprocKind::Sha256),
@@ -3440,6 +3442,7 @@ fn verify_step_precompiles_zk(
         (&pre.blake3_proof, ids.blake3, GuestCoprocKind::Blake3),
         (&pre.uint256_proof, ids.uint256, GuestCoprocKind::Uint256),
         (&pre.m31_mul8_proof, ids.m31_mul8, GuestCoprocKind::M31Mul8),
+        (&pre.gfb254_mul_proof, ids.gfb254_mul, GuestCoprocKind::Gfb254Mul),
     ] {
         if let (Some(cp), Some(cid)) = (opt_cp.as_ref(), opt_cid) {
             #[cfg(feature = "verifier_core_only")]
@@ -3451,6 +3454,7 @@ fn verify_step_precompiles_zk(
                     | GuestCoprocKind::Blake3
                     | GuestCoprocKind::Uint256
                     | GuestCoprocKind::M31Mul8
+                    | GuestCoprocKind::Gfb254Mul
             ) {
                 return Err("coproc disabled in core-only verifier");
             }
@@ -3541,6 +3545,7 @@ fn check_zk_proof_config(
             || pre.blake3_proof.is_some() != p_cfg.blake3
             || pre.uint256_proof.is_some() != p_cfg.uint256
             || pre.m31_mul8_proof.is_some() != p_cfg.m31_mul8
+            || pre.gfb254_mul_proof.is_some() != p_cfg.gfb254_mul
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
@@ -3589,6 +3594,10 @@ fn check_zk_proof_config(
             .precompiles
             .as_ref()
             .and_then(|p| p.m31_mul8_proof.as_ref().map(|c| c.log_rows)),
+        gfb254_mul_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.gfb254_mul_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     })
 }

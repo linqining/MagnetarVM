@@ -16,6 +16,7 @@ pub const SYS_BLAKE3_COMPRESS: usize = 0x0108;
 pub const SYS_UINT256_MODMUL: usize = 0x0109;
 pub const SYS_VERIFY_DEFERRED: usize = 0x010A;
 pub const SYS_M31_MUL8: usize = 0x010B;
+pub const SYS_GFB254_MUL: usize = 0x010C;
 
 #[cfg(target_arch = "riscv64")]
 #[repr(C, align(8))]
@@ -385,6 +386,69 @@ pub fn sys_m31_mul8_words(out: &mut [u64; 4], a: &[u64; 4], b: &[u64; 4]) {
             let b1 = ((b[k] >> 32) as u32) as u64;
             out[k] = ((a0 * b0) % P) | (((a1 * b1) % P) << 32);
         }
+    }
+}
+
+/// Hardware-accelerated `GF(2^254) = GF(2^127)[u] / (1 + u + u^2)` (`GF(2^127) = GF(2)[z] / (1 + z^63 + z^127)`)
+/// binary extension field multiply (`SYS_GFB254_MUL = 0x010C`).
+///
+/// Multiplies `a = [a0_lo, a0_hi, a1_lo, a1_hi]` by `b = [b0_lo, b0_hi, b1_lo, b1_hi]` in place on `a`.
+#[inline]
+pub fn sys_gfb254_mul(a: &mut [u64; 4], b: &[u64; 4]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a0") a.as_mut_ptr(),
+            in("a1") b.as_ptr(),
+            in("a7") SYS_GFB254_MUL,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        const MASK63: u64 = (1u64 << 63) - 1;
+        const MASK127: u128 = (1u128 << 127) - 1;
+        #[inline]
+        fn clmul64_sw(x: u64, y: u64) -> u128 {
+            let mut acc = 0u128;
+            let mut cur = x as u128;
+            let mut yy = y;
+            while yy != 0 {
+                if (yy & 1) != 0 {
+                    acc ^= cur;
+                }
+                cur <<= 1;
+                yy >>= 1;
+            }
+            acc
+        }
+        #[inline]
+        fn mul127_sw(x0: u64, x1: u64, y0: u64, y1: u64) -> u128 {
+            let lo = clmul64_sw(x0, y0);
+            let hi = clmul64_sw(x1, y1);
+            let mid = clmul64_sw(x0 ^ x1, y0 ^ y1) ^ lo ^ hi;
+            let w_lo = lo ^ (mid << 64);
+            let w_hi = hi ^ (mid >> 64);
+            let h = (w_hi << 1) | (w_lo >> 127);
+            let t0 = (w_lo & MASK127) ^ h ^ ((h << 63) & MASK127);
+            let h2 = h >> 64;
+            (t0 ^ h2 ^ (h2 << 63)) & MASK127
+        }
+        let a0_0 = a[0];
+        let a0_1 = a[1] & MASK63;
+        let a1_0 = a[2];
+        let a1_1 = a[3] & MASK63;
+        let b0_0 = b[0];
+        let b0_1 = b[1] & MASK63;
+        let b1_0 = b[2];
+        let b1_1 = b[3] & MASK63;
+        let t0 = mul127_sw(a0_0, a0_1, b0_0, b0_1);
+        let t1 = mul127_sw(a1_0, a1_1, b1_0, b1_1);
+        let t2 = mul127_sw(a0_0 ^ a1_0, a0_1 ^ a1_1, b0_0 ^ b1_0, b0_1 ^ b1_1);
+        let c0 = t0 ^ t1;
+        let c1 = t2 ^ t0;
+        *a = [c0 as u64, (c0 >> 64) as u64, c1 as u64, (c1 >> 64) as u64];
     }
 }
 

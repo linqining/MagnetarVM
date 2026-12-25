@@ -7,6 +7,7 @@
 
 pub mod blake3;
 pub mod gf128;
+pub mod gfb254;
 pub mod keccak;
 pub mod m31_mul;
 pub mod mul32;
@@ -59,6 +60,8 @@ pub struct PrecompileConfig {
     #[serde(default)]
     pub m31_mul8: bool,
     #[serde(default)]
+    pub gfb254_mul: bool,
+    #[serde(default)]
     pub hint: bool,
 }
 
@@ -76,6 +79,7 @@ impl PrecompileConfig {
             blake3: false,
             uint256: false,
             m31_mul8: false,
+            gfb254_mul: false,
             hint: false,
         }
     }
@@ -93,6 +97,7 @@ impl PrecompileConfig {
             blake3: true,
             uint256: true,
             m31_mul8: true,
+            gfb254_mul: true,
             hint: true,
         }
     }
@@ -109,6 +114,7 @@ impl PrecompileConfig {
             || self.blake3
             || self.uint256
             || self.m31_mul8
+            || self.gfb254_mul
             || self.hint
     }
 
@@ -124,6 +130,7 @@ impl PrecompileConfig {
             || self.blake3
             || self.uint256
             || self.m31_mul8
+            || self.gfb254_mul
     }
 
     /// Detect precompile/syscall IDs (`0x0101..0x0104`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`,
@@ -155,6 +162,7 @@ impl PrecompileConfig {
                 0x0109 => 1 << 8,
                 0x010B => 1 << 9,
                 63 | 64 | 1000 | 1001 | 1002 | 1003 | 1004 | 0x010A => 1 << 10,
+                0x010C => 1 << 11,
                 _ => 0,
             }
         }
@@ -193,6 +201,9 @@ impl PrecompileConfig {
             }
             if (mask & (1 << 10)) != 0 {
                 cfg.hint = true;
+            }
+            if (mask & (1 << 11)) != 0 {
+                cfg.gfb254_mul = true;
             }
         }
 
@@ -591,6 +602,7 @@ pub enum PrecompileKind {
     Blake3 = 7,
     Uint256 = 8,
     M31Mul8 = 9,
+    Gfb254Mul = 10,
 }
 
 /// Wide sparse R1CS row supporting `> 65,535` witness columns (e.g., `UINT256_MODMUL` `2^18` bits).

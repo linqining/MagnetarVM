@@ -21,3 +21,4 @@ pub const SYS_BLAKE3_COMPRESS: u64 = 0x0108;
 pub const SYS_UINT256_MODMUL: u64 = 0x0109;
 pub const SYS_VERIFY_DEFERRED: u64 = 0x010A;
 pub const SYS_M31_MUL8: u64 = 0x010B;
+pub const SYS_GFB254_MUL: u64 = 0x010C;

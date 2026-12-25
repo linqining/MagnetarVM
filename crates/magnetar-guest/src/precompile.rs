@@ -1,8 +1,9 @@
 //! Safe wrappers around MagnetarVM hardware-accelerated cryptographic precompiles.
 
 use crate::syscall::{
-    sys_blake3_compress, sys_gf128_dot16, sys_gf128_mul, sys_keccak_permute, sys_m31_mul8,
-    sys_m31_mul8_words, sys_mul32_8, sys_ntt_bfly8, sys_sha256_compress, sys_uint256_modmul,
+    sys_blake3_compress, sys_gf128_dot16, sys_gf128_mul, sys_gfb254_mul, sys_keccak_permute,
+    sys_m31_mul8, sys_m31_mul8_words, sys_mul32_8, sys_ntt_bfly8, sys_sha256_compress,
+    sys_uint256_modmul,
 };
 
 const SHA256_IV: [u32; 8] = [
@@ -130,6 +131,14 @@ pub fn m31_mul8(out: &mut [u32; 8], a: &[u32; 8], b: &[u32; 8]) {
 #[inline]
 pub fn m31_mul8_words(out: &mut [u64; 4], a: &[u64; 4], b: &[u64; 4]) {
     sys_m31_mul8_words(out, a, b);
+}
+
+/// Multiply two `GF(2^254) = GF(2^127)[u] / (1 + u + u^2)` elements (`[a0_lo, a0_hi, a1_lo, a1_hi]`)
+/// via MagnetarVM's native zero-`s1` `SYS_GFB254_MUL` precompile.
+#[inline]
+pub fn gfb254_mul(mut a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    sys_gfb254_mul(&mut a, &b);
+    a
 }
 
 /// Compute 256-bit unsigned modular multiplication `(a * b) mod m` (4 x `u64` LE limbs)

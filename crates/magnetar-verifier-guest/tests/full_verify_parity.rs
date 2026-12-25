@@ -2161,6 +2161,116 @@ fn m31_mul8_nonzk_and_zk_guest_parity() {
 }
 
 #[test]
+fn gfb254_mul_nonzk_and_zk_guest_parity() {
+    use magnetar_fast::precompile::gfb254::Gfb254MulEvent;
+    use magnetar_spec::syscall::SYS_GFB254_MUL;
+
+    let rom_base = 0x1000u64;
+    let ram_base = 0x1000_0000u64;
+
+    let a: [u64; 4] = [
+        0xB641_2F20_326B_8675,
+        0x657C_B9F7_9AE2_9894,
+        0x3932_450F_F66D_D010,
+        0x14C6_F62C_B2E3_915E,
+    ];
+    let b: [u64; 4] = [
+        0x5FAD_CA04_023D_C896,
+        0x7635_22AD_A043_00F1,
+        0x206E_4C1E_9E07_345A,
+        0x4F69_A66A_2381_CA6D,
+    ];
+    let expected = Gfb254MulEvent::eval(1, a, b).c;
+
+    let mut init_pairs = Vec::new();
+    for k in 0..4usize {
+        init_pairs.push((k as u32, a[k]));
+        init_pairs.push(((4 + k) as u32, b[k]));
+    }
+    let init = SparseInitialRam::from_pairs(init_pairs);
+
+    let prog = vec![
+        enc(Op::Lui, 5, 0, 0, ram_base as i64, 0),
+        // SYS_GFB254_MUL(a0=a_in_out=ram+0, a1=b=ram+32)
+        enc(Op::Addi, 10, 5, 0, 0, 0),
+        enc(Op::Addi, 11, 5, 0, 32, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_GFB254_MUL as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+        // Load out[0..4] words into x6..x9
+        enc(Op::Ld, 6, 5, 0, 0, 0),
+        enc(Op::Ld, 7, 5, 0, 8, 0),
+        enc(Op::Ld, 8, 5, 0, 16, 0),
+        enc(Op::Ld, 9, 5, 0, 24, 0),
+        enc(Op::Addi, 17, 0, 0, SYS_EXIT as i64, 0),
+        enc(Op::Ecall, 0, 0, 0, 0, 0),
+    ];
+    let cfg = MachineConfig {
+        entry: rom_base,
+        rom_base,
+        ram_base,
+        ram_size: 1 << 19,
+        stack_top: ram_base + (1 << 19),
+        max_cycles: 512,
+    };
+    let rom = preprocess_rv64i(&ProgramImage::new(rom_base, prog), &cfg, 16).unwrap();
+    assert!(!rom.uses_muldiv(), "pure RV64I GFB254 guest must NOT activate muldiv");
+    assert!(rom.precompile_cfg.gfb254_mul);
+
+    let trace = execute_compact_sparse(&rom, &init, 512).unwrap();
+    assert_eq!(trace.gfb254_mul_events.len(), 1);
+    for k in 0..4usize {
+        assert_eq!(trace.final_regs[6 + k], expected[k]);
+    }
+
+    let r1cs = build_dual_cpu_r1cs(rom_base, ram_base);
+
+    // Non-ZK host + guest parity + tamper
+    let (proof, _) = prove_magnetar(&rom, trace.clone(), Some(&r1cs)).unwrap();
+    verify_magnetar(&rom, &init, &proof, Some(&r1cs)).unwrap();
+
+    let g_rom = decode_preprocessed_rom(&encode_preprocessed_rom(&rom)).unwrap();
+    let g_ram = decode_sparse_initial_ram(&encode_sparse_initial_ram(&init)).unwrap();
+    let g_proof = decode_magnetar_proof(&encode_magnetar_proof(&proof)).unwrap();
+    verify_magnetar_guest(&g_rom, &g_ram, &g_proof)
+        .expect("guest Non-ZK verifier must accept SYS_GFB254_MUL proof");
+
+    let mut bad = proof.clone();
+    bad.precompiles
+        .as_mut()
+        .unwrap()
+        .gfb254_mul_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_guest(
+        &g_rom,
+        &g_ram,
+        &decode_magnetar_proof(&encode_magnetar_proof(&bad)).unwrap()
+    )
+    .is_err());
+
+    // 120-bit ZK host + guest parity + tamper
+    let mut rng = HostZkRng::from_seed([0x54u8; 32]);
+    let (zk_proof, _) = prove_magnetar_zk(&rom, trace, Some(&r1cs), &mut rng).unwrap();
+    verify_magnetar_zk(&rom, &init, &zk_proof, Some(&r1cs)).unwrap();
+
+    let g_zk_proof = to_guest_magnetar_zk(&zk_proof);
+    verify_magnetar_zk_guest(&g_rom, &g_ram, &g_zk_proof)
+        .expect("guest ZK verifier must accept SYS_GFB254_MUL proof");
+
+    let mut bad_zk = zk_proof.clone();
+    bad_zk
+        .precompiles
+        .as_mut()
+        .unwrap()
+        .gfb254_mul_proof
+        .as_mut()
+        .unwrap()
+        .row_w_eval += Gf128::ONE;
+    assert!(verify_magnetar_zk_guest(&g_rom, &g_ram, &to_guest_magnetar_zk(&bad_zk)).is_err());
+}
+
+#[test]
 fn phase_a_security_audit_regressions() {
     use magnetar_fast::continuation::{prove_segmented_with_hints, verify_segmented};
     use magnetar_fast::magnetar::CommittedRom;

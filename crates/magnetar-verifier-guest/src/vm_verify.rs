@@ -71,6 +71,7 @@ pub struct GuestCoprocLayout {
     pub blake3_log_rows: Option<usize>,
     pub uint256_log_rows: Option<usize>,
     pub m31_mul8_log_rows: Option<usize>,
+    pub gfb254_mul_log_rows: Option<usize>,
     pub mem_cont_log_rows: Option<usize>,
 }
 
@@ -154,6 +155,9 @@ pub fn rom_digest(rom: &GuestPreprocessedRom) -> [u8; 32] {
     }
     if rom.precompile_cfg.m31_mul8 {
         h.update(b"ext-m31-mul8");
+    }
+    if rom.precompile_cfg.gfb254_mul {
+        h.update(b"ext-gfb254-mul");
     }
     h.finalize()
 }
@@ -330,6 +334,9 @@ pub fn committed_rom_digest(hdr: &GuestCommittedRomHeader) -> [u8; 32] {
     if hdr.precompile_cfg.m31_mul8 {
         h.update(b"ext-m31-mul8");
     }
+    if hdr.precompile_cfg.gfb254_mul {
+        h.update(b"ext-gfb254-mul");
+    }
     h.update(&[hdr.uses_muldiv as u8]);
     h.update(&(hdr.rom_commitment.log_size as u64).to_le_bytes());
     h.update(&hdr.rom_commitment.root);
@@ -407,6 +414,7 @@ pub fn magnetar_mosaic_layout(
         coproc.blake3_log_rows,
         coproc.uint256_log_rows,
         coproc.m31_mul8_log_rows,
+        coproc.gfb254_mul_log_rows,
     ] {
         if let Some(l) = opt {
             if l < 4 || l > MAX_LOG_CYCLES {
@@ -471,6 +479,9 @@ pub fn magnetar_mosaic_layout(
     if let Some(l) = coproc.m31_mul8_log_rows {
         log_bits.push(l + GuestCoprocKind::M31Mul8.row_log_bits());
     }
+    if let Some(l) = coproc.gfb254_mul_log_rows {
+        log_bits.push(l + GuestCoprocKind::Gfb254Mul.row_log_bits());
+    }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
         for _ in 0..ram_d {
@@ -498,6 +509,7 @@ pub(crate) struct CompIds {
     pub(crate) blake3: Option<usize>,
     pub(crate) uint256: Option<usize>,
     pub(crate) m31_mul8: Option<usize>,
+    pub(crate) gfb254_mul: Option<usize>,
     pub(crate) mem_words: Option<usize>,
     pub(crate) mem_oh_base: Option<usize>,
 }
@@ -522,6 +534,7 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
     let blake3 = coproc.blake3_log_rows.map(|_| alloc());
     let uint256 = coproc.uint256_log_rows.map(|_| alloc());
     let m31_mul8 = coproc.m31_mul8_log_rows.map(|_| alloc());
+    let gfb254_mul = coproc.gfb254_mul_log_rows.map(|_| alloc());
     let mem_words = coproc.mem_cont_log_rows.map(|_| alloc());
     let mem_oh_base = coproc.mem_cont_log_rows.map(|_| {
         let base = next;
@@ -541,6 +554,7 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
         blake3,
         uint256,
         m31_mul8,
+        gfb254_mul,
         mem_words,
         mem_oh_base,
     }
@@ -572,6 +586,7 @@ pub(crate) fn init_magnetar_transcript(
         (b"blake3-log-rows".as_slice(), coproc.blake3_log_rows, false),
         (b"uint256-log-rows".as_slice(), coproc.uint256_log_rows, false),
         (b"m31-mul8-log-rows".as_slice(), coproc.m31_mul8_log_rows, false),
+        (b"gfb254-mul-log-rows".as_slice(), coproc.gfb254_mul_log_rows, false),
         (b"mem-cont-log-rows".as_slice(), coproc.mem_cont_log_rows, true),
     ] {
         if let Some(v) = opt {
@@ -2403,6 +2418,7 @@ fn verify_cpu_precompile_step(
         (GuestCoprocKind::Blake3, &pre.blake3_proof, ids.blake3),
         (GuestCoprocKind::Uint256, &pre.uint256_proof, ids.uint256),
         (GuestCoprocKind::M31Mul8, &pre.m31_mul8_proof, ids.m31_mul8),
+        (GuestCoprocKind::Gfb254Mul, &pre.gfb254_mul_proof, ids.gfb254_mul),
     ] {
         if let (Some(ref cp), Some(cid)) = (cp_opt.as_ref(), cid_opt) {
             #[cfg(feature = "verifier_core_only")]
@@ -2414,6 +2430,7 @@ fn verify_cpu_precompile_step(
                     | GuestCoprocKind::Blake3
                     | GuestCoprocKind::Uint256
                     | GuestCoprocKind::M31Mul8
+                    | GuestCoprocKind::Gfb254Mul
             ) {
                 return Err("coproc disabled in core-only verifier");
             }
@@ -2540,6 +2557,7 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
             || pre.blake3_proof.is_some() != p_cfg.blake3
             || pre.uint256_proof.is_some() != p_cfg.uint256
             || pre.m31_mul8_proof.is_some() != p_cfg.m31_mul8
+            || pre.gfb254_mul_proof.is_some() != p_cfg.gfb254_mul
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
@@ -2588,6 +2606,10 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
             .precompiles
             .as_ref()
             .and_then(|p| p.m31_mul8_proof.as_ref().map(|c| c.log_rows)),
+        gfb254_mul_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.gfb254_mul_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);

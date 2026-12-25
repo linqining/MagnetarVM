@@ -9,8 +9,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bus::{
-    TAG_BLAKE3, TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_KECCAK, TAG_M31_MUL8, TAG_MUL32_8,
-    TAG_NTT_BFLY8, TAG_SHA256, TAG_UINT256,
+    TAG_BLAKE3, TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_GFB254_MUL, TAG_KECCAK,
+    TAG_M31_MUL8, TAG_MUL32_8, TAG_NTT_BFLY8, TAG_SHA256, TAG_UINT256,
 };
 use crate::field::{eq_table, mle_eval, mle_eval_with_eq};
 use crate::GuestGf128;
@@ -1606,6 +1606,7 @@ pub const NTT_BFLY8_ROW_LOG_BITS: usize = 15;
 pub const BLAKE3_ROW_LOG_BITS: usize = 15;
 pub const UINT256_ROW_LOG_BITS: usize = 18;
 pub const M31_MUL8_ROW_LOG_BITS: usize = 15;
+pub const GFB254_MUL_ROW_LOG_BITS: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestCoprocKind {
@@ -1619,6 +1620,7 @@ pub enum GuestCoprocKind {
     Blake3,
     Uint256,
     M31Mul8,
+    Gfb254Mul,
 }
 
 pub enum CoprocMatrixEval {
@@ -1643,6 +1645,7 @@ impl GuestCoprocKind {
             Self::Blake3 => TAG_BLAKE3,
             Self::Uint256 => TAG_UINT256,
             Self::M31Mul8 => TAG_M31_MUL8,
+            Self::Gfb254Mul => TAG_GFB254_MUL,
         }
     }
 
@@ -1658,6 +1661,7 @@ impl GuestCoprocKind {
             Self::Blake3 => BLAKE3_ROW_LOG_BITS,
             Self::Uint256 => UINT256_ROW_LOG_BITS,
             Self::M31Mul8 => M31_MUL8_ROW_LOG_BITS,
+            Self::Gfb254Mul => GFB254_MUL_ROW_LOG_BITS,
         }
     }
 
@@ -1671,6 +1675,7 @@ impl GuestCoprocKind {
             Self::Mul32x8 => MUL32_8_ROW_LOG_BITS,
             Self::NttBfly8 => NTT_BFLY8_ROW_LOG_BITS,
             Self::M31Mul8 => M31_MUL8_ROW_LOG_BITS,
+            Self::Gfb254Mul => GFB254_MUL_ROW_LOG_BITS,
         }
     }
 
@@ -1680,7 +1685,7 @@ impl GuestCoprocKind {
             Self::Keccak => 16,
             Self::NttBfly8 | Self::Blake3 | Self::M31Mul8 => 14,
             Self::Uint256 => 17,
-            Self::Gf128 | Self::Gf128Dot | Self::Gf128Mul16 => 0,
+            Self::Gf128 | Self::Gf128Dot | Self::Gf128Mul16 | Self::Gfb254Mul => 0,
         }
     }
 
@@ -1690,7 +1695,7 @@ impl GuestCoprocKind {
             Self::Keccak => 0,
             Self::Gf128 => 2,
             Self::Gf128Dot => 5,
-            Self::Gf128Mul16 => 4,
+            Self::Gf128Mul16 | Self::Gfb254Mul => 4,
             Self::NttBfly8 => 9,
             Self::Blake3 => 7,
             Self::Uint256 => 10,
@@ -1722,6 +1727,7 @@ impl GuestCoprocKind {
                 | Self::Blake3
                 | Self::Uint256
                 | Self::M31Mul8
+                | Self::Gfb254Mul
         )
     }
 
@@ -1732,13 +1738,13 @@ impl GuestCoprocKind {
             Self::Gf128 => 2,
             Self::Gf128Dot => 7,
             Self::Gf128Mul16 => 6,
-            Self::Mul32x8 | Self::M31Mul8 => 3,
+            Self::Mul32x8 | Self::M31Mul8 | Self::Gfb254Mul => 3,
         }
     }
 
     pub const fn out_log_beats(self) -> usize {
         match self {
-            Self::Sha256 | Self::Uint256 | Self::M31Mul8 => 2,
+            Self::Sha256 | Self::Uint256 | Self::M31Mul8 | Self::Gfb254Mul => 2,
             Self::Keccak | Self::Gf128Mul16 => 5,
             Self::Gf128 | Self::Gf128Dot => 1,
             Self::Mul32x8 | Self::NttBfly8 | Self::Blake3 => 3,
@@ -1874,14 +1880,14 @@ impl GuestCoprocKind {
                     None
                 }
             }
-            (Self::M31Mul8, false) => {
+            (Self::M31Mul8, false) | (Self::Gfb254Mul, false) => {
                 if beat < 8 {
                     Some(2 + beat)
                 } else {
                     None
                 }
             }
-            (Self::M31Mul8, true) => {
+            (Self::M31Mul8, true) | (Self::Gfb254Mul, true) => {
                 if beat < 4 {
                     Some(10 + beat)
                 } else {
@@ -1940,13 +1946,19 @@ impl GuestCoprocKind {
             Self::M31Mul8 => CoprocMatrixEval::Comb(eval_m31_mul8_matrices_comb(
                 r_row_1, r_row_2, alpha, gamma,
             )),
+            #[cfg(not(feature = "verifier_core_only"))]
+            Self::Gfb254Mul => CoprocMatrixEval::Comb(R1csCombResult::from_dense(
+                eval_gfb254_mul_matrices(r_row_1, r_row_2, alpha, gamma),
+                *alpha,
+            )),
             #[cfg(feature = "verifier_core_only")]
             Self::Keccak
             | Self::Mul32x8
             | Self::NttBfly8
             | Self::Blake3
             | Self::Uint256
-            | Self::M31Mul8 => {
+            | Self::M31Mul8
+            | Self::Gfb254Mul => {
                 unreachable!()
             }
         }
@@ -2504,6 +2516,115 @@ pub fn eval_gf128_mul16_matrices(
         fill_128_terms(&mut c_t, 66 + 2 * i);
         acc.push_s2(&a_t, &b_t, &c_t);
     }
+    acc.finish()
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+#[inline]
+const fn gfb127_reduce_karatsuba_guest(p_lo: u128, p_hi: u128, p_mid: u128) -> u128 {
+    const MASK127: u128 = (1u128 << 127) - 1;
+    let mid = p_mid ^ p_lo ^ p_hi;
+    let w_lo = p_lo ^ (mid << 64);
+    let w_hi = p_hi ^ (mid >> 64);
+    let h = (w_hi << 1) | (w_lo >> 127);
+    let t0 = (w_lo & MASK127) ^ h ^ ((h << 63) & MASK127);
+    let h2 = h >> 64;
+    (t0 ^ h2 ^ (h2 << 63)) & MASK127
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+#[inline]
+const fn gfb127_trinomial_bit_coeff_guest(which: usize, bit: usize) -> u128 {
+    let b = 1u128 << bit;
+    match which {
+        0 => gfb127_reduce_karatsuba_guest(b, 0, 0),
+        1 => gfb127_reduce_karatsuba_guest(0, b, 0),
+        _ => gfb127_reduce_karatsuba_guest(0, 0, b),
+    }
+}
+
+#[cfg(not(feature = "verifier_core_only"))]
+#[inline(never)]
+pub fn eval_gfb254_mul_matrices(
+    r_row_1: &[GuestGf128],
+    r_row_2: &[GuestGf128],
+    alpha: &[GuestGf128; 5],
+    gamma: GuestGf128,
+) -> (Vec<GuestGf128>, GuestGf128) {
+    let row_bits = 1usize << GFB254_MUL_ROW_LOG_BITS;
+    let c1 = row_bits as u16;
+    let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u16;
+    let one = GuestGf128::ONE;
+    let mut acc = R1csCombAccum::new(row_bits, row_bits, r_row_1, r_row_2, *alpha, gamma);
+
+    let pack_n = |start_word: usize, n_bits: usize| -> Vec<(u16, GuestGf128)> {
+        let base = start_word * 64;
+        (0..n_bits)
+            .map(|i| ((base + i) as u16, GuestGf128::from_u128(1u128 << i)))
+            .collect()
+    };
+    let concat2 = |x: &[(u16, GuestGf128)], y: &[(u16, GuestGf128)]| -> Vec<(u16, GuestGf128)> {
+        let mut out = Vec::with_capacity(x.len() + y.len());
+        out.extend_from_slice(x);
+        out.extend_from_slice(y);
+        out
+    };
+    let tri_terms = |p_start_word: usize| -> Vec<(u16, GuestGf128)> {
+        let mut out = Vec::with_capacity(384);
+        for which in 0..3 {
+            let base = (p_start_word + 2 * which) * 64;
+            for bit in 0..128 {
+                let coeff = gfb127_trinomial_bit_coeff_guest(which, bit);
+                if coeff != 0 {
+                    out.push(((base + bit) as u16, GuestGf128::from_u128(coeff)));
+                }
+            }
+        }
+        out
+    };
+
+    let a0_lo = pack_n(2, 64);
+    let a0_hi = pack_n(3, 63);
+    let a1_lo = pack_n(4, 64);
+    let a1_hi = pack_n(5, 63);
+
+    let b0_lo = pack_n(6, 64);
+    let b0_hi = pack_n(7, 63);
+    let b1_lo = pack_n(8, 64);
+    let b1_hi = pack_n(9, 63);
+
+    let a01_lo = concat2(&a0_lo, &a1_lo);
+    let a01_hi = concat2(&a0_hi, &a1_hi);
+    let b01_lo = concat2(&b0_lo, &b1_lo);
+    let b01_hi = concat2(&b0_hi, &b1_hi);
+
+    // Rows 0..2: t0
+    acc.push_s2(&a0_lo, &b0_lo, &pack_n(14, 128));
+    acc.push_s2(&a0_hi, &b0_hi, &pack_n(16, 128));
+    acc.push_s2(&concat2(&a0_lo, &a0_hi), &concat2(&b0_lo, &b0_hi), &pack_n(18, 128));
+    // Rows 3..5: t1
+    acc.push_s2(&a1_lo, &b1_lo, &pack_n(20, 128));
+    acc.push_s2(&a1_hi, &b1_hi, &pack_n(22, 128));
+    acc.push_s2(&concat2(&a1_lo, &a1_hi), &concat2(&b1_lo, &b1_hi), &pack_n(24, 128));
+    // Rows 6..8: t2
+    acc.push_s2(&a01_lo, &b01_lo, &pack_n(26, 128));
+    acc.push_s2(&a01_hi, &b01_hi, &pack_n(28, 128));
+    acc.push_s2(&concat2(&a01_lo, &a01_hi), &concat2(&b01_lo, &b01_hi), &pack_n(30, 128));
+
+    // Rows 9..10: c0 = en * (t0 + t1), c1 = en * (t2 + t0)
+    let t0_tri = tri_terms(14);
+    let t1_tri = tri_terms(20);
+    let t2_tri = tri_terms(26);
+    let en_term = [(col_en, one)];
+    acc.push_s2(&en_term, &concat2(&t0_tri, &t1_tri), &pack_n(10, 128));
+    acc.push_s2(&en_term, &concat2(&t2_tri, &t0_tri), &pack_n(12, 128));
+
+    // Rows 11..14: inactive input zeroing
+    let inactive = [(c1, one), (col_en, one)];
+    for w_pair in [2usize, 4, 6, 8] {
+        acc.push_s2(&inactive, &pack_n(w_pair, 128), &[]);
+    }
+
     acc.finish()
 }
 

@@ -5,10 +5,13 @@
 //! by instruction category and ELF `.symtab` function symbol, and estimates
 //! single-shot and segmented proving latency & peak memory.
 
-use crate::bus::{TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_KECCAK, TAG_SHA256};
+use crate::bus::{
+    TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_GFB254_MUL, TAG_KECCAK, TAG_SHA256,
+};
 use crate::elf::ElfSymbol;
 use crate::muldiv::MulDivOp;
 use crate::precompile::gf128::{Gf128DotEvent, Gf128Event, Gf128Mul16Event};
+use crate::precompile::gfb254::Gfb254MulEvent;
 use crate::precompile::keccak::KeccakEvent;
 use crate::precompile::sha256::Sha256Event;
 use crate::rv64i::{
@@ -484,6 +487,10 @@ pub fn profile_execution_sparse(
                             dma_out_buf[2 * k] = ev.c[k][0];
                             dma_out_buf[2 * k + 1] = ev.c[k][1];
                         }
+                    }
+                    (TAG_GFB254_MUL, 7) => {
+                        let ev = Gfb254MulEvent::from_dma_words(r2, &dma_in_buf);
+                        dma_out_buf[0..4].copy_from_slice(&ev.c);
                     }
                     _ => {}
                 }

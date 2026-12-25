@@ -48,13 +48,14 @@
 //!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`, and load/store alignment!
 
 use crate::bus::{
-    TAG_BLAKE3, TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_HINT, TAG_KECCAK, TAG_M31_MUL8,
-    TAG_MUL32_8, TAG_NTT_BFLY8, TAG_SHA256, TAG_UINT256,
+    TAG_BLAKE3, TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_GFB254_MUL, TAG_HINT, TAG_KECCAK,
+    TAG_M31_MUL8, TAG_MUL32_8, TAG_NTT_BFLY8, TAG_SHA256, TAG_UINT256,
 };
 use crate::field::Gf128;
 use crate::muldiv::{MulDivEvent, MulDivOp};
 use crate::precompile::blake3::Blake3Event;
 use crate::precompile::gf128::{Gf128DotEvent, Gf128Event, Gf128Mul16Event};
+use crate::precompile::gfb254::Gfb254MulEvent;
 use crate::precompile::keccak::KeccakEvent;
 use crate::precompile::m31_mul::M31Mul8Event;
 use crate::precompile::mul32::Mul32x8Event;
@@ -65,8 +66,8 @@ use crate::precompile::PrecompileConfig;
 use crate::sparse_ram::{PagedRam, SparseInitialRam};
 use magnetar_spec::syscall::{
     SYS_BLAKE3_COMPRESS, SYS_CLOCK, SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL,
-    SYS_GF128_MUL16, SYS_HINT, SYS_HINT_LEN, SYS_HINT_READ16, SYS_KECCAK_PERMUTE, SYS_M31_MUL8,
-    SYS_MUL32_8, SYS_NTT_BFLY8, SYS_READ, SYS_SHA256_COMPRESS, SYS_UINT256_MODMUL,
+    SYS_GF128_MUL16, SYS_GFB254_MUL, SYS_HINT, SYS_HINT_LEN, SYS_HINT_READ16, SYS_KECCAK_PERMUTE,
+    SYS_M31_MUL8, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_READ, SYS_SHA256_COMPRESS, SYS_UINT256_MODMUL,
     SYS_VERIFY_DEFERRED, SYS_WRITE,
 };
 use magnetar_spec::{MachineConfig, Op, ProgramImage};
@@ -655,7 +656,8 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
             + cfg.ntt_bfly8 as usize
             + cfg.blake3 as usize
             + cfg.uint256 as usize
-            + cfg.m31_mul8 as usize)
+            + cfg.m31_mul8 as usize
+            + cfg.gfb254_mul as usize)
         + if cfg.hint { 16 } else { 0 };
     let sha = if cfg.sha256 { 22 } else { 0 };
     let kec = if cfg.keccak { 77 } else { 0 };
@@ -667,6 +669,7 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
     let blake3 = if cfg.blake3 { 34 } else { 0 };
     let uint256 = if cfg.uint256 { 22 } else { 0 };
     let m31_mul8 = if cfg.m31_mul8 { 18 } else { 0 };
+    let gfb254_mul = if cfg.gfb254_mul { 18 } else { 0 };
     let hint = if cfg.hint { 50 } else { 0 };
     dispatch
         + sha
@@ -679,6 +682,7 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
         + blake3
         + uint256
         + m31_mul8
+        + gfb254_mul
         + hint
 }
 
@@ -2038,7 +2042,8 @@ pub fn preprocess_rv64i_with_precompiles(
                 + precompile_cfg.ntt_bfly8 as usize
                 + precompile_cfg.blake3 as usize
                 + precompile_cfg.uint256 as usize
-                + precompile_cfg.m31_mul8 as usize)
+                + precompile_cfg.m31_mul8 as usize
+                + precompile_cfg.gfb254_mul as usize)
             + if precompile_cfg.hint { 16 } else { 0 };
         let sha_stub_mpc = dispatch_mpc + dispatch_uops as u32;
         let kec_stub_mpc = sha_stub_mpc + if precompile_cfg.sha256 { 22 } else { 0 };
@@ -2051,8 +2056,10 @@ pub fn preprocess_rv64i_with_precompiles(
         let blake3_stub_mpc = ntt_bfly8_stub_mpc + if precompile_cfg.ntt_bfly8 { 31 } else { 0 };
         let uint256_stub_mpc = blake3_stub_mpc + if precompile_cfg.blake3 { 34 } else { 0 };
         let m31_mul8_stub_mpc = uint256_stub_mpc + if precompile_cfg.uint256 { 22 } else { 0 };
-        let hint_read16_stub_mpc =
+        let gfb254_mul_stub_mpc =
             m31_mul8_stub_mpc + if precompile_cfg.m31_mul8 { 18 } else { 0 };
+        let hint_read16_stub_mpc =
+            gfb254_mul_stub_mpc + if precompile_cfg.gfb254_mul { 18 } else { 0 };
         let hint_read_stub_mpc = hint_read16_stub_mpc + 33;
         let hint_len_stub_mpc = hint_read_stub_mpc + 2;
         let commit_stub_mpc = hint_len_stub_mpc + 2;
@@ -2194,6 +2201,17 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(m + 1, m + 2, m31_mul8_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        if precompile_cfg.gfb254_mul {
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_GFB254_MUL, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, gfb254_mul_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
             );
             m += 2;
@@ -2432,6 +2450,15 @@ pub fn preprocess_rv64i_with_precompiles(
                 m31_mul8_stub_mpc,
                 TAG_M31_MUL8,
                 &[(11, 4), (12, 4)],
+                4,
+            );
+        }
+        if precompile_cfg.gfb254_mul {
+            emit_dma_block(
+                &mut push_stub,
+                gfb254_mul_stub_mpc,
+                TAG_GFB254_MUL,
+                &[(10, 4), (11, 4)],
                 4,
             );
         }
@@ -2831,6 +2858,8 @@ pub struct CompactTrace {
     pub uint256_events: Vec<Uint256Event>,
     /// Ordered active `SYS_M31_MUL8` coprocessor events.
     pub m31_mul8_events: Vec<M31Mul8Event>,
+    /// Ordered active `SYS_GFB254_MUL` coprocessor events.
+    pub gfb254_mul_events: Vec<Gfb254MulEvent>,
     /// Captured guest stdout bytes written via `SYS_WRITE(fd=1, buf, len)`.
     pub stdout: Vec<u8>,
     /// Captured guest stderr bytes written via `SYS_WRITE(fd=2, buf, len)`.
@@ -3062,6 +3091,7 @@ fn execute_window_core(
     let mut blake3_events = Vec::new();
     let mut uint256_events = Vec::new();
     let mut m31_mul8_events = Vec::new();
+    let mut gfb254_mul_events = Vec::new();
     let mut stdout: Vec<u8> = Vec::new();
     let mut stderr: Vec<u8> = Vec::new();
     let mut deferred_claims: Vec<([u8; 32], [u8; 32])> = Vec::new();
@@ -3082,7 +3112,7 @@ fn execute_window_core(
     } else {
         usize::MAX
     };
-    let mut stub_ckpt: Option<(usize, u32, [u64; NUM_VIRTUAL_REGS], usize, [usize; 14])> = None;
+    let mut stub_ckpt: Option<(usize, u32, [u64; NUM_VIRTUAL_REGS], usize, [usize; 15])> = None;
 
     loop {
         let cyc = mpc.len();
@@ -3115,6 +3145,7 @@ fn execute_window_core(
                     blake3_events.len(),
                     uint256_events.len(),
                     m31_mul8_events.len(),
+                    gfb254_mul_events.len(),
                     stdout.len(),
                     stderr.len(),
                     deferred_claims.len(),
@@ -3367,6 +3398,11 @@ fn execute_window_core(
                         dma_out_buf[0..4].copy_from_slice(&ev.c_words);
                         m31_mul8_events.push(ev);
                     }
+                    (TAG_GFB254_MUL, 7) => {
+                        let ev = Gfb254MulEvent::from_dma_words(r2, &dma_in_buf);
+                        dma_out_buf[0..4].copy_from_slice(&ev.c);
+                        gfb254_mul_events.push(ev);
+                    }
                     _ => {}
                 }
                 None
@@ -3537,9 +3573,10 @@ fn execute_window_core(
                 blake3_events.truncate(cut_ev[8]);
                 uint256_events.truncate(cut_ev[9]);
                 m31_mul8_events.truncate(cut_ev[10]);
-                stdout.truncate(cut_ev[11]);
-                stderr.truncate(cut_ev[12]);
-                deferred_claims.truncate(cut_ev[13]);
+                gfb254_mul_events.truncate(cut_ev[11]);
+                stdout.truncate(cut_ev[12]);
+                stderr.truncate(cut_ev[13]);
+                deferred_claims.truncate(cut_ev[14]);
                 regs = cut_regs;
                 hint_tape.set_cursor(cut_hint);
 
@@ -3603,6 +3640,7 @@ fn execute_window_core(
             blake3_events,
             uint256_events,
             m31_mul8_events,
+            gfb254_mul_events,
             stdout,
             stderr,
             deferred_claims,

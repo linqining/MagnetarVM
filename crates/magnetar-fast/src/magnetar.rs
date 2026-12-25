@@ -40,6 +40,9 @@ use crate::precompile::gf128::{
     pack_gf128_dot_rows, pack_gf128_mul16_rows, pack_gf128_rows, GF128_DOT_ROW_LOG_BITS,
     GF128_MUL16_ROW_LOG_BITS, GF128_ROW_LOG_BITS,
 };
+use crate::precompile::gfb254::{
+    gfb254_mul_coproc_spec_cached, pack_gfb254_mul_rows, GFB254_MUL_ROW_LOG_BITS,
+};
 use crate::precompile::keccak::{
     keccak_coproc_spec_cached, pack_keccak_rows, KECCAK_ROW_LOG_BITS,
 };
@@ -172,6 +175,8 @@ pub struct MagnetarPrecompilesProof {
     pub uint256_proof: Option<CoprocProof>,
     #[serde(default)]
     pub m31_mul8_proof: Option<CoprocProof>,
+    #[serde(default)]
+    pub gfb254_mul_proof: Option<CoprocProof>,
 }
 
 /// Optional coprocessor log-row counts for [`magnetar_mosaic_layout`].
@@ -189,6 +194,7 @@ pub struct MagnetarCoprocLayout {
     pub blake3_log_rows: Option<usize>,
     pub uint256_log_rows: Option<usize>,
     pub m31_mul8_log_rows: Option<usize>,
+    pub gfb254_mul_log_rows: Option<usize>,
     pub mem_cont_log_rows: Option<usize>,
 }
 
@@ -207,6 +213,7 @@ impl MagnetarCoprocLayout {
             || self.blake3_log_rows.is_some()
             || self.uint256_log_rows.is_some()
             || self.m31_mul8_log_rows.is_some()
+            || self.gfb254_mul_log_rows.is_some()
             || self.mem_cont_log_rows.is_some()
     }
 }
@@ -402,6 +409,7 @@ fn magnetar_mosaic_layout_inner(
         coproc.blake3_log_rows,
         coproc.uint256_log_rows,
         coproc.m31_mul8_log_rows,
+        coproc.gfb254_mul_log_rows,
     ] {
         if let Some(l) = opt {
             if l < 4 || l > MAX_LOG_CYCLES {
@@ -470,6 +478,9 @@ fn magnetar_mosaic_layout_inner(
     if let Some(l) = coproc.m31_mul8_log_rows {
         log_bits.push(l + M31_MUL8_ROW_LOG_BITS);
     }
+    if let Some(l) = coproc.gfb254_mul_log_rows {
+        log_bits.push(l + GFB254_MUL_ROW_LOG_BITS);
+    }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
         for _ in 0..ram_d {
@@ -527,6 +538,7 @@ pub fn zk_aux_budget(
         (coproc.blake3_log_rows, 4usize, 3usize),
         (coproc.uint256_log_rows, 4usize, 2usize),
         (coproc.m31_mul8_log_rows, 3usize, 2usize),
+        (coproc.gfb254_mul_log_rows, 3usize, 2usize),
     ] {
         if let Some(pl) = opt_l {
             let (r, p) = gp_cost(pl + in_b);
@@ -549,12 +561,13 @@ pub fn zk_aux_budget(
         || coproc.blake3_log_rows.is_some()
         || coproc.uint256_log_rows.is_some()
         || coproc.m31_mul8_log_rows.is_some()
+        || coproc.gfb254_mul_log_rows.is_some()
     {
-        // CPU IN & OUT GPs + root combining products (up to 2 * (10 - 1) = 18 products)
+        // CPU IN & OUT GPs + root combining products (up to 2 * (11 - 1) = 20 products)
         let (r, p) = gp_cost(n);
         rand += 2 * r;
         prods += 2 * p;
-        prods += 18;
+        prods += 20;
     }
     if let Some(mc_l) = coproc.mem_cont_log_rows {
         let (r, p) = gp_cost(mc_l);
@@ -744,6 +757,9 @@ pub fn committed_rom_digest(hdr: &CommittedRomHeader) -> [u8; 32] {
     if hdr.precompile_cfg.m31_mul8 {
         h.update(b"ext-m31-mul8");
     }
+    if hdr.precompile_cfg.gfb254_mul {
+        h.update(b"ext-gfb254-mul");
+    }
     h.update([hdr.uses_muldiv as u8]);
     h.update((hdr.rom_commitment.log_size as u64).to_le_bytes());
     h.update(hdr.rom_commitment.root);
@@ -795,6 +811,9 @@ pub fn rom_digest(rom: &PreprocessedRom) -> [u8; 32] {
     }
     if rom.precompile_cfg.m31_mul8 {
         h.update(b"ext-m31-mul8");
+    }
+    if rom.precompile_cfg.gfb254_mul {
+        h.update(b"ext-gfb254-mul");
     }
     h.finalize().into()
 }
@@ -850,6 +869,9 @@ fn init_magnetar_transcript(
     }
     if let Some(m31l) = coproc.m31_mul8_log_rows {
         t.absorb_u64(b"m31-mul8-log-rows", m31l as u64);
+    }
+    if let Some(gbl) = coproc.gfb254_mul_log_rows {
+        t.absorb_u64(b"gfb254-mul-log-rows", gbl as u64);
     }
     t.absorb_u64(
         b"mem-cont-log-rows",
@@ -1462,6 +1484,7 @@ struct MagnetarCompIds {
     blake3: Option<usize>,
     uint256: Option<usize>,
     m31_mul8: Option<usize>,
+    gfb254_mul: Option<usize>,
     mem_words: Option<usize>,
     mem_oh_base: Option<usize>,
 }
@@ -1528,6 +1551,11 @@ fn compute_coproc_comp_ids(
         next_comp += 1;
         id
     });
+    let gfb254_mul = coproc.gfb254_mul_log_rows.map(|_| {
+        let id = next_comp;
+        next_comp += 1;
+        id
+    });
     let mem_words = coproc.mem_cont_log_rows.map(|_| {
         let id = next_comp;
         next_comp += 1;
@@ -1551,6 +1579,7 @@ fn compute_coproc_comp_ids(
         blake3,
         uint256,
         m31_mul8,
+        gfb254_mul,
         mem_words,
         mem_oh_base,
     }
@@ -1573,6 +1602,7 @@ pub(crate) struct MagnetarCommittedSegment {
     pub comp_blake3: Option<usize>,
     pub comp_uint256: Option<usize>,
     pub comp_m31_mul8: Option<usize>,
+    pub comp_gfb254_mul: Option<usize>,
     pub comp_mem_words: Option<usize>,
     pub comp_mem_oh_base: Option<usize>,
     pub t_start: Instant,
@@ -1602,6 +1632,8 @@ pub(crate) struct MagnetarCommittedSegment {
     pub uint256_flat: Option<Vec<u64>>,
     pub m31_mul8_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub m31_mul8_flat: Option<Vec<u64>>,
+    pub gfb254_mul_spec: Option<&'static crate::precompile::CoprocSpec>,
+    pub gfb254_mul_flat: Option<Vec<u64>>,
 }
 
 pub(crate) struct MagnetarSegmentPrepared {
@@ -2062,6 +2094,18 @@ fn commit_magnetar_segment_inner(
         } else {
             None
         },
+        gfb254_mul_log_rows: if p_cfg.gfb254_mul {
+            Some(
+                trace
+                    .gfb254_mul_events
+                    .len()
+                    .next_power_of_two()
+                    .max(16)
+                    .trailing_zeros() as usize,
+            )
+        } else {
+            None
+        },
         mem_cont_log_rows: mem_cont.map(|m| m.log_rows),
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -2077,6 +2121,7 @@ fn commit_magnetar_segment_inner(
     let comp_blake3 = ids.blake3;
     let comp_uint256 = ids.uint256;
     let comp_m31_mul8 = ids.m31_mul8;
+    let comp_gfb254_mul = ids.gfb254_mul;
     let comp_mem_words = ids.mem_words;
     let comp_mem_oh_base = ids.mem_oh_base;
 
@@ -2443,6 +2488,28 @@ fn commit_magnetar_segment_inner(
     } else {
         None
     };
+    let gfb254_mul_spec = if p_cfg.gfb254_mul {
+        Some(gfb254_mul_coproc_spec_cached())
+    } else {
+        None
+    };
+    let gfb254_mul_flat: Option<Vec<u64>> = if let (Some(gbl), Some(cid), Some(ref sp)) = (
+        coproc_layout.gfb254_mul_log_rows,
+        comp_gfb254_mul,
+        gfb254_mul_spec.as_deref(),
+    ) {
+        let flat = pack_gfb254_mul_rows(&trace.gfb254_mul_events, gbl);
+        let lspec = &layout.components[cid];
+        pack_coproc_component(
+            sp,
+            &flat,
+            gbl,
+            &mut packed_g[lspec.word_offset..lspec.word_offset + lspec.word_len()],
+        );
+        Some(flat)
+    } else {
+        None
+    };
     if let (Some(mw), Some(cw), Some(coh)) = (mem_cont, comp_mem_words, comp_mem_oh_base) {
         mw.pack_into_components(cw, coh, &layout, &mut packed_g);
     }
@@ -2475,6 +2542,7 @@ fn commit_magnetar_segment_inner(
         comp_blake3,
         comp_uint256,
         comp_m31_mul8,
+        comp_gfb254_mul,
         comp_mem_words,
         comp_mem_oh_base,
         t_start: t_total,
@@ -2504,6 +2572,8 @@ fn commit_magnetar_segment_inner(
         uint256_flat,
         m31_mul8_spec,
         m31_mul8_flat,
+        gfb254_mul_spec,
+        gfb254_mul_flat,
     })
 }
 
@@ -2571,6 +2641,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
         comp_blake3,
         comp_uint256,
         comp_m31_mul8,
+        comp_gfb254_mul,
         comp_mem_words,
         comp_mem_oh_base,
         t_start: t_total,
@@ -2600,6 +2671,8 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
         uint256_flat,
         m31_mul8_spec,
         m31_mul8_flat,
+        gfb254_mul_spec,
+        gfb254_mul_flat,
     } = seg;
     let t = trace.num_cycles;
     let ram_d = ram_addr_bits / 4;
@@ -3562,6 +3635,32 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
         } else {
             None
         };
+        let gfb254_mul_proof = if let (Some(ref sp), Some(ref flat), Some(gbl), Some(cid)) = (
+            gfb254_mul_spec.as_deref(),
+            gfb254_mul_flat.as_ref(),
+            coproc_layout.gfb254_mul_log_rows,
+            comp_gfb254_mul,
+        ) {
+            let (cp, cls) = prove_coproc_bus(
+                sp,
+                cid,
+                flat,
+                gbl,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                &mut transcript,
+            );
+            expected_in_root *= cp.in_bus.gp_proof.root_prod;
+            expected_out_root *= cp.out_bus.gp_proof.root_prod;
+            mosaic_claims.extend(cls);
+            Some(cp)
+        } else {
+            None
+        };
 
         assert_eq!(cpu_in_gp.root_prod, expected_in_root);
         assert_eq!(cpu_out_gp.root_prod, expected_out_root);
@@ -3597,6 +3696,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             blake3_proof,
             uint256_proof,
             m31_mul8_proof,
+            gfb254_mul_proof,
         })
     } else {
         None
@@ -3612,6 +3712,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
     drop(blake3_flat);
     drop(uint256_flat);
     drop(m31_mul8_flat);
+    drop(gfb254_mul_flat);
 
     // =========================================================================
     // Step 6: Batched Bytecode BinaryShout (8 groups + optional bus views!)
@@ -4001,6 +4102,7 @@ fn verify_magnetar_before_open_inner(
             || pre.blake3_proof.is_some() != p_cfg.blake3
             || pre.uint256_proof.is_some() != p_cfg.uint256
             || pre.m31_mul8_proof.is_some() != p_cfg.m31_mul8
+            || pre.gfb254_mul_proof.is_some() != p_cfg.gfb254_mul
         {
             return Err(MagnetarError::InvalidParams(
                 "precompile subproof presence mismatch with public ROM",
@@ -4050,6 +4152,10 @@ fn verify_magnetar_before_open_inner(
             .precompiles
             .as_ref()
             .and_then(|p| p.m31_mul8_proof.as_ref().map(|c| c.log_rows)),
+        gfb254_mul_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.gfb254_mul_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -4065,6 +4171,7 @@ fn verify_magnetar_before_open_inner(
     let comp_blake3 = ids.blake3;
     let comp_uint256 = ids.uint256;
     let comp_m31_mul8 = ids.m31_mul8;
+    let comp_gfb254_mul = ids.gfb254_mul;
     let comp_mem_words = ids.mem_words;
     let comp_mem_oh_base = ids.mem_oh_base;
 
@@ -4598,6 +4705,24 @@ fn verify_magnetar_before_open_inner(
             expected_out_root *= out_r;
             mosaic_claims.extend(cls);
         }
+        if let (Some(ref cp), Some(cid)) = (pre.gfb254_mul_proof.as_ref(), comp_gfb254_mul) {
+            let sp = gfb254_mul_coproc_spec_cached();
+            let (in_r, out_r, cls) = verify_coproc_bus(
+                &sp,
+                cid,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                cp,
+                &mut transcript,
+            )?;
+            expected_in_root *= in_r;
+            expected_out_root *= out_r;
+            mosaic_claims.extend(cls);
+        }
 
         if pre.cpu_in_gp.root_prod != expected_in_root {
             return Err(MagnetarError::InvalidParams(
@@ -4879,6 +5004,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         comp_blake3,
         comp_uint256,
         comp_m31_mul8,
+        comp_gfb254_mul,
         comp_mem_words,
         comp_mem_oh_base,
         t_start: t_total,
@@ -4908,6 +5034,8 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         uint256_flat,
         m31_mul8_spec,
         m31_mul8_flat,
+        gfb254_mul_spec,
+        gfb254_mul_flat,
     } = seg;
     let t = trace.num_cycles;
     let ram_d = ram_addr_bits / 4;
@@ -5991,6 +6119,34 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         } else {
             None
         };
+        let gfb254_mul_proof = if let (Some(ref sp), Some(ref flat), Some(gbl), Some(cid)) = (
+            gfb254_mul_spec.as_deref(),
+            gfb254_mul_flat.as_ref(),
+            coproc_layout.gfb254_mul_log_rows,
+            comp_gfb254_mul,
+        ) {
+            let (cp, _, cp_zk) = prove_coproc_bus_inner(
+                sp,
+                cid,
+                flat,
+                gbl,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                Some(&mut zk),
+                &mut transcript,
+            );
+            let (ir, or, cls) = cp_zk.unwrap();
+            in_roots.push(ir);
+            out_roots.push(or);
+            mosaic_claims.extend(cls);
+            Some(cp)
+        } else {
+            None
+        };
 
         let mut acc_in = in_roots[0].clone();
         for r in &in_roots[1..] {
@@ -6043,6 +6199,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             blake3_proof,
             uint256_proof,
             m31_mul8_proof,
+            gfb254_mul_proof,
         })
     } else {
         None
@@ -6058,6 +6215,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
     drop(blake3_flat);
     drop(uint256_flat);
     drop(m31_mul8_flat);
+    drop(gfb254_mul_flat);
 
     // Step 6: Batched Bytecode BinaryShout + optional CommittedRom (ZK)
     let t_sh = Instant::now();
@@ -6481,6 +6639,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             || pre.blake3_proof.is_some() != p_cfg.blake3
             || pre.uint256_proof.is_some() != p_cfg.uint256
             || pre.m31_mul8_proof.is_some() != p_cfg.m31_mul8
+            || pre.gfb254_mul_proof.is_some() != p_cfg.gfb254_mul
         {
             return Err(MagnetarError::InvalidParams(
                 "precompile subproof presence mismatch with public ROM",
@@ -6530,6 +6689,10 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             .precompiles
             .as_ref()
             .and_then(|p| p.m31_mul8_proof.as_ref().map(|c| c.log_rows)),
+        gfb254_mul_log_rows: proof
+            .precompiles
+            .as_ref()
+            .and_then(|p| p.gfb254_mul_proof.as_ref().map(|c| c.log_rows)),
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -6545,6 +6708,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
     let comp_blake3 = ids.blake3;
     let comp_uint256 = ids.uint256;
     let comp_m31_mul8 = ids.m31_mul8;
+    let comp_gfb254_mul = ids.gfb254_mul;
     let comp_mem_words = ids.mem_words;
     let comp_mem_oh_base = ids.mem_oh_base;
 
@@ -7148,6 +7312,26 @@ fn verify_magnetar_zk_before_open_inner<'a>(
         }
         if let (Some(ref cp), Some(cid)) = (pre.m31_mul8_proof.as_ref(), comp_m31_mul8) {
             let sp = m31_mul8_coproc_spec_cached();
+            let (_, _, _, cp_zk) = verify_coproc_bus_inner(
+                &sp,
+                cid,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                cp,
+                Some(&mut zk),
+                &mut transcript,
+            )?;
+            let (ir, or, cls) = cp_zk.unwrap();
+            in_roots.push(ir);
+            out_roots.push(or);
+            mosaic_claims.extend(cls);
+        }
+        if let (Some(ref cp), Some(cid)) = (pre.gfb254_mul_proof.as_ref(), comp_gfb254_mul) {
+            let sp = gfb254_mul_coproc_spec_cached();
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
