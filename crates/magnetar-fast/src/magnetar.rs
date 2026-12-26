@@ -295,6 +295,13 @@ impl MagnetarProof {
 /// Shares one pre-committed auxiliary `ZkSmallVectorPcs` (`cm_zk_aux`) across all sumchecks,
 /// blinded wire evaluations, Beaver multiplication triples, and MosaicPCS batching/ring-switching,
 /// revealing nothing about intermediate witness values, hints, or private trace data.
+///
+/// **Trace-shape metadata note**: `log_cycles`, `muldiv` (`log_rows`), and active `precompiles`
+/// (`*_log_rows`) are public structural shape parameters (`\lceil \log_2(\cdot) \rceil` buckets).
+/// Applications requiring strict execution-length or precompile-count hiding should pad traces to
+/// fixed power-of-two shapes or compress proofs via `RecursiveProver::wrap_leaf_zk_committed` /
+/// `ContinuationRecursiveProver::compress_continuation_zk`, whose outer recursive statements hide
+/// inner cycle counts and coprocessor activation shapes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MagnetarZkProof {
     pub log_cycles: usize,
@@ -518,7 +525,7 @@ pub fn zk_aux_budget(
         + 3 * (layout.total_log_bits + 2 * layout.packed_log_len);
     let mut prods = 32 + 4 * ram_d + 4 * bc_d;
 
-    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 4 * l + 24, l + 3) };
+    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 4 * l + 24, l + 4) };
 
     if let Some(ml) = coproc.muldiv_log_rows {
         let (r, p) = gp_cost(n);
@@ -787,8 +794,10 @@ pub fn rom_digest(rom: &PreprocessedRom) -> [u8; 32] {
         h.update(e.flags.to_le_bytes());
         h.update([e.rs1, e.rs2, e.rd, e.shift_op as u8, e.shift_amt, e.store_kind as u8]);
     }
-    for &v in &rom.dma_ops {
-        h.update(v.to_le_bytes());
+    if rom.dma_ops.iter().any(|&op| op != 0) {
+        for &v in &rom.dma_ops {
+            h.update(v.to_le_bytes());
+        }
     }
     h.update([
         rom.precompile_cfg.sha256 as u8,
@@ -1721,6 +1730,8 @@ pub(crate) struct MagnetarZkPrepared {
     #[allow(dead_code)]
     pub ram_m0_eval: Gf128,
     #[allow(dead_code)]
+    pub ram_m0_blinded: Option<(Gf128, ZkVal)>,
+    #[allow(dead_code)]
     pub comp_mem_words: Option<usize>,
     #[allow(dead_code)]
     pub comp_mem_oh_base: Option<usize>,
@@ -1804,6 +1815,10 @@ pub fn prove_magnetar_zk_with_rom(
         active_pad: None,
     };
     let empty_regs = SparseInitialRam::new();
+    trace
+        .initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
     let ram_digest = trace.initial_ram.digest(rom.ram_addr_bits);
     let seg = commit_magnetar_segment_zk(rom, trace, None, rng)?;
     let prep = prove_magnetar_committed_zk_with_rom_commitment(
@@ -1836,6 +1851,10 @@ pub fn prove_magnetar_zk(
         active_pad: None,
     };
     let empty_regs = SparseInitialRam::new();
+    trace
+        .initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
     let ram_digest = trace.initial_ram.digest(rom.ram_addr_bits);
     let seg = commit_magnetar_segment_zk(rom, trace, None, rng)?;
     let prep = prove_magnetar_committed_zk(
@@ -1866,6 +1885,10 @@ pub fn prove_magnetar_with_rom(
         active_pad: None,
     };
     let empty_regs = SparseInitialRam::new();
+    trace
+        .initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
     let ram_digest = trace.initial_ram.digest(rom.ram_addr_bits);
     let seg = commit_magnetar_segment(rom, trace, None)?;
     let prep = prove_magnetar_committed_with_rom_commitment(
@@ -1899,6 +1922,10 @@ pub fn prove_magnetar(
         active_pad: None,
     };
     let empty_regs = SparseInitialRam::new();
+    trace
+        .initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(MagnetarError::InvalidParams)?;
     let ram_digest = trace.initial_ram.digest(rom.ram_addr_bits);
     let seg = commit_magnetar_segment(rom, trace, None)?;
     let prep = prove_magnetar_committed(
@@ -5238,6 +5265,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             vs_zk.reg_rs2.clone(),
             vs_zk.reg_rd.clone(),
         ]),
+        false,
         Some(&mut zk),
         &mut transcript,
     );
@@ -5352,10 +5380,12 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         &vs_claims.r_cyc,
         &[vs_claims.ram_old],
         Some(&[vs_zk.ram_old.clone()]),
+        ram_init_override.is_some(),
         Some(&mut zk),
         &mut transcript,
     );
     let ram_twist_zk = ram_twist_zk.unwrap();
+    let ram_m0_blinded = ram_twist_zk.m0_blinded.clone();
     let ram_m0_eval = if ram_init_override.is_some() && !twist_init_ram.is_empty() {
         let eq_b = eq_table(&vs_claims.r_bit);
         let lut = ByteBitLut::from_weights(&eq_b);
@@ -6373,6 +6403,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         ram_r_bit: vs_claims.r_bit,
         ram_r_k: ram_twist_zk.r_k,
         ram_m0_eval,
+        ram_m0_blinded,
         comp_mem_words,
         comp_mem_oh_base,
         reg_wa_digits,
@@ -6404,6 +6435,8 @@ pub(crate) struct MagnetarZkVerifyPrepared<'a> {
     pub ram_r_bit: Vec<Gf128>,
     #[allow(dead_code)]
     pub ram_r_k: Vec<Gf128>,
+    #[allow(dead_code)]
+    pub ram_m0_lin: Option<ZkLinear>,
     #[allow(dead_code)]
     pub comp_mem_words: Option<usize>,
     #[allow(dead_code)]
@@ -7573,6 +7606,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
         zk,
         ram_r_bit: vs_zk.r_bit,
         ram_r_k: ram_twist_zk.r_k,
+        ram_m0_lin: ram_twist_zk.m0_lin,
         comp_mem_words,
         comp_mem_oh_base,
     })

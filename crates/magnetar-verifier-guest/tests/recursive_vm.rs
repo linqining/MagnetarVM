@@ -162,7 +162,7 @@ fn in_vm_recursive_aggregator_proves_and_verifies_end_to_end() {
     // on the canonical `magnetar-recursive-join-v1` Fiat-Shamir transcript (identical on host & #![no_std] guest!).
     let seg0 = &seg_proof.segments[0];
     let seg1 = &seg_proof.segments[1];
-    let link0 = seg0.reg_end_link.as_ref().unwrap();
+    let link0 = &seg0.reg_end_link;
     let program_digest = [0x11u8; 32];
     let ram_digest = [0x22u8; 32];
     let left = RecursionNodeDigest::from_boundary_parts(

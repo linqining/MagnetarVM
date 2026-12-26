@@ -99,6 +99,10 @@ pub const REG_LR_ADDR: u8 = 41;
 pub const REG_AMO_OLD: u8 = 42;
 /// Scratch virtual register holding computed new value during `AMO*` micro-op sequence.
 pub const REG_AMO_NEW: u8 = 43;
+/// Cold-init flag (`0` = uninitialized, `1` = initialized) for the CPU-constrained `HintTape` remaining counter.
+pub const REG_HINT_INITED: u8 = 44;
+/// CPU-R1CS-constrained remaining 64-bit word counter for `SYS_HINT` / `SYS_HINT_READ16` / `SYS_HINT_LEN`.
+pub const REG_HINT_REM: u8 = 45;
 
 pub const DMA_OP_HINT_READ: u16 = encode_dma_op(TAG_HINT, true, 0);
 pub const DMA_OP_HINT_LEN: u16 = encode_dma_op(TAG_HINT, true, 1);
@@ -499,8 +503,13 @@ impl PreprocessedRom {
         if self.entries.len() != (1usize << self.rom_addr_bits) {
             return Err("rom entries length does not match 2^rom_addr_bits");
         }
-        if !self.dma_ops.is_empty() && self.dma_ops.len() != self.entries.len() {
-            return Err("dma_ops length does not match rom entries");
+        if !self.dma_ops.is_empty() {
+            if self.dma_ops.len() != self.entries.len() {
+                return Err("dma_ops length does not match rom entries");
+            }
+            if self.dma_ops.iter().all(|&op| op == 0) {
+                return Err("all-zero dma_ops must be empty for canonical ROM encoding");
+            }
         }
         if self.rom_base % 2 != 0 {
             return Err("rom_base must be 2-byte aligned");
@@ -509,26 +518,109 @@ impl PreprocessedRom {
         if self.ram_base & (ram_bytes - 1) != 0 {
             return Err("ram_base must be aligned to RAM byte size");
         }
-        if (self.entry_mpc as usize) >= self.entries.len()
-            || (self.halt_mpc as usize) >= self.entries.len()
-            || (self.trap_mpc as usize) >= self.entries.len()
+        let rom_len = self.entries.len();
+        if (self.entry_mpc as usize) >= rom_len
+            || (self.halt_mpc as usize) >= rom_len
+            || (self.trap_mpc as usize) >= rom_len
         {
             return Err("entry/halt/trap mpc out of ROM bounds");
         }
         if self.halt_mpc == self.trap_mpc {
             return Err("halt_mpc must differ from trap_mpc");
         }
-        for e in &self.entries {
+        const MASK_ALU_A: u32 = (1u32 << F_A_RS1) | (1u32 << F_A_EQ);
+        const MASK_ALU_B: u32 =
+            (1u32 << F_B_RS2) | (1u32 << F_B_NOT_RS2) | (1u32 << F_B_IMM) | (1u32 << F_B_NOT_IMM);
+        const MASK_SEXT: u32 = (1u32 << F_SEXT_W32) | (1u32 << F_SEXT_W16) | (1u32 << F_SEXT_W8);
+        const MASK_BR_DIRECT: u32 = (1u32 << F_BR_CARRY)
+            | (1u32 << F_BR_NOT_CARRY)
+            | (1u32 << F_BR_LTS)
+            | (1u32 << F_BR_GES)
+            | (1u32 << F_IS_JAL);
+        const MASK_BR_JMP: u32 = MASK_BR_DIRECT | (1u32 << F_IS_JALR);
+        const MASK_RD: u32 = (1u32 << F_RD_SUM)
+            | (1u32 << F_RD_SUMW)
+            | (1u32 << F_RD_AND)
+            | (1u32 << F_RD_XOR)
+            | (1u32 << F_RD_OR)
+            | (1u32 << F_RD_LTU)
+            | (1u32 << F_RD_LTS)
+            | (1u32 << F_RD_SHIFT)
+            | (1u32 << F_RD_COND_SHIFT)
+            | (1u32 << F_RD_IMM)
+            | (1u32 << F_RD_LD)
+            | (1u32 << F_RD_LW)
+            | (1u32 << F_RD_LH)
+            | (1u32 << F_RD_LB)
+            | (1u32 << F_RD_MULDIV);
+
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.micro_pc != idx as u32 {
+                return Err("rom entry micro_pc does not match table index");
+            }
+            if e.arch_pc_half >= (1u32 << 23) {
+                return Err("rom entry arch_pc_half exceeds 23 bits");
+            }
+            if (e.fallthrough_mpc as usize) >= rom_len {
+                return Err("rom entry fallthrough_mpc out of ROM bounds");
+            }
             if (e.rs1 as usize) >= NUM_VIRTUAL_REGS
                 || (e.rs2 as usize) >= NUM_VIRTUAL_REGS
                 || (e.rd as usize) >= NUM_VIRTUAL_REGS
             {
                 return Err("rom entry register index out of bounds");
             }
+            if (e.flags & MASK_RD).count_ones() > 1 {
+                return Err("rom entry enables multiple mutually exclusive RD write flags");
+            }
+            if e.rd == 0 && (e.flags & MASK_RD) != 0 {
+                return Err("rom entry targets x0 with active RD write flag");
+            }
+            if (e.flags & MASK_ALU_A).count_ones() > 1
+                || (e.flags & MASK_ALU_B).count_ones() > 1
+                || (e.flags & MASK_SEXT).count_ones() > 1
+                || (e.flags & MASK_BR_JMP).count_ones() > 1
+            {
+                return Err("rom entry enables multiple mutually exclusive ALU/SEXT/branch flags");
+            }
+            if (e.flags & MASK_BR_DIRECT) != 0 && (e.branch_mpc as usize) >= rom_len {
+                return Err("rom entry branch_mpc out of ROM bounds");
+            }
+            if e.store_kind != StoreKind::None && (e.flags & (1u32 << F_IS_MEM)) == 0 {
+                return Err("rom entry sets store_kind without F_IS_MEM");
+            }
+            if (e.flags & (1u32 << F_IS_MEM)) != 0 && (e.flags & MASK_BR_JMP) != 0 {
+                return Err("rom entry combines F_IS_MEM with branch/jump flag");
+            }
         }
-        for &code in &self.dma_ops {
+        for &terminal_mpc in &[self.halt_mpc, self.trap_mpc] {
+            let te = &self.entries[terminal_mpc as usize];
+            if te.fallthrough_mpc != terminal_mpc
+                || te.flags != 0
+                || te.rd != 0
+                || te.shift_op != ShiftOp::None
+                || te.store_kind != StoreKind::None
+                || self.dma_op(terminal_mpc) != 0
+            {
+                return Err("halt_mpc/trap_mpc must be side-effect-free self-loops");
+            }
+        }
+        for (idx, &code) in self.dma_ops.iter().enumerate() {
             if let Some((tag, is_out, beat)) = decode_dma_op(code) {
-                if tag != TAG_HINT {
+                if tag == TAG_HINT {
+                    if !is_out || beat > 1 {
+                        return Err("invalid TAG_HINT dma_op encoding");
+                    }
+                    if code == DMA_OP_HINT_LEN {
+                        let e = &self.entries[idx];
+                        if e.rd != REG_HINT_REM || (e.flags & (1u32 << F_RD_MULDIV)) == 0 {
+                            return Err("DMA_OP_HINT_LEN must write solely to REG_HINT_REM");
+                        }
+                    }
+                } else {
+                    if tag >= 32 {
+                        return Err("dma_op precompile tag out of bounds");
+                    }
                     let limit = if is_out { 32u8 } else { 66u8 };
                     if beat >= limit {
                         return Err("dma_op beat index out of bounds");
@@ -670,7 +762,7 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
     let uint256 = if cfg.uint256 { 22 } else { 0 };
     let m31_mul8 = if cfg.m31_mul8 { 18 } else { 0 };
     let gfb254_mul = if cfg.gfb254_mul { 18 } else { 0 };
-    let hint = if cfg.hint { 50 } else { 0 };
+    let hint = if cfg.hint { 61 } else { 0 };
     dispatch
         + sha
         + kec
@@ -2060,9 +2152,9 @@ pub fn preprocess_rv64i_with_precompiles(
             m31_mul8_stub_mpc + if precompile_cfg.m31_mul8 { 18 } else { 0 };
         let hint_read16_stub_mpc =
             gfb254_mul_stub_mpc + if precompile_cfg.gfb254_mul { 18 } else { 0 };
-        let hint_read_stub_mpc = hint_read16_stub_mpc + 33;
-        let hint_len_stub_mpc = hint_read_stub_mpc + 2;
-        let commit_stub_mpc = hint_len_stub_mpc + 2;
+        let hint_read_stub_mpc = hint_read16_stub_mpc + 37;
+        let hint_len_stub_mpc = hint_read_stub_mpc + 6;
+        let commit_stub_mpc = hint_len_stub_mpc + 5;
         let write_stub_mpc = commit_stub_mpc + 5;
         let read_stub_mpc = write_stub_mpc + 2;
         let clock_stub_mpc = read_stub_mpc + 2;
@@ -2244,8 +2336,17 @@ pub fn preprocess_rv64i_with_precompiles(
                 0,
             );
             m += 2;
-            // Check a7 == 0 / a7 == SYS_EXIT (93) before infrequent SYS_HINT_LEN/SYS_WRITE/SYS_READ/SYS_CLOCK
-            // so SYS_HINT (6), SYS_COMMIT (13), SYS_EXIT (11), and SYS_HINT_LEN (15) all fit in <= 2^4 cycles.
+            // Place SYS_HINT_LEN and a7 == 0 / SYS_EXIT before infrequent SYS_WRITE/SYS_READ/SYS_CLOCK
+            // so SYS_HINT (<=10), SYS_COMMIT (13), SYS_HINT_LEN (<=15), and SYS_EXIT (13) all fit in < 2^4 cycles.
+            push_stub(
+                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_HINT_LEN, flag_bit(F_RD_IMM), StoreKind::None),
+                0,
+            );
+            push_stub(
+                stub_row(m + 1, m + 2, hint_len_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
             push_stub(
                 stub_row(m, m + 1, halt_mpc, 17, 0, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
                 0,
@@ -2259,15 +2360,6 @@ pub fn preprocess_rv64i_with_precompiles(
                 0,
             );
             m += 3;
-            push_stub(
-                stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_HINT_LEN, flag_bit(F_RD_IMM), StoreKind::None),
-                0,
-            );
-            push_stub(
-                stub_row(m + 1, m + 2, hint_len_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
-                0,
-            );
-            m += 2;
             push_stub(
                 stub_row(m, m + 1, 0, 0, 0, REG_DMA_TMP, SYS_WRITE, flag_bit(F_RD_IMM), StoreKind::None),
                 0,
@@ -2463,9 +2555,46 @@ pub fn preprocess_rv64i_with_precompiles(
             );
         }
         if precompile_cfg.hint {
-            // hint_read16_stub (33 uops): 16x (non-deterministic u64 -> REG_DMA_TMP, Sd [a0 + 8*i]), JALR x0, REG_RET_PC
+            // hint_read16_stub (37 uops):
+            //   +0: beq REG_HINT_INITED, x0, +35 (cold-init initial total length once)
+            //   +1: REG_HINT_REM -= 16 (traps to trap_mpc if REG_HINT_REM <u 16)
+            //   +2..+33: 16x (DMA_OP_HINT_READ -> REG_DMA_TMP, Sd [a0 + 8*i])
+            //   +34: JALR x0, REG_RET_PC
+            //   +35..+36: cold-init REG_HINT_REM = DMA_OP_HINT_LEN, REG_HINT_INITED = 1; j (+1)
+            push_stub(
+                stub_row(
+                    hint_read16_stub_mpc,
+                    hint_read16_stub_mpc + 1,
+                    hint_read16_stub_mpc + 35,
+                    REG_HINT_INITED,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    hint_read16_stub_mpc + 1,
+                    hint_read16_stub_mpc + 2,
+                    trap_mpc,
+                    REG_HINT_REM,
+                    0,
+                    REG_HINT_REM,
+                    16,
+                    flag_bit(F_A_RS1)
+                        | flag_bit(F_B_NOT_IMM)
+                        | flag_bit(F_CIN)
+                        | flag_bit(F_RD_SUM)
+                        | flag_bit(F_BR_NOT_CARRY),
+                    StoreKind::None,
+                ),
+                0,
+            );
             for i in 0..16usize {
-                let cur = hint_read16_stub_mpc + (2 * i) as u32;
+                let cur = hint_read16_stub_mpc + 2 + (2 * i) as u32;
                 push_stub(
                     stub_row(
                         cur,
@@ -2497,8 +2626,8 @@ pub fn preprocess_rv64i_with_precompiles(
             }
             push_stub(
                 stub_row(
-                    hint_read16_stub_mpc + 32,
-                    hint_read16_stub_mpc + 33,
+                    hint_read16_stub_mpc + 34,
+                    hint_read16_stub_mpc + 35,
                     0,
                     REG_RET_PC,
                     0,
@@ -2509,11 +2638,77 @@ pub fn preprocess_rv64i_with_precompiles(
                 ),
                 0,
             );
-            // hint_read_stub (2 uops): non-deterministic u64 -> a0 (x10), JALR x0, REG_RET_PC
+            push_stub(
+                stub_row(
+                    hint_read16_stub_mpc + 35,
+                    hint_read16_stub_mpc + 36,
+                    0,
+                    0,
+                    0,
+                    REG_HINT_REM,
+                    0,
+                    flag_bit(F_RD_MULDIV),
+                    StoreKind::None,
+                ),
+                DMA_OP_HINT_LEN,
+            );
+            push_stub(
+                stub_row(
+                    hint_read16_stub_mpc + 36,
+                    hint_read16_stub_mpc + 1,
+                    hint_read16_stub_mpc + 1,
+                    0,
+                    0,
+                    REG_HINT_INITED,
+                    1,
+                    flag_bit(F_RD_IMM) | flag_bit(F_IS_JAL),
+                    StoreKind::None,
+                ),
+                0,
+            );
+
+            // hint_read_stub (6 uops):
+            //   +0: beq REG_HINT_INITED, x0, +4
+            //   +1: REG_HINT_REM -= 1 (traps to trap_mpc if REG_HINT_REM == 0)
+            //   +2: DMA_OP_HINT_READ -> a0 (x10)
+            //   +3: JALR x0, REG_RET_PC
+            //   +4..+5: cold-init REG_HINT_REM = DMA_OP_HINT_LEN, REG_HINT_INITED = 1; j (+1)
             push_stub(
                 stub_row(
                     hint_read_stub_mpc,
                     hint_read_stub_mpc + 1,
+                    hint_read_stub_mpc + 4,
+                    REG_HINT_INITED,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    hint_read_stub_mpc + 1,
+                    hint_read_stub_mpc + 2,
+                    trap_mpc,
+                    REG_HINT_REM,
+                    0,
+                    REG_HINT_REM,
+                    1,
+                    flag_bit(F_A_RS1)
+                        | flag_bit(F_B_NOT_IMM)
+                        | flag_bit(F_CIN)
+                        | flag_bit(F_RD_SUM)
+                        | flag_bit(F_BR_NOT_CARRY),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    hint_read_stub_mpc + 2,
+                    hint_read_stub_mpc + 3,
                     0,
                     0,
                     0,
@@ -2526,8 +2721,8 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(
-                    hint_read_stub_mpc + 1,
-                    hint_read_stub_mpc + 2,
+                    hint_read_stub_mpc + 3,
+                    hint_read_stub_mpc + 4,
                     0,
                     REG_RET_PC,
                     0,
@@ -2538,15 +2733,14 @@ pub fn preprocess_rv64i_with_precompiles(
                 ),
                 0,
             );
-            // hint_len_stub (2 uops): remaining hint word count -> a0 (x10), JALR x0, REG_RET_PC
             push_stub(
                 stub_row(
-                    hint_len_stub_mpc,
-                    hint_len_stub_mpc + 1,
+                    hint_read_stub_mpc + 4,
+                    hint_read_stub_mpc + 5,
                     0,
                     0,
                     0,
-                    10,
+                    REG_HINT_REM,
                     0,
                     flag_bit(F_RD_MULDIV),
                     StoreKind::None,
@@ -2555,14 +2749,90 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(
+                    hint_read_stub_mpc + 5,
+                    hint_read_stub_mpc + 1,
+                    hint_read_stub_mpc + 1,
+                    0,
+                    0,
+                    REG_HINT_INITED,
+                    1,
+                    flag_bit(F_RD_IMM) | flag_bit(F_IS_JAL),
+                    StoreKind::None,
+                ),
+                0,
+            );
+
+            // hint_len_stub (5 uops):
+            //   +0: beq REG_HINT_INITED, x0, +3
+            //   +1: add a0 (x10), REG_HINT_REM, x0  (CPU-R1CS-constrained remaining counter!)
+            //   +2: JALR x0, REG_RET_PC
+            //   +3..+4: cold-init REG_HINT_REM = DMA_OP_HINT_LEN, REG_HINT_INITED = 1; j (+1)
+            push_stub(
+                stub_row(
+                    hint_len_stub_mpc,
+                    hint_len_stub_mpc + 1,
+                    hint_len_stub_mpc + 3,
+                    REG_HINT_INITED,
+                    0,
+                    0,
+                    0,
+                    flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
                     hint_len_stub_mpc + 1,
                     hint_len_stub_mpc + 2,
+                    0,
+                    REG_HINT_REM,
+                    0,
+                    10,
+                    0,
+                    flag_bit(F_A_RS1) | flag_bit(F_RD_SUM),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    hint_len_stub_mpc + 2,
+                    hint_len_stub_mpc + 3,
                     0,
                     REG_RET_PC,
                     0,
                     0,
                     0,
                     flag_bit(F_A_RS1) | flag_bit(F_B_IMM) | flag_bit(F_IS_JALR),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    hint_len_stub_mpc + 3,
+                    hint_len_stub_mpc + 4,
+                    0,
+                    0,
+                    0,
+                    REG_HINT_REM,
+                    0,
+                    flag_bit(F_RD_MULDIV),
+                    StoreKind::None,
+                ),
+                DMA_OP_HINT_LEN,
+            );
+            push_stub(
+                stub_row(
+                    hint_len_stub_mpc + 4,
+                    hint_len_stub_mpc + 1,
+                    hint_len_stub_mpc + 1,
+                    0,
+                    0,
+                    REG_HINT_INITED,
+                    1,
+                    flag_bit(F_RD_IMM) | flag_bit(F_IS_JAL),
                     StoreKind::None,
                 ),
                 0,
@@ -3522,6 +3792,10 @@ fn execute_window_core(
         } else {
             e.fallthrough_mpc
         };
+
+        if next_mpc == rom.trap_mpc && e.rs1 == REG_HINT_REM && e.rd == REG_HINT_REM {
+            return Err(Rv64Error::HintTapeExhausted);
+        }
 
         if let Some(ckpt) = ckpt_before {
             if rom.is_in_precompile_stub(next_mpc) {

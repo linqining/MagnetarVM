@@ -924,6 +924,9 @@ pub struct CoprocR1csProof {
 }
 
 /// Prove ONLY the Dual-R1CS `s1 + s2` relations for `flat_rows` (`2^log_rows` rows).
+///
+/// **Fiat–Shamir requirement**: Standalone callers MUST absorb the `MosaicPCS` commitment root
+/// (and public statement) into `transcript` prior to invoking this function.
 pub fn prove_coproc_r1cs(
     spec: &CoprocSpec,
     comp_id: usize,
@@ -931,6 +934,9 @@ pub fn prove_coproc_r1cs(
     log_rows: usize,
     transcript: &mut Transcript,
 ) -> (CoprocR1csProof, BitClaim) {
+    transcript.absorb_u64(b"coproc-r1cs-tag", spec.tag);
+    transcript.absorb_u64(b"coproc-r1cs-cid", comp_id as u64);
+    transcript.absorb_u64(b"coproc-r1cs-log-rows", log_rows as u64);
     let (proof, claim, _) =
         prove_coproc_r1cs_inner(spec, comp_id, flat_rows, log_rows, None, transcript);
     (proof, claim)
@@ -938,6 +944,9 @@ pub fn prove_coproc_r1cs(
 
 /// Prove ONLY the Dual-R1CS `s1 + s2` relations in 120-bit ZK mode (standalone custom-gate mode,
 /// no RV64I CPU / RAM Twist / Bytecode Shout overhead).
+///
+/// **Fiat–Shamir requirement**: Standalone callers MUST absorb both the `MosaicPCS` commitment root
+/// and `zk.commitment()` into `transcript` prior to invoking this function.
 pub fn prove_coproc_r1cs_zk(
     spec: &CoprocSpec,
     comp_id: usize,
@@ -946,6 +955,9 @@ pub fn prove_coproc_r1cs_zk(
     zk: &mut ZkProverCtx,
     transcript: &mut Transcript,
 ) -> (CoprocR1csProof, ZkBitClaim) {
+    transcript.absorb_u64(b"coproc-r1cs-tag", spec.tag);
+    transcript.absorb_u64(b"coproc-r1cs-cid", comp_id as u64);
+    transcript.absorb_u64(b"coproc-r1cs-log-rows", log_rows as u64);
     let (proof, _, zk_claim) =
         prove_coproc_r1cs_inner(spec, comp_id, flat_rows, log_rows, Some(zk), transcript);
     (proof, zk_claim.expect("zk mode emits ZkBitClaim"))
@@ -2029,17 +2041,26 @@ pub(crate) fn prove_coproc_r1cs_inner(
 }
 
 /// Statement-only verifier for `CoprocR1csProof` -> `MosaicPCS` `BitClaim`.
+///
+/// **Fiat–Shamir requirement**: Standalone callers MUST absorb the `MosaicPCS` commitment root
+/// into `transcript` prior to invoking this function.
 pub fn verify_coproc_r1cs(
     spec: &CoprocSpec,
     comp_id: usize,
     proof: &CoprocR1csProof,
     transcript: &mut Transcript,
 ) -> Result<BitClaim, PrecompileError> {
+    transcript.absorb_u64(b"coproc-r1cs-tag", spec.tag);
+    transcript.absorb_u64(b"coproc-r1cs-cid", comp_id as u64);
+    transcript.absorb_u64(b"coproc-r1cs-log-rows", proof.log_rows as u64);
     let (claim, _) = verify_coproc_r1cs_inner(spec, comp_id, proof, None, transcript)?;
     Ok(claim)
 }
 
 /// Statement-only 120-bit ZK verifier for `CoprocR1csProof` -> `MosaicPCS` `ZkVerifyBitClaim`.
+///
+/// **Fiat–Shamir requirement**: Standalone callers MUST absorb both the `MosaicPCS` commitment root
+/// and `cm_zk_aux` into `transcript` prior to invoking this function.
 pub fn verify_coproc_r1cs_zk(
     spec: &CoprocSpec,
     comp_id: usize,
@@ -2047,6 +2068,9 @@ pub fn verify_coproc_r1cs_zk(
     zk: &mut ZkVerifierCtx<'_>,
     transcript: &mut Transcript,
 ) -> Result<ZkVerifyBitClaim, PrecompileError> {
+    transcript.absorb_u64(b"coproc-r1cs-tag", spec.tag);
+    transcript.absorb_u64(b"coproc-r1cs-cid", comp_id as u64);
+    transcript.absorb_u64(b"coproc-r1cs-log-rows", proof.log_rows as u64);
     let (_, zk_claim) = verify_coproc_r1cs_inner(spec, comp_id, proof, Some(zk), transcript)?;
     Ok(zk_claim.expect("zk mode emits ZkVerifyBitClaim"))
 }
@@ -2919,6 +2943,10 @@ fn verify_half_bus_inner(
 }
 
 /// Prove one precompile coprocessor instance (Dual R1CS + Split IN/OUT GKR Bus).
+///
+/// **Fiat–Shamir requirement**: Callers MUST absorb the `MosaicPCS` commitment root and
+/// coprocessor `log_rows` into `transcript` prior to sampling `(r_in_bit, beta_in, gamma_in, ...)`,
+/// as `prove_magnetar` / `verify_magnetar` do via `init_magnetar_transcript`.
 pub fn prove_coproc_bus(
     spec: &CoprocSpec,
     comp_id: usize,

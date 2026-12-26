@@ -1780,6 +1780,7 @@ pub fn prove_mem_cont_segment(
         ram_r_bit,
         ram_r_k,
         m_init_eval,
+        None,
         witness,
         global_ch,
         None,
@@ -1801,6 +1802,7 @@ pub(crate) fn prove_mem_cont_segment_inner(
     ram_r_bit: &[Gf128],
     ram_r_k: &[Gf128],
     m_init_eval: Gf128,
+    m_init_blinded: Option<(Gf128, &ZkLinear)>,
     witness: &MemTableWitness,
     global_ch: &MemContChallenges,
     mut zk: Option<&mut ZkProverCtx>,
@@ -2010,7 +2012,12 @@ pub(crate) fn prove_mem_cont_segment_inner(
     }
 
     // 3. Initial RAM Binding (`M_init_s(ram_r_bit, ram_r_k)`)
-    transcript.absorb_gf128(b"mem-cont-minit", m_init_eval);
+    let (sent_m_init_eval, m_init_lin_opt) = if let Some((sent_m0, m0_lin)) = m_init_blinded {
+        (sent_m0, Some(m0_lin))
+    } else {
+        transcript.absorb_gf128(b"mem-cont-minit", m_init_eval);
+        (m_init_eval, None)
+    };
     let (got_m_init, m_init_proof) = prove_table_m_eval_inner(
         witness,
         comp_mem_words,
@@ -2019,7 +2026,7 @@ pub(crate) fn prove_mem_cont_segment_inner(
         &[witness.v_init.as_slice()],
         ram_r_bit,
         ram_r_k,
-        None,
+        m_init_lin_opt,
         zk.as_deref_mut(),
         mosaic_claims,
         transcript,
@@ -2114,7 +2121,7 @@ pub(crate) fn prove_mem_cont_segment_inner(
         comp_valid_sc,
         comp_valid_en: sent_valid_en,
         comp_valid_oh: sent_valid_oh,
-        m_init_eval,
+        m_init_eval: sent_m_init_eval,
         m_init_proof,
         delta_link,
         delta_table_proof,
@@ -2145,6 +2152,7 @@ pub fn verify_mem_cont_segment(
         comp_mem_oh_base,
         ram_r_bit,
         ram_r_k,
+        None,
         global_ch,
         proof,
         None,
@@ -2162,6 +2170,7 @@ pub(crate) fn verify_mem_cont_segment_inner(
     comp_mem_oh_base: usize,
     ram_r_bit: &[Gf128],
     ram_r_k: &[Gf128],
+    m_init_lin: Option<&ZkLinear>,
     global_ch: &MemContChallenges,
     proof: &MemContSegmentProof,
     mut zk: Option<&mut ZkVerifierCtx<'_>>,
@@ -2306,7 +2315,13 @@ pub(crate) fn verify_mem_cont_segment_inner(
     }
 
     // 3. Initial RAM binding
-    transcript.absorb_gf128(b"mem-cont-minit", proof.m_init_eval);
+    if zk.is_some() {
+        if m_init_lin.is_none() {
+            return Err(MemContError::Verify("missing blinded m_init_lin in ZK mode").into());
+        }
+    } else {
+        transcript.absorb_gf128(b"mem-cont-minit", proof.m_init_eval);
+    }
     verify_table_m_eval_inner(
         log_rows,
         ram_addr_bits,
@@ -2316,7 +2331,7 @@ pub(crate) fn verify_mem_cont_segment_inner(
         ram_r_bit,
         ram_r_k,
         proof.m_init_eval,
-        None,
+        m_init_lin,
         &proof.m_init_proof,
         zk.as_deref_mut(),
         mosaic_claims,
@@ -2659,7 +2674,7 @@ pub struct MemScrubZkProof {
 pub fn scrub_zk_budget(log_rows: usize, ram_addr_bits: usize) -> (usize, usize) {
     let ram_d = ram_addr_bits / 4;
     let gp_r = 2 * log_rows * log_rows + 8 * log_rows + 32;
-    let gp_p = log_rows + 4;
+    let gp_p = log_rows + 5;
     let rand = 2 * gp_r + (ram_d + 24) * log_rows + 16 * ram_d + 384;
     let prods = 2 * gp_p + 4 * ram_d + 24;
     (rand, prods)

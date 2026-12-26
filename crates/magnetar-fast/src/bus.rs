@@ -103,6 +103,7 @@ pub(crate) fn prove_grand_product_inner(
     let (sent_root, root_zv, sent_l1_0, sent_l1_1, alpha0, mut v_k_lin) =
         if let Some(z) = zk.as_deref_mut() {
             let (s_root, r_zv) = z.blind_wire(root_prod, b"gkr-root", transcript);
+            z.prove_nonzero(&r_zv, transcript);
             let (s_l1, l1_zvs) = z.blind_wires(&[l1_0, l1_1], b"gkr-l1", transcript);
             let prod_l1 = z.prove_product(&l1_zvs[0], &l1_zvs[1], transcript);
             z.assert_eq(&r_zv.lin, &prod_l1.lin);
@@ -305,6 +306,8 @@ pub(crate) fn verify_grand_product_inner(
         let root_lin = z
             .unblind_wire(proof.root_prod, b"gkr-root", transcript)
             .map_err(BusError::Verify)?;
+        z.verify_nonzero(&root_lin, transcript)
+            .map_err(BusError::Verify)?;
         let l1_lins = z
             .unblind_wires(&[proof.l1_0, proof.l1_1], b"gkr-l1", transcript)
             .map_err(BusError::Verify)?;
@@ -344,6 +347,9 @@ pub(crate) fn verify_grand_product_inner(
         return Ok((r_k, Gf128::ZERO, Some((v_k_lin, root_lin))));
     }
 
+    if proof.root_prod.is_zero() {
+        return Err(BusError::Verify("grand product root must be non-zero"));
+    }
     if proof.root_prod != proof.l1_0 * proof.l1_1 {
         return Err(BusError::Verify("grand product root != l1_0 * l1_1"));
     }

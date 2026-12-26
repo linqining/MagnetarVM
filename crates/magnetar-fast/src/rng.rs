@@ -16,12 +16,21 @@ pub enum ZkMode {
 }
 
 /// SHA-256 CTR DRBG seeded from OS entropy (or an explicit 256-bit seed in tests).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ZkRng {
     key: [u8; 32],
     counter: u64,
     buf: [u8; 32],
     buf_pos: usize,
+}
+
+impl core::fmt::Debug for ZkRng {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ZkRng")
+            .field("counter", &self.counter)
+            .field("buf_pos", &self.buf_pos)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for ZkRng {

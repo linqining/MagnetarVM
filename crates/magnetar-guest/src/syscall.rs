@@ -557,8 +557,15 @@ pub fn sys_blake3_compress(state: &mut [u32; 16], block: &[u32; 16]) {
 /// Hardware-accelerated 256-bit unsigned modular multiplication (`SYS_UINT256_MODMUL = 0x0109`).
 ///
 /// Computes `*a = (*a * *b) mod *m` where `a, b, m` are 256-bit unsigned integers in
-/// 4 x `u64` little-endian limb representation. Requires `m > 0` and quotient `< 2^256`
-/// (always satisfied when `a < m` or `b < m`).
+/// 4 x `u64` little-endian limb representation.
+///
+/// # Completeness Precondition (`q < 2^256`)
+/// The hardware `TAG_UINT256` coprocessor R1CS constrains `a * b = q * m + r` with `0 <= r < m`
+/// and a 256-bit quotient witness `0 <= q < 2^256`. Callers MUST ensure `m > 0` and
+/// `floor((a * b) / m) < 2^256` (which holds unconditionally whenever `a < m` or `b < m`,
+/// i.e., for all canonical modular / BN254 / secp256k1 / RSA-limb field elements); out-of-domain
+/// unreduced inputs with `q >= 2^256` trap cleanly during witness generation rather than producing
+/// an unsound proof.
 #[inline]
 pub fn sys_uint256_modmul(a: &mut [u64; 4], b: &[u64; 4], m: &[u64; 4]) {
     #[cfg(target_arch = "riscv64")]

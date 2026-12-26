@@ -391,7 +391,7 @@ pub struct GuestMemContSegmentProof {
 pub struct GuestSegmentProof {
     pub boundary: GuestSegmentBoundary,
     pub proof: GuestMagnetarProof,
-    pub reg_end_link: Option<GuestDeltaLinkProof>,
+    pub reg_end_link: GuestDeltaLinkProof,
     pub mem_cont: GuestMemContSegmentProof,
 }
 
@@ -413,8 +413,10 @@ pub struct GuestSegmentZkProof {
     pub boundary: GuestSegmentBoundary,
     pub boundary_salt: Hash,
     pub boundary_commitment: Hash,
+    pub start_link_salt: Hash,
+    pub end_link_salt: Hash,
     pub proof: GuestMagnetarZkProof,
-    pub reg_end_link: Option<GuestDeltaLinkProof>,
+    pub reg_end_link: GuestDeltaLinkProof,
     pub mem_cont: GuestMemContSegmentProof,
 }
 
@@ -637,11 +639,7 @@ fn read_mem_cont_segment(r: &mut WireReader<'_>) -> GuestMemContSegmentProof {
 fn read_segment_proof(r: &mut WireReader<'_>) -> GuestSegmentProof {
     let boundary = read_segment_boundary(r);
     let proof = read_magnetar_proof_from(r);
-    let reg_end_link = if r.read_bool() {
-        Some(read_delta_link_from(r))
-    } else {
-        None
-    };
+    let reg_end_link = read_delta_link_from(r);
     let mem_cont = read_mem_cont_segment(r);
     GuestSegmentProof {
         boundary,
@@ -681,17 +679,17 @@ fn read_segment_zk_proof(r: &mut WireReader<'_>) -> GuestSegmentZkProof {
     let boundary = read_segment_boundary(r);
     let boundary_salt = r.read_hash();
     let boundary_commitment = r.read_hash();
+    let start_link_salt = r.read_hash();
+    let end_link_salt = r.read_hash();
     let proof = read_magnetar_zk_proof_from(r);
-    let reg_end_link = if r.read_bool() {
-        Some(read_delta_link_from(r))
-    } else {
-        None
-    };
+    let reg_end_link = read_delta_link_from(r);
     let mem_cont = read_mem_cont_segment(r);
     GuestSegmentZkProof {
         boundary,
         boundary_salt,
         boundary_commitment,
+        start_link_salt,
+        end_link_salt,
         proof,
         reg_end_link,
         mem_cont,
@@ -894,6 +892,46 @@ fn eval_mem_table_matrices_comb(
     acc.finish()
 }
 
+#[cfg(all(feature = "zk", feature = "cont_lift"))]
+#[inline(never)]
+fn hash_zk_ring_salt(salt: &Hash) -> Hash {
+    let mut h = GuestSha256::new();
+    h.update(b"magnetar-zk-ring-v1");
+    h.update(salt);
+    h.finalize()
+}
+
+#[cfg(all(feature = "zk", feature = "cont_lift"))]
+#[inline(never)]
+fn hash_salted_boundary_state(mpc: u32, regs: &[u64; 64], salt: &Hash) -> Hash {
+    let mut h = GuestSha256::new();
+    h.update(b"magnetar-zk-state-v1");
+    h.update(&mpc.to_le_bytes());
+    for &w in regs {
+        h.update(&w.to_le_bytes());
+    }
+    h.update(salt);
+    h.finalize()
+}
+
+#[cfg(all(feature = "zk", feature = "cont_lift"))]
+#[inline(never)]
+fn zk_gp_prf_factor(domain: &[u8], salt: &Hash) -> GuestGf128 {
+    let mut h = GuestSha256::new();
+    h.update(b"magnetar-zk-gp-blind-v1");
+    h.update(domain);
+    h.update(salt);
+    let d = h.finalize();
+    let lo = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+    let hi = u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
+    let x = GuestGf128([lo, hi]);
+    if x.is_zero() {
+        GuestGf128::ONE
+    } else {
+        x
+    }
+}
+
 #[cfg(feature = "cont_lift")]
 #[inline(never)]
 fn validate_segment_boundary(
@@ -902,7 +940,6 @@ fn validate_segment_boundary(
     window_log_cycles: u64,
     total_segments: u64,
     proof_log_cycles: usize,
-    has_reg_end_link: bool,
 ) -> Result<(GuestVirtualSpartanBoundaries, Hash), &'static str> {
     if total_segments == 0 || total_segments > u16::MAX as u64 || window_log_cycles < 4 || window_log_cycles > 28 {
         return Err("total_segments or window_log_cycles out of range");
@@ -947,19 +984,12 @@ fn validate_segment_boundary(
     }
     let halt_mpc = app_rom.halt_mpc();
     let mut pub_io_digest = [0u8; 32];
-    if b.seg_idx + 1 < total_segments {
-        if !has_reg_end_link {
-            return Err("missing reg_end_link on non-final segment");
-        }
-    } else {
+    if b.seg_idx + 1 >= total_segments {
         if b.active_cycles != seg_len {
             return Err("final segment active_cycles != 2^log_cycles");
         }
         if b.final_mpc != halt_mpc || b.next_mpc != halt_mpc || b.next_arch_first_u32 != 0 {
             return Err("final segment did not halt at halt_mpc");
-        }
-        if has_reg_end_link {
-            return Err("unexpected reg_end_link on final segment");
         }
         for i in 0..4 {
             pub_io_digest[i * 8..(i + 1) * 8]
@@ -1070,9 +1100,9 @@ fn finalize_cont_statement(
         total_segments: acc.total_segments,
         start_seg_idx: 0,
         end_seg_idx: acc.total_segments,
-        start_mpc: acc.start_mpc,
-        final_mpc: acc.final_mpc,
-        next_mpc: acc.next_mpc,
+        start_mpc: 0,
+        final_mpc: 0,
+        next_mpc: 0,
         is_finalized: 1,
         start_regs_digest: [0u8; 32],
         end_regs_digest: [0u8; 32],
@@ -1115,7 +1145,7 @@ fn scrub_log_bits(log_rows: usize, ram_addr_bits: usize) -> Vec<usize> {
 fn scrub_zk_budget(log_rows: usize, ram_addr_bits: usize) -> (usize, usize) {
     let ram_d = ram_addr_bits / 4;
     let gp_r = 2 * log_rows * log_rows + 8 * log_rows + 32;
-    let gp_p = log_rows + 4;
+    let gp_p = log_rows + 5;
     let rand = 2 * gp_r + (ram_d + 24) * log_rows + 16 * ram_d + 384;
     let prods = 2 * gp_p + 4 * ram_d + 24;
     (rand, prods)
@@ -1640,7 +1670,6 @@ fn exec_wrap_cont_seg_nonzk(
         window_log_cycles,
         total_segments,
         seg.proof.log_cycles,
-        seg.reg_end_link.is_some(),
     )?;
     let app_rom_d = app_rom.digest();
     let ram_addr_bits = app_rom.ram_addr_bits();
@@ -1686,26 +1715,24 @@ fn exec_wrap_cont_seg_nonzk(
         &mut prep.transcript,
     )?;
 
-    if let Some(ref link) = seg.reg_end_link {
-        let r_end_bit = prep.transcript.challenge_vec(6);
-        let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
-        let got = verify_delta_link(
-            2,
-            3,
-            14,
-            8,
-            b.log_cycles,
-            &r_end_bit,
-            &r_end_k,
-            link,
-            &mut prep.mosaic_claims,
-            &mut prep.transcript,
-        )?;
-        let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
-            + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
-        if got != expected {
-            return Err("reg_end_link boundary mismatch");
-        }
+    let r_end_bit = prep.transcript.challenge_vec(6);
+    let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+    let got = verify_delta_link(
+        2,
+        3,
+        14,
+        8,
+        b.log_cycles,
+        &r_end_bit,
+        &r_end_k,
+        &seg.reg_end_link,
+        &mut prep.mosaic_claims,
+        &mut prep.transcript,
+    )?;
+    let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
+        + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
+    if got != expected {
+        return Err("reg_end_link boundary mismatch");
     }
 
     verify_mosaic(
@@ -2145,6 +2172,7 @@ pub(crate) fn verify_mem_cont_segment_guest_zk(
     comp_mem_oh_base: usize,
     ram_r_bit: &[GuestGf128],
     ram_r_k: &[GuestGf128],
+    m_init_lin: ZkLin,
     global_ch: &GuestMemContChallenges,
     proof: &GuestMemContSegmentProof,
     zk: &mut GuestZkVerifierCtx<'_>,
@@ -2224,8 +2252,7 @@ pub(crate) fn verify_mem_cont_segment_guest_zk(
         transcript,
     )?;
 
-    // 3. Initial RAM binding
-    transcript.absorb_gf128(b"mem-cont-minit", proof.m_init_eval);
+    // 3. Initial RAM binding (blinded wire `m_init_lin` unblinded inside RAM BinaryTwist)
     verify_table_m_eval_zk(
         log_rows,
         ram_addr_bits,
@@ -2234,7 +2261,7 @@ pub(crate) fn verify_mem_cont_segment_guest_zk(
         &[1],
         ram_r_bit,
         ram_r_k,
-        ZkLin::public(proof.m_init_eval),
+        m_init_lin,
         &proof.m_init_proof.sc,
         proof.m_init_proof.en_eval,
         &proof.m_init_proof.word_evals,
@@ -2442,7 +2469,6 @@ fn exec_wrap_cont_seg_zk(
         out.window_log_cycles,
         out.total_segments,
         seg.proof.log_cycles,
-        seg.reg_end_link.is_some(),
     )?;
     let app_rom_d = app_rom.digest();
     let ram_addr_bits = app_rom.ram_addr_bits();
@@ -2454,12 +2480,14 @@ fn exec_wrap_cont_seg_zk(
                     comp_mem_oh_base: Option<usize>,
                     ram_r_bit: &[GuestGf128; 6],
                     ram_r_k: &[GuestGf128],
+                    ram_m0_lin: Option<ZkLin>,
                     zk: &mut GuestZkVerifierCtx<'_>,
                     mosaic_claims: &mut ZkMosaicClaims,
                     transcript: &mut GuestTranscript|
      -> Result<(), &'static str> {
         let cw = comp_mem_words.ok_or("missing comp_mem_words")?;
         let coh = comp_mem_oh_base.ok_or("missing comp_mem_oh_base")?;
+        let m0_lin = ram_m0_lin.ok_or("missing blinded ram_m0_lin")?;
         let (rp, wp) = verify_mem_cont_segment_guest_zk(
             b.seg_idx,
             b.log_cycles,
@@ -2468,6 +2496,7 @@ fn exec_wrap_cont_seg_zk(
             coh,
             ram_r_bit,
             ram_r_k,
+            m0_lin,
             global_ch,
             &seg.mem_cont,
             zk,
@@ -2477,28 +2506,26 @@ fn exec_wrap_cont_seg_zk(
         read_prod = rp;
         write_prod = wp;
 
-        if let Some(ref link) = seg.reg_end_link {
-            let mut r_end_bit = [GuestGf128::ZERO; 6];
-            let mut r_end_k = [GuestGf128::ZERO; REG_ADDR_BITS];
-            transcript.challenge_fill(&mut r_end_bit);
-            transcript.challenge_fill(&mut r_end_k);
-            let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
-                + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
-            verify_delta_link_zk(
-                2,
-                3,
-                14,
-                8,
-                b.log_cycles,
-                &r_end_bit,
-                &r_end_k,
-                Some(expected),
-                link,
-                zk,
-                mosaic_claims,
-                transcript,
-            )?;
-        }
+        let mut r_end_bit = [GuestGf128::ZERO; 6];
+        let mut r_end_k = [GuestGf128::ZERO; REG_ADDR_BITS];
+        transcript.challenge_fill(&mut r_end_bit);
+        transcript.challenge_fill(&mut r_end_k);
+        let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
+            + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
+        verify_delta_link_zk(
+            2,
+            3,
+            14,
+            8,
+            b.log_cycles,
+            &r_end_bit,
+            &r_end_k,
+            Some(expected),
+            &seg.reg_end_link,
+            zk,
+            mosaic_claims,
+            transcript,
+        )?;
         Ok(())
     };
 
@@ -2516,19 +2543,39 @@ fn exec_wrap_cont_seg_zk(
         Some(&mut hook),
     )?;
 
+    let r_start = zk_gp_prf_factor(b"read", &seg.start_link_salt);
+    let r_end_inv = zk_gp_prf_factor(b"read", &seg.end_link_salt)
+        .inv()
+        .ok_or("zero read PRF factor")?;
+    let blinded_read = (read_prod * r_start) * r_end_inv;
+
+    let w_start = zk_gp_prf_factor(b"write", &seg.start_link_salt);
+    let w_end_inv = zk_gp_prf_factor(b"write", &seg.end_link_salt)
+        .inv()
+        .ok_or("zero write PRF factor")?;
+    let blinded_write = (write_prod * w_start) * w_end_inv;
+
     out.app_rom_digest = app_rom_d;
     out.start_seg_idx = b.seg_idx;
     out.end_seg_idx = b.seg_idx + 1;
-    out.start_mpc = b.start_mpc;
-    out.final_mpc = b.final_mpc;
-    out.next_mpc = b.next_mpc;
+    out.start_mpc = 0;
+    out.final_mpc = 0;
+    out.next_mpc = 0;
     out.is_finalized = 0;
-    out.start_regs_digest = hash_end_regs(&b.start_regs);
-    out.end_regs_digest = hash_end_regs(&b.end_regs);
+    out.start_regs_digest = if b.seg_idx == 0 {
+        hash_zk_ring_salt(&seg.start_link_salt)
+    } else {
+        hash_salted_boundary_state(b.start_mpc, &b.start_regs, &seg.start_link_salt)
+    };
+    out.end_regs_digest = if b.seg_idx + 1 == out.total_segments {
+        hash_zk_ring_salt(&seg.end_link_salt)
+    } else {
+        hash_salted_boundary_state(b.next_mpc, &b.end_regs, &seg.end_link_salt)
+    };
     out.cm_root = leaf_continuation_cm(b.seg_idx, &ctx, &seg.proof.commitment.root);
     out.global_ch_digest = global_ch.digest();
-    out.read_prod = read_prod.0;
-    out.write_prod = write_prod.0;
+    out.read_prod = blinded_read.0;
+    out.write_prod = blinded_write.0;
     out.pub_io_digest = pub_io_digest;
     Ok(())
 }
@@ -2925,6 +2972,7 @@ pub fn execute_cont_recursion_zk_from_reader(
                 || acc_stmt.end_seg_idx != acc_stmt.total_segments
                 || acc_stmt.verifier_rom_digest != v_rom_d
                 || acc_stmt.verifier_init_ram_digest != v_ram_d
+                || acc_stmt.start_regs_digest != acc_stmt.end_regs_digest
             {
                 return Err("finalize_cont_zk invalid accumulator statement");
             }

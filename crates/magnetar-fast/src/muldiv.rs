@@ -1592,6 +1592,10 @@ fn eval_muldiv_lo256_at_rj(rows: &[[u64; MULDIV_ROW_U64_WORDS]], r_j: &[Gf128]) 
 /// Prove the `MulDiv` coprocessor R1CS relation + GKR Grand-Product Bus receiver leaf.
 ///
 /// Emits `3` `BitClaim`s on MosaicPCS component `comp_id`.
+///
+/// **Fiat–Shamir requirement**: Callers MUST absorb the `MosaicPCS` commitment root and
+/// `muldiv_log_rows` into `transcript` prior to sampling `(r_bus_bit, beta_bus, gamma_bus)`,
+/// as `prove_magnetar` / `verify_magnetar` do via `init_magnetar_transcript`.
 pub fn prove_muldiv(
     comp_id: usize,
     rows: &[[u64; MULDIV_ROW_U64_WORDS]],

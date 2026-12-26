@@ -71,6 +71,12 @@ pub enum ElfError {
         prev_end: u64,
         vaddr: u64,
     },
+    #[error("RAM data segments overlap: [{prev_vaddr:#x}, {prev_end:#x}) and {vaddr:#x}")]
+    OverlappingDataSegment {
+        prev_vaddr: u64,
+        prev_end: u64,
+        vaddr: u64,
+    },
     #[error("entry point {entry:#x} is outside executable ROM [{rom_base:#x}, {rom_end:#x})")]
     EntryOutOfRom { entry: u64, rom_base: u64, rom_end: u64 },
     #[error("RAM segment [{vaddr:#x}, {end:#x}) does not fit in {ram_addr_bits}-bit word RAM starting at {ram_base:#x} ({ram_bytes} bytes)")]
@@ -335,7 +341,7 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
                 }
                 continue;
             }
-            PT_DYNAMIC | PT_INTERP if e_type == ET_DYN => {
+            PT_DYNAMIC | PT_INTERP => {
                 return Err(ElfError::DynamicRelocationsUnsupported);
             }
             PT_LOAD => {}
@@ -476,6 +482,19 @@ pub fn load_elf64_riscv(bytes: &[u8], ram_addr_bits: usize) -> Result<LoadedElf,
     // Determine aligned `ram_base` enclosing all non-executable data segments.
     let ram_bytes = 1u64 << (ram_addr_bits + 3);
     data_segments.sort_by_key(|s| s.vaddr);
+    for pair in data_segments.windows(2) {
+        let prev_end = pair[0].vaddr.saturating_add(pair[0].memsz);
+        if prev_end > pair[1].vaddr {
+            return Err(ElfError::OverlappingDataSegment {
+                prev_vaddr: pair[0].vaddr,
+                prev_end,
+                vaddr: pair[1].vaddr,
+            });
+        }
+    }
+    if e_type == ET_DYN && (e_shoff == 0 || e_shnum == 0) {
+        return Err(ElfError::DynamicRelocationsUnsupported);
+    }
     let ram_base = if let Some(first_data) = data_segments.first() {
         let base = first_data.vaddr & !(ram_bytes - 1);
         for seg in &data_segments {

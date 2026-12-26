@@ -1807,6 +1807,51 @@ impl ZkProverCtx {
         }
     }
 
+    /// Prove that `a.val != 0` in `GF(2^128)` by proving `a.val * a_inv == 1` via one
+    /// blinded Beaver product slot (`0` extra `rand_slots`, `1` `prod` slot).
+    pub fn prove_nonzero(&mut self, a: &ZkVal, transcript: &mut Transcript) {
+        debug_assert_eq!(self.eval_lin(&a.lin), a.val);
+        let inv_val = a
+            .val
+            .inv()
+            .expect("ZkProverCtx::prove_nonzero called on zero field element");
+        let pidx = self.next_prod;
+        self.next_prod += 1;
+        assert!(
+            self.next_prod <= self.num_prods,
+            "ZkProverCtx prod budget overflow: need {}, allocated {}",
+            self.next_prod,
+            self.num_prods
+        );
+        let off = self.num_rand_slots + 6 * pidx;
+        let m_a = self.aux[off];
+        let m_b = self.aux[off + 1];
+        let s_a = self.aux[off + 3];
+        let m_c = self.aux[off + 5];
+
+        let a_blind = a.val + m_a;
+        let b_blind = inv_val + m_b;
+        let c_blind = Gf128::ONE + m_c;
+
+        transcript.absorb_gf128_slice(b"zk-prod", &[a_blind, b_blind, c_blind]);
+        let e = transcript.challenge_nonzero();
+        let z = s_a + e * m_a;
+
+        let prod_proof = BlindedProductProof {
+            a_blind,
+            b_blind,
+            c_blind,
+            z,
+        };
+        self.assert_eq(&a.lin, &ZkLinear::blinded(a_blind, off));
+        append_blinded_product_sparse_claims(&prod_proof, Gf128::ZERO, off, e, &mut self.claims);
+        self.assert_eq(
+            &ZkLinear::blinded(c_blind, off + 5),
+            &ZkLinear::public(Gf128::ONE),
+        );
+        self.products.push(prod_proof);
+    }
+
     pub fn finish(
         self,
         rng: &mut ZkRng,
@@ -1998,6 +2043,32 @@ impl<'a> ZkVerifierCtx<'a> {
         append_blinded_product_sparse_claims(p, Gf128::ZERO, off, e, &mut self.claims);
 
         Ok(ZkLinear::blinded(p.c_blind, off + 5))
+    }
+
+    /// Verify that the secret wire represented by `a_lin` is non-zero in `GF(2^128)` (`a * a_inv == 1`).
+    pub fn verify_nonzero(
+        &mut self,
+        a_lin: &ZkLinear,
+        transcript: &mut Transcript,
+    ) -> Result<(), &'static str> {
+        if self.next_prod >= self.num_prods || self.next_prod >= self.products.len() {
+            return Err("missing zk_product entry");
+        }
+        let pidx = self.next_prod;
+        self.next_prod += 1;
+        let off = self.num_rand_slots + 6 * pidx;
+        let p = &self.products[pidx];
+
+        transcript.absorb_gf128_slice(b"zk-prod", &[p.a_blind, p.b_blind, p.c_blind]);
+        let e = transcript.challenge_nonzero();
+
+        self.assert_eq(a_lin, &ZkLinear::blinded(p.a_blind, off));
+        append_blinded_product_sparse_claims(p, Gf128::ZERO, off, e, &mut self.claims);
+        self.assert_eq(
+            &ZkLinear::blinded(p.c_blind, off + 5),
+            &ZkLinear::public(Gf128::ONE),
+        );
+        Ok(())
     }
 
     pub fn finish(

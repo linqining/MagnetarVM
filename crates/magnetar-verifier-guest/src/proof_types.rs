@@ -125,8 +125,8 @@ impl GuestPreprocessedRom {
         if self.entries.len() > full_len {
             return Err("rom entries length exceeds 2^rom_addr_bits");
         }
-        if !self.has_dma_ops && !self.dma_ops.is_empty() {
-            return Err("unexpected dma_ops when has_dma_ops is false");
+        if self.has_dma_ops == self.dma_ops.is_empty() {
+            return Err("non-canonical has_dma_ops vs sparse dma_ops");
         }
         let mut prev_idx: Option<u32> = None;
         for &(idx, op) in &self.dma_ops {
@@ -139,6 +139,28 @@ impl GuestPreprocessedRom {
                 }
             }
             prev_idx = Some(idx);
+            let tag = (op >> 8) as u64;
+            let is_out = ((op >> 7) & 1) != 0;
+            let beat = (op & 0x7f) as u8;
+            if tag == crate::bus::TAG_HINT {
+                if !is_out || beat > 1 {
+                    return Err("invalid TAG_HINT dma_op encoding");
+                }
+                if op == crate::r1cs::DMA_OP_HINT_LEN {
+                    let e = self.rom_entry_padded(idx as usize);
+                    if e.rd != 45 || (e.flags & (1u32 << F_RD_MULDIV)) == 0 {
+                        return Err("DMA_OP_HINT_LEN must write solely to REG_HINT_REM");
+                    }
+                }
+            } else {
+                if tag >= 32 {
+                    return Err("dma_op precompile tag out of bounds");
+                }
+                let limit = if is_out { 32u8 } else { 66u8 };
+                if beat >= limit {
+                    return Err("dma_op beat index out of bounds");
+                }
+            }
         }
         if self.rom_base % 2 != 0 {
             return Err("rom_base must be 2-byte aligned");
@@ -155,6 +177,87 @@ impl GuestPreprocessedRom {
         }
         if self.halt_mpc == self.trap_mpc {
             return Err("halt_mpc must differ from trap_mpc");
+        }
+        const MASK_ALU_A: u32 =
+            (1u32 << crate::r1cs::F_A_RS1) | (1u32 << crate::r1cs::F_A_EQ);
+        const MASK_ALU_B: u32 = (1u32 << crate::r1cs::F_B_RS2)
+            | (1u32 << crate::r1cs::F_B_NOT_RS2)
+            | (1u32 << crate::r1cs::F_B_IMM)
+            | (1u32 << crate::r1cs::F_B_NOT_IMM);
+        const MASK_SEXT: u32 = (1u32 << crate::r1cs::F_SEXT_W32)
+            | (1u32 << crate::r1cs::F_SEXT_W16)
+            | (1u32 << crate::r1cs::F_SEXT_W8);
+        const MASK_BR_DIRECT: u32 = (1u32 << crate::r1cs::F_BR_CARRY)
+            | (1u32 << crate::r1cs::F_BR_NOT_CARRY)
+            | (1u32 << crate::r1cs::F_BR_LTS)
+            | (1u32 << crate::r1cs::F_BR_GES)
+            | (1u32 << crate::r1cs::F_IS_JAL);
+        const MASK_BR_JMP: u32 = MASK_BR_DIRECT | (1u32 << crate::r1cs::F_IS_JALR);
+        const MASK_RD: u32 = (1u32 << crate::r1cs::F_RD_SUM)
+            | (1u32 << crate::r1cs::F_RD_SUMW)
+            | (1u32 << crate::r1cs::F_RD_AND)
+            | (1u32 << crate::r1cs::F_RD_XOR)
+            | (1u32 << crate::r1cs::F_RD_OR)
+            | (1u32 << crate::r1cs::F_RD_LTU)
+            | (1u32 << crate::r1cs::F_RD_LTS)
+            | (1u32 << crate::r1cs::F_RD_SHIFT)
+            | (1u32 << crate::r1cs::F_RD_COND_SHIFT)
+            | (1u32 << crate::r1cs::F_RD_IMM)
+            | (1u32 << crate::r1cs::F_RD_LD)
+            | (1u32 << crate::r1cs::F_RD_LW)
+            | (1u32 << crate::r1cs::F_RD_LH)
+            | (1u32 << crate::r1cs::F_RD_LB)
+            | (1u32 << F_RD_MULDIV);
+
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.micro_pc != idx as u32 {
+                return Err("rom entry micro_pc does not match table index");
+            }
+            if e.arch_pc_half >= (1u32 << 23) {
+                return Err("rom entry arch_pc_half exceeds 23 bits");
+            }
+            if (e.fallthrough_mpc as usize) >= full_len {
+                return Err("rom entry fallthrough_mpc out of ROM bounds");
+            }
+            if e.rs1 >= 64 || e.rs2 >= 64 || e.rd >= 64 {
+                return Err("rom entry register index out of bounds");
+            }
+            if (e.flags & MASK_RD).count_ones() > 1 {
+                return Err("rom entry enables multiple mutually exclusive RD write flags");
+            }
+            if e.rd == 0 && (e.flags & MASK_RD) != 0 {
+                return Err("rom entry targets x0 with active RD write flag");
+            }
+            if (e.flags & MASK_ALU_A).count_ones() > 1
+                || (e.flags & MASK_ALU_B).count_ones() > 1
+                || (e.flags & MASK_SEXT).count_ones() > 1
+                || (e.flags & MASK_BR_JMP).count_ones() > 1
+            {
+                return Err("rom entry enables multiple mutually exclusive ALU/SEXT/branch flags");
+            }
+            if (e.flags & MASK_BR_DIRECT) != 0 && (e.branch_mpc as usize) >= full_len {
+                return Err("rom entry branch_mpc out of ROM bounds");
+            }
+            if e.store_kind != GuestStoreKind::None
+                && (e.flags & (1u32 << crate::r1cs::F_IS_MEM)) == 0
+            {
+                return Err("rom entry sets store_kind without F_IS_MEM");
+            }
+            if (e.flags & (1u32 << crate::r1cs::F_IS_MEM)) != 0 && (e.flags & MASK_BR_JMP) != 0 {
+                return Err("rom entry combines F_IS_MEM with branch/jump flag");
+            }
+        }
+        for &terminal_mpc in &[self.halt_mpc, self.trap_mpc] {
+            let te = self.rom_entry_padded(terminal_mpc as usize);
+            if te.fallthrough_mpc != terminal_mpc
+                || te.flags != 0
+                || te.rd != 0
+                || te.shift_op != GuestShiftOp::None
+                || te.store_kind != GuestStoreKind::None
+                || self.dma_op(terminal_mpc) != 0
+            {
+                return Err("halt_mpc/trap_mpc must be side-effect-free self-loops");
+            }
         }
         Ok(())
     }

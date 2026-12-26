@@ -21,4 +21,6 @@
 /benchmarks/ethproofs_csp/guests/target
 /patches/*/target
 /patches/*/Cargo.lock
+/formal/.lake/
+
 

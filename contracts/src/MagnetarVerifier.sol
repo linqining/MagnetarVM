@@ -165,8 +165,10 @@ contract MagnetarVerifier is IMagnetarVerifier {
         if (!verifyProof(romDigest, initialRamDigest, publicOutputsDigest, proof)) {
             revert ProofVerificationFailed();
         }
-        statementHash = sha256(
-            abi.encodePacked(DOMAIN_TAG, romDigest, initialRamDigest, publicOutputsDigest)
+        // Key `verifiedStatements` on the exact canonical 253-bit BN254 public input
+        // authenticated by the Groth16 pairing check (`to_bn254_public_input()` in `magnetar-sdk::evm`).
+        statementHash = bytes32(
+            computePublicInput(romDigest, initialRamDigest, publicOutputsDigest)
         );
         verifiedStatements[statementHash] = true;
         emit ProofVerified(romDigest, initialRamDigest, publicOutputsDigest, statementHash);

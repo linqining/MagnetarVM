@@ -44,7 +44,7 @@ fn cont_elf_bytes(name: &str) -> Vec<u8> {
 }
 
 /// Build an RV64I app with cross-segment RAM reads/writes, `SYS_HINT`, and `SYS_COMMIT`.
-/// With `iters = 4` and `window_log_cycles = 5` (32 cycles/segment), it spans 2 segments.
+/// With `iters = 3` and `window_log_cycles = 5` (32 cycles/segment), it spans 2 segments.
 /// With `iters = 1` and `window_log_cycles = 6` (64 cycles/segment), it fits in 1 segment.
 fn build_cont_app(iters: i64) -> (PreprocessedRom, SparseInitialRam, Vec<u64>) {
     let rom_base = 0x1000u64;
@@ -94,7 +94,7 @@ fn real_riscv_elf_cont_lift_prove_and_join_exec_nonzk() {
     let prover = ContinuationRecursiveProver::from_elf_bytes(&lift_elf, &join_elf, 1 << 26).unwrap();
 
     // 1. 2-segment continuation: REAL bare-metal lift prove × 2 + bare-metal MergeCont exec + tamper
-    let (rom, init_ram, hints) = build_cont_app(4);
+    let (rom, init_ram, hints) = build_cont_app(3);
     let mut ht = HintTape::new(hints);
     let (seg_proof, _) = prove_segmented_with_hints_tree(&rom, &init_ram, &mut ht, 5, 8).unwrap();
     assert_eq!(seg_proof.segments.len(), 2);
@@ -204,7 +204,7 @@ fn real_riscv_elf_cont_lift_prove_and_join_exec_zk() {
     let prover = ContinuationRecursiveProver::from_elf_bytes(&lift_elf, &join_elf, 1 << 27).unwrap();
 
     // 1. 2-segment 120-bit ZK continuation: REAL bare-metal lift_zk prove × 2 + bare-metal MergeContZk exec + tamper
-    let (rom, init_ram, hints) = build_cont_app(4);
+    let (rom, init_ram, hints) = build_cont_app(3);
     let mut ht = HintTape::new(hints);
     let mut rng = ZkRng::from_seed([0x71u8; 32]);
     let (seg_proof, _) =
@@ -280,6 +280,11 @@ fn real_riscv_elf_cont_lift_prove_and_join_exec_zk() {
     let (merged_stmt, merge_exec) = prover
         .execute_merge_cont_zk(&s0, &p0, &s1, &p1)
         .expect("bare-metal execute_merge_cont_zk");
+    // [HIGH-1] / [HIGH-2]: ZK ContinuationStatement hides intermediate MPCs and closes the telescoping salt ring!
+    assert_eq!((s0.start_mpc, s0.final_mpc, s0.next_mpc), (0, 0, 0));
+    assert_eq!((s1.start_mpc, s1.final_mpc, s1.next_mpc), (0, 0, 0));
+    assert_eq!(s0.end_regs_digest, s1.start_regs_digest);
+    assert_eq!(merged_stmt.start_regs_digest, merged_stmt.end_regs_digest);
     assert_eq!(merged_stmt.start_seg_idx, 0);
     assert_eq!(merged_stmt.end_seg_idx, 2);
     assert_eq!(merged_stmt.cm_root, cm_root);
@@ -356,7 +361,7 @@ fn real_riscv_elf_cont_full_compress_nonzk_and_zk() {
     let join_elf = cont_elf_bytes("magnetar-recursion-cont-join-guest");
     let prover = ContinuationRecursiveProver::from_elf_bytes(&lift_elf, &join_elf, 1 << 26).unwrap();
 
-    let (rom, init_ram, hints) = build_cont_app(4);
+    let (rom, init_ram, hints) = build_cont_app(3);
     let mut ht = HintTape::new(hints);
     let (seg_proof, _) = prove_segmented_with_hints_tree(&rom, &init_ram, &mut ht, 5, 8).unwrap();
     let (stmt, root_proof) = prover

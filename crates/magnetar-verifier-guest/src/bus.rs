@@ -54,6 +54,9 @@ pub fn verify_grand_product(
     if n == 0 || n != expected_log_len || proof.layers.len() != n - 1 {
         return Err("grand product log_len/layers mismatch");
     }
+    if proof.root_prod.is_zero() {
+        return Err("grand product root must be non-zero");
+    }
     if proof.root_prod != proof.l1_0 * proof.l1_1 {
         return Err("grand product root != l1_0 * l1_1");
     }

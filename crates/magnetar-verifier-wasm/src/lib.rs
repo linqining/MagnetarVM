@@ -154,10 +154,17 @@ pub fn verify_continuation_root_zk_bytes(
         || stmt.total_segments > u16::MAX as u64
         || stmt.start_seg_idx != 0
         || stmt.end_seg_idx != stmt.total_segments
+        || stmt.start_mpc != 0
+        || stmt.final_mpc != 0
+        || stmt.next_mpc != 0
+        || stmt.start_regs_digest != [0u8; 32]
+        || stmt.end_regs_digest != [0u8; 32]
+        || stmt.read_prod != [0, 0]
+        || stmt.write_prod != [0, 0]
     {
         return Err((
             STATUS_VERIFY_FAILED,
-            "continuation statement is not finalized over 0..total_segments",
+            "continuation statement is not canonically finalized over 0..total_segments",
         ));
     }
     if stmt.leaf_verifier_rom_digest != *leaf_verifier_rom_digest
@@ -623,8 +630,8 @@ mod tests {
             start_seg_idx: 0,
             end_seg_idx: 8,
             start_mpc: 0,
-            final_mpc: 10,
-            next_mpc: 10,
+            final_mpc: 0,
+            next_mpc: 0,
             is_finalized: 1,
             start_regs_digest: [0u8; 32],
             end_regs_digest: [0u8; 32],
@@ -691,6 +698,21 @@ mod tests {
             &cstmt.app_rom_digest,
             &cstmt.app_init_ram_digest,
             &magnetar_fast::guest_wire::encode_continuation_statement(&unfin),
+            &cont_proof_bytes,
+        )
+        .is_err());
+
+        // [HIGH-1]: Reject non-canonical finalized statement with non-zero leaked MPCs
+        let mut leaked_mpc = cstmt;
+        leaked_mpc.final_mpc = 10;
+        assert!(verify_continuation_root_zk_bytes(
+            &leaf_rom_d,
+            &leaf_ram_d,
+            &rom_hdr_bytes,
+            &ram_bytes,
+            &cstmt.app_rom_digest,
+            &cstmt.app_init_ram_digest,
+            &magnetar_fast::guest_wire::encode_continuation_statement(&leaked_mpc),
             &cont_proof_bytes,
         )
         .is_err());

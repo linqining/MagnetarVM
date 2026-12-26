@@ -1,0 +1,62 @@
+import MagnetarFormal.Field
+import MagnetarFormal.FieldIrred
+import MagnetarFormal.Ntt
+import MagnetarFormal.RingSwitch
+import MagnetarFormal.Coprocessor
+import MagnetarFormal.PcsZk
+import MagnetarFormal.CpuMemBus
+import MagnetarFormal.Continuation
+
+/-!
+# Soundness & Axiom Hygiene Audit (`#print axioms`)
+
+Inspected during `lake build` to confirm that every flagship theorem across Layers 1–5 depends
+exclusively on Lean 4's standard foundational axioms (`propext`, `Classical.choice`, `Quot.sound`),
+with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **zero custom `axiom`s**.
+-/
+
+-- Layer 1: Binary Extension Field GF(2^128), Irreducibility, Additive NTT, & Ring-Switching
+#print axioms MagnetarFormal.Field.mulKaratsubaNeon_eq_gfMul
+#print axioms MagnetarFormal.Field.mulFixedNeon_eq_gfMul
+#print axioms MagnetarFormal.Field.rabinY64_is_unit
+#print axioms MagnetarFormal.FieldIrred.polyP_isIrred
+#print axioms MagnetarFormal.FieldIrred.gfMul_gfInv
+#print axioms MagnetarFormal.FieldIrred.gfMul_eq_zero_iff
+#print axioms MagnetarFormal.Ntt.packBits128_inj
+#print axioms MagnetarFormal.Ntt.nttButterfly_left_inv
+#print axioms MagnetarFormal.RingSwitch.ringSwitch_hypercube_sum_identity
+
+-- Layer 2: Coprocessor Dual-R1CS & RV64M MulDiv
+#print axioms MagnetarFormal.Coprocessor.s1Row_iff_gf128_r1cs
+#print axioms MagnetarFormal.Coprocessor.col_const_one_split_sound
+#print axioms MagnetarFormal.Coprocessor.kronecker8x16_s2_sound
+#print axioms MagnetarFormal.Coprocessor.sha256_csa32_mod_exact
+#print axioms MagnetarFormal.Coprocessor.m31_canonical_lt_prime
+#print axioms MagnetarFormal.Coprocessor.muldiv_b_is_zero_unique
+#print axioms MagnetarFormal.Coprocessor.muldiv_div_by_zero_scratch_independent
+
+-- Layer 3: Fiat–Shamir Transcript, Merkle Binding, Sumcheck, Ligerito PQ Soundness, & 120-Bit HVZK
+#print axioms MagnetarFormal.PcsZk.encodeTranscript_injective
+#print axioms MagnetarFormal.PcsZk.merklePath_binding
+#print axioms MagnetarFormal.PcsZk.roundPoly_eval0_xor_eval1_eq_claim
+#print axioms MagnetarFormal.PcsZk.deg3_at_most_three_roots
+#print axioms MagnetarFormal.PcsZk.ligerito_classical_142bit_soundness
+#print axioms MagnetarFormal.PcsZk.ligerito_grover_pq_128bit_soundness
+#print axioms MagnetarFormal.PcsZk.char2MaskPoly_total_sum
+#print axioms MagnetarFormal.PcsZk.blindedProduct_soundness_at_most_one_challenge
+#print axioms MagnetarFormal.PcsZk.blindedProduct_hvzk_bijection
+#print axioms MagnetarFormal.PcsZk.zkSmallDims_sound
+
+-- Layer 4: BinaryShout Cubic One-Hotness, BinaryTwist Memory Checking, VirtualSpartan, & GKR Bus
+#print axioms MagnetarFormal.CpuMemBus.binaryShout_cubic_one_hot_iff
+#print axioms MagnetarFormal.CpuMemBus.binaryTwist_unroll_and_raw
+#print axioms MagnetarFormal.CpuMemBus.x0_zero_invariant_under_valid_rom
+#print axioms MagnetarFormal.CpuMemBus.unvalidated_rom_x0_mutation_and_flag_cancellation
+#print axioms MagnetarFormal.CpuMemBus.sys_hint_len_unconstrained_forgery
+#print axioms MagnetarFormal.CpuMemBus.gkrTreeProd_nonzero_forces_all_leaves_nonzero
+
+-- Layer 5: CommittedZkProof Subcube Privacy, MemCont Causal Chain, & Continuation Forgery vs Fix
+#print axioms MagnetarFormal.Continuation.committedZk_deltaLink_privacy_and_binding
+#print axioms MagnetarFormal.Continuation.memCont_causal_chain_exact
+#print axioms MagnetarFormal.Continuation.segmented_current_final_end_regs_forgery
+#print axioms MagnetarFormal.Continuation.segmented_fixed_end_to_end_soundness

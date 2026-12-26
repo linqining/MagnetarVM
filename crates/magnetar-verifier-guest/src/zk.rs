@@ -1090,10 +1090,10 @@ impl<'a> GuestZkVerifierCtx<'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn verify_product(
+    fn verify_product_core(
         &mut self,
         a_lin: ZkLin,
-        b_lin: ZkLin,
+        b_lin_opt: Option<ZkLin>,
         transcript: &mut GuestTranscript,
     ) -> Result<ZkLin, &'static str> {
         if self.next_prod >= self.num_prods || self.next_prod >= self.products.len() {
@@ -1108,9 +1108,11 @@ impl<'a> GuestZkVerifierCtx<'a> {
         let e = transcript.challenge_nonzero();
 
         let a_handle = self.push_blinded(p.a_blind, off);
-        let b_handle = self.push_blinded(p.b_blind, off + 1);
         self.assert_eq(a_lin, a_handle);
-        self.assert_eq(b_lin, b_handle);
+        if let Some(b_lin) = b_lin_opt {
+            let b_handle = self.push_blinded(p.b_blind, off + 1);
+            self.assert_eq(b_lin, b_handle);
+        }
 
         let s1 = self.arena_slots.len() as u32;
         self.arena_slots.extend_from_slice(&[off, off + 3]);
@@ -1149,6 +1151,27 @@ impl<'a> GuestZkVerifierCtx<'a> {
         });
 
         Ok(self.push_blinded(p.c_blind, off + 5))
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_product(
+        &mut self,
+        a_lin: ZkLin,
+        b_lin: ZkLin,
+        transcript: &mut GuestTranscript,
+    ) -> Result<ZkLin, &'static str> {
+        self.verify_product_core(a_lin, Some(b_lin), transcript)
+    }
+
+    #[inline(never)]
+    pub(crate) fn verify_nonzero(
+        &mut self,
+        a_lin: ZkLin,
+        transcript: &mut GuestTranscript,
+    ) -> Result<(), &'static str> {
+        let c_handle = self.verify_product_core(a_lin, None, transcript)?;
+        self.assert_eq(c_handle, ZkLin::public(GuestGf128::ONE));
+        Ok(())
     }
 
     pub(crate) fn alloc_rand_slots(&mut self, count: usize) -> Result<usize, &'static str> {
@@ -1350,7 +1373,7 @@ fn guest_zk_aux_budget(
         + 3 * (ram_addr_bits + bc_addr_bits)
         + 3 * (layout.total_log_bits + 2 * layout.packed_log_len);
     let mut prods = 32 + 4 * ram_d + 4 * bc_d;
-    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 4 * l + 24, l + 3) };
+    let gp_cost = |l: usize| -> (usize, usize) { (2 * l * l + 4 * l + 24, l + 4) };
     if let Some(ml) = coproc.muldiv_log_rows {
         let (r0, p0) = gp_cost(n);
         let (r1, p1) = gp_cost(ml);
@@ -2160,6 +2183,7 @@ fn verify_binary_twist_with_m0_eval_zk(
     cfg: TwistConfig,
     initial_mem: Option<&GuestSparseInitialRam>,
     m0_override: Option<GuestGf128>,
+    out_m0_lin: Option<&mut Option<ZkLin>>,
     mut out_rk: Option<&mut Vec<GuestGf128>>,
     base_oh_comp: usize,
     inc_comp: usize,
@@ -2238,16 +2262,20 @@ fn verify_binary_twist_with_m0_eval_zk(
     let rw_prod_lin = zk.verify_product(r_comb_lin, rw_val_lin, transcript)?;
     zk.assert_eq(addr_final_lin, rw_prod_lin);
 
-    let m0_eval = if let Some(ov) = m0_override {
-        ov
-    } else {
-        eval_sparse_initial_ram_mle(initial_mem.unwrap(), r_bit, &r_k)
-    };
     if let Some(dst) = out_rk.as_deref_mut() {
         dst.clear();
         dst.extend_from_slice(&r_k);
     }
-    let val_init_lin = rw_val_lin.add_pub(m0_eval);
+    let val_init_lin = if let Some(sent_m0) = m0_override {
+        let m0_lin = zk.unblind_wire(sent_m0, b"twist-m0-blind", transcript)?;
+        if let Some(dst) = out_m0_lin {
+            *dst = Some(m0_lin);
+        }
+        zk.lin_sum(GuestGf128::ZERO, &[rw_val_lin, m0_lin])
+    } else {
+        let m0_eval = eval_sparse_initial_ram_mle(initial_mem.unwrap(), r_bit, &r_k);
+        rw_val_lin.add_pub(m0_eval)
+    };
 
     let mut r_jp = Vec::new();
     let val_final_lin =
@@ -2465,6 +2493,7 @@ pub(crate) fn verify_grand_product_zk(
         return Err("grand product log_len/layers mismatch");
     }
     let root_lin = zk.unblind_wire(proof.root_prod, b"gkr-root", transcript)?;
+    zk.verify_nonzero(root_lin, transcript)?;
     let l1_lins: [ZkLin; 2] = zk.unblind_array(&[proof.l1_0, proof.l1_1], b"gkr-l1", transcript)?;
     let prod1 = zk.verify_product(l1_lins[0], l1_lins[1], transcript)?;
     zk.assert_eq(root_lin, prod1);
@@ -3630,6 +3659,7 @@ pub(crate) fn verify_magnetar_zk_with_hook(
             Option<usize>,
             &[GuestGf128; 6],
             &[GuestGf128],
+            Option<ZkLin>,
             &mut GuestZkVerifierCtx<'_>,
             &mut ZkMosaicClaims,
             &mut GuestTranscript,
@@ -3685,6 +3715,7 @@ pub(crate) fn verify_magnetar_zk_with_hook(
     let mut mosaic_claims = ZkMosaicClaims::new();
     let mut ram_r_bit = [GuestGf128::ZERO; 6];
     let mut ram_r_k = Vec::new();
+    let mut ram_m0_lin: Option<ZkLin> = None;
 
     {
         let mut vs_zk = VirtualSpartanZkClaims::default();
@@ -3722,6 +3753,7 @@ pub(crate) fn verify_magnetar_zk_with_hook(
             n,
             initial_ram,
             ram_m0_override,
+            Some(&mut ram_m0_lin),
             Some(&mut ram_r_k),
             initial_regs_sparse,
             &vs_zk,
@@ -3758,6 +3790,7 @@ pub(crate) fn verify_magnetar_zk_with_hook(
             ids.mem_oh_base,
             &ram_r_bit,
             &ram_r_k,
+            ram_m0_lin,
             &mut zk,
             &mut mosaic_claims,
             &mut transcript,
@@ -3793,6 +3826,7 @@ fn verify_magnetar_zk_with_digests(
                         _: Option<usize>,
                         _: &[GuestGf128; 6],
                         _: &[GuestGf128],
+                        _: Option<ZkLin>,
                         zk: &mut GuestZkVerifierCtx<'_>,
                         mc: &mut ZkMosaicClaims,
                         tr: &mut GuestTranscript|
@@ -3855,6 +3889,7 @@ fn verify_reg_and_ram_zk(
     n: usize,
     initial_ram: Option<&GuestSparseInitialRam>,
     ram_m0_override: Option<GuestGf128>,
+    out_ram_m0_lin: Option<&mut Option<ZkLin>>,
     out_ram_rk: Option<&mut Vec<GuestGf128>>,
     initial_regs_sparse: &GuestSparseInitialRam,
     vs_zk: &VirtualSpartanZkClaims,
@@ -3876,6 +3911,7 @@ fn verify_reg_and_ram_zk(
     verify_binary_twist_with_m0_eval_zk(
         reg_cfg,
         Some(initial_regs_sparse),
+        None,
         None,
         None,
         10,
@@ -3921,6 +3957,7 @@ fn verify_reg_and_ram_zk(
         ram_cfg,
         initial_ram,
         ram_m0_override,
+        out_ram_m0_lin,
         out_ram_rk,
         16,
         9,

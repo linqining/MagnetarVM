@@ -1,0 +1,96 @@
+import MagnetarFormal
+
+open MagnetarFormal.Field
+open MagnetarFormal.Ntt
+open MagnetarFormal.Coprocessor
+open MagnetarFormal.PcsZk
+open MagnetarFormal.CpuMemBus
+open MagnetarFormal.Continuation
+
+/-- Fast Itoh–Tsujii inverse using proven-equivalent `mulKaratsubaNeon` and `squareFast` for CLI execution. -/
+def gfInvExec (self : Gf128) : Gf128 :=
+  if self == 0#128 then 0#128
+  else
+    let sq := squareFast
+    let mul := mulKaratsubaNeon
+    let rec pow2kExec (x : Gf128) : Nat → Gf128
+      | 0 => x
+      | k + 1 => sq (pow2kExec x k)
+    let x1 := self
+    let x2 := mul (sq x1) x1
+    let x3 := mul (sq x2) x1
+    let x6 := mul (pow2kExec x3 3) x3
+    let x7 := mul (sq x6) x1
+    let x14 := mul (pow2kExec x7 7) x7
+    let x15 := mul (sq x14) x1
+    let x30 := mul (pow2kExec x15 15) x15
+    let x31 := mul (sq x30) x1
+    let x62 := mul (pow2kExec x31 31) x31
+    let x63 := mul (sq x62) x1
+    let x126 := mul (pow2kExec x63 63) x63
+    let x127 := mul (sq x126) x1
+    sq x127
+
+/-- Compute additive NTT subspace pivots `sk_vk[0..4]` matching `BinaryRsCode::new`. -/
+def nttSkVk4 : List Gf128 :=
+  let s0 : List Gf128 := (List.range 6).map (fun b => BitVec.ofNat 128 (1 <<< b))
+  let step (s : List Gf128) (k : Nat) : Gf128 × List Gf128 :=
+    let piv := s.getD k 0#128
+    let sNext := (List.range 6).map (fun b =>
+      if b ≤ k then s.getD b 0#128
+      else
+        let v := s.getD b 0#128
+        mulKaratsubaNeon v (v ^^^ piv))
+    (piv, sNext)
+  let (p0, s1) := step s0 0
+  let (p1, s2) := step s1 1
+  let (p2, s3) := step s2 2
+  let (p3, _)  := step s3 3
+  [p0, p1, p2, p3]
+
+def main : IO Unit := do
+  let a : Gf128 := 0x0123456789abcdef_fedcba9876543210#128
+  let b : Gf128 := 0xf0e1d2c3b4a59687_78695a4b3c2d1e0f#128
+  let prod := mulKaratsubaNeon a b
+  let prodFixed := mulFixedNeon a b
+  let sqA := squareFast a
+  let invA := gfInvExec a
+  let checkOne := mulKaratsubaNeon a invA
+  let shoutC := 1#128 ^^^ a ^^^ mulKaratsubaNeon a a
+  let shoutRp := mulKaratsubaNeon (mulKaratsubaNeon a (mulKaratsubaNeon a a)) (gfInvExec shoutC)
+
+  IO.println s!"POLY_MOD={polyMod.toNat}"
+  IO.println s!"RABIN_Y64={rabinY64Val.toNat}"
+  IO.println s!"RABIN_U64={rabinU64Val.toNat}"
+  IO.println s!"GF_A={a.toNat}"
+  IO.println s!"GF_B={b.toNat}"
+  IO.println s!"GF_PROD={prod.toNat}"
+  IO.println s!"GF_PROD_FIXED={prodFixed.toNat}"
+  IO.println s!"GF_SQA={sqA.toNat}"
+  IO.println s!"GF_INVA={invA.toNat}"
+  IO.println s!"GF_CHECK_ONE={checkOne.toNat}"
+  IO.println s!"GF_MULX_B={(mulX b).toNat}"
+  IO.println s!"SHOUT_C1_A={shoutC.toNat}"
+  IO.println s!"SHOUT_RP_A={shoutRp.toNat}"
+
+  let pivots := nttSkVk4
+  for idx in [0:4] do
+    IO.println s!"NTT_SKVK_{idx}={(pivots.getD idx 0#128).toNat}"
+
+  for logM in [9:23] do
+    let (lr, ld, lk) := zkSmallDims logM
+    IO.println s!"ZK_DIMS_{logM}={lr},{ld},{lk}"
+
+  let divOverflow64 := muldivDivMux false false true
+    0x8000000000000000#64 0xFFFFFFFFFFFFFFFF#64 0x8000000000000000#64 0#64
+  let remOverflow64 := muldivDivMux true false true
+    0x8000000000000000#64 0xFFFFFFFFFFFFFFFF#64 0x8000000000000000#64 0#64
+  let divwOverflow32 := muldivDivMux false true true
+    0x0000000080000000#64 0x00000000FFFFFFFF#64 0x0000000080000000#64 0#64
+  let divZero := muldivDivMux false false true 0x123456789abcdef0#64 0#64 0xdead#64 0xbeef#64
+  let remwZero := muldivDivMux true true true 0x0000000080000001#64 0#64 0xdead#64 0xbeef#64
+  IO.println s!"MULDIV_DIV_OVF64={divOverflow64.toNat}"
+  IO.println s!"MULDIV_REM_OVF64={remOverflow64.toNat}"
+  IO.println s!"MULDIV_DIVW_OVF32={divwOverflow32.toNat}"
+  IO.println s!"MULDIV_DIV_ZERO={divZero.toNat}"
+  IO.println s!"MULDIV_REMW_ZERO={remwZero.toNat}"

@@ -206,8 +206,9 @@ pub struct DeltaLinkProof {
 pub struct SegmentProof {
     pub boundary: SegmentBoundary,
     pub proof: MagnetarProof,
-    /// Present iff `seg_idx + 1 < total_segments`.
-    pub reg_end_link: Option<DeltaLinkProof>,
+    /// Mandatory on ALL segments `0..S` (including the final halted segment `S - 1`,
+    /// binding `end_regs` and `SYS_COMMIT` registers `x36..x39` to committed `comp_inc` / `comp_wa_onehot`).
+    pub reg_end_link: DeltaLinkProof,
     /// O(1)-boundary cross-segment offline memory checking proof (`TAG_MEM_CONT`).
     pub mem_cont: MemContSegmentProof,
 }
@@ -225,20 +226,30 @@ pub struct SegmentedProof {
     pub public_io_digest: [u8; 32],
 }
 
-/// 120-bit Zero-Knowledge proof for one fixed execution window + salted boundary commitment.
+/// Pre-compression ZK segment proof + salted boundary witness for [`crate::tree_recursion::ContinuationRecursiveProver`].
+///
+/// **Privacy note**: `SegmentZkProof` carries `boundary` and `boundary_salt` in cleartext as private
+/// `HintTape` inputs for the `WrapContSegZk` bare-metal guest verifier ELF (`ProofBundle::is_zk() == false`,
+/// `ProofBundle::has_zk_segments() == true`). Compress via `ContinuationRecursiveProver::compress_continuation_zk`
+/// to obtain a standalone 120-bit Zero-Knowledge root proof (`ProofKind::ContinuationRecursiveZk`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SegmentZkProof {
     pub boundary: SegmentBoundary,
     pub boundary_salt: [u8; 32],
     pub boundary_commitment: SaltedBoundaryCommitment,
+    /// Telescoping 256-bit ring salt blinding `start_regs_digest` and `(read_prod, write_prod)` in `WrapContSegZk`.
+    pub start_link_salt: [u8; 32],
+    /// Telescoping 256-bit ring salt (`seg[u].end_link_salt == seg[(u + 1) % S].start_link_salt`).
+    pub end_link_salt: [u8; 32],
     pub proof: MagnetarZkProof,
-    /// Present iff `seg_idx + 1 < total_segments`.
-    pub reg_end_link: Option<DeltaLinkProof>,
+    /// Mandatory on ALL segments `0..S` (including the final halted segment `S - 1`).
+    pub reg_end_link: DeltaLinkProof,
     /// O(1)-boundary cross-segment offline memory checking proof (`TAG_MEM_CONT`, ZK-masked).
     pub mem_cont: MemContSegmentProof,
 }
 
-/// Complete multi-segment 120-bit Zero-Knowledge Magnetar continuation proof!
+/// Pre-compression multi-segment witness bundle of ZK-masked segment proofs ready for
+/// `ContinuationRecursiveProver::compress_continuation_zk` (`ProofBundle::is_zk() == false`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SegmentedZkProof {
     pub window_log_cycles: usize,
@@ -577,6 +588,47 @@ pub(crate) fn verify_delta_link(
     .map(|(v, _)| v)
 }
 
+/// Domain-separated SHA-256 digest of a 256-bit telescoping ZK ring salt (used at outer endpoints `seg == 0` and `seg == S - 1`).
+pub fn hash_zk_ring_salt(salt: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-zk-ring-v1");
+    h.update(salt);
+    h.finalize().into()
+}
+
+/// Domain-separated SHA-256 commitment to `(mpc, regs, salt)` for interior ZK continuation segment handoffs.
+pub fn hash_salted_boundary_state(
+    mpc: u32,
+    regs: &[u64; NUM_VIRTUAL_REGS],
+    salt: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-zk-state-v1");
+    h.update(mpc.to_le_bytes());
+    for &w in regs {
+        h.update(w.to_le_bytes());
+    }
+    h.update(salt);
+    h.finalize().into()
+}
+
+/// Derive a non-zero `GF(2^128)` multiplicative blinding factor from `(domain, salt)` for telescoping `TAG_MEM_CONT` products.
+pub fn zk_gp_prf_factor(domain: &[u8], salt: &[u8; 32]) -> Gf128 {
+    let mut h = Sha256::new();
+    h.update(b"magnetar-zk-gp-blind-v1");
+    h.update(domain);
+    h.update(salt);
+    let d: [u8; 32] = h.finalize().into();
+    let lo = u64::from_le_bytes(d[0..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(d[8..16].try_into().unwrap());
+    let x = Gf128((lo as u128) | ((hi as u128) << 64));
+    if x.is_zero() {
+        Gf128::ONE
+    } else {
+        x
+    }
+}
+
 /// Leaf commitment for one continuation segment `s` in tree-recursive compression.
 pub fn leaf_continuation_cm(
     seg_idx: u64,
@@ -832,6 +884,11 @@ fn prove_segmented_with_hints_mode(
             "CommittedRom continuation requires use_tree_challenges = true",
         ));
     }
+    rom.validate()
+        .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
+    initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
 
     // 1. Sequential trace generation & per-segment touched-address boundary extraction
@@ -1024,31 +1081,26 @@ fn prove_segmented_with_hints_mode(
                         &mut prep.transcript,
                     );
 
-                    let reg_end_link = if u + 1 < s_count {
-                        let r_end_bit = prep.transcript.challenge_vec(6);
-                        let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
-                        let wa_refs: Vec<&[u8]> =
-                            prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
-                        let link = prove_delta_link(
-                            &wa_refs,
-                            3,
-                            14,
-                            &prep.reg_inc,
-                            8,
-                            &r_end_bit,
-                            &r_end_k,
-                            &mut prep.mosaic_claims,
-                            &mut prep.transcript,
-                        );
-                        debug_assert_eq!(
-                            link.delta_eval,
-                            eval_reg_array_mle(&boundary.start_regs, &r_end_bit, &r_end_k)
-                                + eval_reg_array_mle(&boundary.end_regs, &r_end_bit, &r_end_k)
-                        );
-                        Some(link)
-                    } else {
-                        None
-                    };
+                    let r_end_bit = prep.transcript.challenge_vec(6);
+                    let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+                    let wa_refs: Vec<&[u8]> =
+                        prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
+                    let reg_end_link = prove_delta_link(
+                        &wa_refs,
+                        3,
+                        14,
+                        &prep.reg_inc,
+                        8,
+                        &r_end_bit,
+                        &r_end_k,
+                        &mut prep.mosaic_claims,
+                        &mut prep.transcript,
+                    );
+                    debug_assert_eq!(
+                        reg_end_link.delta_eval,
+                        eval_reg_array_mle(&boundary.start_regs, &r_end_bit, &r_end_k)
+                            + eval_reg_array_mle(&boundary.end_regs, &r_end_bit, &r_end_k)
+                    );
 
                     prep.reg_wa_digits.clear();
                     prep.reg_wa_digits.shrink_to_fit();
@@ -1259,9 +1311,6 @@ fn verify_segmented_mode(
             if b.end_regs != next_b.start_regs {
                 return Err(ContinuationError::Verify("cross-segment register state mismatch"));
             }
-            if seg.reg_end_link.is_none() {
-                return Err(ContinuationError::Verify("missing reg_end_link"));
-            }
         } else {
             if b.active_cycles != seg_len {
                 return Err(ContinuationError::Verify(
@@ -1270,9 +1319,6 @@ fn verify_segmented_mode(
             }
             if b.final_mpc != halt_mpc || b.next_mpc != halt_mpc || b.next_arch_first_u32 != 0 {
                 return Err(ContinuationError::Verify("final segment did not halt at halt_mpc"));
-            }
-            if seg.reg_end_link.is_some() {
-                return Err(ContinuationError::Verify("unexpected reg_end_link on final segment"));
             }
             let mut expected_final_32 = [0u64; 32];
             expected_final_32.copy_from_slice(&b.end_regs[..32]);
@@ -1396,27 +1442,24 @@ fn verify_segmented_mode(
         total_seg_read *= read_prod;
         total_seg_write *= write_prod;
 
-        if s + 1 < s_count {
-            let r_end_bit = prep.transcript.challenge_vec(6);
-            let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
-            let link = seg.reg_end_link.as_ref().unwrap();
-            let got = verify_delta_link(
-                2,
-                3,
-                14,
-                8,
-                b.log_cycles,
-                &r_end_bit,
-                &r_end_k,
-                link,
-                &mut prep.mosaic_claims,
-                &mut prep.transcript,
-            )?;
-            let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
-                + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
-            if got != expected {
-                return Err(ContinuationError::Verify("reg_end_link boundary mismatch"));
-            }
+        let r_end_bit = prep.transcript.challenge_vec(6);
+        let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+        let got = verify_delta_link(
+            2,
+            3,
+            14,
+            8,
+            b.log_cycles,
+            &r_end_bit,
+            &r_end_k,
+            &seg.reg_end_link,
+            &mut prep.mosaic_claims,
+            &mut prep.transcript,
+        )?;
+        let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
+            + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
+        if got != expected {
+            return Err(ContinuationError::Verify("reg_end_link boundary mismatch"));
         }
 
         verify_mosaic(
@@ -1583,6 +1626,11 @@ fn prove_segmented_with_hints_zk_mode(
             "CommittedRom continuation requires use_tree_challenges = true",
         ));
     }
+    rom.validate()
+        .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
+    initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
 
     // 1. Sequential trace generation & per-segment touched-address boundary extraction
@@ -1686,6 +1734,16 @@ fn prove_segmented_with_hints_zk_mode(
     let mut scrub_seed = [0u8; 32];
     rng.fill_bytes(&mut scrub_seed);
     let mut scrub_rng = ZkRng::from_seed(scrub_seed);
+    let ring_salts: Vec<[u8; 32]> = (0..s_count)
+        .map(|_| {
+            let mut s = [0u8; 32];
+            rng.fill_bytes(&mut s);
+            s
+        })
+        .collect();
+    let seg_link_salts: Vec<([u8; 32], [u8; 32])> = (0..s_count)
+        .map(|u| (ring_salts[u], ring_salts[(u + 1) % s_count]))
+        .collect();
 
     // 2. Pass 1: Commit all `S` segment ZK `P_G`s + global ZK `MemScrub`!
     let scrub_committed = commit_mem_scrub_zk(
@@ -1763,10 +1821,11 @@ fn prove_segmented_with_hints_zk_mode(
                 .zip(seg_start_regs_sparse.par_iter())
                 .zip(seg_touched_init_rams.par_iter())
                 .zip(seg_mem_witnesses.par_iter())
+                .zip(seg_link_salts.into_par_iter())
                 .zip(seg_prove_rngs.par_iter_mut())
                 .enumerate()
                 .map(
-                    |(u, (((((((cs, boundary), boundary_salt), boundary_commitment), s_regs), t_ram), mw), prng))| {
+                    |(u, ((((((((cs, boundary), boundary_salt), boundary_commitment), s_regs), t_ram), mw), (start_link_salt, end_link_salt)), prng))| {
                         let bounds = vs_boundaries_for(rom, &boundary);
                         let ctx = boundary_commitment.digest;
                         let mut prep = prove_magnetar_committed_zk_with_rom_commitment(
@@ -1787,6 +1846,10 @@ fn prove_segmented_with_hints_zk_mode(
                         let coh = prep.comp_mem_oh_base.expect("mem_cont enabled");
                         let ram_drefs: Vec<&[u8]> =
                             prep.ram_digits.iter().map(|v| v.as_slice()).collect();
+                        let (sent_m0, m0_zv) = prep
+                            .ram_m0_blinded
+                            .as_ref()
+                            .expect("ZK continuation must blind ram_m0_eval");
                         let mem_cont = {
                             let mut sink = ProverClaims::Zk(&mut prep.mosaic_claims);
                             prove_mem_cont_segment_inner(
@@ -1801,6 +1864,7 @@ fn prove_segmented_with_hints_zk_mode(
                                 &prep.ram_r_bit,
                                 &prep.ram_r_k,
                                 prep.ram_m0_eval,
+                                Some((*sent_m0, &m0_zv.lin)),
                                 mw,
                                 &global_ch,
                                 Some(&mut prep.zk),
@@ -1809,35 +1873,30 @@ fn prove_segmented_with_hints_zk_mode(
                             )
                         };
 
-                        let reg_end_link = if u + 1 < s_count {
-                            let r_end_bit = prep.transcript.challenge_vec(6);
-                            let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
-                            let wa_refs: Vec<&[u8]> =
-                                prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
-                            let expected_delta =
-                                eval_reg_array_mle(&boundary.start_regs, &r_end_bit, &r_end_k)
-                                    + eval_reg_array_mle(&boundary.end_regs, &r_end_bit, &r_end_k);
-                            let exp_lin = ZkLinear::public(expected_delta);
-                            let mut tmp_plain = Vec::new();
-                            let (link, _) = prove_delta_link_inner(
-                                &wa_refs,
-                                3,
-                                14,
-                                &prep.reg_inc,
-                                8,
-                                &r_end_bit,
-                                &r_end_k,
-                                Some(&exp_lin),
-                                Some(&mut prep.zk),
-                                &mut tmp_plain,
-                                Some(&mut prep.mosaic_claims),
-                                &mut prep.transcript,
-                            );
-                            debug_assert_eq!(link.delta_eval, expected_delta);
-                            Some(link)
-                        } else {
-                            None
-                        };
+                        let r_end_bit = prep.transcript.challenge_vec(6);
+                        let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+                        let wa_refs: Vec<&[u8]> =
+                            prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
+                        let expected_delta =
+                            eval_reg_array_mle(&boundary.start_regs, &r_end_bit, &r_end_k)
+                                + eval_reg_array_mle(&boundary.end_regs, &r_end_bit, &r_end_k);
+                        let exp_lin = ZkLinear::public(expected_delta);
+                        let mut tmp_plain = Vec::new();
+                        let (reg_end_link, _) = prove_delta_link_inner(
+                            &wa_refs,
+                            3,
+                            14,
+                            &prep.reg_inc,
+                            8,
+                            &r_end_bit,
+                            &r_end_k,
+                            Some(&exp_lin),
+                            Some(&mut prep.zk),
+                            &mut tmp_plain,
+                            Some(&mut prep.mosaic_claims),
+                            &mut prep.transcript,
+                        );
+                        debug_assert_eq!(reg_end_link.delta_eval, expected_delta);
 
                         prep.reg_wa_digits.clear();
                         prep.reg_wa_digits.shrink_to_fit();
@@ -1856,6 +1915,8 @@ fn prove_segmented_with_hints_zk_mode(
                                 boundary,
                                 boundary_salt,
                                 boundary_commitment,
+                                start_link_salt,
+                                end_link_salt,
                                 proof,
                                 reg_end_link,
                                 mem_cont,
@@ -2004,10 +2065,17 @@ fn verify_segmented_zk_mode(
                     "cross-segment register state mismatch",
                 ));
             }
-            if seg.reg_end_link.is_none() {
-                return Err(ContinuationError::Verify("missing reg_end_link"));
+            if seg.end_link_salt != proof.segments[s + 1].start_link_salt {
+                return Err(ContinuationError::Verify(
+                    "cross-segment ZK ring link salt mismatch",
+                ));
             }
         } else {
+            if seg.end_link_salt != proof.segments[0].start_link_salt {
+                return Err(ContinuationError::Verify(
+                    "final segment ZK ring link salt closure mismatch",
+                ));
+            }
             if b.active_cycles != seg_len {
                 return Err(ContinuationError::Verify(
                     "final segment active_cycles must equal 2^log_cycles",
@@ -2016,11 +2084,6 @@ fn verify_segmented_zk_mode(
             if b.final_mpc != halt_mpc || b.next_mpc != halt_mpc || b.next_arch_first_u32 != 0 {
                 return Err(ContinuationError::Verify(
                     "final segment did not halt at halt_mpc",
-                ));
-            }
-            if seg.reg_end_link.is_some() {
-                return Err(ContinuationError::Verify(
-                    "unexpected reg_end_link on final segment",
                 ));
             }
             let mut expected_final_32 = [0u64; 32];
@@ -2144,6 +2207,7 @@ fn verify_segmented_zk_mode(
                 coh,
                 &prep.ram_r_bit,
                 &prep.ram_r_k,
+                prep.ram_m0_lin.as_ref(),
                 &global_ch,
                 &seg.mem_cont,
                 Some(&mut prep.zk),
@@ -2154,31 +2218,28 @@ fn verify_segmented_zk_mode(
         total_seg_read *= read_prod;
         total_seg_write *= write_prod;
 
-        if s + 1 < s_count {
-            let r_end_bit = prep.transcript.challenge_vec(6);
-            let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
-            let link = seg.reg_end_link.as_ref().unwrap();
-            let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
-                + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
-            let exp_lin = ZkLinear::public(expected);
-            let (got, _) = verify_delta_link_inner(
-                2,
-                3,
-                14,
-                8,
-                b.log_cycles,
-                &r_end_bit,
-                &r_end_k,
-                Some(&exp_lin),
-                link,
-                Some(&mut prep.zk),
-                &mut Vec::new(),
-                Some(&mut prep.mosaic_claims),
-                &mut prep.transcript,
-            )?;
-            if got != expected {
-                return Err(ContinuationError::Verify("reg_end_link boundary mismatch"));
-            }
+        let r_end_bit = prep.transcript.challenge_vec(6);
+        let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+        let expected = eval_reg_array_mle(&b.start_regs, &r_end_bit, &r_end_k)
+            + eval_reg_array_mle(&b.end_regs, &r_end_bit, &r_end_k);
+        let exp_lin = ZkLinear::public(expected);
+        let (got, _) = verify_delta_link_inner(
+            2,
+            3,
+            14,
+            8,
+            b.log_cycles,
+            &r_end_bit,
+            &r_end_k,
+            Some(&exp_lin),
+            &seg.reg_end_link,
+            Some(&mut prep.zk),
+            &mut Vec::new(),
+            Some(&mut prep.mosaic_claims),
+            &mut prep.transcript,
+        )?;
+        if got != expected {
+            return Err(ContinuationError::Verify("reg_end_link boundary mismatch"));
         }
 
         verify_mosaic_zk_with_ctx(
@@ -2233,6 +2294,8 @@ pub struct DistributedSegmentJob {
     pub boundary: SegmentBoundary,
     pub boundary_salt: [u8; 32],
     pub boundary_commitment: SaltedBoundaryCommitment,
+    pub start_link_salt: [u8; 32],
+    pub end_link_salt: [u8; 32],
     pub public_ram_digest: [u8; 32],
     pub touched_init_ram: SparseInitialRam,
     /// Exact `(addr, vi, vf, prev_ts)` table for this segment's `MemTableWitness`.
@@ -2325,6 +2388,11 @@ pub fn plan_distributed_continuation(
             "CommittedRom distributed continuation requires use_tree_challenges = true",
         ));
     }
+    rom.validate()
+        .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
+    initial_ram
+        .validate(rom.ram_addr_bits)
+        .map_err(|e| ContinuationError::Magnetar(MagnetarError::InvalidParams(e)))?;
     let public_ram_digest = initial_ram.digest(rom.ram_addr_bits);
     let rom_d = match committed_rom {
         Some(crom) => committed_rom_digest(&crom.header),
@@ -2413,6 +2481,8 @@ pub fn plan_distributed_continuation(
             boundary,
             boundary_salt,
             boundary_commitment,
+            start_link_salt: [0u8; 32],
+            end_link_salt: [0u8; 32],
             public_ram_digest,
             touched_init_ram: SparseInitialRam::from_pairs(touched_nonzero),
             mem_entries,
@@ -2431,8 +2501,21 @@ pub fn plan_distributed_continuation(
     }
 
     let s_count = segment_jobs.len();
-    for job in &mut segment_jobs {
+    let ring_salts: Vec<[u8; 32]> = if let Some(r) = rng.as_deref_mut() {
+        (0..s_count)
+            .map(|_| {
+                let mut s = [0u8; 32];
+                r.fill_bytes(&mut s);
+                s
+            })
+            .collect()
+    } else {
+        vec![[0u8; 32]; s_count]
+    };
+    for (u, job) in segment_jobs.iter_mut().enumerate() {
         job.total_segments = s_count;
+        job.start_link_salt = ring_salts[u];
+        job.end_link_salt = ring_salts[(u + 1) % s_count];
         if let Some(r) = rng.as_deref_mut() {
             r.fill_bytes(&mut job.commit_seed);
             r.fill_bytes(&mut job.prove_seed);
@@ -2657,6 +2740,10 @@ pub fn worker_prove_segment(
         let cw = prep.comp_mem_words.expect("mem_cont enabled");
         let coh = prep.comp_mem_oh_base.expect("mem_cont enabled");
         let ram_drefs: Vec<&[u8]> = prep.ram_digits.iter().map(|v| v.as_slice()).collect();
+        let (sent_m0, m0_zv) = prep
+            .ram_m0_blinded
+            .as_ref()
+            .expect("ZK continuation must blind ram_m0_eval");
         let mem_cont = {
             let mut sink = ProverClaims::Zk(&mut prep.mosaic_claims);
             prove_mem_cont_segment_inner(
@@ -2671,6 +2758,7 @@ pub fn worker_prove_segment(
                 &prep.ram_r_bit,
                 &prep.ram_r_k,
                 prep.ram_m0_eval,
+                Some((*sent_m0, &m0_zv.lin)),
                 &mw,
                 global_ch,
                 Some(&mut prep.zk),
@@ -2678,37 +2766,34 @@ pub fn worker_prove_segment(
                 &mut prep.transcript,
             )
         };
-        let reg_end_link = if job.seg_idx + 1 < job.total_segments {
-            let r_end_bit = prep.transcript.challenge_vec(6);
-            let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
-            let wa_refs: Vec<&[u8]> = prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
-            let expected_delta = eval_reg_array_mle(&job.boundary.start_regs, &r_end_bit, &r_end_k)
-                + eval_reg_array_mle(&job.boundary.end_regs, &r_end_bit, &r_end_k);
-            let exp_lin = ZkLinear::public(expected_delta);
-            let mut tmp_plain = Vec::new();
-            let (link, _) = prove_delta_link_inner(
-                &wa_refs,
-                3,
-                14,
-                &prep.reg_inc,
-                8,
-                &r_end_bit,
-                &r_end_k,
-                Some(&exp_lin),
-                Some(&mut prep.zk),
-                &mut tmp_plain,
-                Some(&mut prep.mosaic_claims),
-                &mut prep.transcript,
-            );
-            Some(link)
-        } else {
-            None
-        };
+        let r_end_bit = prep.transcript.challenge_vec(6);
+        let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+        let wa_refs: Vec<&[u8]> = prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
+        let expected_delta = eval_reg_array_mle(&job.boundary.start_regs, &r_end_bit, &r_end_k)
+            + eval_reg_array_mle(&job.boundary.end_regs, &r_end_bit, &r_end_k);
+        let exp_lin = ZkLinear::public(expected_delta);
+        let mut tmp_plain = Vec::new();
+        let (reg_end_link, _) = prove_delta_link_inner(
+            &wa_refs,
+            3,
+            14,
+            &prep.reg_inc,
+            8,
+            &r_end_bit,
+            &r_end_k,
+            Some(&exp_lin),
+            Some(&mut prep.zk),
+            &mut tmp_plain,
+            Some(&mut prep.mosaic_claims),
+            &mut prep.transcript,
+        );
         let (proof, _) = finish_magnetar_open_zk(prep)?;
         Ok(SegmentProofArtifact::Zk(Box::new(SegmentZkProof {
             boundary: job.boundary.clone(),
             boundary_salt: job.boundary_salt,
             boundary_commitment: job.boundary_commitment,
+            start_link_salt: job.start_link_salt,
+            end_link_salt: job.end_link_salt,
             proof,
             reg_end_link,
             mem_cont,
@@ -2748,28 +2833,23 @@ pub fn worker_prove_segment(
             &mut prep.mosaic_claims,
             &mut prep.transcript,
         );
-        let reg_end_link = if job.seg_idx + 1 < job.total_segments {
-            let r_end_bit = prep.transcript.challenge_vec(6);
-            let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
-            let wa_refs: Vec<&[u8]> = prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
-            let (link, _) = prove_delta_link_inner(
-                &wa_refs,
-                3,
-                14,
-                &prep.reg_inc,
-                8,
-                &r_end_bit,
-                &r_end_k,
-                None,
-                None,
-                &mut prep.mosaic_claims,
-                None,
-                &mut prep.transcript,
-            );
-            Some(link)
-        } else {
-            None
-        };
+        let r_end_bit = prep.transcript.challenge_vec(6);
+        let r_end_k = prep.transcript.challenge_vec(REG_ADDR_BITS);
+        let wa_refs: Vec<&[u8]> = prep.reg_wa_digits.iter().map(|v| v.as_slice()).collect();
+        let (reg_end_link, _) = prove_delta_link_inner(
+            &wa_refs,
+            3,
+            14,
+            &prep.reg_inc,
+            8,
+            &r_end_bit,
+            &r_end_k,
+            None,
+            None,
+            &mut prep.mosaic_claims,
+            None,
+            &mut prep.transcript,
+        );
         let (proof, _) = finish_magnetar_open(prep)?;
         Ok(SegmentProofArtifact::NonZk(Box::new(SegmentProof {
             boundary: job.boundary.clone(),

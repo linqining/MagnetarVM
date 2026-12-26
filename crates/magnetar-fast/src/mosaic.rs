@@ -1672,6 +1672,10 @@ pub fn verify_mosaic(
 
 /// Complete Zero-Knowledge MosaicPCS proof (batching masked sumcheck, blinded Ring Switching,
 /// ZK-Ligerito opening, and batched small-mask PCS opening).
+///
+/// **Zero-Knowledge model**: Achieves 120-bit computational / statistical NIZK in the
+/// Fiat–Shamir Random Oracle Model (where `Transcript` challenge points lie outside the
+/// boolean hypercube $\{0,1\}^k$ w.p. $\ge 1 - k \cdot 2^{-128}$, ensuring full-rank mask blinding).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MosaicZkProof {
     pub cm_sc_mask: Hash,
@@ -1747,6 +1751,8 @@ pub fn open_mosaic_zk(
         }
     }
 
+    transcript.absorb_bytes(b"mosaic-zk-root", &committed.ligerito.commitment().root);
+    transcript.absorb_u64(b"mosaic-zk-log-size", packed_log_len as u64);
     transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
     for claim in claims {
         transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);
@@ -2301,6 +2307,8 @@ pub fn verify_mosaic_zk(
         }
     }
 
+    transcript.absorb_bytes(b"mosaic-zk-root", &commitment.root);
+    transcript.absorb_u64(b"mosaic-zk-log-size", commitment.log_size as u64);
     transcript.absorb_u64(b"mosaic-num-claims", claims.len() as u64);
     for claim in claims {
         transcript.absorb_u64(b"mosaic-cid", claim.comp_id as u64);

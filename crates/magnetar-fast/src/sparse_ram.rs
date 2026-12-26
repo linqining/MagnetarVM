@@ -106,14 +106,18 @@ impl SparseInitialRam {
                 return Err("initial RAM segment out of bounds");
             }
             for (i, &b) in bytes.iter().enumerate() {
-                if b == 0 {
-                    continue;
-                }
                 let off = (vaddr + i as u64) - ram_base;
                 let word_idx = (off >> 3) as u32;
                 let lane = (off & 7) as usize;
-                let e = words.entry(word_idx).or_insert(0);
-                *e = (*e & !(0xffu64 << (lane * 8))) | ((b as u64) << (lane * 8));
+                let mask = !(0xffu64 << (lane * 8));
+                if b == 0 {
+                    if let Some(e) = words.get_mut(&word_idx) {
+                        *e &= mask;
+                    }
+                } else {
+                    let e = words.entry(word_idx).or_insert(0);
+                    *e = (*e & mask) | ((b as u64) << (lane * 8));
+                }
             }
         }
         words.retain(|_, &mut v| v != 0);

@@ -2396,6 +2396,7 @@ pub struct BinaryTwistZkClaims {
     pub onehot_claims: Vec<ZkOneHotClaim>,
     pub inc_claims: Vec<ZkWordClaim>,
     pub r_k: Vec<Gf128>,
+    pub m0_blinded: Option<(Gf128, ZkVal)>,
 }
 
 /// Verifier-side ZK claims emitted by BinaryTwist.
@@ -2404,6 +2405,7 @@ pub struct BinaryTwistVerifyZkClaims {
     pub onehot_claims: Vec<ZkVerifyOneHotClaim>,
     pub inc_claims: Vec<ZkVerifyWordClaim>,
     pub r_k: Vec<Gf128>,
+    pub m0_lin: Option<ZkLinear>,
 }
 
 /// Port address slice abstraction: supports zero-copy `&[u16]` (Registers) and `&[u32]` (28-bit RAM).
@@ -3162,6 +3164,7 @@ pub fn prove_binary_twist(
         r_cyc,
         port_claims,
         None,
+        false,
         None,
         transcript,
     );
@@ -3182,6 +3185,7 @@ pub(crate) fn prove_binary_twist_inner(
     r_cyc: &[Gf128],
     port_claims: &[Gf128],
     port_lins: Option<&[ZkLinear]>,
+    blind_m0: bool,
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
 ) -> (BinaryTwistProof, BinaryTwistClaims, Option<BinaryTwistZkClaims>) {
@@ -3639,8 +3643,16 @@ pub(crate) fn prove_binary_twist_inner(
     };
     let mut val_claim = rw_val_eval + m0_eval;
 
+    let mut m0_blinded = None;
     let mut val_masker = if let Some(z) = zk.as_deref_mut() {
-        let val_init_lin = rw_val_zv.unwrap().lin.add(&ZkLinear::public(m0_eval));
+        let val_init_lin = if blind_m0 {
+            let (sent_m0, m0_zv) = z.blind_wire(m0_eval, b"twist-m0-blind", transcript);
+            let lin = rw_val_zv.unwrap().lin.add(&m0_zv.lin);
+            m0_blinded = Some((sent_m0, m0_zv));
+            lin
+        } else {
+            rw_val_zv.unwrap().lin.add(&ZkLinear::public(m0_eval))
+        };
         Some(z.begin_sumcheck(n, 3, val_claim, &val_init_lin, transcript))
     } else {
         None
@@ -3875,6 +3887,7 @@ pub(crate) fn prove_binary_twist_inner(
             onehot_claims: v_oh,
             inc_claims: zk_inc_claims,
             r_k: r_k.clone(),
+            m0_blinded,
         })
     } else {
         None
@@ -4124,6 +4137,7 @@ pub(crate) fn verify_binary_twist_with_m0_eval_inner(
     };
 
     // Step 3: Val-evaluation sumcheck (`O(|initial_mem.entries|)` sparse evaluation or resolver!)
+    let has_m0_override = m0_resolver.is_some();
     let m0_eval = if let Some(resolver) = m0_resolver.as_deref_mut() {
         resolver(r_bit, &r_k)?
     } else {
@@ -4137,8 +4151,18 @@ pub(crate) fn verify_binary_twist_with_m0_eval_inner(
         }
     };
 
+    let mut m0_lin_out = None;
     let (r_jp, val_wa_lin) = if let Some(z) = zk.as_deref_mut() {
-        let val_init_lin = rw_val_lin.unwrap().add(&ZkLinear::public(m0_eval));
+        let val_init_lin = if has_m0_override {
+            let m0_lin = z
+                .unblind_wire(m0_eval, b"twist-m0-blind", transcript)
+                .map_err(TwistShoutError::Verify)?;
+            let lin = rw_val_lin.unwrap().add(&m0_lin);
+            m0_lin_out = Some(m0_lin);
+            lin
+        } else {
+            rw_val_lin.unwrap().add(&ZkLinear::public(m0_eval))
+        };
         let (rjp, val_final_lin) = z
             .verify_sumcheck(&proof.val_eval_proof, &val_init_lin, n, 3, transcript)
             .map_err(TwistShoutError::Verify)?;
@@ -4250,6 +4274,7 @@ pub(crate) fn verify_binary_twist_with_m0_eval_inner(
             onehot_claims: v_oh,
             inc_claims: zk_inc_claims,
             r_k: r_k.clone(),
+            m0_lin: m0_lin_out,
         })
     } else {
         None
@@ -5489,6 +5514,7 @@ mod tests {
             &r_cyc,
             &[ram_old_claim],
             Some(&[ram_claim_zv.lin]),
+            false,
             Some(&mut ctx),
             &mut pt,
         );

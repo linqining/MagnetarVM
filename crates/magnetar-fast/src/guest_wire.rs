@@ -291,7 +291,7 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
     w.write_bool(rom.precompile_cfg.m31_mul8);
     w.write_bool(rom.precompile_cfg.gfb254_mul);
     w.write_bool(rom.precompile_cfg.hint);
-    let has_dma_ops = !rom.dma_ops.is_empty();
+    let has_dma_ops = rom.dma_ops.iter().any(|&op| op != 0);
     w.write_bool(has_dma_ops);
     if has_dma_ops {
         let nnz = rom.dma_ops.iter().filter(|&&op| op != 0).count();
@@ -1005,7 +1005,7 @@ fn write_mem_cont_segment(w: &mut WireWriter, m: &MemContSegmentProof) {
 fn write_segment_proof(w: &mut WireWriter, s: &SegmentProof) {
     write_segment_boundary(w, &s.boundary);
     write_magnetar_proof(w, &s.proof);
-    w.write_option(&s.reg_end_link, write_delta_link);
+    write_delta_link(w, &s.reg_end_link);
     write_mem_cont_segment(w, &s.mem_cont);
 }
 
@@ -1013,8 +1013,10 @@ fn write_segment_zk_proof(w: &mut WireWriter, s: &SegmentZkProof) {
     write_segment_boundary(w, &s.boundary);
     w.write_hash(&s.boundary_salt);
     w.write_hash(&s.boundary_commitment.digest);
+    w.write_hash(&s.start_link_salt);
+    w.write_hash(&s.end_link_salt);
     write_magnetar_zk_proof(w, &s.proof);
-    w.write_option(&s.reg_end_link, write_delta_link);
+    write_delta_link(w, &s.reg_end_link);
     write_mem_cont_segment(w, &s.mem_cont);
 }
 

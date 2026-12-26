@@ -48,8 +48,7 @@ use magnetar_fast::tree_recursion::{
     prove_committed_magnetar, prove_committed_magnetar_with_rom_commitment,
     prove_committed_magnetar_zk, prove_committed_magnetar_zk_with_rom_commitment,
     verify_committed_magnetar, verify_committed_magnetar_with_rom_header,
-    verify_committed_magnetar_zk, verify_committed_magnetar_zk_with_rom_header,
-    verify_continuation_root_with_vk, verify_continuation_root_zk_with_vk, CommittedProof,
+    verify_committed_magnetar_zk, verify_committed_magnetar_zk_with_rom_header, CommittedProof,
     CommittedZkProof, RecursionError,
 };
 pub use magnetar_fast::tree_recursion::{
@@ -1217,11 +1216,13 @@ impl ProverClient {
         match &bundle.kind {
             ProofKind::ContinuationRecursive { statement, proof } => {
                 check_app_and_pub(statement)?;
-                verify_continuation_root_with_vk(
+                magnetar_fast::tree_recursion::verify_continuation_root_with_vk_for_app(
                     &cvk.leaf_verifier_rom_digest,
                     &cvk.leaf_verifier_init_ram_digest,
                     &cvk.join_verifier_rom_hdr,
                     &cvk.join_verifier_init_ram,
+                    expected_app_rom_digest,
+                    expected_app_ram_digest,
                     statement,
                     proof,
                     Some(&r1cs),
@@ -1229,11 +1230,13 @@ impl ProverClient {
             }
             ProofKind::ContinuationRecursiveZk { statement, proof } => {
                 check_app_and_pub(statement)?;
-                verify_continuation_root_zk_with_vk(
+                magnetar_fast::tree_recursion::verify_continuation_root_zk_with_vk_for_app(
                     &cvk.leaf_verifier_rom_digest,
                     &cvk.leaf_verifier_init_ram_digest,
                     &cvk.join_verifier_rom_hdr,
                     &cvk.join_verifier_init_ram,
+                    expected_app_rom_digest,
+                    expected_app_ram_digest,
                     statement,
                     proof,
                     Some(&r1cs),

@@ -1176,6 +1176,11 @@ impl RecursiveProver {
     }
 
     /// Verify a root recursive proof against `stmt` using the verifier ELF's own VK.
+    ///
+    /// **Security warning**: This low-level method checks the outer recursion verifier's VK
+    /// (`verifier_rom_digest`, `verifier_init_ram_digest`), NOT the inner application's VK.
+    /// Production verifiers MUST either call [`Self::verify_recursive_root_for_app`] or
+    /// explicitly check `stmt.app_rom_digest` and `stmt.app_init_ram_digest`.
     pub fn verify_recursive_root(
         &self,
         stmt: &RecursionStatement,
@@ -1203,6 +1208,30 @@ impl RecursiveProver {
             ));
         }
         Ok(())
+    }
+
+    /// Verify a root recursive proof against BOTH the verifier ELF's VK and the expected
+    /// application `(expected_app_rom_digest, expected_app_init_ram_digest)`, returning
+    /// the authenticated `stmt.folded_io_digest`.
+    pub fn verify_recursive_root_for_app(
+        &self,
+        expected_app_rom_digest: &[u8; 32],
+        expected_app_init_ram_digest: &[u8; 32],
+        stmt: &RecursionStatement,
+        root_proof: &CommittedProof,
+    ) -> Result<[u8; 32], RecursionError> {
+        if &stmt.app_rom_digest != expected_app_rom_digest {
+            return Err(RecursionError::Verify(
+                "root statement app_rom_digest mismatch",
+            ));
+        }
+        if &stmt.app_init_ram_digest != expected_app_init_ram_digest {
+            return Err(RecursionError::Verify(
+                "root statement app_init_ram_digest mismatch",
+            ));
+        }
+        self.verify_recursive_root(stmt, root_proof)?;
+        Ok(stmt.folded_io_digest)
     }
 
     fn execute_and_prove_zk(
@@ -1601,6 +1630,9 @@ impl RecursiveProver {
     }
 
     /// Verify a root zero-knowledge recursive proof against `stmt`.
+    ///
+    /// **Security warning**: Checks the outer recursion verifier's VK only; prefer
+    /// [`Self::verify_recursive_root_zk_for_app`] to bind the inner application's VK.
     pub fn verify_recursive_root_zk(
         &self,
         stmt: &RecursionStatement,
@@ -1628,6 +1660,30 @@ impl RecursiveProver {
             ));
         }
         Ok(())
+    }
+
+    /// Verify a root 120-bit ZK recursive proof against BOTH the verifier ELF's VK and the
+    /// expected application `(expected_app_rom_digest, expected_app_init_ram_digest)`,
+    /// returning the authenticated `stmt.folded_io_digest`.
+    pub fn verify_recursive_root_zk_for_app(
+        &self,
+        expected_app_rom_digest: &[u8; 32],
+        expected_app_init_ram_digest: &[u8; 32],
+        stmt: &RecursionStatement,
+        root_proof: &CommittedZkProof,
+    ) -> Result<[u8; 32], RecursionError> {
+        if &stmt.app_rom_digest != expected_app_rom_digest {
+            return Err(RecursionError::Verify(
+                "root ZK statement app_rom_digest mismatch",
+            ));
+        }
+        if &stmt.app_init_ram_digest != expected_app_init_ram_digest {
+            return Err(RecursionError::Verify(
+                "root ZK statement app_init_ram_digest mismatch",
+            ));
+        }
+        self.verify_recursive_root_zk(stmt, root_proof)?;
+        Ok(stmt.folded_io_digest)
     }
 }
 
@@ -1708,6 +1764,9 @@ impl ContinuationStatement {
 
 /// Succinct $O(1)$ verifier for a finalized Non-ZK continuation recursive root proof
 /// using only the lift verifier digests and join verifier's `CommittedRomHeader` + initial RAM.
+///
+/// **Security warning**: Callers MUST also verify `stmt.app_rom_digest` and `stmt.app_init_ram_digest`
+/// (or call [`verify_continuation_root_with_vk_for_app`]) to bind the target guest application.
 pub fn verify_continuation_root_with_vk(
     leaf_verifier_rom_digest: &[u8; 32],
     leaf_verifier_init_ram_digest: &[u8; 32],
@@ -1724,9 +1783,16 @@ pub fn verify_continuation_root_with_vk(
         || stmt.total_segments > u16::MAX as u64
         || stmt.start_seg_idx != 0
         || stmt.end_seg_idx != stmt.total_segments
+        || stmt.start_mpc != 0
+        || stmt.final_mpc != 0
+        || stmt.next_mpc != 0
+        || stmt.start_regs_digest != [0u8; 32]
+        || stmt.end_regs_digest != [0u8; 32]
+        || stmt.read_prod != [0, 0]
+        || stmt.write_prod != [0, 0]
     {
         return Err(RecursionError::Verify(
-            "continuation root statement is not finalized over 0..total_segments",
+            "continuation root statement is not canonically finalized over 0..total_segments",
         ));
     }
     if stmt.leaf_verifier_rom_digest != *leaf_verifier_rom_digest
@@ -1752,8 +1818,47 @@ pub fn verify_continuation_root_with_vk(
     Ok(())
 }
 
+/// App-bound $O(1)$ verifier for a finalized Non-ZK continuation recursive root proof,
+/// checking BOTH the lift/join recursion VKs and `(expected_app_rom_digest, expected_app_init_ram_digest)`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_continuation_root_with_vk_for_app(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    expected_app_rom_digest: &[u8; 32],
+    expected_app_init_ram_digest: &[u8; 32],
+    stmt: &ContinuationStatement,
+    root_proof: &CommittedProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<[u8; 32], RecursionError> {
+    if &stmt.app_rom_digest != expected_app_rom_digest {
+        return Err(RecursionError::Verify(
+            "continuation root statement app_rom_digest mismatch",
+        ));
+    }
+    if &stmt.app_init_ram_digest != expected_app_init_ram_digest {
+        return Err(RecursionError::Verify(
+            "continuation root statement app_init_ram_digest mismatch",
+        ));
+    }
+    verify_continuation_root_with_vk(
+        leaf_verifier_rom_digest,
+        leaf_verifier_init_ram_digest,
+        join_verifier_rom_hdr,
+        join_verifier_init_ram,
+        stmt,
+        root_proof,
+        r1cs,
+    )?;
+    Ok(stmt.pub_io_digest)
+}
+
 /// Succinct $O(1)$ verifier for a finalized 120-bit ZK continuation recursive root proof
 /// using only the lift verifier digests and join verifier's `CommittedRomHeader` + initial RAM.
+///
+/// **Security warning**: Callers MUST also verify `stmt.app_rom_digest` and `stmt.app_init_ram_digest`
+/// (or call [`verify_continuation_root_zk_with_vk_for_app`]) to bind the target guest application.
 pub fn verify_continuation_root_zk_with_vk(
     leaf_verifier_rom_digest: &[u8; 32],
     leaf_verifier_init_ram_digest: &[u8; 32],
@@ -1770,9 +1875,16 @@ pub fn verify_continuation_root_zk_with_vk(
         || stmt.total_segments > u16::MAX as u64
         || stmt.start_seg_idx != 0
         || stmt.end_seg_idx != stmt.total_segments
+        || stmt.start_mpc != 0
+        || stmt.final_mpc != 0
+        || stmt.next_mpc != 0
+        || stmt.start_regs_digest != [0u8; 32]
+        || stmt.end_regs_digest != [0u8; 32]
+        || stmt.read_prod != [0, 0]
+        || stmt.write_prod != [0, 0]
     {
         return Err(RecursionError::Verify(
-            "continuation ZK root statement is not finalized over 0..total_segments",
+            "continuation ZK root statement is not canonically finalized over 0..total_segments",
         ));
     }
     if stmt.leaf_verifier_rom_digest != *leaf_verifier_rom_digest
@@ -1796,6 +1908,42 @@ pub fn verify_continuation_root_zk_with_vk(
         ));
     }
     Ok(())
+}
+
+/// App-bound $O(1)$ verifier for a finalized 120-bit ZK continuation recursive root proof,
+/// checking BOTH the lift/join recursion VKs and `(expected_app_rom_digest, expected_app_init_ram_digest)`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_continuation_root_zk_with_vk_for_app(
+    leaf_verifier_rom_digest: &[u8; 32],
+    leaf_verifier_init_ram_digest: &[u8; 32],
+    join_verifier_rom_hdr: &CommittedRomHeader,
+    join_verifier_init_ram: &SparseInitialRam,
+    expected_app_rom_digest: &[u8; 32],
+    expected_app_init_ram_digest: &[u8; 32],
+    stmt: &ContinuationStatement,
+    root_proof: &CommittedZkProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<[u8; 32], RecursionError> {
+    if &stmt.app_rom_digest != expected_app_rom_digest {
+        return Err(RecursionError::Verify(
+            "continuation ZK root statement app_rom_digest mismatch",
+        ));
+    }
+    if &stmt.app_init_ram_digest != expected_app_init_ram_digest {
+        return Err(RecursionError::Verify(
+            "continuation ZK root statement app_init_ram_digest mismatch",
+        ));
+    }
+    verify_continuation_root_zk_with_vk(
+        leaf_verifier_rom_digest,
+        leaf_verifier_init_ram_digest,
+        join_verifier_rom_hdr,
+        join_verifier_init_ram,
+        stmt,
+        root_proof,
+        r1cs,
+    )?;
+    Ok(stmt.pub_io_digest)
 }
 
 /// Host orchestrator bridging multi-segment continuations (`SegmentedProof` /
@@ -1870,6 +2018,84 @@ impl ContinuationRecursiveProver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn expected_wrap_zk_stmt(
+        &self,
+        app_rom_digest: [u8; 32],
+        app_init_ram_digest: [u8; 32],
+        window_log_cycles: u64,
+        total_segments: u64,
+        global_ch: &MemContChallenges,
+        seg: &SegmentZkProof,
+    ) -> ContinuationStatement {
+        let boundary = &seg.boundary;
+        let mut pub_io_digest = [0u8; 32];
+        if (boundary.seg_idx as u64) + 1 == total_segments {
+            for i in 0..4 {
+                pub_io_digest[i * 8..(i + 1) * 8]
+                    .copy_from_slice(&boundary.end_regs[REG_PUB_IO_0 as usize + i].to_le_bytes());
+            }
+        }
+        let r_start = crate::continuation::zk_gp_prf_factor(b"read", &seg.start_link_salt);
+        let r_end_inv = crate::continuation::zk_gp_prf_factor(b"read", &seg.end_link_salt)
+            .inv()
+            .unwrap();
+        let blinded_read = (seg.mem_cont.read_bus.root_prod * r_start) * r_end_inv;
+
+        let w_start = crate::continuation::zk_gp_prf_factor(b"write", &seg.start_link_salt);
+        let w_end_inv = crate::continuation::zk_gp_prf_factor(b"write", &seg.end_link_salt)
+            .inv()
+            .unwrap();
+        let blinded_write = (seg.mem_cont.write_bus.root_prod * w_start) * w_end_inv;
+
+        let start_regs_digest = if boundary.seg_idx == 0 {
+            crate::continuation::hash_zk_ring_salt(&seg.start_link_salt)
+        } else {
+            crate::continuation::hash_salted_boundary_state(
+                boundary.start_mpc,
+                &boundary.start_regs,
+                &seg.start_link_salt,
+            )
+        };
+        let end_regs_digest = if (boundary.seg_idx as u64) + 1 == total_segments {
+            crate::continuation::hash_zk_ring_salt(&seg.end_link_salt)
+        } else {
+            crate::continuation::hash_salted_boundary_state(
+                boundary.next_mpc,
+                &boundary.end_regs,
+                &seg.end_link_salt,
+            )
+        };
+
+        ContinuationStatement {
+            leaf_verifier_rom_digest: self.lift.verifier_rom_digest,
+            leaf_verifier_init_ram_digest: self.lift.verifier_init_ram_digest,
+            verifier_rom_digest: self.join.verifier_rom_digest,
+            verifier_init_ram_digest: self.join.verifier_init_ram_digest,
+            app_rom_digest,
+            app_init_ram_digest,
+            window_log_cycles,
+            total_segments,
+            start_seg_idx: boundary.seg_idx as u64,
+            end_seg_idx: boundary.seg_idx as u64 + 1,
+            start_mpc: 0,
+            final_mpc: 0,
+            next_mpc: 0,
+            is_finalized: 0,
+            start_regs_digest,
+            end_regs_digest,
+            cm_root: leaf_continuation_cm(
+                boundary.seg_idx as u64,
+                &seg.boundary_commitment.digest,
+                &seg.proof.commitment.root,
+            ),
+            global_ch_digest: hash_mem_cont_challenges(global_ch),
+            read_prod: gf128_to_u64x2(blinded_read),
+            write_prod: gf128_to_u64x2(blinded_write),
+            pub_io_digest,
+        }
+    }
+
     fn expected_merge_stmt(
         &self,
         left: &ContinuationStatement,
@@ -1914,9 +2140,9 @@ impl ContinuationRecursiveProver {
             total_segments: acc.total_segments,
             start_seg_idx: 0,
             end_seg_idx: acc.total_segments,
-            start_mpc: acc.start_mpc,
-            final_mpc: acc.final_mpc,
-            next_mpc: acc.next_mpc,
+            start_mpc: 0,
+            final_mpc: 0,
+            next_mpc: 0,
             is_finalized: 1,
             start_regs_digest: [0u8; 32],
             end_regs_digest: [0u8; 32],
@@ -2399,6 +2625,9 @@ impl ContinuationRecursiveProver {
     }
 
     /// Verify a finalized Non-ZK continuation recursive root proof in $O(1)$ time.
+    ///
+    /// **Security warning**: Checks the lift/join recursion VKs only; prefer
+    /// [`Self::verify_continuation_root_for_app`] to bind the target guest application.
     pub fn verify_continuation_root(
         &self,
         stmt: &ContinuationStatement,
@@ -2409,6 +2638,28 @@ impl ContinuationRecursiveProver {
             &self.lift.verifier_init_ram_digest,
             &self.join.verifier_committed_rom.header,
             &self.join.verifier_init_ram,
+            stmt,
+            root_proof,
+            Some(&self.join.verifier_r1cs),
+        )
+    }
+
+    /// Verify a finalized Non-ZK continuation recursive root proof against BOTH the lift/join VKs
+    /// and `(expected_app_rom_digest, expected_app_init_ram_digest)`.
+    pub fn verify_continuation_root_for_app(
+        &self,
+        expected_app_rom_digest: &[u8; 32],
+        expected_app_init_ram_digest: &[u8; 32],
+        stmt: &ContinuationStatement,
+        root_proof: &CommittedProof,
+    ) -> Result<[u8; 32], RecursionError> {
+        verify_continuation_root_with_vk_for_app(
+            &self.lift.verifier_rom_digest,
+            &self.lift.verifier_init_ram_digest,
+            &self.join.verifier_committed_rom.header,
+            &self.join.verifier_init_ram,
+            expected_app_rom_digest,
+            expected_app_init_ram_digest,
             stmt,
             root_proof,
             Some(&self.join.verifier_r1cs),
@@ -2444,17 +2695,13 @@ impl ContinuationRecursiveProver {
             &mut hint,
             self.lift.max_cycles,
         )?;
-        let expected_stmt = self.expected_wrap_stmt(
+        let expected_stmt = self.expected_wrap_zk_stmt(
             rom_digest(app_rom),
             app_init_ram_digest,
             window_log_cycles,
             total_segments,
             global_ch,
-            &seg.boundary,
-            seg.boundary_commitment.digest,
-            seg.proof.commitment.root,
-            seg.mem_cont.read_bus.root_prod,
-            seg.mem_cont.write_bus.root_prod,
+            seg,
         );
         if seg_exec.public_io_digest != expected_stmt.digest() {
             return Err(RecursionError::Verify(
@@ -2524,17 +2771,13 @@ impl ContinuationRecursiveProver {
             &mut hint,
             self.lift.max_cycles,
         )?;
-        let expected_stmt = self.expected_wrap_stmt(
+        let expected_stmt = self.expected_wrap_zk_stmt(
             committed_rom_digest(app_rom_hdr),
             app_init_ram_digest,
             window_log_cycles,
             total_segments,
             global_ch,
-            &seg.boundary,
-            seg.boundary_commitment.digest,
-            seg.proof.commitment.root,
-            seg.mem_cont.read_bus.root_prod,
-            seg.mem_cont.write_bus.root_prod,
+            seg,
         );
         if seg_exec.public_io_digest != expected_stmt.digest() {
             return Err(RecursionError::Verify(
@@ -2927,6 +3170,9 @@ impl ContinuationRecursiveProver {
     }
 
     /// Verify a finalized 120-bit ZK continuation recursive root proof in $O(1)$ time.
+    ///
+    /// **Security warning**: Checks the lift/join recursion VKs only; prefer
+    /// [`Self::verify_continuation_root_zk_for_app`] to bind the target guest application.
     pub fn verify_continuation_root_zk(
         &self,
         stmt: &ContinuationStatement,
@@ -2937,6 +3183,28 @@ impl ContinuationRecursiveProver {
             &self.lift.verifier_init_ram_digest,
             &self.join.verifier_committed_rom.header,
             &self.join.verifier_init_ram,
+            stmt,
+            root_proof,
+            Some(&self.join.verifier_r1cs),
+        )
+    }
+
+    /// Verify a finalized 120-bit ZK continuation recursive root proof against BOTH the lift/join VKs
+    /// and `(expected_app_rom_digest, expected_app_init_ram_digest)`.
+    pub fn verify_continuation_root_zk_for_app(
+        &self,
+        expected_app_rom_digest: &[u8; 32],
+        expected_app_init_ram_digest: &[u8; 32],
+        stmt: &ContinuationStatement,
+        root_proof: &CommittedZkProof,
+    ) -> Result<[u8; 32], RecursionError> {
+        verify_continuation_root_zk_with_vk_for_app(
+            &self.lift.verifier_rom_digest,
+            &self.lift.verifier_init_ram_digest,
+            &self.join.verifier_committed_rom.header,
+            &self.join.verifier_init_ram,
+            expected_app_rom_digest,
+            expected_app_init_ram_digest,
             stmt,
             root_proof,
             Some(&self.join.verifier_r1cs),
