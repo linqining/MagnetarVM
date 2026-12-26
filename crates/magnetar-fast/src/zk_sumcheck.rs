@@ -11,14 +11,14 @@ use crate::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B = 256 > Q = 146`).
+/// Number of uniform random low-degree basis elements blinding `ZkSmallVectorPcs` (`B = 256 > Q = 145`).
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
 pub const ZK_SMALL_LOG_INV_RATE: usize = 3;
-pub const ZK_SMALL_POW_BITS: u32 = 20;
-/// Rate `1/8` (`accept = 9/16`) with `20`-bit Fiat-Shamir PoW grinding and `Q = 146`:
-/// - Classical: `(9/16)^146 * 2^(-20) = 2^(-141.19)`.
-/// - Post-quantum (Grover): `(9/16)^146 * 2^(-10) = 2^(-131.19)` (`> 128.6` across 6 levels).
-pub const ZK_SMALL_QUERIES_120BIT: usize = 146;
+pub const ZK_SMALL_POW_BITS: u32 = 22;
+/// Rate `1/8` (`accept = 9/16`) with `22`-bit Fiat-Shamir PoW grinding and `Q = 145`:
+/// - Classical: `(9/16)^145 * 2^(-22) = 2^(-142.36)`.
+/// - Post-quantum (Grover): `(9/16)^145 * 2^(-11) = 2^(-131.36)` (`> 128.78` across 6 levels).
+pub const ZK_SMALL_QUERIES_120BIT: usize = 145;
 
 // ============================================================================
 // 1. Characteristic-2 Libra Mask Polynomial & Masked Sumcheck
@@ -438,7 +438,7 @@ pub struct ZkSparseLinearClaim {
 /// - `D = 1 << log_data` payload slots per column (`256`, `512`, or `1024`, placed at rows `256..256+D`)
 /// - `K = 1 << log_k` interleaved columns (`1` when `log_m == 9`, `D * K >= (1 << log_m) - 256`)
 ///
-/// Every column starts with `ZK_SMALL_BLIND_LEN = 256 > Q = 146` independent uniform random
+/// Every column starts with `ZK_SMALL_BLIND_LEN = 256 > Q = 145` independent uniform random
 /// low-degree basis elements, preserving exact 120-bit HVZK while keeping proof size optimal
 /// (notably avoiding NTT/Merkle blowup at `log_m = 10..=11`).
 #[inline]

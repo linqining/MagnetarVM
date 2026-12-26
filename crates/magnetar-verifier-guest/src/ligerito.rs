@@ -12,9 +12,9 @@ use crate::GuestSha256;
 use crate::{GuestGf128, GuestTranscript};
 
 pub const LIGERITO_LOG_INV_RATE: usize = 3;
-pub const LIGERITO_POW_BITS: u32 = 20;
-pub const LIGERITO_QUERIES_120BIT: usize = 146;
-pub const LIGERITO_QUERIES_128BIT: usize = 146;
+pub const LIGERITO_POW_BITS: u32 = 22;
+pub const LIGERITO_QUERIES_120BIT: usize = 145;
+pub const LIGERITO_QUERIES_128BIT: usize = 145;
 pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
 pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 
@@ -448,6 +448,46 @@ pub(crate) fn verify_ligerito_queries_step(
     Ok(())
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn verify_zk_final_branch<'a>(
+    cm_cur: &Hash,
+    log_rows_cur: usize,
+    col_len: usize,
+    num_queries: usize,
+    yr: &[GuestGf128],
+    final_proof: &GuestLevelProof,
+    running_claim: GuestGf128,
+    cm_yr_u: &Hash,
+    yr_s_u: GuestGf128,
+    u_openings: &'a [GuestGf128],
+    u_merkle: &GuestPrunedMerkleProof,
+    transcript: &mut GuestTranscript,
+) -> Result<(GuestGf128, GuestGf128, Option<(Vec<usize>, &'a [GuestGf128])>), &'static str> {
+    transcript.absorb_hash(b"ligerito-zk-yru-cm", cm_yr_u);
+    transcript.absorb_gf128(b"ligerito-zk-yrsu", yr_s_u);
+    let zeta = transcript.challenge_nonzero();
+    transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", yr);
+    if !transcript.verify_pow(final_proof.pow_nonce, LIGERITO_POW_BITS) {
+        return Err("invalid PoW nonce");
+    }
+    let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
+    if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
+        return Err("ZK final Merkle check failed");
+    }
+    if u_openings.len() != queries.len() {
+        return Err("ZK yr_u openings length mismatch");
+    }
+    let mut u_leaves = vec![[0u8; 32]; u_openings.len()];
+    for (v, dst) in u_openings.iter().zip(u_leaves.iter_mut()) {
+        hash_gf128_row_leaf_into(core::slice::from_ref(v), dst);
+    }
+    if !verify_pruned_owned(cm_yr_u, log_rows_cur, &queries, u_leaves, u_merkle) {
+        return Err("ZK yr_u Merkle check failed");
+    }
+    Ok((zeta, running_claim + zeta * yr_s_u, Some((queries, u_openings))))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_ligerito_final_openings(
@@ -467,53 +507,37 @@ pub(crate) fn verify_ligerito_final_openings(
     #[cfg(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk")))]
     let (zeta, target_claim, yr_u_openings_opt) = {
         let (cm_yr_u, yr_s_u, u_openings, u_merkle) = zk_final.ok_or("missing zk_final")?;
-        transcript.absorb_hash(b"ligerito-zk-yru-cm", cm_yr_u);
-        transcript.absorb_gf128(b"ligerito-zk-yrsu", yr_s_u);
-        let zeta = transcript.challenge_nonzero();
-        transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", yr);
-        if !transcript.verify_pow(final_proof.pow_nonce, LIGERITO_POW_BITS) {
-            return Err("invalid PoW nonce");
-        }
-        let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
-        if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
-            return Err("ZK final Merkle check failed");
-        }
-        if u_openings.len() != queries.len() {
-            return Err("ZK yr_u openings length mismatch");
-        }
-        let mut u_leaves = vec![[0u8; 32]; u_openings.len()];
-        for (v, dst) in u_openings.iter().zip(u_leaves.iter_mut()) {
-            hash_gf128_row_leaf_into(core::slice::from_ref(v), dst);
-        }
-        if !verify_pruned_owned(cm_yr_u, log_rows_cur, &queries, u_leaves, u_merkle) {
-            return Err("ZK yr_u Merkle check failed");
-        }
-        (zeta, running_claim + zeta * yr_s_u, Some((queries, u_openings)))
+        verify_zk_final_branch(
+            cm_cur,
+            log_rows_cur,
+            col_len,
+            num_queries,
+            yr,
+            final_proof,
+            running_claim,
+            cm_yr_u,
+            yr_s_u,
+            u_openings,
+            u_merkle,
+            transcript,
+        )?
     };
     #[cfg(not(all(feature = "zk", feature = "inline_rom_only", not(feature = "nonzk"))))]
     let (zeta, target_claim, yr_u_openings_opt) = if let Some((cm_yr_u, yr_s_u, u_openings, u_merkle)) = zk_final {
-        transcript.absorb_hash(b"ligerito-zk-yru-cm", cm_yr_u);
-        transcript.absorb_gf128(b"ligerito-zk-yrsu", yr_s_u);
-        let zeta = transcript.challenge_nonzero();
-        transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", yr);
-        if !transcript.verify_pow(final_proof.pow_nonce, LIGERITO_POW_BITS) {
-            return Err("invalid PoW nonce");
-        }
-        let queries = transcript.challenge_distinct_queries(1usize << log_rows_cur, num_queries);
-        if !verify_level_openings(cm_cur, log_rows_cur, col_len, &queries, final_proof) {
-            return Err("ZK final Merkle check failed");
-        }
-        if u_openings.len() != queries.len() {
-            return Err("ZK yr_u openings length mismatch");
-        }
-        let mut u_leaves = vec![[0u8; 32]; u_openings.len()];
-        for (v, dst) in u_openings.iter().zip(u_leaves.iter_mut()) {
-            hash_gf128_row_leaf_into(core::slice::from_ref(v), dst);
-        }
-        if !verify_pruned_owned(cm_yr_u, log_rows_cur, &queries, u_leaves, u_merkle) {
-            return Err("ZK yr_u Merkle check failed");
-        }
-        (zeta, running_claim + zeta * yr_s_u, Some((queries, u_openings)))
+        verify_zk_final_branch(
+            cm_cur,
+            log_rows_cur,
+            col_len,
+            num_queries,
+            yr,
+            final_proof,
+            running_claim,
+            cm_yr_u,
+            yr_s_u,
+            u_openings,
+            u_merkle,
+            transcript,
+        )?
     } else {
         transcript.absorb_gf128_slice(b"ligerito-yr", yr);
         if !transcript.verify_pow(final_proof.pow_nonce, LIGERITO_POW_BITS) {

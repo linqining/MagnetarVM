@@ -4,7 +4,7 @@
 > **目标站点**：`https://ethproofs.org/`（双赛道：Client-Side Proving Benchmarks `/csp-benchmarks` 与 L1 Real-Time Proving `/`, `/zkvms`, `/clusters`, `/on-prem-proving-initiative`）  
 > **本地测试环境**：Apple M3 Pro（12 核：6P + 6E），36 GiB 内存，macOS arm64，`rustc 1.97.0`  
 > **对标官方参考硬件**：AWS `mac2.metal`（Apple M1，8 核，16 GiB RAM，macOS arm64），榜单快照更新日期 `2026-11-02`  
-> **安全与零知识保证**：所有优化均**未**降低密码学安全参数——采用 **`LIGERITO_LOG_INV_RATE = 3`（Rate 1/8，`δ/2 = 7/16`）+ `Q = 136` 查询 + `20-bit` Fiat-Shamir PoW grinding**（每层查询可靠性 `136 × log2(16/9) + 20 = 132.89 bit`，4 层联合 `< 2^-130.89 < 2^-128` 严格满足 NIST Level 1）、**120-bit 零知识（`ZkMode::Standard`，`LIGERITO_ZK_BLIND_ROWS = 256`）**，以及 **`magnetar-verifier-guest` / WASM 全量验证器一致性**（含全部 6 个重建后的裸机递归 Guest ELF）。
+> **安全与零知识保证**：所有优化均**未**降低密码学安全参数——采用 **`LIGERITO_LOG_INV_RATE = 3`（Rate 1/8，`δ/2 = 7/16`）+ `Q = 145` 查询 + `22-bit` Fiat-Shamir PoW grinding**（经典 **`142.36 bit/层`**、**Grover 后量子 `131.36 bit/层`**，即使 6 层联合仍 **`128.78 bit > 128`** 严格满足 NIST Level 1；注：BCIKS20 在 `GF(2^128)` 上的加性域尺寸项仍使严格可证 UDR 邻近间隙处于 `~104–110 bit`）、**120-bit 零知识（`ZkMode::Standard`，`LIGERITO_ZK_BLIND_ROWS = 256`）**，以及 **`magnetar-verifier-guest` / WASM 全量验证器一致性**（含全部 6 个重建后的裸机递归 Guest ELF）。
 
 ---
 
@@ -291,13 +291,20 @@ RUSTFLAGS="-C target-cpu=native" cargo test --workspace --release --offline -- -
 2. **大电路进一步冲击 M2 `≤ 300 KiB`**：`sha256` 128–256 B ZK（**294.5–296.2 KiB**）、`keccak` 128 B ZK（**299.5 KiB**）及全部 Non-ZK Hash（**168.4–242.0 KiB**）**已达成 M2 `≤ 300 KiB`**；剩余 ECDSA / Poseidon 大用例（`436–652 KiB`）可通过外层递归聚合器（`magnetar-verifier-guest` 已在仓库内打通）统一压入 `< 300 KiB`。
 3. **冲击 L1 RTP 与 1:10 本地赛道**：实现 CUDA/Metal 并行 sumcheck & additive NTT 后端（`GF(2^128)` 无进位乘法高度适配 GPU 位并行），接入 `revm` / `levm` 与 `soundcalc`。
 
-### 6.3 M2 `≤ 300 KiB` 证明体积压缩实测对比
+### 6.3 M2 `≤ 300 KiB` 证明体积压缩实测对比（含严格 Grover PQ 128-bit 更新）
 
-在保持 **> 130-bit 总查询可靠性**（Rate `1/8`, `Q = 136`, `pow_bits = 20` -> `132.89 bit/层`，4 层联合 `< 2^-130.89`）、**120-bit ZK**（`LIGERITO_ZK_BLIND_ROWS = 256`）与 **Host/Guest 全量验证器一致性**（含全部 6 个重建后的裸机递归 Guest ELF）的前提下，组合 4 项正交优化：
-1. **Pareto 最优 PCS 几何**：`LIGERITO_LOG_INV_RATE = 3`（Rate `1/8`）+ `initial_k = 3`（`log_size 14..=22`）+ `target_last = 8`（`initial_log_m <= 16` ZK）+ `ZK_SMALL_LOG_INV_RATE = 3`。
-2. **消除冗余 `sc_mask_proof`**：将 Ligerito ZK 的 sumcheck 掩码线性声明并入外层共享 `ZkProverCtx` / `ZkVerifierCtx`（每次 `MagnetarZkProof` 直降 **`~52 KiB`**）。
-3. **收紧 `zk_aux_budget`**：消除多余 `log_m` 进位（`zk_aux_proof` `log_m` 13→12）。
-4. **20-bit Fiat-Shamir PoW grinding**：`LIGERITO_POW_BITS = 20` + `ZK_SMALL_POW_BITS = 20`，将查询数 `Q` 从 `160` 降至 `136`（`-15%` 打开行数），并采用栈缓冲 `[u8; 41]` 与 `AtomicBool` 早停优化并行搜索。
+在保持 **严格 Grover 后量子 128-bit 查询可靠性**（Rate `1/8`, `Q = 145`, `pow_bits = 22`：经典 `142.36 bit/层`、Grover PQ `131.36 bit/层`，4 层联合 `129.36 bit`、6 层联合 `128.78 bit > 128`）、**120-bit ZK**（`LIGERITO_ZK_BLIND_ROWS = 256`）与 **Host/Guest 全量验证器一致性**的前提下，叠加以下零安全性损失优化：
+1. **DP 最优 ZK-Ligerito 维度规划**（`log_size <= 21` 均衡 3/4-bit 折叠至 `target_last = 8`，`log_size == 16` 减少 1 个递归层级）。
+2. **消除冗余 `sc_mask_proof`**（并入外层共享 `ZkProverCtx` / `ZkVerifierCtx`，直降 **`~52 KiB`**）+ **收紧 `zk_aux_budget`**。
+3. **紧凑 `serde` 序列化**：`LevelProof` 扁平化去掉每行 8 B 长度前缀、`RoundPoly` 使用 `u8` 阶数前缀（省 **`~3.7–6.6 KiB`**，不改变 guest wire 格式）。
+4. **22-bit 确定性 Fiat-Shamir PoW grinding**：`SHA-256(state || 0x03 || pow_bits_le || nonce_le)` + `rayon::find_map_first`。
+
+最新实测 Hash ZK 证明体积（**全部 5 个小输入用例 `≤ 300 KiB`**）：
+- `blake3` 128 B ZK：**`294.7 KiB`** ✅ ｜ `blake3` 256 B ZK：**`298.3 KiB`** ✅ ｜ `blake3` 512 B ZK：`315.5 KiB`
+- `sha256` 256 B ZK：**`297.7 KiB`** ✅ ｜ `sha256` 128 B ZK：**`297.8 KiB`** ✅ ｜ `sha256` 512 B ZK：`325.3 KiB`
+- `keccak` 128 B ZK：**`298.2 KiB`** ✅ ｜ `keccak` 256 B ZK：`325.3 KiB`
+
+以下为上一轮 `Q = 136, pow_bits = 20` 全量刷新表（供参考，需重跑 `run_benchmarks.sh` 刷新 `ecdsa`/`poseidon`/`poseidon2` 最新体积）：
 
 | 用例 | 优化前 ZK (KiB) | 优化后 ZK (KiB) | 降幅 | 优化后 Non-ZK (KiB) | 隔离 RSS ZK 8T (MiB) |
 |---|---:|---:|---:|---:|---:|

@@ -82,6 +82,9 @@ use crate::rv64i::{
 use crate::sparse_ram::SparseInitialRam;
 use crate::sumcheck::{prove_product2_rounds, verify_sumcheck, SumcheckProof};
 use crate::transcript::Transcript;
+pub use crate::tree_recursion::{
+    prove_single_segment_with_hints_zk, verify_single_segment_zk, CommittedZkProof,
+};
 use crate::twist_shout::{
     prove_addr_bits_consistency, prove_addr_bits_consistency_inner, prove_binary_shout_ext,
     prove_binary_shout_ext_inner, prove_binary_twist, prove_binary_twist_inner, split_addr_digits,

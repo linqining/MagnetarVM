@@ -142,21 +142,16 @@ impl Transcript {
     }
 
     /// Compute the domain-separated PoW hash `SHA-256(state || 0x03 || pow_bits_le || nonce_le)`
-    /// and return its leading zero bits.
+    /// and return its leading zero bits (uses hardware SHA-256 single-block compress when available).
     #[inline]
     pub fn pow_leading_zeros(state: &[u8; 32], pow_bits: u32, nonce: u64) -> u32 {
-        let mut buf = [0u8; 45];
-        buf[..32].copy_from_slice(state);
-        buf[32] = 0x03;
-        buf[33..37].copy_from_slice(&pow_bits.to_le_bytes());
-        buf[37..45].copy_from_slice(&nonce.to_le_bytes());
-        let out = Sha256::digest(&buf);
-        u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros()
+        crate::merkle::sha256_pow_leading_zeros(state, pow_bits, nonce)
     }
 
     /// Deterministically find a `pow_bits`-bit Fiat-Shamir PoW nonce (parallelized for
     /// `pow_bits >= 14` using `find_map_first` so the returned nonce is independent of thread
-    /// scheduling), absorb it into the transcript, and return the nonce.
+    /// scheduling, and accelerated via single-block hardware SHA-256 compress), absorb it into
+    /// the transcript, and return the nonce.
     pub fn grind_pow(&mut self, pow_bits: u32) -> u64 {
         if pow_bits == 0 {
             self.absorb_u64(b"pow-nonce", 0);
@@ -166,46 +161,27 @@ impl Transcript {
         let state = self.state;
         let nonce = if pow_bits >= 14 {
             use rayon::prelude::*;
-            const CHUNK: u64 = 16_384;
+            const CHUNK: u64 = 65_536;
             let mut base = 0u64;
             let waves = rayon::current_num_threads().max(1) as u64 * 4;
-            let pb = pow_bits.to_le_bytes();
             loop {
                 if let Some(found) = (0..waves).into_par_iter().find_map_first(|w| {
-                    let mut buf = [0u8; 45];
-                    buf[..32].copy_from_slice(&state);
-                    buf[32] = 0x03;
-                    buf[33..37].copy_from_slice(&pb);
                     let start = base.wrapping_add(w.wrapping_mul(CHUNK));
-                    for off in 0..CHUNK {
-                        let cand = start.wrapping_add(off);
-                        buf[37..45].copy_from_slice(&cand.to_le_bytes());
-                        let out = Sha256::digest(&buf);
-                        if u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros()
-                            >= pow_bits
-                        {
-                            return Some(cand);
-                        }
-                    }
-                    None
+                    crate::merkle::sha256_pow_find_in_range(&state, pow_bits, start, CHUNK)
                 }) {
                     break found;
                 }
                 base = base.wrapping_add(waves.wrapping_mul(CHUNK));
             }
         } else {
-            let mut buf = [0u8; 45];
-            buf[..32].copy_from_slice(&state);
-            buf[32] = 0x03;
-            buf[33..37].copy_from_slice(&pow_bits.to_le_bytes());
-            let mut cand = 0u64;
+            let mut base = 0u64;
             loop {
-                buf[37..45].copy_from_slice(&cand.to_le_bytes());
-                let out = Sha256::digest(&buf);
-                if u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros() >= pow_bits {
-                    break cand;
+                if let Some(found) =
+                    crate::merkle::sha256_pow_find_in_range(&state, pow_bits, base, 4096)
+                {
+                    break found;
                 }
-                cand = cand.wrapping_add(1);
+                base = base.wrapping_add(4096);
             }
         };
         self.absorb_u64(b"pow-nonce", nonce);

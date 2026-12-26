@@ -52,8 +52,8 @@ pub const LIGERITO_ZK_BLIND_ROWS: usize = 256;
 pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 11;
 pub const ZK_SMALL_BLIND_LEN: usize = 256;
 pub const ZK_SMALL_LOG_INV_RATE: usize = 3;
-pub const ZK_SMALL_POW_BITS: u32 = 20;
-pub const ZK_SMALL_QUERIES_120BIT: usize = 146;
+pub const ZK_SMALL_POW_BITS: u32 = 22;
+pub const ZK_SMALL_QUERIES_120BIT: usize = 145;
 
 // ============================================================================
 // Proof Types
@@ -1203,25 +1203,25 @@ pub fn ligerito_config_for_log_size_zk(log_size: usize) -> Result<GuestLigeritoC
         6
     } else if log_size >= 22 {
         5
-    } else if log_size >= 14 {
+    } else if log_size >= 18 || log_size == 15 || log_size == 16 {
+        4
+    } else if log_size == 17 || log_size == 14 || log_size == 13 {
         3
     } else {
-        log_size - 9
+        2
     };
     let initial_log_m = log_size - initial_k;
-    let target_last = if initial_log_m <= 16 { 8 } else { 10 };
+    let target_last = if log_size <= 23 { 8 } else { 10 };
 
-    let mut log_dims = Vec::new();
-    let mut ks = Vec::new();
+    let rem = initial_log_m - target_last;
+    let steps = (rem + 3) / 4;
+    let base = rem / steps;
+    let extra = rem % steps;
+    let mut log_dims = Vec::with_capacity(steps);
+    let mut ks = Vec::with_capacity(steps);
     let mut cur = initial_log_m;
-    loop {
-        if cur - target_last <= 4 {
-            let k = cur - target_last;
-            log_dims.push(target_last);
-            ks.push(k);
-            break;
-        }
-        let k = 4;
+    for s in 0..steps {
+        let k = base + usize::from(s < extra);
         let next_m = cur - k;
         log_dims.push(next_m);
         ks.push(k);

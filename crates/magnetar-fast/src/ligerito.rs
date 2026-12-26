@@ -1,9 +1,9 @@
 //! Multilinear Ligerito Polynomial Commitment Scheme over `Gf128`.
 //!
 //! Configured for **128-bit classical and post-quantum (Grover-adjusted) query soundness**
-//! under unique-decoding radius (`inv_rate = 8`, `Q = 146`, `pow_bits = 20`:
-//! classical `146 * log2(16/9) + 20 = 141.19` bits/level; Grover PQ `146 * log2(16/9) + 10 = 131.19`
-//! bits/level, `> 128.6` bits even union-bounded across 6 levels at `log_size = 34`).
+//! under unique-decoding radius (`inv_rate = 8`, `Q = 145`, `pow_bits = 22`:
+//! classical `145 * log2(16/9) + 22 = 142.36` bits/level; Grover PQ `145 * log2(16/9) + 11 = 131.36`
+//! bits/level, `> 128.78` bits even union-bounded across 6 levels at `log_size = 34`).
 //! Note: Under BCIKS20 proximity gaps over `GF(2^128)`, the additive field-size term `O(N_0) / 2^128`
 //! gives ~104–110 bits of provable UDR soundness at `log_size = 20..25`.
 //! Uses SHA-256 Merkle trees.
@@ -38,23 +38,23 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Rate `1/8` (`log_inv_rate = 3`) => unique-decoding radius `delta/2 = 7/16` (accept `9/16`).
-/// With `LIGERITO_POW_BITS = 20` Fiat-Shamir PoW grinding and `Q = 146` queries:
-/// - Classical query soundness: `146 * log2(16/9) + 20 = 141.19` bits/level (`> 138.6` across 6 levels).
-/// - Post-quantum (Grover) query soundness: `146 * log2(16/9) + 20/2 = 131.19` bits/level
-///   (`129.19` across 4 levels, `128.61 > 128` across 6 levels at `log_size = 34`).
+/// With `LIGERITO_POW_BITS = 22` Fiat-Shamir PoW grinding and `Q = 145` queries:
+/// - Classical query soundness: `145 * log2(16/9) + 22 = 142.36` bits/level (`> 139.7` across 6 levels).
+/// - Post-quantum (Grover) query soundness: `145 * log2(16/9) + 22/2 = 131.36` bits/level
+///   (`129.36` across 4 levels, `128.78 > 128` across 6 levels at `log_size = 34`).
 /// Note: Under BCIKS20 over `GF(2^128)`, the additive field-size term `O(N_0) / 2^128` caps
 /// strict provable UDR soundness to ~104–110 bits for `log_size = 20..25`.
 pub const LIGERITO_LOG_INV_RATE: usize = 3;
-pub const LIGERITO_POW_BITS: u32 = 20;
-pub const LIGERITO_QUERIES_120BIT: usize = 146;
-pub const LIGERITO_QUERIES_128BIT: usize = 146;
+pub const LIGERITO_POW_BITS: u32 = 22;
+pub const LIGERITO_QUERIES_120BIT: usize = 145;
+pub const LIGERITO_QUERIES_128BIT: usize = 145;
 pub const LIGERITO_MIN_LOG_SIZE: usize = 6;
 pub const LIGERITO_MAX_LOG_SIZE: usize = 34;
 /// Number of independent uniform random rows prepended in low-degree basis positions
-/// (`0..256 > Q = 146`) in ZK-Ligerito for information-theoretic query blinding.
+/// (`0..256 > Q = 145`) in ZK-Ligerito for information-theoretic query blinding.
 pub const LIGERITO_ZK_BLIND_ROWS: usize = 256;
 /// Minimum `log_size` (`11` => `n_0 >= 4` columns => `1024` blind `Gf128` words = `131,072` bits)
-/// so `(256 - 146) * n_0 = 440 > 130` spare `Gf128` words remain even when `MosaicZkProof` sends
+/// so `(256 - 145) * n_0 = 444 > 130` spare `Gf128` words remain even when `MosaicZkProof` sends
 /// 128 unblinded ring-switching bit-plane sums (`rs_partials`).
 pub const LIGERITO_ZK_MIN_LOG_SIZE: usize = 11;
 
@@ -155,29 +155,34 @@ impl LigeritoConfig {
             log_size <= LIGERITO_MAX_LOG_SIZE,
             "ZK-Ligerito log_size {log_size} exceeds LIGERITO_MAX_LOG_SIZE ({LIGERITO_MAX_LOG_SIZE})"
         );
+        // DP-optimal `(initial_k, target_last, ks)` for rate 1/8 + Grover PQ 128-bit (`Q = 146`):
+        // - Keep `initial_k = 6, target_last = 10` for `log_size >= 24` to protect streaming RAM.
+        // - Keep `initial_k = 5` for `log_size == 22..=23` to avoid 8x Merkle leaf blowup.
+        // - For `log_size <= 21`, pick `k0` and balanced 3/4-bit folds down to `target_last = 8`
+        //   (saves 4.5–15 KiB and drops 1 recursive level at `log_size == 16`).
         let initial_k = if log_size >= 24 {
             6
         } else if log_size >= 22 {
             5
-        } else if log_size >= 14 {
+        } else if log_size >= 18 || log_size == 15 || log_size == 16 {
+            4
+        } else if log_size == 17 || log_size == 14 || log_size == 13 {
             3
         } else {
-            log_size - 9
+            2
         };
         let initial_log_m = log_size - initial_k; // always >= 9
-        let target_last = if initial_log_m <= 16 { 8 } else { 10 };
+        let target_last = if log_size <= 23 { 8 } else { 10 };
 
-        let mut log_dims = Vec::new();
-        let mut ks = Vec::new();
+        let rem = initial_log_m - target_last;
+        let steps = (rem + 3) / 4;
+        let base = rem / steps;
+        let extra = rem % steps;
+        let mut log_dims = Vec::with_capacity(steps);
+        let mut ks = Vec::with_capacity(steps);
         let mut cur = initial_log_m;
-        loop {
-            if cur - target_last <= 4 {
-                let k = cur - target_last;
-                log_dims.push(target_last);
-                ks.push(k);
-                break;
-            }
-            let k = 4;
+        for s in 0..steps {
+            let k = base + usize::from(s < extra);
             let next_m = cur - k;
             log_dims.push(next_m);
             ks.push(k);
@@ -546,11 +551,92 @@ trait MerkleProfileExt: Sized {
 }
 impl MerkleProfileExt for MerkleTree {}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct LevelProof {
     pub pow_nonce: u64,
     pub opened_rows: Vec<Vec<Gf128>>,
     pub merkle_proof: PrunedMerkleProof,
+}
+
+impl Serialize for LevelProof {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let num_rows = u16::try_from(self.opened_rows.len())
+            .map_err(|_| serde::ser::Error::custom("LevelProof num_rows exceeds u16::MAX"))?;
+        let row_len_usize = self.opened_rows.first().map_or(0, Vec::len);
+        let row_len = u16::try_from(row_len_usize)
+            .map_err(|_| serde::ser::Error::custom("LevelProof row_len exceeds u16::MAX"))?;
+        for r in &self.opened_rows {
+            if r.len() != row_len_usize {
+                return Err(serde::ser::Error::custom(
+                    "LevelProof opened_rows must be rectangular",
+                ));
+            }
+        }
+        let flat_len = self.opened_rows.len() * row_len_usize;
+        let mut tup = serializer.serialize_tuple(4 + flat_len)?;
+        tup.serialize_element(&self.pow_nonce)?;
+        tup.serialize_element(&num_rows)?;
+        tup.serialize_element(&row_len)?;
+        for r in &self.opened_rows {
+            for elem in r {
+                tup.serialize_element(elem)?;
+            }
+        }
+        tup.serialize_element(&self.merkle_proof)?;
+        tup.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for LevelProof {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LevelProofVisitor;
+        impl<'de> serde::de::Visitor<'de> for LevelProofVisitor {
+            type Value = LevelProof;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a compact LevelProof")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let pow_nonce: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let num_rows: u16 = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let row_len: u16 = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                let nr = num_rows as usize;
+                let rl = row_len as usize;
+                if nr > 4096 {
+                    return Err(serde::de::Error::custom("LevelProof num_rows exceeds 4096"));
+                }
+                let mut opened_rows = Vec::with_capacity(nr);
+                for r in 0..nr {
+                    let mut row = Vec::with_capacity(rl);
+                    for c in 0..rl {
+                        let elem: Gf128 = seq.next_element()?.ok_or_else(|| {
+                            serde::de::Error::invalid_length(3 + r * rl + c, &self)
+                        })?;
+                        row.push(elem);
+                    }
+                    opened_rows.push(row);
+                }
+                let merkle_proof: PrunedMerkleProof = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(3 + nr * rl, &self))?;
+                Ok(LevelProof {
+                    pow_nonce,
+                    opened_rows,
+                    merkle_proof,
+                })
+            }
+        }
+        deserializer.deserialize_tuple(usize::MAX, LevelProofVisitor)
+    }
 }
 
 /// Complete multilinear evaluation proof for `P_tilde(point) = value`.

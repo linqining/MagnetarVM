@@ -685,6 +685,141 @@ pub fn hash_leaf_batch(rows_bytes: &[u8], row_bytes: usize, out: &mut [Hash]) {
     }
 }
 
+/// Standard FIPS 180-4 SHA-256 IV (used for Fiat-Shamir PoW grinding matching `sha2::Sha256`).
+const SHA256_STD_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+#[inline(always)]
+fn build_pow_block(state: &[u8; 32], pow_bits: u32, nonce: u64) -> [u8; 64] {
+    let mut blk = [0u8; 64];
+    blk[0..32].copy_from_slice(state);
+    blk[32] = 0x03;
+    blk[33..37].copy_from_slice(&pow_bits.to_le_bytes());
+    blk[37..45].copy_from_slice(&nonce.to_le_bytes());
+    blk[45] = 0x80;
+    blk[56..64].copy_from_slice(&(45u64 * 8).to_be_bytes());
+    blk
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2,neon")]
+unsafe fn pow_find_hw(state: &[u8; 32], pow_bits: u32, start: u64, count: u64) -> Option<u64> {
+    use core::arch::aarch64::*;
+    let iv0 = vld1q_u32(SHA256_STD_IV.as_ptr());
+    let iv1 = vld1q_u32(SHA256_STD_IV.as_ptr().add(4));
+    let mut blk = build_pow_block(state, pow_bits, start);
+    for off in 0..count {
+        let cand = start.wrapping_add(off);
+        blk[37..45].copy_from_slice(&cand.to_le_bytes());
+        let (abcd, _) = sha256_compress_block_hw(iv0, iv1, blk.as_ptr());
+        if vgetq_lane_u32(abcd, 0).leading_zeros() >= pow_bits {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn pow_find_x86(state: &[u8; 32], pow_bits: u32, start: u64, count: u64) -> Option<u64> {
+    let (iv_abef, iv_cdgh) = sha256_init_state_x86(&SHA256_STD_IV);
+    let mut blk = build_pow_block(state, pow_bits, start);
+    let mut out = [0u8; 32];
+    for off in 0..count {
+        let cand = start.wrapping_add(off);
+        blk[37..45].copy_from_slice(&cand.to_le_bytes());
+        let mut abef = iv_abef;
+        let mut cdgh = iv_cdgh;
+        sha256_compress_block_x86(&mut abef, &mut cdgh, blk.as_ptr());
+        sha256_store_hash_x86(abef, cdgh, out.as_mut_ptr());
+        if u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros() >= pow_bits {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn pow_find_sw(state: &[u8; 32], pow_bits: u32, start: u64, count: u64) -> Option<u64> {
+    let mut blk = build_pow_block(state, pow_bits, start);
+    for off in 0..count {
+        let cand = start.wrapping_add(off);
+        blk[37..45].copy_from_slice(&cand.to_le_bytes());
+        let mut st = SHA256_STD_IV;
+        sha256_compress_block_sw(&mut st, &blk);
+        if st[0].leading_zeros() >= pow_bits {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Hardware-accelerated single-block SHA-256 search for the smallest `cand` in
+/// `[start, start + count)` with `SHA-256(state || 0x03 || pow_bits_le || cand_le)`
+/// having at least `pow_bits` leading zero bits.
+#[inline]
+pub(crate) fn sha256_pow_find_in_range(
+    state: &[u8; 32],
+    pow_bits: u32,
+    start: u64,
+    count: u64,
+) -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            return unsafe { pow_find_hw(state, pow_bits, start, count) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            return unsafe { pow_find_x86(state, pow_bits, start, count) };
+        }
+    }
+    pow_find_sw(state, pow_bits, start, count)
+}
+
+/// Hardware-accelerated single-block leading-zero count for
+/// `SHA-256(state || 0x03 || pow_bits_le || nonce_le)`.
+#[inline]
+pub(crate) fn sha256_pow_leading_zeros(state: &[u8; 32], pow_bits: u32, nonce: u64) -> u32 {
+    let blk = build_pow_block(state, pow_bits, nonce);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            unsafe {
+                use core::arch::aarch64::*;
+                let iv0 = vld1q_u32(SHA256_STD_IV.as_ptr());
+                let iv1 = vld1q_u32(SHA256_STD_IV.as_ptr().add(4));
+                let (abcd, _) = sha256_compress_block_hw(iv0, iv1, blk.as_ptr());
+                return vgetq_lane_u32(abcd, 0).leading_zeros();
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            unsafe {
+                let (mut abef, mut cdgh) = sha256_init_state_x86(&SHA256_STD_IV);
+                sha256_compress_block_x86(&mut abef, &mut cdgh, blk.as_ptr());
+                let mut out = [0u8; 32];
+                sha256_store_hash_x86(abef, cdgh, out.as_mut_ptr());
+                return u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros();
+            }
+        }
+    }
+    let mut st = SHA256_STD_IV;
+    sha256_compress_block_sw(&mut st, &blk);
+    st[0].leading_zeros()
+}
+
 #[inline]
 pub fn hash_node(left: &Hash, right: &Hash) -> Hash {
     #[cfg(target_arch = "aarch64")]
@@ -992,5 +1127,29 @@ mod tests {
             &leaf_hashes,
             &bad_proof
         ));
+    }
+
+    #[test]
+    fn hw_sha256_pow_matches_reference_sha2() {
+        use sha2::{Digest, Sha256};
+        let state = [0x42u8; 32];
+        for pow_bits in [0u32, 8, 12, 20, 22] {
+            for nonce in [0u64, 1, 17, 1024, 0x0123_4567_89ab_cdef] {
+                let mut buf = [0u8; 45];
+                buf[..32].copy_from_slice(&state);
+                buf[32] = 0x03;
+                buf[33..37].copy_from_slice(&pow_bits.to_le_bytes());
+                buf[37..45].copy_from_slice(&nonce.to_le_bytes());
+                let out = Sha256::digest(&buf);
+                let ref_lz = u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros();
+                assert_eq!(sha256_pow_leading_zeros(&state, pow_bits, nonce), ref_lz);
+                let sw_hit = pow_find_sw(&state, pow_bits, nonce, 1);
+                let hw_hit = sha256_pow_find_in_range(&state, pow_bits, nonce, 1);
+                assert_eq!(hw_hit, sw_hit);
+                assert_eq!(hw_hit.is_some(), ref_lz >= pow_bits);
+            }
+        }
+        let found = sha256_pow_find_in_range(&state, 10, 0, 100_000).expect("should find 10-bit nonce");
+        assert!(sha256_pow_leading_zeros(&state, 10, found) >= 10);
     }
 }

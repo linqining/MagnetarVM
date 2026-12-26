@@ -13,9 +13,52 @@ use serde::{Deserialize, Serialize};
 
 /// Compact round message for a degree-`d` sum-check round:
 /// `coeffs = [c_0, c_2, c_3, ..., c_d]` (length `d`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoundPoly {
     pub coeffs: Vec<Gf128>,
+}
+
+impl Serialize for RoundPoly {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let len = u8::try_from(self.coeffs.len())
+            .map_err(|_| serde::ser::Error::custom("RoundPoly degree exceeds u8::MAX"))?;
+        let mut tup = serializer.serialize_tuple(1 + self.coeffs.len())?;
+        tup.serialize_element(&len)?;
+        for c in &self.coeffs {
+            tup.serialize_element(c)?;
+        }
+        tup.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RoundPoly {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RoundPolyVisitor;
+        impl<'de> serde::de::Visitor<'de> for RoundPolyVisitor {
+            type Value = RoundPoly;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a compact RoundPoly (u8 degree + coeffs)")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let len: u8 = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let mut coeffs = Vec::with_capacity(len as usize);
+                for i in 0..len as usize {
+                    let c: Gf128 = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(1 + i, &self))?;
+                    coeffs.push(c);
+                }
+                Ok(RoundPoly { coeffs })
+            }
+        }
+        deserializer.deserialize_tuple(1 + usize::from(u8::MAX), RoundPolyVisitor)
+    }
 }
 
 impl RoundPoly {

@@ -168,6 +168,41 @@ pub fn prove_committed_magnetar_zk(
     prove_committed_magnetar_zk_with_rom_commitment(rom, None, seg_exec, r1cs, rng)
 }
 
+/// Execute a guest program to `SYS_HALT` within `max_cycles` (auto-padded to the minimal
+/// power-of-two cycle count) and produce a single-segment 120-bit Zero-Knowledge proof
+/// ([`CommittedZkProof`]) cryptographically binding ONLY the 32-byte `SYS_COMMIT` public output
+/// digest (`x36..x39`) without multi-segment `mem_cont` / `mem_scrub` overhead.
+pub fn prove_single_segment_with_hints_zk(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hints: &mut HintTape,
+    max_cycles: usize,
+    r1cs: Option<&DualCpuR1cs>,
+    rng: &mut ZkRng,
+) -> Result<(CommittedZkProof, MagnetarTimings), RecursionError> {
+    let seg_exec = execute_to_halt_auto_pad(rom, initial_ram, hints, max_cycles)?;
+    let res = prove_committed_magnetar_zk(rom, seg_exec, r1cs, rng)?;
+    Ok(res)
+}
+
+/// Verify a single-segment 120-bit Zero-Knowledge [`CommittedZkProof`] and check that its
+/// cryptographically bound `SYS_COMMIT` `public_io_digest` (`x36..x39`) equals
+/// `expected_public_io_digest`.
+pub fn verify_single_segment_zk(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    expected_public_io_digest: &[u8; 32],
+    committed: &CommittedZkProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
+    if committed.public_io_digest() != *expected_public_io_digest {
+        return Err(RecursionError::Verify(
+            "public_io_digest mismatch with expected public output",
+        ));
+    }
+    verify_committed_magnetar_zk(rom, initial_ram, committed, r1cs)
+}
+
 /// Prove a single-segment ZK execution binding ONLY `pub_out_words` (`x36..x39`),
 /// optionally using a pre-committed ROM.
 pub fn prove_committed_magnetar_zk_with_rom_commitment(
@@ -2988,6 +3023,23 @@ mod tests {
         let mut bad_link = czk;
         bad_link.reg_end_link.wa_eval += Gf128::ONE;
         assert!(verify_committed_magnetar_zk_with_rom_header(&crom.header, &init, &bad_link, None).is_err());
+
+        // Single-call public-IO ZK helpers (`prove_single_segment_with_hints_zk` / `verify_single_segment_zk`).
+        let mut hint2 = HintTape::new(vec![0x1122_3344_5566_7788]);
+        let mut rng2 = ZkRng::from_seed([0x7Bu8; 32]);
+        let (single_zk, _) =
+            prove_single_segment_with_hints_zk(&rom, &init, &mut hint2, 256, None, &mut rng2)
+                .unwrap();
+        let mut expected_digest = [0u8; 32];
+        expected_digest[..8].copy_from_slice(&0x0234u64.to_le_bytes());
+        assert_eq!(single_zk.public_io_digest(), expected_digest);
+        verify_single_segment_zk(&rom, &init, &expected_digest, &single_zk, None)
+            .expect("single-segment public-IO ZK proof must verify");
+
+        // Wrong expected public_io_digest -> rejected!
+        let mut wrong_digest = expected_digest;
+        wrong_digest[0] ^= 0x01;
+        assert!(verify_single_segment_zk(&rom, &init, &wrong_digest, &single_zk, None).is_err());
     }
 
     #[test]

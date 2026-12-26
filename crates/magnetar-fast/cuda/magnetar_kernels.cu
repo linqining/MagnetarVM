@@ -545,14 +545,15 @@ extern "C" __global__ void sha256_leaves_update4_kernel(
     uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= block_len) return;
 
+    const uint4* cols_u4 = reinterpret_cast<const uint4*>(cols_u32);
     uint32_t w[16];
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
-        uint64_t off = ((uint64_t)c * block_len + r) * 4ULL;
-        w[c * 4 + 0] = bswap32(cols_u32[off + 0]);
-        w[c * 4 + 1] = bswap32(cols_u32[off + 1]);
-        w[c * 4 + 2] = bswap32(cols_u32[off + 2]);
-        w[c * 4 + 3] = bswap32(cols_u32[off + 3]);
+        uint4 v = cols_u4[(uint64_t)c * block_len + r];
+        w[c * 4 + 0] = bswap32(v.x);
+        w[c * 4 + 1] = bswap32(v.y);
+        w[c * 4 + 2] = bswap32(v.z);
+        w[c * 4 + 3] = bswap32(v.w);
     }
 
     uint32_t st[8];
@@ -853,17 +854,15 @@ extern "C" __global__ void fold_lsb_pair_kernel(
     Gf128 r,
     uint64_t half
 ) {
-    __shared__ Gf128 s_tbl[16];
-    if (threadIdx.x == 0) {
-        build_nibble_tbl16(r, s_tbl);
-    }
+    __shared__ Gf128 s_tbl[256];
+    build_byte_tbl256_coop(r, s_tbl, threadIdx.x);
     __syncthreads();
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= half) return;
     Gf128 f0 = f_src[2 * i], f1 = f_src[2 * i + 1];
     Gf128 g0 = g_src[2 * i], g1 = g_src[2 * i + 1];
-    f_dst[i] = gf128_add(f0, gf128_mul_tbl16(s_tbl, gf128_add(f0, f1)));
-    g_dst[i] = gf128_add(g0, gf128_mul_tbl16(s_tbl, gf128_add(g0, g1)));
+    f_dst[i] = gf128_add(f0, gf128_mul_tbl256(s_tbl, gf128_add(f0, f1)));
+    g_dst[i] = gf128_add(g0, gf128_mul_tbl256(s_tbl, gf128_add(g0, g1)));
 }
 
 extern "C" __global__ void fold_lsb_triple_kernel(
@@ -876,19 +875,17 @@ extern "C" __global__ void fold_lsb_triple_kernel(
     Gf128 r,
     uint64_t half
 ) {
-    __shared__ Gf128 s_tbl[16];
-    if (threadIdx.x == 0) {
-        build_nibble_tbl16(r, s_tbl);
-    }
+    __shared__ Gf128 s_tbl[256];
+    build_byte_tbl256_coop(r, s_tbl, threadIdx.x);
     __syncthreads();
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= half) return;
     Gf128 a0 = a_src[2 * i], a1 = a_src[2 * i + 1];
     Gf128 b0 = b_src[2 * i], b1 = b_src[2 * i + 1];
     Gf128 c0 = c_src[2 * i], c1 = c_src[2 * i + 1];
-    a_dst[i] = gf128_add(a0, gf128_mul_tbl16(s_tbl, gf128_add(a0, a1)));
-    b_dst[i] = gf128_add(b0, gf128_mul_tbl16(s_tbl, gf128_add(b0, b1)));
-    c_dst[i] = gf128_add(c0, gf128_mul_tbl16(s_tbl, gf128_add(c0, c1)));
+    a_dst[i] = gf128_add(a0, gf128_mul_tbl256(s_tbl, gf128_add(a0, a1)));
+    b_dst[i] = gf128_add(b0, gf128_mul_tbl256(s_tbl, gf128_add(b0, b1)));
+    c_dst[i] = gf128_add(c0, gf128_mul_tbl256(s_tbl, gf128_add(c0, c1)));
 }
 
 // ---------------------------------------------------------------------------
