@@ -1695,7 +1695,6 @@ fn read_zk_sumcheck_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSumcheckPr
 #[cfg(feature = "zk")]
 #[inline(never)]
 pub(crate) fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::GuestZkSmallVectorProof {
-    let cm_u = r.read_hash();
     let col_sc = if r.read_bool() {
         Some(crate::zk::GuestZkSmallColSumcheck {
             g_sum: r.read_gf128(),
@@ -1706,14 +1705,12 @@ pub(crate) fn read_zk_small_vector_from(r: &mut WireReader<'_>) -> crate::zk::Gu
         None
     };
     crate::zk::GuestZkSmallVectorProof {
-        cm_u,
         col_sc,
         s_u: r.read_gf128(),
         m_masked: r.read_gf128_vec(),
         m_openings: r.read_gf128_vec(),
         m_merkle: read_merkle_proof(r),
         u_openings: r.read_gf128_vec(),
-        u_merkle: read_merkle_proof(r),
         pow_nonce: r.read_u64(),
     }
 }

@@ -465,29 +465,35 @@ pub struct ZkSmallColSumcheck {
 }
 
 /// Prover commitment state for a vector of secret mask elements packed as a `K`-column × `R`-row
-/// matrix with `ZK_SMALL_BLIND_LEN = 256` uniform random low-degree blinding rows per column.
+/// matrix with `ZK_SMALL_BLIND_LEN = 256` uniform random low-degree blinding rows per column,
+/// co-committed in one unified Merkle tree alongside its one-time opening mask columns
+/// (`[u_m]` for `log_k == 0`, or `[u_m, col_g, u_g]` for `log_k > 0`).
 #[derive(Clone)]
 pub struct ZkSmallVectorPcs {
     pub vals_len: usize,
     pub log_m: usize,
     pub rs: BinaryRsCode,
-    /// Column-major matrix `cols[c][0..R]` (`K` columns of length `R`).
+    /// Column-major payload matrix `cols[c][0..R]` (`K` columns of length `R`).
     cols: Vec<Vec<Gf128>>,
-    /// Row-major encoded matrix `cw_rows[q * K .. (q + 1) * K]` (`N * K` elements).
+    /// Pre-committed one-time opening mask column `u_m[0..R]`.
+    u_m: Vec<Gf128>,
+    /// Pre-committed 2D column-folding sumcheck masks `(g_sc, col_g, u_g)` when `log_k > 0`.
+    g_sc_cols: Option<(Char2MaskPoly, Vec<Gf128>, Vec<Gf128>)>,
+    /// Row-major encoded matrix `cw_rows[q * total_cols .. (q + 1) * total_cols]`.
     cw_rows: Vec<Gf128>,
     tree: MerkleTree,
+    /// Runtime guard ensuring the pre-committed one-time masks are never opened twice.
+    opened: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZkSmallVectorProof {
-    pub cm_u: Hash,
     pub col_sc: Option<ZkSmallColSumcheck>,
     pub s_u: Gf128,
     pub m_masked: Vec<Gf128>,
     pub m_openings: Vec<Gf128>,
     pub m_merkle: PrunedMerkleProof,
     pub u_openings: Vec<Gf128>,
-    pub u_merkle: PrunedMerkleProof,
     pub pow_nonce: u64,
 }
 
@@ -569,6 +575,8 @@ impl ZkSmallVectorPcs {
         let k = 1usize << log_k;
         let rs = BinaryRsCode::new(log_r, log_r + ZK_SMALL_LOG_INV_RATE);
 
+        let u_row_len = if log_k == 0 { 1 } else { 3 };
+        let mut all_cols = Vec::with_capacity(k + u_row_len);
         let mut cols = Vec::with_capacity(k);
         for c in 0..k {
             let mut col = vec![Gf128::ZERO; r];
@@ -580,17 +588,38 @@ impl ZkSmallVectorPcs {
                 col[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + take]
                     .copy_from_slice(&vals[start..start + take]);
             }
+            all_cols.push(col.clone());
             cols.push(col);
         }
 
-        let (cw_rows, tree) = commit_cols_rs(&cols, &rs);
+        let u_m = rng.next_gf128_vec(r);
+        all_cols.push(u_m.clone());
+        let g_sc_cols = if log_k == 0 {
+            None
+        } else {
+            let g_sc = Char2MaskPoly::random(log_k, 2, rng);
+            let mut col_g = vec![Gf128::ZERO; r];
+            let g_blind = rng.next_gf128_vec(ZK_SMALL_BLIND_LEN);
+            col_g[..ZK_SMALL_BLIND_LEN].copy_from_slice(&g_blind);
+            col_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + g_sc.coeffs.len()]
+                .copy_from_slice(&g_sc.coeffs);
+            let u_g = rng.next_gf128_vec(r);
+            all_cols.push(col_g.clone());
+            all_cols.push(u_g.clone());
+            Some((g_sc, col_g, u_g))
+        };
+
+        let (cw_rows, tree) = commit_cols_rs(&all_cols, &rs);
         Self {
             vals_len: vals.len(),
             log_m,
             rs,
             cols,
+            u_m,
+            g_sc_cols,
             cw_rows,
             tree,
+            opened: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -691,65 +720,63 @@ impl ZkSmallVectorPcs {
     fn open_weighted_data(
         &self,
         w_data: &[Gf128],
-        rng: &mut ZkRng,
+        _rng: &mut ZkRng,
         transcript: &mut Transcript,
     ) -> ZkSmallVectorProof {
+        assert!(
+            !self
+                .opened
+                .swap(true, std::sync::atomic::Ordering::Relaxed),
+            "ZkSmallVectorPcs one-time blinding columns must not be opened more than once"
+        );
         let (log_r, log_data, log_k) = zk_small_dims(self.log_m);
         let r = 1usize << log_r;
         let d = 1usize << log_data;
         let k = 1usize << log_k;
 
         if log_k == 0 {
-            let u_m = rng.next_gf128_vec(r);
-            let (cw_u, tree_u) = commit_cols_rs(&[u_m.clone()], &self.rs);
-            let cm_u = tree_u.root();
-            let s_u = Gf128::dot(&u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], &w_data[..d]);
+            let s_u = Gf128::dot(
+                &self.u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d],
+                &w_data[..d],
+            );
 
-            transcript.absorb_hash(b"zk-small-cmu", &cm_u);
             transcript.absorb_gf128(b"zk-small-su", s_u);
             let zeta = transcript.challenge_nonzero();
 
             let mut m_masked = self.cols[0].clone();
-            Gf128::axpy_slice(&mut m_masked, &u_m, zeta);
+            Gf128::axpy_slice(&mut m_masked, &self.u_m, zeta);
             transcript.absorb_gf128_slice(b"zk-small-zm", &m_masked);
 
             let pow_nonce = transcript.grind_pow(ZK_SMALL_POW_BITS);
             let queries = transcript
                 .challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
-            let m_openings: Vec<Gf128> = queries.iter().map(|&q| self.cw_rows[q]).collect();
+            let mut m_openings = Vec::with_capacity(queries.len());
+            let mut u_openings = Vec::with_capacity(queries.len());
+            for &q in &queries {
+                m_openings.push(self.cw_rows[q * 2]);
+                u_openings.push(self.cw_rows[q * 2 + 1]);
+            }
             let m_merkle = self.tree.prove(&queries);
-            let u_openings: Vec<Gf128> = queries.iter().map(|&q| cw_u[q]).collect();
-            let u_merkle = tree_u.prove(&queries);
 
             return ZkSmallVectorProof {
-                cm_u,
                 col_sc: None,
                 s_u,
                 m_masked,
                 m_openings,
                 m_merkle,
                 u_openings,
-                u_merkle,
                 pow_nonce,
             };
         }
 
-        // 2D matrix mode (log_k > 0): pack (u_m, col_g, u_g) into one 3-column Merkle tree `cm_u`.
-        let g_sc = Char2MaskPoly::random(log_k, 2, rng);
-        let u_m = rng.next_gf128_vec(r);
-        let mut col_g = vec![Gf128::ZERO; r];
-        let g_blind = rng.next_gf128_vec(ZK_SMALL_BLIND_LEN);
-        col_g[..ZK_SMALL_BLIND_LEN].copy_from_slice(&g_blind);
-        col_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + g_sc.coeffs.len()]
-            .copy_from_slice(&g_sc.coeffs);
-        let u_g = rng.next_gf128_vec(r);
-
-        let (cw_u, tree_u) = commit_cols_rs(&[u_m.clone(), col_g.clone(), u_g.clone()], &self.rs);
-        let cm_u = tree_u.root();
+        // 2D matrix mode (log_k > 0): `(u_m, col_g, u_g)` are co-committed as columns `k..k+3` of `self.tree`.
+        let (ref g_sc, ref col_g, ref u_g) = *self
+            .g_sc_cols
+            .as_ref()
+            .expect("g_sc_cols present for log_k > 0");
         let g_sum = g_sc.total_sum();
 
-        transcript.absorb_hash(b"zk-small-cmu", &cm_u);
         transcript.absorb_gf128(b"zk-small-gsum", g_sum);
         let rho = transcript.challenge_nonzero();
 
@@ -784,7 +811,7 @@ impl ZkSmallVectorPcs {
                 c0,
                 c2,
                 round,
-                &g_sc,
+                g_sc,
                 rho,
                 &mut acc_mask,
                 &mut masked_rounds,
@@ -821,7 +848,7 @@ impl ZkSmallVectorPcs {
             .zip(&w_geval)
             .map(|(&ws, &we)| lambda_g * ws + rho * we)
             .collect();
-        let s_u = Gf128::dot(&u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], w_fold)
+        let s_u = Gf128::dot(&self.u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], w_fold)
             + Gf128::dot(
                 &u_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()],
                 &w_g,
@@ -835,10 +862,10 @@ impl ZkSmallVectorPcs {
         for (c, &ec) in eq_rc.iter().enumerate() {
             Gf128::axpy_slice(&mut m_masked, &self.cols[c], ec);
         }
-        Gf128::axpy_slice(&mut m_masked, &u_m, zeta);
+        Gf128::axpy_slice(&mut m_masked, &self.u_m, zeta);
 
-        let mut z_g = col_g;
-        Gf128::axpy_slice(&mut z_g, &u_g, zeta);
+        let mut z_g = col_g.clone();
+        Gf128::axpy_slice(&mut z_g, u_g, zeta);
 
         transcript.absorb_gf128_slice(b"zk-small-zm", &m_masked);
         transcript.absorb_gf128_slice(b"zk-small-zg", &z_g);
@@ -847,17 +874,17 @@ impl ZkSmallVectorPcs {
         let queries = transcript
             .challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
+        let total_cols = k + 3;
         let mut m_openings = Vec::with_capacity(queries.len() * k);
         let mut u_openings = Vec::with_capacity(queries.len() * 3);
         for &q in &queries {
-            m_openings.extend_from_slice(&self.cw_rows[q * k..(q + 1) * k]);
-            u_openings.extend_from_slice(&cw_u[q * 3..(q + 1) * 3]);
+            let row = &self.cw_rows[q * total_cols..(q + 1) * total_cols];
+            m_openings.extend_from_slice(&row[..k]);
+            u_openings.extend_from_slice(&row[k..]);
         }
         let m_merkle = self.tree.prove(&queries);
-        let u_merkle = tree_u.prove(&queries);
 
         ZkSmallVectorProof {
-            cm_u,
             col_sc: Some(ZkSmallColSumcheck {
                 g_sum,
                 masked_rounds: SumcheckProof {
@@ -870,7 +897,6 @@ impl ZkSmallVectorPcs {
             m_openings,
             m_merkle,
             u_openings,
-            u_merkle,
             pow_nonce,
         }
     }
@@ -1042,7 +1068,6 @@ where
         if proof.col_sc.is_some() {
             return Err("ZkSmallVectorPcs unexpected col_sc for log_k == 0");
         }
-        transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
         transcript.absorb_gf128(b"zk-small-su", proof.s_u);
         let zeta = transcript.challenge_nonzero();
         transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
@@ -1054,27 +1079,14 @@ where
         if proof.m_openings.len() != queries.len() || proof.u_openings.len() != queries.len() {
             return Err("ZkSmallVectorPcs query opening count mismatch");
         }
-        let m_leaf_hashes: Vec<Hash> = proof
+        let leaf_hashes: Vec<Hash> = proof
             .m_openings
             .iter()
-            .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
+            .zip(&proof.u_openings)
+            .map(|(&mv, &uv)| hash_gf128_row_leaf(&[mv, uv]))
             .collect();
-        if !verify_pruned(cm_m, log_block, &queries, &m_leaf_hashes, &proof.m_merkle) {
+        if !verify_pruned(cm_m, log_block, &queries, &leaf_hashes, &proof.m_merkle) {
             return Err("ZkSmallVectorPcs m Merkle verification failed");
-        }
-        let u_leaf_hashes: Vec<Hash> = proof
-            .u_openings
-            .iter()
-            .map(|v| hash_leaf_bytes(&v.to_le_bytes()))
-            .collect();
-        if !verify_pruned(
-            &proof.cm_u,
-            log_block,
-            &queries,
-            &u_leaf_hashes,
-            &proof.u_merkle,
-        ) {
-            return Err("ZkSmallVectorPcs u Merkle verification failed");
         }
         let w_fold = build_w_fold(&[Gf128::ONE]);
         let got_inner = Gf128::dot(
@@ -1106,7 +1118,6 @@ where
         return Err("ZkSmallVectorPcs z_g length mismatch");
     }
 
-    transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
     transcript.absorb_gf128(b"zk-small-gsum", sc.g_sum);
     let rho = transcript.challenge_nonzero();
     let (r_c, masked_final) = verify_sumcheck(
@@ -1133,27 +1144,19 @@ where
         return Err("ZkSmallVectorPcs query opening count mismatch");
     }
 
-    let m_leaf_hashes: Vec<Hash> = proof
+    let mut row_buf = vec![Gf128::ZERO; k + 3];
+    let leaf_hashes: Vec<Hash> = proof
         .m_openings
         .chunks_exact(k)
-        .map(hash_gf128_row_leaf)
+        .zip(proof.u_openings.chunks_exact(3))
+        .map(|(mr, ur)| {
+            row_buf[..k].copy_from_slice(mr);
+            row_buf[k..].copy_from_slice(ur);
+            hash_gf128_row_leaf(&row_buf)
+        })
         .collect();
-    if !verify_pruned(cm_m, log_block, &queries, &m_leaf_hashes, &proof.m_merkle) {
+    if !verify_pruned(cm_m, log_block, &queries, &leaf_hashes, &proof.m_merkle) {
         return Err("ZkSmallVectorPcs m Merkle verification failed");
-    }
-    let u_leaf_hashes: Vec<Hash> = proof
-        .u_openings
-        .chunks_exact(3)
-        .map(hash_gf128_row_leaf)
-        .collect();
-    if !verify_pruned(
-        &proof.cm_u,
-        log_block,
-        &queries,
-        &u_leaf_hashes,
-        &proof.u_merkle,
-    ) {
-        return Err("ZkSmallVectorPcs u Merkle verification failed");
     }
 
     let eq_rc = eq_table(&r_c);

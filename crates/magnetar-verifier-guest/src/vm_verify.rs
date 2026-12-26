@@ -1740,7 +1740,7 @@ fn verify_coproc_bus(
         #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Blake3 { c_const } => *c_const,
         #[cfg(not(feature = "verifier_core_only"))]
-        CoprocMatrixEval::Uint256 { c_const } => *c_const,
+        CoprocMatrixEval::Uint256 { c_const, .. } => *c_const,
         CoprocMatrixEval::Comb(comb) => comb.c_const,
     };
     let mut inner_claim = c_const;
@@ -1756,7 +1756,9 @@ fn verify_coproc_bus(
         #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Blake3 { .. } => eval_blake3_at(&r_row_1, &r_row_2, &r_col, &alpha),
         #[cfg(not(feature = "verifier_core_only"))]
-        CoprocMatrixEval::Uint256 { .. } => eval_uint256_at(&r_row_1, &r_row_2, &r_col, &alpha),
+        CoprocMatrixEval::Uint256 { gamma, .. } => {
+            eval_uint256_at(&r_row_1, &r_row_2, &r_col, &alpha, gamma)
+        }
         CoprocMatrixEval::Comb(comb) => comb.eval_at(&r_col),
     };
     if inner_final != m_eval * proof.row_w_eval {

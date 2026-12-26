@@ -673,7 +673,6 @@ fn to_guest_level(l: &LevelProof) -> GuestLevelProof {
 
 fn to_guest_small_vec(p: &ZkSmallVectorProof) -> GuestZkSmallVectorProof {
     GuestZkSmallVectorProof {
-        cm_u: p.cm_u,
         col_sc: p.col_sc.as_ref().map(|sc| {
             magnetar_verifier_guest::zk::GuestZkSmallColSumcheck {
                 g_sum: GuestGf128::from_u128(sc.g_sum.0),
@@ -686,7 +685,6 @@ fn to_guest_small_vec(p: &ZkSmallVectorProof) -> GuestZkSmallVectorProof {
         m_openings: to_guest_vec(&p.m_openings),
         m_merkle: to_guest_merkle(&p.m_merkle),
         u_openings: to_guest_vec(&p.u_openings),
-        u_merkle: to_guest_merkle(&p.u_merkle),
         pow_nonce: p.pow_nonce,
     }
 }

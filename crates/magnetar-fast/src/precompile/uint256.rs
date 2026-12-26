@@ -2,19 +2,20 @@
 //!
 //! Computes `r = (a * b) mod m` for 256-bit unsigned integers `a, b, m` (4 x `u64` LE limbs)
 //! with `m > 0` and quotient `q = floor((a * b) / m) < 2^256` (always satisfied whenever
-//! `a < m` or `b < m` — true for all secp256k1, P-256, Ed25519, and RSA modular operations).
+//! `a < m` or `b < m` — true for all secp256k1, P-256, Ed25519, BN254, and RSA modular operations).
 //!
 //! Soundness over `Z` (ZERO wrap-around possible):
-//! 1. `prod_ab = a * b` (exact 512-bit unsigned product via 3-level pure-unsigned Karatsuba)
-//! 2. `prod_qm = q * m` (exact 512-bit unsigned product via 3-level pure-unsigned Karatsuba)
+//! 1. `prod_ab = a * b` (exact 512-bit unsigned product via 4-level Karatsuba + Dadda Carry-Save
+//!    compression + exact zero-wrap Kronecker `8 x 16` partial-product packing in `GF(2^128)` `s2`)
+//! 2. `prod_qm = q * m` (exact 512-bit unsigned product via the same Carry-Save + Kronecker tree)
 //! 3. `prod_qm + r == prod_ab` with 512-bit unsigned `cout == 0` -> `q * m + r = a * b` in `Z`
 //! 4. `r + diff + en == m` with 256-bit unsigned `cout == 0` -> when `en = 1`, `r < m` and `m >= 1`
 //! 5. Inactive rows (`en = 0`): `(1 ^ en) * io_words == 0` forces `a = b = m = r = 0`
 //!
-//! Dimensions:
-//! - `UINT256_ROW_LOG_BITS = 18` (`262,144` witness bits = `4,096` `u64` words/call)
-//! - `s1_log_rows = 17` (`<= 131,072` `F_2` quadratic rows)
-//! - `s2_log_rows = 10` (`<= 1,024` `GF(2^128)` 128-bit packed linear rows)
+//! Dimensions (`2x` smaller witness AND `2x` smaller `s1` R1CS vs ripple-carry Karatsuba):
+//! - `UINT256_ROW_LOG_BITS = 17` (`131,072` witness bits = `2,048` `u64` words/call; `124,868` active)
+//! - `s1_log_rows = 16` (`62,514 <= 65,536` `F_2` quadratic carry rows)
+//! - `s2_log_rows = 10` (`819 <= 1,024` `GF(2^128)` rows: `135` linear/guard + `684` Kronecker `8x16`)
 
 use crate::bus::TAG_UINT256;
 use crate::field::Gf128;
@@ -24,8 +25,8 @@ use crate::precompile::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-pub const UINT256_ROW_LOG_BITS: usize = 18; // 262,144 bits = 4,096 x u64
-pub const UINT256_ROW_WORDS: usize = 4096;
+pub const UINT256_ROW_LOG_BITS: usize = 17; // 131,072 bits = 2,048 x u64
+pub const UINT256_ROW_WORDS: usize = 2048;
 
 pub const W_U256_A: usize = 2; // 4 x u64 (beats 0..4)
 pub const W_U256_B: usize = 6; // 4 x u64 (beats 4..8)
@@ -34,6 +35,9 @@ pub const W_U256_R: usize = 14; // 4 x u64 (OUT beats 0..4)
 pub const W_U256_Q: usize = 18; // 4 x u64 (prover witness quotient)
 pub const W_U256_DIFF: usize = 22; // 4 x u64 (`m - 1 - r` witness)
 pub const U256_HEADER_WORDS: usize = 26;
+
+const MAX_FANIN: usize = 12;
+const KARATSUBA_CUTOFF: usize = 19;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Uint256Event {
@@ -102,7 +106,6 @@ pub fn divmod_u512_by_u256(num: [u64; 8], m: [u64; 4]) -> Option<([u64; 4], [u64
     if u256_ge(&hi, &m) {
         return None;
     }
-    // Binary long division over the 256 low bits starting with `rem = hi < m`.
     let mut rem = hi;
     let mut q = [0u64; 4];
     for bit_idx in (0..256).rev() {
@@ -113,7 +116,6 @@ pub fn divmod_u512_by_u256(num: [u64; 8], m: [u64; 4]) -> Option<([u64; 4], [u64
         rem[1] = (rem[1] << 1) | (rem[0] >> 63);
         rem[0] = (rem[0] << 1) | in_bit;
         if carry_out != 0 || u256_ge(&rem, &m) {
-            // Subtract `m` (wrapping on carry_out == 1 gives `(2^256 + rem) - m`).
             let mut borrow = 0u128;
             for i in 0..4 {
                 let ai = rem[i] as u128;
@@ -149,28 +151,131 @@ impl Uint256Event {
     }
 }
 
-/// Unified witness + R1CS builder guaranteeing bit-exact correspondence between
-/// `uint256_coproc_spec()` and `pack_uint256_row()`.
-struct U256Circuit<'a> {
-    next_bit: usize,
-    col_c1: u32,
-    witness: Option<&'a mut [u64]>,
-    s1: Option<Vec<WideSparseRow>>,
-    s2: Option<Vec<WideSparseRow>>,
-    s2_buf_terms: Vec<(u32, Gf128)>,
-    s2_buf_bits: usize,
+/// Virtual `F_2`-linear wire representing the XOR of `0..=MAX_FANIN` witness bit columns.
+#[derive(Clone, Copy)]
+struct LinWire {
+    fanin: u8,
+    len: u8,
+    cols: [u32; MAX_FANIN],
 }
 
-impl<'a> U256Circuit<'a> {
+impl LinWire {
+    const ZERO: Self = Self {
+        fanin: 0,
+        len: 0,
+        cols: [0; MAX_FANIN],
+    };
+
+    #[inline(always)]
+    fn col(c: u32) -> Self {
+        let mut cols = [0u32; MAX_FANIN];
+        cols[0] = c;
+        Self {
+            fanin: 1,
+            len: 1,
+            cols,
+        }
+    }
+
+    #[inline(always)]
+    fn slice(&self) -> &[u32] {
+        &self.cols[..self.len as usize]
+    }
+}
+
+/// Compute sorted modulo-2 symmetric difference of the witness columns across `wires`.
+fn sym_diff_wires(wires: &[LinWire]) -> Vec<u32> {
+    let total: usize = wires.iter().map(|w| w.len as usize).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(total);
+    for w in wires {
+        if w.fanin > 0 {
+            raw.extend_from_slice(w.slice());
+        }
+    }
+    raw.sort_unstable();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if i + 1 < raw.len() && raw[i] == raw[i + 1] {
+            i += 2;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Compiled bit-sliced witness-generation opcode derived directly from `U256Circuit` so
+/// 64-way bit-sliced packing is 100% guaranteed bit-exact with `uint256_coproc_spec()`.
+#[derive(Clone)]
+enum U256WitOp {
+    /// `col[dst] = col[a] & col[b]` (`u32::MAX` means constant 0).
+    And { dst: u32, a: u32, b: u32 },
+    /// `col[dst] = parity(cols[0..len])`.
+    Xor {
+        dst: u32,
+        len: u8,
+        cols: [u32; MAX_FANIN + 1],
+    },
+    /// `col[dst] = maj(parity(x), parity(y), parity(z))`.
+    CarryLin {
+        dst: u32,
+        x: LinWire,
+        y: LinWire,
+        z: LinWire,
+    },
+    /// Reset 2-bit integer borrow `(borrow_lo, borrow_hi) = (0, 0)` for `mid = p1 - p0 - p2`.
+    Sub2Start,
+    /// `mid_i = p1_i - p0_i - p2_i - borrow` (`dst == u32::MAX` checks high bit == 0).
+    Sub2Bit {
+        dst: u32,
+        p1: LinWire,
+        p0: LinWire,
+        p2: LinWire,
+    },
+}
+
+/// Unified Dual-R1CS + bit-sliced witness compiler driving both `uint256_coproc_spec()`
+/// and `uint256_wit_prog()` from a single deterministic circuit traversal.
+struct U256Circuit {
+    next_bit: usize,
+    col_c1: u32,
+    s1: Option<Vec<WideSparseRow>>,
+    s2_lin: Option<Vec<WideSparseRow>>,
+    s2_kron: Option<Vec<WideSparseRow>>,
+    s2_buf_terms: Vec<(u32, Gf128)>,
+    s2_buf_bits: usize,
+    ops: Option<Vec<U256WitOp>>,
+}
+
+impl U256Circuit {
     fn for_spec() -> Self {
         Self {
             next_bit: U256_HEADER_WORDS * 64,
             col_c1: (1usize << UINT256_ROW_LOG_BITS) as u32,
-            witness: None,
-            s1: Some(Vec::with_capacity(131_072)),
-            s2: Some(Vec::with_capacity(1024)),
-            s2_buf_terms: Vec::with_capacity(512),
+            s1: Some(Vec::with_capacity(65_536)),
+            s2_lin: Some(Vec::with_capacity(140)),
+            s2_kron: Some(Vec::with_capacity(700)),
+            s2_buf_terms: Vec::with_capacity(1024),
             s2_buf_bits: 0,
+            ops: None,
+        }
+    }
+
+    fn for_wit_prog() -> Self {
+        Self {
+            next_bit: U256_HEADER_WORDS * 64,
+            col_c1: (1usize << UINT256_ROW_LOG_BITS) as u32,
+            s1: None,
+            s2_lin: None,
+            s2_kron: None,
+            s2_buf_terms: Vec::new(),
+            s2_buf_bits: 0,
+            ops: Some(Vec::with_capacity(130_000)),
         }
     }
 
@@ -182,40 +287,41 @@ impl<'a> U256Circuit<'a> {
         off as u32
     }
 
-    #[inline(always)]
-    fn get_bit(&self, col: u32) -> u8 {
-        if col == u32::MAX {
-            return 0;
-        }
-        let c = col as usize;
-        let w = self.witness.as_ref().unwrap();
-        ((w[c >> 6] >> (c & 63)) & 1) as u8
-    }
-
-    #[inline(always)]
-    fn set_bit(&mut self, col: u32, val: u8) {
-        if val != 0 {
-            let c = col as usize;
-            let w = self.witness.as_mut().unwrap();
-            w[c >> 6] |= 1u64 << (c & 63);
+    #[inline]
+    fn push_xor_op(&mut self, dst: u32, terms: &[u32]) {
+        if let Some(ref mut ops) = self.ops {
+            debug_assert!(terms.len() <= MAX_FANIN + 1);
+            let mut cols = [0u32; MAX_FANIN + 1];
+            cols[..terms.len()].copy_from_slice(terms);
+            ops.push(U256WitOp::Xor {
+                dst,
+                len: terms.len() as u8,
+                cols,
+            });
         }
     }
 
-    #[inline(always)]
-    fn push_s1(&mut self, a: Vec<(u32, Gf128)>, b: Vec<(u32, Gf128)>, c: Vec<(u32, Gf128)>) {
+    #[inline]
+    fn push_s1_cols(&mut self, a_cols: &[u32], b_cols: &[u32], c_cols: &[u32]) {
         if let Some(ref mut s1) = self.s1 {
-            s1.push(WideSparseRow { a, b, c });
+            let to_terms = |cs: &[u32]| -> Vec<(u32, Gf128)> {
+                cs.iter().map(|&c| (c, Gf128::ONE)).collect()
+            };
+            s1.push(WideSparseRow {
+                a: to_terms(a_cols),
+                b: to_terms(b_cols),
+                c: to_terms(c_cols),
+            });
         }
     }
 
-    /// Append one linear bit check `sum(cols) == 0` into the 128-bit `s2` accumulator.
     #[inline]
     fn push_s2_zero_bit(&mut self, cols: &[u32]) {
-        if self.s2.is_none() {
+        if self.s2_lin.is_none() {
             return;
         }
         if self.s2_buf_bits == 128 {
-            self.flush_s2();
+            self.flush_s2_lin();
         }
         let coeff = Gf128(1u128 << self.s2_buf_bits);
         for &c in cols {
@@ -226,11 +332,11 @@ impl<'a> U256Circuit<'a> {
         self.s2_buf_bits += 1;
     }
 
-    fn flush_s2(&mut self) {
+    fn flush_s2_lin(&mut self) {
         if self.s2_buf_bits == 0 {
             return;
         }
-        let Some(ref mut s2) = self.s2 else {
+        let Some(ref mut s2_lin) = self.s2_lin else {
             return;
         };
         let mut terms = core::mem::take(&mut self.s2_buf_terms);
@@ -246,7 +352,7 @@ impl<'a> U256Circuit<'a> {
             merged.push((c, v));
         }
         merged.retain(|&(_, v)| !v.is_zero());
-        s2.push(WideSparseRow {
+        s2_lin.push(WideSparseRow {
             a: vec![(self.col_c1, Gf128::ONE)],
             b: merged,
             c: Vec::new(),
@@ -254,277 +360,400 @@ impl<'a> U256Circuit<'a> {
         self.s2_buf_bits = 0;
     }
 
-    /// Emit `x_bit & y_bit = out_bit` (`1` bit, `1` `s1` row).
-    #[inline]
-    fn emit_and(&mut self, x: u32, y: u32) -> u32 {
-        let out = self.alloc(1);
-        if self.witness.is_some() {
-            let v = self.get_bit(x) & self.get_bit(y);
-            self.set_bit(out, v);
-        } else {
-            self.push_s1(
-                vec![(x, Gf128::ONE)],
-                vec![(y, Gf128::ONE)],
-                vec![(out, Gf128::ONE)],
-            );
+    /// XOR virtual `LinWire`s, materializing 1 fresh witness bit iff `fanin > MAX_FANIN`.
+    fn xor_wires(&mut self, list: &[LinWire]) -> LinWire {
+        let f_sum: usize = list.iter().map(|w| w.fanin as usize).sum();
+        if f_sum == 0 {
+            return LinWire::ZERO;
         }
-        out
+        let terms = sym_diff_wires(list);
+        debug_assert!(
+            !terms.is_empty(),
+            "unexpected duplicate wire cancellation in U256Circuit"
+        );
+        if f_sum > MAX_FANIN {
+            let w = self.alloc(1);
+            // Notice: `terms.len()` can be up to `3 * MAX_FANIN`, so emit via chunked or general op!
+            self.emit_xor_general(w, &terms);
+            let mut chk = Vec::with_capacity(terms.len() + 1);
+            chk.push(w);
+            chk.extend_from_slice(&terms);
+            self.push_s2_zero_bit(&chk);
+            LinWire::col(w)
+        } else {
+            let mut cols = [0u32; MAX_FANIN];
+            cols[..terms.len()].copy_from_slice(&terms);
+            LinWire {
+                fanin: f_sum as u8,
+                len: terms.len() as u8,
+                cols,
+            }
+        }
     }
 
-    /// Emit full-adder carry gate: `(x ^ cin) * (y ^ cin) = cout ^ cin`.
-    /// When `cout == u32::MAX`, enforces `cout == 0`!
-    #[inline]
-    fn emit_carry(&mut self, x: u32, y: u32, cin: u32, cout: u32) {
-        if self.witness.is_some() {
-            let xv = self.get_bit(x);
-            let yv = self.get_bit(y);
-            let cv = self.get_bit(cin);
-            let next_c = (xv & yv) | (xv & cv) | (yv & cv);
-            if cout == u32::MAX {
-                debug_assert_eq!(next_c, 0, "unexpected overflow carry in U256Circuit");
-            } else {
-                self.set_bit(cout, next_c);
-            }
+    fn emit_xor_general(&mut self, dst: u32, terms: &[u32]) {
+        if self.ops.is_none() {
             return;
         }
-        // Specialize when x, y, or cin is statically zero (`u32::MAX`):
-        // If two inputs are 0, cout is identically 0!
-        let mut a = Vec::with_capacity(2);
-        let mut b = Vec::with_capacity(2);
-        let mut c = Vec::with_capacity(2);
-        if x != u32::MAX {
-            a.push((x, Gf128::ONE));
+        // `terms.len()` is at most `3 * MAX_FANIN = 36`; fold in chunks of `MAX_FANIN` into `dst`.
+        if terms.len() <= MAX_FANIN + 1 {
+            self.push_xor_op(dst, terms);
+        } else {
+            self.push_xor_op(dst, &terms[..MAX_FANIN + 1]);
+            let mut off = MAX_FANIN + 1;
+            while off < terms.len() {
+                let take = (terms.len() - off).min(MAX_FANIN);
+                let mut buf = [0u32; MAX_FANIN + 1];
+                buf[0] = dst;
+                buf[1..1 + take].copy_from_slice(&terms[off..off + take]);
+                self.push_xor_op(dst, &buf[..1 + take]);
+                off += take;
+            }
         }
-        if cin != u32::MAX {
-            a.push((cin, Gf128::ONE));
-            b.push((cin, Gf128::ONE));
-            c.push((cin, Gf128::ONE));
-        }
-        if y != u32::MAX {
-            b.push((y, Gf128::ONE));
-        }
-        if cout != u32::MAX {
-            c.push((cout, Gf128::ONE));
-        }
-        self.push_s1(a, b, c);
     }
 
-    /// Unsigned ripple-carry addition `a + (b << shift) + cin`.
-    /// - If `out_len == width` and `target == None`: allocates `width` sum bits, returns `out[0..width]`
-    ///   with `cout` either placed as `out[width-1]` (when `keep_cout == true`) or forced to 0 (`keep_cout == false`).
-    /// - If `target == Some(tgt)`: checks sum == `tgt` and forces final `cout == 0`!
-    fn emit_add_general(
-        &mut self,
-        a: &[u32],
-        b: &[u32],
-        b_shift: usize,
-        cin_init: u32,
-        width: usize,
-        keep_cout: bool,
-        target: Option<&[u32]>,
-    ) -> Vec<u32> {
-        let sum_bits = if keep_cout { width - 1 } else { width };
-        let out: Vec<u32> = match target {
-            Some(tgt) => {
-                debug_assert_eq!(tgt.len(), width);
-                debug_assert!(!keep_cout);
-                tgt.to_vec()
+    /// Materialize a virtual `LinWire` to a single witness bit column (or `None` if identically 0).
+    fn materialize_1bit(&mut self, wire: LinWire) -> Option<u32> {
+        if wire.fanin == 0 {
+            None
+        } else if wire.fanin == 1 {
+            debug_assert_eq!(wire.len, 1);
+            Some(wire.cols[0])
+        } else {
+            let w = self.alloc(1);
+            let terms = wire.slice();
+            self.emit_xor_general(w, terms);
+            let mut chk = Vec::with_capacity(terms.len() + 1);
+            chk.push(w);
+            chk.extend_from_slice(terms);
+            self.push_s2_zero_bit(&chk);
+            Some(w)
+        }
+    }
+
+    /// Full-adder carry gate `(x ^ z) * (y ^ z) = cout ^ z` (`1` witness bit when `keep_cout`).
+    fn emit_carry(&mut self, x: LinWire, y: LinWire, z: LinWire, keep_cout: bool) -> LinWire {
+        let nz = (x.fanin > 0) as usize + (y.fanin > 0) as usize + (z.fanin > 0) as usize;
+        if nz < 2 {
+            return LinWire::ZERO;
+        }
+        let cout = if keep_cout {
+            let c_col = self.alloc(1);
+            if let Some(ref mut ops) = self.ops {
+                ops.push(U256WitOp::CarryLin {
+                    dst: c_col,
+                    x,
+                    y,
+                    z,
+                });
             }
-            None => {
-                let base = self.alloc(width);
-                (0..width).map(|i| base + i as u32).collect()
-            }
+            LinWire::col(c_col)
+        } else {
+            LinWire::ZERO
         };
+        if self.s1.is_some() {
+            let a_cols = sym_diff_wires(&[x, z]);
+            let b_cols = sym_diff_wires(&[y, z]);
+            let c_cols = sym_diff_wires(&[cout, z]);
+            self.push_s1_cols(&a_cols, &b_cols, &c_cols);
+        }
+        cout
+    }
 
-        let mut cin = cin_init;
-        for i in 0..sum_bits {
-            let ai = if i < a.len() { a[i] } else { u32::MAX };
-            let bi = if i >= b_shift && i - b_shift < b.len() {
-                b[i - b_shift]
-            } else {
-                u32::MAX
-            };
-
-            let non_zero_inputs = (ai != u32::MAX) as usize
-                + (bi != u32::MAX) as usize
-                + (cin != u32::MAX) as usize;
-
-            let next_c = if i + 1 == sum_bits && !keep_cout {
-                // Enforce `cout == 0` on the final bit if >= 2 inputs can be non-zero!
-                if non_zero_inputs >= 2 {
-                    self.emit_carry(ai, bi, cin, u32::MAX);
-                }
-                u32::MAX
-            } else if non_zero_inputs >= 2 {
-                let c_col = if i + 1 == sum_bits && keep_cout {
-                    out[width - 1]
-                } else {
-                    self.alloc(1)
-                };
-                self.emit_carry(ai, bi, cin, c_col);
-                c_col
-            } else {
-                if i + 1 == sum_bits && keep_cout {
-                    // Carry out is statically 0 -> enforce `out[width - 1] == 0`!
-                    self.push_s2_zero_bit(&[out[width - 1]]);
-                }
-                u32::MAX
-            };
-
-            if self.witness.is_some() {
-                let sum_bit = self.get_bit(ai) ^ self.get_bit(bi) ^ self.get_bit(cin);
-                if target.is_some() {
-                    debug_assert_eq!(sum_bit, self.get_bit(out[i]));
-                } else {
-                    self.set_bit(out[i], sum_bit);
-                }
-            } else {
-                self.push_s2_zero_bit(&[out[i], ai, bi, cin]);
-            }
-            cin = next_c;
+    /// Unsigned ripple-carry addition returning virtual `F_2`-linear sum bits (`0` sum witness bits!).
+    fn add_virtual(
+        &mut self,
+        a: &[LinWire],
+        b: &[LinWire],
+        cin: LinWire,
+        keep_cout: bool,
+    ) -> Vec<LinWire> {
+        let w = a.len().max(b.len());
+        let mut out = Vec::with_capacity(w + usize::from(keep_cout));
+        let mut c = cin;
+        for i in 0..w {
+            let ai = if i < a.len() { a[i] } else { LinWire::ZERO };
+            let bi = if i < b.len() { b[i] } else { LinWire::ZERO };
+            let nc = self.emit_carry(ai, bi, c, keep_cout || i + 1 < w);
+            out.push(self.xor_wires(&[ai, bi, c]));
+            c = nc;
+        }
+        if keep_cout {
+            out.push(c);
         }
         out
     }
 
-    /// Exact unsigned schoolbook binary ripple-tree multiplication for small widths (`<= 36` bits).
-    fn emit_schoolbook_mul(&mut self, x: &[u32], y: &[u32]) -> Vec<u32> {
-        let wx = x.len();
-        let wy = y.len();
-        let mut rows: Vec<(usize, Vec<u32>)> = Vec::with_capacity(wy);
-        for j in 0..wy {
-            let mut row = Vec::with_capacity(wx);
-            for i in 0..wx {
-                row.push(self.emit_and(x[i], y[j]));
+    /// Enforce `a + b + cin == target` over `Z` with `cout == 0`.
+    fn check_eq_add(&mut self, a: &[LinWire], b: &[LinWire], target: &[LinWire], cin: LinWire) {
+        let w = target.len();
+        let mut c = cin;
+        for i in 0..w {
+            let ai = if i < a.len() { a[i] } else { LinWire::ZERO };
+            let bi = if i < b.len() { b[i] } else { LinWire::ZERO };
+            let ti = target[i];
+            let nc = self.emit_carry(ai, bi, c, i + 1 < w);
+            let f_tot =
+                ai.fanin as usize + bi.fanin as usize + c.fanin as usize + ti.fanin as usize;
+            if f_tot > 0 && self.s2_lin.is_some() {
+                let terms = sym_diff_wires(&[ai, bi, c, ti]);
+                self.push_s2_zero_bit(&terms);
             }
-            rows.push((j, row));
+            c = nc;
+        }
+    }
+
+    /// Enforce `a + b + d == target` over `Z` in 1 Carry-Save layer + 1 CPA (eliminating `s02`!).
+    fn check_eq_add3(
+        &mut self,
+        a: &[LinWire],
+        b: &[LinWire],
+        d: &[LinWire],
+        target: &[LinWire],
+    ) {
+        let w = target.len();
+        let mut sums = Vec::with_capacity(w);
+        let mut carries = Vec::with_capacity(w);
+        carries.push(LinWire::ZERO);
+        for i in 0..w {
+            let ai = if i < a.len() { a[i] } else { LinWire::ZERO };
+            let bi = if i < b.len() { b[i] } else { LinWire::ZERO };
+            let di = if i < d.len() { d[i] } else { LinWire::ZERO };
+            let nc = self.emit_carry(ai, bi, di, i + 1 < w);
+            sums.push(self.xor_wires(&[ai, bi, di]));
+            if i + 1 < w {
+                carries.push(nc);
+            }
+        }
+        self.check_eq_add(&sums, &carries, target, LinWire::ZERO);
+    }
+
+    /// Exact unsigned leaf multiplier (`w <= 19`) using:
+    /// - Zero-wrap Kronecker `8 x 16 -> 128` partial-product packing in `GF(2^128)` `s2` (`0` `s1` rows!)
+    /// - Dadda 3:2 Carry-Save tree with virtual `F_2`-linear sum wires + final CPA.
+    fn emit_dadda_leaf(&mut self, x_in: &[LinWire], y_in: &[LinWire]) -> Vec<LinWire> {
+        let w = x_in.len();
+        debug_assert_eq!(y_in.len(), w);
+        let x: Vec<Option<u32>> = x_in.iter().map(|&wi| self.materialize_1bit(wi)).collect();
+        let y: Vec<Option<u32>> = y_in.iter().map(|&wi| self.materialize_1bit(wi)).collect();
+
+        let mut pp = vec![vec![LinWire::ZERO; w]; w];
+        let mut i0 = 0usize;
+        while i0 < w {
+            let nx = (w - i0).min(8);
+            let mut j0 = 0usize;
+            while j0 < w {
+                let ny = (w - j0).min(16);
+                let base = self.alloc(nx * ny);
+                if let Some(ref mut ops) = self.ops {
+                    for v in 0..ny {
+                        let y_col = y[j0 + v].unwrap_or(u32::MAX);
+                        for u in 0..nx {
+                            let x_col = x[i0 + u].unwrap_or(u32::MAX);
+                            let dst = base + (u + nx * v) as u32;
+                            ops.push(U256WitOp::And {
+                                dst,
+                                a: x_col,
+                                b: y_col,
+                            });
+                        }
+                    }
+                }
+                if let Some(ref mut s2_kron) = self.s2_kron {
+                    let mut a_terms = Vec::with_capacity(nx);
+                    for u in 0..nx {
+                        if let Some(xc) = x[i0 + u] {
+                            a_terms.push((xc, Gf128(1u128 << u)));
+                        }
+                    }
+                    let mut b_terms = Vec::with_capacity(ny);
+                    for v in 0..ny {
+                        if let Some(yc) = y[j0 + v] {
+                            b_terms.push((yc, Gf128(1u128 << (8 * v))));
+                        }
+                    }
+                    let mut c_terms = Vec::with_capacity(nx * ny);
+                    for v in 0..ny {
+                        for u in 0..nx {
+                            let dst = base + (u + nx * v) as u32;
+                            c_terms.push((dst, Gf128(1u128 << (u + 8 * v))));
+                        }
+                    }
+                    s2_kron.push(WideSparseRow {
+                        a: a_terms,
+                        b: b_terms,
+                        c: c_terms,
+                    });
+                }
+                for v in 0..ny {
+                    for u in 0..nx {
+                        pp[i0 + u][j0 + v] = LinWire::col(base + (u + nx * v) as u32);
+                    }
+                }
+                j0 += 16;
+            }
+            i0 += 8;
         }
 
-        // Balanced binary reduction tree of unsigned additions.
-        while rows.len() > 1 {
-            let mut next = Vec::with_capacity((rows.len() + 1) / 2);
-            let mut idx = 0usize;
-            while idx + 1 < rows.len() {
-                let (sh0, ref r0) = rows[idx];
-                let (sh1, ref r1) = rows[idx + 1];
-                let rel_shift = sh1 - sh0;
-                // Max value of r0 + (r1 << rel_shift) fits in `(r1.len() + rel_shift).max(r0.len()) + 1` bits,
-                // capped by exact `wx + wy - sh0` bits!
-                let sum_w = ((r1.len() + rel_shift).max(r0.len()) + 1).min(wx + wy - sh0);
-                // When `sum_w == r1.len() + rel_shift + 1` (not capped), the top bit is the carry-out.
-                let natural_w = (r1.len() + rel_shift).max(r0.len()) + 1;
-                let keep_cout = sum_w == natural_w;
-                let sum = self.emit_add_general(r0, r1, rel_shift, u32::MAX, sum_w, keep_cout, None);
-                next.push((sh0, sum));
-                idx += 2;
+        let mut cols: Vec<Vec<LinWire>> = vec![Vec::with_capacity(w); 2 * w];
+        for i in 0..w {
+            for j in 0..w {
+                cols[i + j].push(pp[i][j]);
             }
-            if idx < rows.len() {
-                next.push(rows[idx].clone());
-            }
-            rows = next;
         }
-        let (sh, mut res) = rows.pop().unwrap();
-        debug_assert_eq!(sh, 0);
-        debug_assert_eq!(res.len(), wx + wy);
-        res.truncate(wx + wy);
+
+        const DADDA_DESC: [usize; 7] = [19, 13, 9, 6, 4, 3, 2];
+        let max_h = cols.iter().map(Vec::len).max().unwrap_or(0);
+        for &th in &DADDA_DESC {
+            if th >= max_h {
+                continue;
+            }
+            let mut nc: Vec<Vec<LinWire>> = vec![Vec::new(); 2 * w + 1];
+            for k in 0..(2 * w) {
+                // Stable insertion sort by `fanin` ascending (matches `#![no_std]` guest verifier 1:1).
+                for idx in 1..cols[k].len() {
+                    let mut j = idx;
+                    while j > 0 && cols[k][j - 1].fanin > cols[k][j].fanin {
+                        cols[k].swap(j - 1, j);
+                        j -= 1;
+                    }
+                }
+                let mut head = 0usize;
+                while (cols[k].len() - head) + nc[k].len() > th {
+                    let avail = cols[k].len() - head;
+                    let rem = avail + nc[k].len() - th;
+                    if rem >= 2 && avail >= 3 {
+                        let a = cols[k][head];
+                        let b = cols[k][head + 1];
+                        let c = cols[k][head + 2];
+                        head += 3;
+                        nc[k + 1].push(self.emit_carry(a, b, c, true));
+                        let s_wire = self.xor_wires(&[a, b, c]);
+                        cols[k].push(s_wire);
+                    } else if avail >= 2 {
+                        let a = cols[k][head];
+                        let b = cols[k][head + 1];
+                        head += 2;
+                        nc[k + 1].push(self.emit_carry(a, b, LinWire::ZERO, true));
+                        let s_wire = self.xor_wires(&[a, b]);
+                        cols[k].push(s_wire);
+                    } else {
+                        break;
+                    }
+                }
+                if head > 0 {
+                    cols[k].drain(0..head);
+                }
+                cols[k].extend_from_slice(&nc[k]);
+            }
+        }
+
+        let r0: Vec<LinWire> = (0..(2 * w))
+            .map(|k| cols[k].first().copied().unwrap_or(LinWire::ZERO))
+            .collect();
+        let r1: Vec<LinWire> = (0..(2 * w))
+            .map(|k| cols[k].get(1).copied().unwrap_or(LinWire::ZERO))
+            .collect();
+        let mut res = self.add_virtual(&r0, &r1, LinWire::ZERO, false);
+        res.truncate(2 * w);
         res
     }
 
-    /// Exact pure-unsigned recursive Karatsuba multiplier `x[0..w] * y[0..w] -> out[0..2w]`.
-    fn emit_karatsuba_mul(&mut self, x: &[u32], y: &[u32]) -> Vec<u32> {
+    /// Pure-unsigned 4-level recursive Karatsuba + Dadda Carry-Save multiplier.
+    fn emit_karatsuba_mul(&mut self, x: &[LinWire], y: &[LinWire]) -> Vec<LinWire> {
         let w = x.len();
         debug_assert_eq!(y.len(), w);
-        if w <= 36 {
-            return self.emit_schoolbook_mul(x, y);
+        if w <= KARATSUBA_CUTOFF {
+            return self.emit_dadda_leaf(x, y);
         }
 
         let lo = w / 2;
-        let hi = w - lo;
         let (x_lo, x_hi) = x.split_at(lo);
         let (y_lo, y_hi) = y.split_at(lo);
 
-        // `sx = x_lo + x_hi` (`hi + 1` bits), `sy = y_lo + y_hi` (`hi + 1` bits)
-        let sx = self.emit_add_general(x_lo, x_hi, 0, u32::MAX, hi + 1, true, None);
-        let sy = self.emit_add_general(y_lo, y_hi, 0, u32::MAX, hi + 1, true, None);
+        let sx = self.add_virtual(x_lo, x_hi, LinWire::ZERO, true);
+        let sy = self.add_virtual(y_lo, y_hi, LinWire::ZERO, true);
 
-        let p0 = self.emit_karatsuba_mul(x_lo, y_lo); // 2 * lo bits
-        let p2 = self.emit_karatsuba_mul(x_hi, y_hi); // 2 * hi bits
-        let p1 = self.emit_karatsuba_mul(&sx, &sy); // 2 * (hi + 1) bits
+        let p0 = self.emit_karatsuba_mul(x_lo, y_lo);
+        let p2 = self.emit_karatsuba_mul(x_hi, y_hi);
+        let p1 = self.emit_karatsuba_mul(&sx, &sy);
 
-        // Pure-unsigned middle term `mid = p1 - p0 - p2` in `w + 1` bits:
-        // Verified via `s02 = p0 + p2` (`2*hi + 1` bits) and `s02 + mid == p1` (`2*hi + 2` bits, `cout == 0`)!
-        let s02 = self.emit_add_general(&p0, &p2, 0, u32::MAX, 2 * hi + 1, true, None);
         let mid_len = w + 1;
         let mid_base = self.alloc(mid_len);
-        let mid: Vec<u32> = (0..mid_len).map(|i| mid_base + i as u32).collect();
+        let mid: Vec<LinWire> = (0..mid_len)
+            .map(|i| LinWire::col(mid_base + i as u32))
+            .collect();
 
-        if self.witness.is_some() {
-            // Compute witness `mid = p1 - s02` bit-by-bit (guaranteed non-negative & < 2^(w+1)).
-            let mut borrow = 0i8;
+        if let Some(ref mut ops) = self.ops {
+            ops.push(U256WitOp::Sub2Start);
             for i in 0..p1.len() {
-                let p1i = self.get_bit(p1[i]) as i8;
-                let s02i = if i < s02.len() {
-                    self.get_bit(s02[i]) as i8
+                let p0i = if i < p0.len() { p0[i] } else { LinWire::ZERO };
+                let p2i = if i < p2.len() { p2[i] } else { LinWire::ZERO };
+                let dst = if i < mid_len {
+                    mid_base + i as u32
                 } else {
-                    0
+                    u32::MAX
                 };
-                let diff = p1i - s02i - borrow;
-                let bit = (diff & 1) as u8;
-                borrow = if diff < 0 { 1 } else { 0 };
-                if i < mid_len {
-                    self.set_bit(mid[i], bit);
-                } else {
-                    debug_assert_eq!(bit, 0);
-                }
+                ops.push(U256WitOp::Sub2Bit {
+                    dst,
+                    p1: p1[i],
+                    p0: p0i,
+                    p2: p2i,
+                });
             }
-            debug_assert_eq!(borrow, 0);
         }
-        self.emit_add_general(&s02, &mid, 0, u32::MAX, p1.len(), false, Some(&p1));
+        self.check_eq_add3(&p0, &p2, &mid, &p1);
 
-        // Recombine `out = p0 + (mid << lo) + (p2 << (2 * lo))` in `2 * w` bits:
-        // `p0` (`0..2*lo`) and `p2 << (2*lo)` (`2*lo..2*w`) are completely disjoint!
         let mut p02_hi = Vec::with_capacity(2 * w - lo);
         p02_hi.extend_from_slice(&p0[lo..]);
         p02_hi.extend_from_slice(&p2);
-        let out_hi = self.emit_add_general(&p02_hi, &mid, 0, u32::MAX, 2 * w - lo, false, None);
+        let out_hi = self.add_virtual(&p02_hi, &mid, LinWire::ZERO, false);
 
         let mut out = Vec::with_capacity(2 * w);
         out.extend_from_slice(&p0[..lo]);
-        out.extend_from_slice(&out_hi);
+        out.extend_from_slice(&out_hi[..2 * w - lo]);
         out
     }
 
     fn run_full(&mut self) {
-        let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u32;
-        let a_cols: Vec<u32> = (0..256).map(|i| (W_U256_A * 64 + i) as u32).collect();
-        let b_cols: Vec<u32> = (0..256).map(|i| (W_U256_B * 64 + i) as u32).collect();
-        let m_cols: Vec<u32> = (0..256).map(|i| (W_U256_M * 64 + i) as u32).collect();
-        let r_cols: Vec<u32> = (0..256).map(|i| (W_U256_R * 64 + i) as u32).collect();
-        let q_cols: Vec<u32> = (0..256).map(|i| (W_U256_Q * 64 + i) as u32).collect();
-        let diff_cols: Vec<u32> = (0..256).map(|i| (W_U256_DIFF * 64 + i) as u32).collect();
+        let col_en = LinWire::col((W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u32);
+        let load_hdr = |start_w: usize| -> Vec<LinWire> {
+            (0..256)
+                .map(|i| LinWire::col((start_w * 64 + i) as u32))
+                .collect()
+        };
+        let a_cols = load_hdr(W_U256_A);
+        let b_cols = load_hdr(W_U256_B);
+        let m_cols = load_hdr(W_U256_M);
+        let r_cols = load_hdr(W_U256_R);
+        let q_cols = load_hdr(W_U256_Q);
+        let diff_cols = load_hdr(W_U256_DIFF);
 
         // 1. Exact 512-bit unsigned products `prod_ab = a * b` and `prod_qm = q * m`
         let prod_ab = self.emit_karatsuba_mul(&a_cols, &b_cols);
         let prod_qm = self.emit_karatsuba_mul(&q_cols, &m_cols);
 
         // 2. Exact 512-bit unsigned equality: `prod_qm + r == prod_ab` with `cout == 0`
-        self.emit_add_general(&prod_qm, &r_cols, 0, u32::MAX, 512, false, Some(&prod_ab));
+        self.check_eq_add(&prod_qm, &r_cols, &prod_ab, LinWire::ZERO);
 
         // 3. Exact 256-bit unsigned inequality: `r + diff + en == m` with `cout == 0`
-        //    When `en == 1`: proves `r < m` AND `m >= 1` over `Z`!
-        self.emit_add_general(&r_cols, &diff_cols, 0, col_en, 256, false, Some(&m_cols));
+        self.check_eq_add(&r_cols, &diff_cols, &m_cols, col_en);
 
-        self.flush_s2();
+        self.flush_s2_lin();
 
         // 4. Inactive-row guards: `(1 ^ en) * io_words == 0` for `w[2..18]` (16 u64s = 8 s2 rows).
-        if let Some(ref mut s2) = self.s2 {
-            let inactive = vec![(self.col_c1, Gf128::ONE), (col_en, Gf128::ONE)];
+        if let Some(ref mut s2_lin) = self.s2_lin {
+            let inactive = vec![
+                (self.col_c1, Gf128::ONE),
+                ((W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u32, Gf128::ONE),
+            ];
             for pair in 0..8usize {
                 let start_w = 2 + 2 * pair;
                 let mut b_terms = Vec::with_capacity(128);
                 for bit in 0..128usize {
                     b_terms.push(((start_w * 64 + bit) as u32, Gf128(1u128 << bit)));
                 }
-                s2.push(WideSparseRow {
+                s2_lin.push(WideSparseRow {
                     a: inactive.clone(),
                     b: b_terms,
                     c: Vec::new(),
@@ -533,6 +762,10 @@ impl<'a> U256Circuit<'a> {
         }
     }
 }
+
+/// Number of leading `s2` rows that contain `col_c1` (`1 << UINT256_ROW_LOG_BITS`) in `A`
+/// (`127` packed linear zero-check rows + `8` inactive-row guard rows = `135`).
+pub const UINT256_S2_CONST_ROWS: usize = 135;
 
 /// Cached static `CoprocSpec` for `SYS_UINT256_MODMUL`.
 pub fn uint256_coproc_spec_cached() -> &'static CoprocSpec {
@@ -545,12 +778,20 @@ pub fn uint256_coproc_spec() -> CoprocSpec {
     let mut c = U256Circuit::for_spec();
     c.run_full();
     let s1_wide = c.s1.unwrap();
-    let s2_wide = c.s2.unwrap();
+    let mut s2_wide = c.s2_lin.unwrap();
+    assert_eq!(
+        s2_wide.len(),
+        UINT256_S2_CONST_ROWS,
+        "UINT256_S2_CONST_ROWS mismatch with s2_lin + 8 inactive rows"
+    );
+    let s2_kron = c.s2_kron.unwrap();
+    s2_wide.extend(s2_kron);
+
     let s1_log_rows = s1_wide.len().next_power_of_two().max(8).trailing_zeros() as usize;
     let s2_log_rows = s2_wide.len().next_power_of_two().max(8).trailing_zeros() as usize;
     assert!(c.next_bit <= (1usize << UINT256_ROW_LOG_BITS));
-    assert!(s1_log_rows <= 17, "s1_wide len {} > 2^17", s1_wide.len());
-    assert!(s2_log_rows <= 10, "s2_wide len {} > 2^10", s2_wide.len());
+    assert_eq!(s1_log_rows, 16, "s1_wide len {} != 2^16 tier", s1_wide.len());
+    assert_eq!(s2_log_rows, 10, "s2_wide len {} != 2^10 tier", s2_wide.len());
 
     let mut in_beat_valid = vec![0u8; 16];
     let mut in_beat_word_cols = vec![None; 16];
@@ -581,254 +822,14 @@ pub fn uint256_coproc_spec() -> CoprocSpec {
     }
 }
 
-/// Compiled witness-generation opcode derived directly from `U256Circuit` so
-/// 64-way bit-sliced packing is 100% guaranteed bit-exact with `uint256_coproc_spec()`.
-#[derive(Clone, Copy)]
-enum U256WitOp {
-    /// `col[dst] = col[a] & col[b]`
-    And { dst: u32, a: u32, b: u32 },
-    /// `col[cout] = maj(col[a], col[b], col[c])`
-    Carry { dst: u32, a: u32, b: u32, c: u32 },
-    /// `col[dst] = col[a] ^ col[b] ^ col[c]`
-    Xor3 { dst: u32, a: u32, b: u32, c: u32 },
-    /// `diff = a - b - borrow` (`borrow` stored in `U256WitProg::borrow_reg`, reset by `SubStart`).
-    SubStart,
-    SubBit { dst: u32, a: u32, b: u32 },
-}
-
-struct U256WitCompiler {
-    next_bit: usize,
-    ops: Vec<U256WitOp>,
-}
-
-impl U256WitCompiler {
-    fn new() -> Self {
-        Self {
-            next_bit: U256_HEADER_WORDS * 64,
-            ops: Vec::with_capacity(300_000),
-        }
-    }
-
-    #[inline(always)]
-    fn alloc(&mut self, n: usize) -> u32 {
-        let off = self.next_bit;
-        self.next_bit += n;
-        debug_assert!(self.next_bit <= (1usize << UINT256_ROW_LOG_BITS));
-        off as u32
-    }
-
-    #[inline(always)]
-    fn emit_and(&mut self, x: u32, y: u32) -> u32 {
-        let out = self.alloc(1);
-        self.ops.push(U256WitOp::And { dst: out, a: x, b: y });
-        out
-    }
-
-    #[inline(always)]
-    fn emit_carry(&mut self, x: u32, y: u32, cin: u32, cout: u32) {
-        if cout != u32::MAX {
-            self.ops.push(U256WitOp::Carry {
-                dst: cout,
-                a: x,
-                b: y,
-                c: cin,
-            });
-        }
-    }
-
-    fn emit_add_general(
-        &mut self,
-        a: &[u32],
-        b: &[u32],
-        b_shift: usize,
-        cin_init: u32,
-        width: usize,
-        keep_cout: bool,
-        target: Option<&[u32]>,
-    ) -> (u32, usize) {
-        let sum_bits = if keep_cout { width - 1 } else { width };
-        let out_base = match target {
-            Some(_) => u32::MAX,
-            None => self.alloc(width),
-        };
-        let mut cin = cin_init;
-        for i in 0..sum_bits {
-            let ai = if i < a.len() { a[i] } else { u32::MAX };
-            let bi = if i >= b_shift && i - b_shift < b.len() {
-                b[i - b_shift]
-            } else {
-                u32::MAX
-            };
-            let non_zero_inputs = (ai != u32::MAX) as usize
-                + (bi != u32::MAX) as usize
-                + (cin != u32::MAX) as usize;
-            let next_c = if i + 1 == sum_bits && !keep_cout {
-                u32::MAX
-            } else if non_zero_inputs >= 2 {
-                let c_col = if i + 1 == sum_bits && keep_cout {
-                    match target {
-                        Some(tgt) => tgt[width - 1],
-                        None => out_base + (width - 1) as u32,
-                    }
-                } else {
-                    self.alloc(1)
-                };
-                self.emit_carry(ai, bi, cin, c_col);
-                c_col
-            } else {
-                u32::MAX
-            };
-            if target.is_none() {
-                self.ops.push(U256WitOp::Xor3 {
-                    dst: out_base + i as u32,
-                    a: ai,
-                    b: bi,
-                    c: cin,
-                });
-            }
-            cin = next_c;
-        }
-        (out_base, width)
-    }
-
-    fn emit_schoolbook_mul(&mut self, x: &[u32], y: &[u32], out_buf: &mut Vec<u32>) {
-        let wx = x.len();
-        let wy = y.len();
-        let mut flat: Vec<u32> = Vec::with_capacity(wx * wy * 2);
-        let mut rows: Vec<(usize, usize, usize)> = Vec::with_capacity(wy);
-        for j in 0..wy {
-            let off = flat.len();
-            let yj = y[j];
-            for i in 0..wx {
-                flat.push(self.emit_and(x[i], yj));
-            }
-            rows.push((j, off, wx));
-        }
-
-        let mut next_rows: Vec<(usize, usize, usize)> = Vec::with_capacity((wy + 1) / 2);
-        let mut r0_tmp = Vec::with_capacity(wx + wy);
-        let mut r1_tmp = Vec::with_capacity(wx + wy);
-        while rows.len() > 1 {
-            next_rows.clear();
-            let mut idx = 0usize;
-            while idx + 1 < rows.len() {
-                let (sh0, off0, len0) = rows[idx];
-                let (sh1, off1, len1) = rows[idx + 1];
-                let rel_shift = sh1 - sh0;
-                let natural_w = (len1 + rel_shift).max(len0) + 1;
-                let sum_w = natural_w.min(wx + wy - sh0);
-                let keep_cout = sum_w == natural_w;
-                r0_tmp.clear();
-                r0_tmp.extend_from_slice(&flat[off0..off0 + len0]);
-                r1_tmp.clear();
-                r1_tmp.extend_from_slice(&flat[off1..off1 + len1]);
-                let (base, wlen) = self.emit_add_general(
-                    &r0_tmp,
-                    &r1_tmp,
-                    rel_shift,
-                    u32::MAX,
-                    sum_w,
-                    keep_cout,
-                    None,
-                );
-                let off = flat.len();
-                for k in 0..wlen {
-                    flat.push(base + k as u32);
-                }
-                next_rows.push((sh0, off, wlen));
-                idx += 2;
-            }
-            if idx < rows.len() {
-                next_rows.push(rows[idx]);
-            }
-            core::mem::swap(&mut rows, &mut next_rows);
-        }
-        let (sh, off, len) = rows[0];
-        debug_assert_eq!(sh, 0);
-        debug_assert_eq!(len, wx + wy);
-        out_buf.clear();
-        out_buf.extend_from_slice(&flat[off..off + wx + wy]);
-    }
-
-    fn emit_karatsuba_mul(&mut self, x: &[u32], y: &[u32], out_buf: &mut Vec<u32>) {
-        let w = x.len();
-        debug_assert_eq!(y.len(), w);
-        if w <= 36 {
-            self.emit_schoolbook_mul(x, y, out_buf);
-            return;
-        }
-        let lo = w / 2;
-        let hi = w - lo;
-        let (x_lo, x_hi) = x.split_at(lo);
-        let (y_lo, y_hi) = y.split_at(lo);
-
-        let (sx_b, sx_w) = self.emit_add_general(x_lo, x_hi, 0, u32::MAX, hi + 1, true, None);
-        let sx: Vec<u32> = (0..sx_w).map(|i| sx_b + i as u32).collect();
-        let (sy_b, sy_w) = self.emit_add_general(y_lo, y_hi, 0, u32::MAX, hi + 1, true, None);
-        let sy: Vec<u32> = (0..sy_w).map(|i| sy_b + i as u32).collect();
-
-        let mut p0 = Vec::with_capacity(2 * lo);
-        self.emit_karatsuba_mul(x_lo, y_lo, &mut p0);
-        let mut p2 = Vec::with_capacity(2 * hi);
-        self.emit_karatsuba_mul(x_hi, y_hi, &mut p2);
-        let mut p1 = Vec::with_capacity(2 * (hi + 1));
-        self.emit_karatsuba_mul(&sx, &sy, &mut p1);
-
-        let (s02_b, s02_w) = self.emit_add_general(&p0, &p2, 0, u32::MAX, 2 * hi + 1, true, None);
-        let s02: Vec<u32> = (0..s02_w).map(|i| s02_b + i as u32).collect();
-        let mid_len = w + 1;
-        let mid_base = self.alloc(mid_len);
-        let mid: Vec<u32> = (0..mid_len).map(|i| mid_base + i as u32).collect();
-
-        self.ops.push(U256WitOp::SubStart);
-        for i in 0..p1.len() {
-            let s02i = if i < s02.len() { s02[i] } else { u32::MAX };
-            let dst = if i < mid_len { mid[i] } else { u32::MAX };
-            self.ops.push(U256WitOp::SubBit {
-                dst,
-                a: p1[i],
-                b: s02i,
-            });
-        }
-        self.emit_add_general(&s02, &mid, 0, u32::MAX, p1.len(), false, Some(&p1));
-
-        let mut p02_hi = Vec::with_capacity(2 * w - lo);
-        p02_hi.extend_from_slice(&p0[lo..]);
-        p02_hi.extend_from_slice(&p2);
-        let (out_hi_b, out_hi_w) =
-            self.emit_add_general(&p02_hi, &mid, 0, u32::MAX, 2 * w - lo, false, None);
-
-        out_buf.clear();
-        out_buf.extend_from_slice(&p0[..lo]);
-        for i in 0..out_hi_w {
-            out_buf.push(out_hi_b + i as u32);
-        }
-    }
-
-    fn compile() -> Vec<U256WitOp> {
-        let mut c = Self::new();
-        let col_en = (W_COPROC_CTRL * 64 + BIT_COPROC_EN) as u32;
-        let a_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_A * 64 + i) as u32);
-        let b_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_B * 64 + i) as u32);
-        let m_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_M * 64 + i) as u32);
-        let r_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_R * 64 + i) as u32);
-        let q_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_Q * 64 + i) as u32);
-        let diff_cols: [u32; 256] = core::array::from_fn(|i| (W_U256_DIFF * 64 + i) as u32);
-
-        let mut prod_ab = Vec::with_capacity(512);
-        let mut prod_qm = Vec::with_capacity(512);
-        c.emit_karatsuba_mul(&a_cols, &b_cols, &mut prod_ab);
-        c.emit_karatsuba_mul(&q_cols, &m_cols, &mut prod_qm);
-        c.emit_add_general(&prod_qm, &r_cols, 0, u32::MAX, 512, false, Some(&prod_ab));
-        c.emit_add_general(&r_cols, &diff_cols, 0, col_en, 256, false, Some(&m_cols));
-        c.ops
-    }
-}
-
 #[inline]
 fn uint256_wit_prog() -> &'static [U256WitOp] {
     static PROG: std::sync::OnceLock<Vec<U256WitOp>> = std::sync::OnceLock::new();
-    PROG.get_or_init(U256WitCompiler::compile)
+    PROG.get_or_init(|| {
+        let mut c = U256Circuit::for_wit_prog();
+        c.run_full();
+        c.ops.unwrap()
+    })
 }
 
 /// Execute the compiled witness program bit-sliced across up to 64 `Uint256Event`s at once!
@@ -840,7 +841,6 @@ fn pack_uint256_chunk64(events: &[Uint256Event], out_rows: &mut [u64]) {
     let row_bits = 1usize << UINT256_ROW_LOG_BITS;
     let mut cols = vec![0u64; row_bits];
 
-    // Write header words (0..26) bit-sliced into `cols[0..26*64]`.
     for (local_j, ev) in events.iter().enumerate() {
         let bit_j = 1u64 << local_j;
         assert!(
@@ -879,37 +879,69 @@ fn pack_uint256_chunk64(events: &[Uint256Event], out_rows: &mut [u64]) {
         }
     }
 
-    let mut borrow = 0u64;
-    for &op in prog {
-        match op {
+    #[inline(always)]
+    fn eval_wire(cols: &[u64], w: &LinWire) -> u64 {
+        let mut acc = 0u64;
+        for &c in w.slice() {
+            acc ^= cols[c as usize];
+        }
+        acc
+    }
+
+    let mut borrow_lo = 0u64;
+    let mut borrow_hi = 0u64;
+    for op in prog {
+        match *op {
             U256WitOp::And { dst, a, b } => {
                 cols[dst as usize] = load(&cols, a) & load(&cols, b);
             }
-            U256WitOp::Carry { dst, a, b, c } => {
-                let av = load(&cols, a);
-                let bv = load(&cols, b);
-                let cv = load(&cols, c);
-                cols[dst as usize] = (av & bv) | (av & cv) | (bv & cv);
-            }
-            U256WitOp::Xor3 { dst, a, b, c } => {
-                cols[dst as usize] = load(&cols, a) ^ load(&cols, b) ^ load(&cols, c);
-            }
-            U256WitOp::SubStart => {
-                borrow = 0;
-            }
-            U256WitOp::SubBit { dst, a, b } => {
-                let av = load(&cols, a);
-                let bv = load(&cols, b);
-                let axb = av ^ bv;
-                if dst != u32::MAX {
-                    cols[dst as usize] = axb ^ borrow;
+            U256WitOp::Xor { dst, len, cols: cs } => {
+                let mut acc = 0u64;
+                for &c in &cs[..len as usize] {
+                    acc ^= cols[c as usize];
                 }
-                borrow = ((!av) & bv) | ((!axb) & borrow);
+                cols[dst as usize] = acc;
+            }
+            U256WitOp::CarryLin { dst, ref x, ref y, ref z } => {
+                let xv = eval_wire(&cols, x);
+                let yv = eval_wire(&cols, y);
+                let zv = eval_wire(&cols, z);
+                cols[dst as usize] = (xv & yv) | (xv & zv) | (yv & zv);
+            }
+            U256WitOp::Sub2Start => {
+                debug_assert_eq!(borrow_lo | borrow_hi, 0);
+                borrow_lo = 0;
+                borrow_hi = 0;
+            }
+            U256WitOp::Sub2Bit {
+                dst,
+                ref p1,
+                ref p0,
+                ref p2,
+            } => {
+                let p1v = eval_wire(&cols, p1);
+                let p0v = eval_wire(&cols, p0);
+                let p2v = eval_wire(&cols, p2);
+                let sa = p0v ^ p2v;
+                let ca = p0v & p2v;
+                let s0 = sa ^ borrow_lo;
+                let cb = sa & borrow_lo;
+                let u1 = ca | cb;
+                let u2 = borrow_hi;
+                let mid_v = p1v ^ s0;
+                let b0 = (!p1v) & s0;
+                if dst != u32::MAX {
+                    cols[dst as usize] = mid_v;
+                } else {
+                    debug_assert_eq!(mid_v, 0);
+                }
+                borrow_lo = b0 ^ u1 ^ u2;
+                borrow_hi = (b0 & u1) | (b0 & u2) | (u1 & u2);
             }
         }
     }
+    debug_assert_eq!(borrow_lo | borrow_hi, 0);
 
-    // Transpose `cols[0..row_bits]` back to `out_rows` (64x64 bit transpose per word!).
     out_rows.fill(0);
     for wi in 0..UINT256_ROW_WORDS {
         let base = wi * 64;
@@ -925,12 +957,12 @@ fn pack_uint256_chunk64(events: &[Uint256Event], out_rows: &mut [u64]) {
     }
 }
 
-/// Populate one 4,096-word (`262,144`-bit) witness row for a single `Uint256Event`.
+/// Populate one 2,048-word (`131,072`-bit) witness row for a single `Uint256Event`.
 pub fn pack_uint256_row(ev: &Uint256Event, w: &mut [u64]) {
     pack_uint256_chunk64(core::slice::from_ref(ev), w);
 }
 
-/// Pack `events` into `2^log_rows` flat witness rows (`2^log_rows * 4,096` `u64`s).
+/// Pack `events` into `2^log_rows` flat witness rows (`2^log_rows * 2,048` `u64`s).
 pub fn pack_uint256_rows(events: &[Uint256Event], log_rows: usize) -> Vec<u64> {
     let t_m = 1usize << log_rows;
     assert!(events.len() <= t_m);
@@ -946,26 +978,24 @@ pub fn pack_uint256_rows(events: &[Uint256Event], log_rows: usize) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::precompile::check_coproc_r1cs;
     use crate::mosaic::{commit_mosaic, open_mosaic, verify_mosaic, MosaicLayout};
-    use crate::precompile::{pack_coproc_component, prove_coproc_bus, verify_coproc_bus};
+    use crate::precompile::{
+        check_coproc_r1cs, pack_coproc_component, prove_coproc_bus, verify_coproc_bus,
+    };
     use crate::transcript::Transcript;
 
-    // secp256k1 field prime p = 2^256 - 2^32 - 977
     const SECP256K1_P: [u64; 4] = [
         0xFFFF_FFFE_FFFF_FC2F,
         0xFFFF_FFFF_FFFF_FFFF,
         0xFFFF_FFFF_FFFF_FFFF,
         0xFFFF_FFFF_FFFF_FFFF,
     ];
-    // NIST P-256 field prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1
     const P256_P: [u64; 4] = [
         0xFFFF_FFFF_FFFF_FFFF,
         0x0000_0000_FFFF_FFFF,
         0x0000_0000_0000_0000,
         0xFFFF_FFFF_0000_0001,
     ];
-    // Curve25519 / Ed25519 field prime p = 2^255 - 19
     const ED25519_P: [u64; 4] = [
         0xFFFF_FFFF_FFFF_FFED,
         0xFFFF_FFFF_FFFF_FFFF,
@@ -976,16 +1006,14 @@ mod tests {
     #[test]
     fn uint256_modmul_secp256k1_p256_ed25519_r1cs_mosaic_and_tamper() {
         let spec = uint256_coproc_spec();
-        assert_eq!(spec.row_log_bits, 18);
-        assert_eq!(spec.s1_wide.len(), 129_222);
-        assert_eq!(spec.s2_wide.len(), 609);
-        assert_eq!(spec.s1_log_rows, 17);
+        assert_eq!(spec.row_log_bits, 17);
+        assert_eq!(spec.s1_wide.len(), 62_514);
+        assert_eq!(spec.s2_wide.len(), 819);
+        assert_eq!(spec.s1_log_rows, 16);
         assert_eq!(spec.s2_log_rows, 10);
-        assert!(spec.s1_wide.len() <= (1 << 17));
+        assert!(spec.s1_wide.len() <= (1 << 16));
         assert!(spec.s2_wide.len() <= (1 << 10));
 
-        // Edge cases:
-        // 1. (p-1)*(p-1) mod p == 1 for secp256k1, P-256, and Ed25519
         let secp_pm1 = u256_sub(SECP256K1_P, [1, 0, 0, 0]);
         let ev0 = Uint256Event::try_eval(1, secp_pm1, secp_pm1, SECP256K1_P).unwrap();
         assert_eq!(ev0.r, [1, 0, 0, 0]);
@@ -998,7 +1026,6 @@ mod tests {
         let ev2 = Uint256Event::try_eval(3, ed_pm1, ed_pm1, ED25519_P).unwrap();
         assert_eq!(ev2.r, [1, 0, 0, 0]);
 
-        // 2. Arbitrary large 256-bit operands + m = 1 (r == 0) + a = 0
         let a_big = [
             0x0123_4567_89ab_cdef,
             0xfedc_ba98_7654_3210,
@@ -1014,24 +1041,21 @@ mod tests {
         let ev3 = Uint256Event::try_eval(4, a_big, b_big, SECP256K1_P).unwrap();
         let ev4 = Uint256Event::try_eval(5, [0; 4], b_big, SECP256K1_P).unwrap();
         assert_eq!(ev4.r, [0; 4]);
-        let ev5 = Uint256Event::try_eval(6, [0x1234, 0, 0, 0], [0x5678, 0, 0, 0], [1, 0, 0, 0])
-            .unwrap();
+        let ev5 =
+            Uint256Event::try_eval(6, [0x1234, 0, 0, 0], [0x5678, 0, 0, 0], [1, 0, 0, 0]).unwrap();
         assert_eq!(ev5.r, [0; 4]);
 
-        // 3. Reject m == 0 and quotient overflow (a * b >= m * 2^256)
         assert!(Uint256Event::try_eval(99, a_big, b_big, [0; 4]).is_none());
         assert!(Uint256Event::try_eval(99, [u64::MAX; 4], [u64::MAX; 4], [1, 0, 0, 0]).is_none());
 
-        let log_rows = 3; // 8 rows (6 active + 2 inactive)
+        let log_rows = 3;
         let flat = pack_uint256_rows(&[ev0.clone(), ev1, ev2, ev3, ev4, ev5], log_rows);
         check_coproc_r1cs(&spec, &flat).expect("UINT256 Dual-R1CS failed");
 
-        // Adversarial tamper 1: flip result bit
         let mut bad_r = flat.clone();
         bad_r[W_U256_R] ^= 1;
         assert!(check_coproc_r1cs(&spec, &bad_r).is_err());
 
-        // Adversarial tamper 2: non-canonical `r = r + m`, `q = q - 1` (violates `r < m`!)
         let mut bad_noncanon = flat.clone();
         let ev_bad = Uint256Event {
             call_id: 1,
@@ -1046,17 +1070,14 @@ mod tests {
             ],
             q: u256_sub(ev0.q, [1, 0, 0, 0]),
         };
-        // Even if attacker fills prod_qm + r == prod_ab correctly, `r + diff + 1 == m` cannot hold!
         bad_noncanon[W_U256_R..W_U256_R + 4].copy_from_slice(&ev_bad.r);
         bad_noncanon[W_U256_Q..W_U256_Q + 4].copy_from_slice(&ev_bad.q);
         assert!(check_coproc_r1cs(&spec, &bad_noncanon).is_err());
 
-        // Adversarial tamper 3: non-zero word on inactive row
         let mut bad_inactive = flat.clone();
         bad_inactive[6 * UINT256_ROW_WORDS + W_U256_M] = 1;
         assert!(check_coproc_r1cs(&spec, &bad_inactive).is_err());
 
-        // End-to-end CoprocBus + MosaicPCS roundtrip
         let layout = MosaicLayout::from_log_bits(&[spec.row_log_bits + log_rows]).unwrap();
         let mut packed = vec![Gf128::ZERO; layout.packed_len()];
         pack_coproc_component(&spec, &flat, log_rows, &mut packed);

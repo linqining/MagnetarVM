@@ -86,14 +86,12 @@ pub struct GuestZkSmallColSumcheck {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestZkSmallVectorProof {
-    pub cm_u: Hash,
     pub col_sc: Option<GuestZkSmallColSumcheck>,
     pub s_u: GuestGf128,
     pub m_masked: Vec<GuestGf128>,
     pub m_openings: Vec<GuestGf128>,
     pub m_merkle: GuestPrunedMerkleProof,
     pub u_openings: Vec<GuestGf128>,
-    pub u_merkle: GuestPrunedMerkleProof,
     pub pow_nonce: u64,
 }
 
@@ -337,21 +335,28 @@ fn verify_small_vec_prefix(
 }
 
 #[inline(never)]
-fn verify_pruned_gf128_rows(
+fn verify_pruned_gf128_joint_rows(
     cm: &Hash,
     log_block: usize,
     queries: &[usize],
-    openings: &[GuestGf128],
-    row_len: usize,
+    m_openings: &[GuestGf128],
+    m_row_len: usize,
+    u_openings: &[GuestGf128],
+    u_row_len: usize,
     merkle: &GuestPrunedMerkleProof,
 ) -> bool {
     let mut hashes = Vec::with_capacity(queries.len());
-    let mut off = 0usize;
+    let mut row_buf = vec![GuestGf128::ZERO; m_row_len + u_row_len];
+    let mut m_off = 0usize;
+    let mut u_off = 0usize;
     for _ in 0..queries.len() {
+        row_buf[..m_row_len].copy_from_slice(&m_openings[m_off..m_off + m_row_len]);
+        row_buf[m_row_len..].copy_from_slice(&u_openings[u_off..u_off + u_row_len]);
         let mut h = [0u8; 32];
-        crate::ligerito::hash_gf128_row_leaf_into(&openings[off..off + row_len], &mut h);
+        crate::ligerito::hash_gf128_row_leaf_into(&row_buf, &mut h);
         hashes.push(h);
-        off += row_len;
+        m_off += m_row_len;
+        u_off += u_row_len;
     }
     verify_pruned_owned(cm, log_block, queries, hashes, merkle)
 }
@@ -379,7 +384,6 @@ fn verify_weighted_2d(
         if proof.col_sc.is_some() {
             return Err("ZkSmallVectorPcs unexpected col_sc for log_k == 0");
         }
-        transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
         transcript.absorb_gf128(b"zk-small-su", proof.s_u);
         let zeta = transcript.challenge_nonzero();
         transcript.absorb_gf128_slice(b"zk-small-zm", &proof.m_masked);
@@ -392,7 +396,6 @@ fn verify_weighted_2d(
         if sc.z_g.len() != r {
             return Err("ZkSmallVectorPcs z_g length mismatch");
         }
-        transcript.absorb_hash(b"zk-small-cmu", &proof.cm_u);
         transcript.absorb_gf128(b"zk-small-gsum", sc.g_sum);
         let rho = transcript.challenge_nonzero();
         let (r_c, masked_final) = verify_sumcheck(
@@ -419,11 +422,17 @@ fn verify_weighted_2d(
     if proof.m_openings.len() != queries.len() * k || proof.u_openings.len() != queries.len() * u_row_len {
         return Err("ZkSmallVectorPcs query opening count mismatch");
     }
-    if !verify_pruned_gf128_rows(cm_m, log_block, &queries, &proof.m_openings, k, &proof.m_merkle) {
+    if !verify_pruned_gf128_joint_rows(
+        cm_m,
+        log_block,
+        &queries,
+        &proof.m_openings,
+        k,
+        &proof.u_openings,
+        u_row_len,
+        &proof.m_merkle,
+    ) {
         return Err("ZkSmallVectorPcs m Merkle verification failed");
-    }
-    if !verify_pruned_gf128_rows(&proof.cm_u, log_block, &queries, &proof.u_openings, u_row_len, &proof.u_merkle) {
-        return Err("ZkSmallVectorPcs u Merkle verification failed");
     }
 
     let eq_rc = eq_table(&r_c);
@@ -2749,7 +2758,7 @@ fn verify_coproc_bus_zk(
         #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Blake3 { c_const } => *c_const,
         #[cfg(not(feature = "verifier_core_only"))]
-        CoprocMatrixEval::Uint256 { c_const } => *c_const,
+        CoprocMatrixEval::Uint256 { c_const, .. } => *c_const,
         CoprocMatrixEval::Comb(comb) => comb.c_const,
     };
     let row_log_bits = kind.row_log_bits();
@@ -2771,8 +2780,8 @@ fn verify_coproc_bus_zk(
             eval_blake3_at(&outer.r_row_1, &outer.r_row_2, &r_col, &outer.alpha)
         }
         #[cfg(not(feature = "verifier_core_only"))]
-        CoprocMatrixEval::Uint256 { .. } => {
-            eval_uint256_at(&outer.r_row_1, &outer.r_row_2, &r_col, &outer.alpha)
+        CoprocMatrixEval::Uint256 { gamma, .. } => {
+            eval_uint256_at(&outer.r_row_1, &outer.r_row_2, &r_col, &outer.alpha, gamma)
         }
         CoprocMatrixEval::Comb(comb) => comb.eval_at(&r_col),
     };

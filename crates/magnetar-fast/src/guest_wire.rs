@@ -621,7 +621,6 @@ fn write_zk_sumcheck(w: &mut WireWriter, sc: &ZkSumcheckProof) {
 }
 
 fn write_zk_small_vector(w: &mut WireWriter, p: &ZkSmallVectorProof) {
-    w.write_hash(&p.cm_u);
     match &p.col_sc {
         None => w.write_bool(false),
         Some(sc) => {
@@ -636,7 +635,6 @@ fn write_zk_small_vector(w: &mut WireWriter, p: &ZkSmallVectorProof) {
     w.write_gf128_slice(&p.m_openings);
     write_merkle_proof(w, &p.m_merkle);
     w.write_gf128_slice(&p.u_openings);
-    write_merkle_proof(w, &p.u_merkle);
     w.write_u64(p.pow_nonce);
 }
 
