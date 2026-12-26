@@ -257,8 +257,8 @@ pub struct LigeritoCommitment {
 
 /// Codeword size threshold (in `Gf128` elements) above which Level 0 uses streaming
 /// column-group NTT + incremental SHA-256 leaf hashing and drops the 8x codeword buffer
-/// immediately after committing (`1 << 24` elems = 256 MiB codeword, active for `log_size >= 22`).
-const LIGERITO_STREAMING_THRESHOLD_ELEMS: usize = 1usize << 24;
+/// immediately after committing (`1 << 25` elems = 512 MiB codeword, active for `log_size >= 23`).
+const LIGERITO_STREAMING_THRESHOLD_ELEMS: usize = 1usize << 25;
 
 /// Prover state retained between Step 1 (Commit) and Step 7 (Open).
 ///
