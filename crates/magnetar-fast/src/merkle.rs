@@ -705,29 +705,210 @@ fn build_pow_block(state: &[u8; 32], pow_bits: u32, nonce: u64) -> [u8; 64] {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sha2,neon")]
-unsafe fn pow_find_hw(state: &[u8; 32], pow_bits: u32, start: u64, count: u64) -> Option<u64> {
+unsafe fn pow_find_hw(
+    state: &[u8; 32],
+    pow_bits: u32,
+    start: u64,
+    count: u64,
+    my_wave: usize,
+    best_wave: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<u64> {
     use core::arch::aarch64::*;
+    use std::sync::atomic::Ordering;
+
     let iv0 = vld1q_u32(SHA256_STD_IV.as_ptr());
     let iv1 = vld1q_u32(SHA256_STD_IV.as_ptr().add(4));
-    let mut blk = build_pow_block(state, pow_bits, start);
-    for off in 0..count {
+    let k_ptr = SHA256_K.as_ptr();
+
+    // Bytes 0..32 (`s0`, `s1`) and 48..64 (`s3`) are invariant across all candidate nonces,
+    // so we precompute rounds 0..7 once per chunk (~12.5% fewer rounds) and interleave
+    // 4 independent candidates across rounds 8..63 to hide `vsha256h*` pipeline latency.
+    let s0_init = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(state.as_ptr())));
+    let s1_init = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(state.as_ptr().add(16))));
+    let s3_init = vsetq_lane_u32(360u32, vdupq_n_u32(0), 3);
+
+    let mut abcd8 = iv0;
+    let mut efgh8 = iv1;
+    {
+        let tmp0 = vaddq_u32(s0_init, vld1q_u32(k_ptr));
+        let prev0 = abcd8;
+        abcd8 = vsha256hq_u32(prev0, efgh8, tmp0);
+        efgh8 = vsha256h2q_u32(efgh8, prev0, tmp0);
+
+        let tmp1 = vaddq_u32(s1_init, vld1q_u32(k_ptr.add(4)));
+        let prev1 = abcd8;
+        abcd8 = vsha256hq_u32(prev1, efgh8, tmp1);
+        efgh8 = vsha256h2q_u32(efgh8, prev1, tmp1);
+    }
+
+    let pb = pow_bits.to_le_bytes();
+    let w8_const = u32::from_be_bytes([0x03, pb[0], pb[1], pb[2]]);
+    let pb3_hi = (pb[3] as u32) << 24;
+
+    #[inline(always)]
+    unsafe fn make_s2(w8: u32, pb3_hi: u32, cand: u64) -> uint32x4_t {
+        let b = cand.to_le_bytes();
+        let arr = [
+            w8,
+            pb3_hi | ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32),
+            u32::from_be_bytes([b[3], b[4], b[5], b[6]]),
+            ((b[7] as u32) << 24) | 0x0080_0000,
+        ];
+        vld1q_u32(arr.as_ptr())
+    }
+
+    let mut off = 0u64;
+    while off + 4 <= count {
+        if (off & 255) == 0 {
+            if let Some(bw) = best_wave {
+                if my_wave >= bw.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
+        let c0 = start.wrapping_add(off);
+        let (mut a0, mut e0) = (abcd8, efgh8);
+        let (mut a1, mut e1) = (abcd8, efgh8);
+        let (mut a2, mut e2) = (abcd8, efgh8);
+        let (mut a3, mut e3) = (abcd8, efgh8);
+
+        let (mut m0_0, mut m1_0, mut m2_0, mut m3_0) =
+            (s0_init, s1_init, make_s2(w8_const, pb3_hi, c0), s3_init);
+        let (mut m0_1, mut m1_1, mut m2_1, mut m3_1) = (
+            s0_init,
+            s1_init,
+            make_s2(w8_const, pb3_hi, c0.wrapping_add(1)),
+            s3_init,
+        );
+        let (mut m0_2, mut m1_2, mut m2_2, mut m3_2) = (
+            s0_init,
+            s1_init,
+            make_s2(w8_const, pb3_hi, c0.wrapping_add(2)),
+            s3_init,
+        );
+        let (mut m0_3, mut m1_3, mut m2_3, mut m3_3) = (
+            s0_init,
+            s1_init,
+            make_s2(w8_const, pb3_hi, c0.wrapping_add(3)),
+            s3_init,
+        );
+
+        macro_rules! round4_x4 {
+            ($x0:expr, $x1:expr, $x2:expr, $x3:expr, $k_off:expr) => {{
+                let kv = vld1q_u32(k_ptr.add($k_off));
+                let t0 = vaddq_u32($x0, kv);
+                let t1 = vaddq_u32($x1, kv);
+                let t2 = vaddq_u32($x2, kv);
+                let t3 = vaddq_u32($x3, kv);
+                let (p0, p1, p2, p3) = (a0, a1, a2, a3);
+                a0 = vsha256hq_u32(p0, e0, t0);
+                e0 = vsha256h2q_u32(e0, p0, t0);
+                a1 = vsha256hq_u32(p1, e1, t1);
+                e1 = vsha256h2q_u32(e1, p1, t1);
+                a2 = vsha256hq_u32(p2, e2, t2);
+                e2 = vsha256h2q_u32(e2, p2, t2);
+                a3 = vsha256hq_u32(p3, e3, t3);
+                e3 = vsha256h2q_u32(e3, p3, t3);
+            }};
+        }
+
+        round4_x4!(m2_0, m2_1, m2_2, m2_3, 8);
+        round4_x4!(m3_0, m3_1, m3_2, m3_3, 12);
+
+        let mut t = 16;
+        while t < 64 {
+            m0_0 = vsha256su1q_u32(vsha256su0q_u32(m0_0, m1_0), m2_0, m3_0);
+            m0_1 = vsha256su1q_u32(vsha256su0q_u32(m0_1, m1_1), m2_1, m3_1);
+            m0_2 = vsha256su1q_u32(vsha256su0q_u32(m0_2, m1_2), m2_2, m3_2);
+            m0_3 = vsha256su1q_u32(vsha256su0q_u32(m0_3, m1_3), m2_3, m3_3);
+            round4_x4!(m0_0, m0_1, m0_2, m0_3, t);
+
+            m1_0 = vsha256su1q_u32(vsha256su0q_u32(m1_0, m2_0), m3_0, m0_0);
+            m1_1 = vsha256su1q_u32(vsha256su0q_u32(m1_1, m2_1), m3_1, m0_1);
+            m1_2 = vsha256su1q_u32(vsha256su0q_u32(m1_2, m2_2), m3_2, m0_2);
+            m1_3 = vsha256su1q_u32(vsha256su0q_u32(m1_3, m2_3), m3_3, m0_3);
+            round4_x4!(m1_0, m1_1, m1_2, m1_3, t + 4);
+
+            m2_0 = vsha256su1q_u32(vsha256su0q_u32(m2_0, m3_0), m0_0, m1_0);
+            m2_1 = vsha256su1q_u32(vsha256su0q_u32(m2_1, m3_1), m0_1, m1_1);
+            m2_2 = vsha256su1q_u32(vsha256su0q_u32(m2_2, m3_2), m0_2, m1_2);
+            m2_3 = vsha256su1q_u32(vsha256su0q_u32(m2_3, m3_3), m0_3, m1_3);
+            round4_x4!(m2_0, m2_1, m2_2, m2_3, t + 8);
+
+            m3_0 = vsha256su1q_u32(vsha256su0q_u32(m3_0, m0_0), m1_0, m2_0);
+            m3_1 = vsha256su1q_u32(vsha256su0q_u32(m3_1, m0_1), m1_1, m2_1);
+            m3_2 = vsha256su1q_u32(vsha256su0q_u32(m3_2, m0_2), m1_2, m2_2);
+            m3_3 = vsha256su1q_u32(vsha256su0q_u32(m3_3, m0_3), m1_3, m2_3);
+            round4_x4!(m3_0, m3_1, m3_2, m3_3, t + 12);
+
+            t += 16;
+        }
+
+        if vgetq_lane_u32(vaddq_u32(a0, iv0), 0).leading_zeros() >= pow_bits {
+            if let Some(bw) = best_wave {
+                bw.fetch_min(my_wave, Ordering::Relaxed);
+            }
+            return Some(c0);
+        }
+        if vgetq_lane_u32(vaddq_u32(a1, iv0), 0).leading_zeros() >= pow_bits {
+            if let Some(bw) = best_wave {
+                bw.fetch_min(my_wave, Ordering::Relaxed);
+            }
+            return Some(c0.wrapping_add(1));
+        }
+        if vgetq_lane_u32(vaddq_u32(a2, iv0), 0).leading_zeros() >= pow_bits {
+            if let Some(bw) = best_wave {
+                bw.fetch_min(my_wave, Ordering::Relaxed);
+            }
+            return Some(c0.wrapping_add(2));
+        }
+        if vgetq_lane_u32(vaddq_u32(a3, iv0), 0).leading_zeros() >= pow_bits {
+            if let Some(bw) = best_wave {
+                bw.fetch_min(my_wave, Ordering::Relaxed);
+            }
+            return Some(c0.wrapping_add(3));
+        }
+        off += 4;
+    }
+
+    let mut blk = build_pow_block(state, pow_bits, start.wrapping_add(off));
+    while off < count {
         let cand = start.wrapping_add(off);
         blk[37..45].copy_from_slice(&cand.to_le_bytes());
         let (abcd, _) = sha256_compress_block_hw(iv0, iv1, blk.as_ptr());
         if vgetq_lane_u32(abcd, 0).leading_zeros() >= pow_bits {
+            if let Some(bw) = best_wave {
+                bw.fetch_min(my_wave, Ordering::Relaxed);
+            }
             return Some(cand);
         }
+        off += 1;
     }
     None
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
-unsafe fn pow_find_x86(state: &[u8; 32], pow_bits: u32, start: u64, count: u64) -> Option<u64> {
+unsafe fn pow_find_x86(
+    state: &[u8; 32],
+    pow_bits: u32,
+    start: u64,
+    count: u64,
+    my_wave: usize,
+    best_wave: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<u64> {
+    use std::sync::atomic::Ordering;
     let (iv_abef, iv_cdgh) = sha256_init_state_x86(&SHA256_STD_IV);
     let mut blk = build_pow_block(state, pow_bits, start);
     let mut out = [0u8; 32];
     for off in 0..count {
+        if (off & 255) == 0 {
+            if let Some(bw) = best_wave {
+                if my_wave >= bw.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
         let cand = start.wrapping_add(off);
         blk[37..45].copy_from_slice(&cand.to_le_bytes());
         let mut abef = iv_abef;
@@ -735,24 +916,75 @@ unsafe fn pow_find_x86(state: &[u8; 32], pow_bits: u32, start: u64, count: u64) 
         sha256_compress_block_x86(&mut abef, &mut cdgh, blk.as_ptr());
         sha256_store_hash_x86(abef, cdgh, out.as_mut_ptr());
         if u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros() >= pow_bits {
+            if let Some(bw) = best_wave {
+                bw.fetch_min(my_wave, Ordering::Relaxed);
+            }
             return Some(cand);
         }
     }
     None
 }
 
-fn pow_find_sw(state: &[u8; 32], pow_bits: u32, start: u64, count: u64) -> Option<u64> {
+fn pow_find_sw(
+    state: &[u8; 32],
+    pow_bits: u32,
+    start: u64,
+    count: u64,
+    my_wave: usize,
+    best_wave: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<u64> {
+    use std::sync::atomic::Ordering;
     let mut blk = build_pow_block(state, pow_bits, start);
     for off in 0..count {
+        if (off & 255) == 0 {
+            if let Some(bw) = best_wave {
+                if my_wave >= bw.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
         let cand = start.wrapping_add(off);
         blk[37..45].copy_from_slice(&cand.to_le_bytes());
         let mut st = SHA256_STD_IV;
         sha256_compress_block_sw(&mut st, &blk);
         if st[0].leading_zeros() >= pow_bits {
+            if let Some(bw) = best_wave {
+                bw.fetch_min(my_wave, Ordering::Relaxed);
+            }
             return Some(cand);
         }
     }
     None
+}
+
+/// Hardware-accelerated single-block SHA-256 search for the smallest `cand` in
+/// `[start, start + count)` with `SHA-256(state || 0x03 || pow_bits_le || cand_le)`
+/// having at least `pow_bits` leading zero bits, with optional cross-wave atomic upper-bound cutoff.
+#[inline]
+pub(crate) fn sha256_pow_find_in_range_cutoff(
+    state: &[u8; 32],
+    pow_bits: u32,
+    start: u64,
+    count: u64,
+    my_wave: usize,
+    best_wave: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            return unsafe { pow_find_hw(state, pow_bits, start, count, my_wave, best_wave) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            return unsafe { pow_find_x86(state, pow_bits, start, count, my_wave, best_wave) };
+        }
+    }
+    pow_find_sw(state, pow_bits, start, count, my_wave, best_wave)
 }
 
 /// Hardware-accelerated single-block SHA-256 search for the smallest `cand` in
@@ -765,22 +997,7 @@ pub(crate) fn sha256_pow_find_in_range(
     start: u64,
     count: u64,
 ) -> Option<u64> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("sha2") {
-            return unsafe { pow_find_hw(state, pow_bits, start, count) };
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("sha")
-            && std::is_x86_feature_detected!("sse4.1")
-            && std::is_x86_feature_detected!("ssse3")
-        {
-            return unsafe { pow_find_x86(state, pow_bits, start, count) };
-        }
-    }
-    pow_find_sw(state, pow_bits, start, count)
+    sha256_pow_find_in_range_cutoff(state, pow_bits, start, count, 0, None)
 }
 
 /// Hardware-accelerated single-block leading-zero count for
@@ -1143,13 +1360,22 @@ mod tests {
                 let out = Sha256::digest(&buf);
                 let ref_lz = u32::from_be_bytes([out[0], out[1], out[2], out[3]]).leading_zeros();
                 assert_eq!(sha256_pow_leading_zeros(&state, pow_bits, nonce), ref_lz);
-                let sw_hit = pow_find_sw(&state, pow_bits, nonce, 1);
+                let sw_hit = pow_find_sw(&state, pow_bits, nonce, 1, 0, None);
                 let hw_hit = sha256_pow_find_in_range(&state, pow_bits, nonce, 1);
                 assert_eq!(hw_hit, sw_hit);
                 assert_eq!(hw_hit.is_some(), ref_lz >= pow_bits);
             }
         }
+        // Verify 4-way unrolled + tail path matches software reference bit-for-bit across offsets/lengths.
+        for start in [0u64, 1, 2, 3, 7, 255] {
+            for len in [4u64, 5, 6, 7, 64, 5000] {
+                let sw = pow_find_sw(&state, 10, start, len, 0, None);
+                let hw = sha256_pow_find_in_range(&state, 10, start, len);
+                assert_eq!(hw, sw, "4-way hw mismatch at start={start} len={len}");
+            }
+        }
         let found = sha256_pow_find_in_range(&state, 10, 0, 100_000).expect("should find 10-bit nonce");
+        assert_eq!(found, pow_find_sw(&state, 10, 0, 100_000, 0, None).unwrap());
         assert!(sha256_pow_leading_zeros(&state, 10, found) >= 10);
     }
 }

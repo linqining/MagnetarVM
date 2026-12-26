@@ -5,7 +5,7 @@
 //! allowing `#![no_std]` guest programs to verify secp256k1/P-256 ECDSA signatures and perform
 //! Ed25519 curve arithmetic with ~200x fewer RV64 cycles than software big-integer multiplication.
 
-use crate::precompile::uint256_modmul;
+use crate::precompile::{uint256_modmul, uint256_modmul_ref, uint256_modsqr_ref};
 
 /// 256-bit unsigned integer stored as 4 little-endian `u64` limbs.
 pub type U256 = [u64; 4];
@@ -125,6 +125,16 @@ fn u256_sub_borrow(a: U256, b: U256) -> (U256, bool) {
     ([r0, r1, r2, r3], b3a | b3b)
 }
 
+#[inline(always)]
+pub fn u256_add_no_carry(a: U256, b: U256) -> U256 {
+    u256_add_carry(a, b).0
+}
+
+#[inline(always)]
+pub fn u256_sub_borrow_pub(a: U256, b: U256) -> (U256, bool) {
+    u256_sub_borrow(a, b)
+}
+
 /// Reduce any 256-bit value modulo `m` (using `uint256_modmul(a, 1, m)` so it is exact in 1 call).
 #[inline]
 pub fn reduce_mod(a: U256, m: U256) -> U256 {
@@ -173,10 +183,22 @@ pub fn mul_mod(a: U256, b: U256, m: U256) -> U256 {
     uint256_modmul(a, b, m)
 }
 
+/// Zero-copy `(a * *b) mod *m` backed by `SYS_UINT256_MODMUL`.
+#[inline(always)]
+pub fn mul_mod_ref(a: U256, b: &U256, m: &U256) -> U256 {
+    uint256_modmul_ref(a, b, m)
+}
+
 /// `a^2 mod m` backed by `SYS_UINT256_MODMUL`.
 #[inline]
 pub fn sq_mod(a: U256, m: U256) -> U256 {
-    uint256_modmul(a, a, m)
+    uint256_modsqr_ref(a, &m)
+}
+
+/// Zero-copy `a^2 mod *m` backed by `SYS_UINT256_MODMUL` (`a0 == a1`).
+#[inline(always)]
+pub fn sq_mod_ref(a: U256, m: &U256) -> U256 {
+    uint256_modsqr_ref(a, m)
 }
 
 /// `base^exp mod m` via binary square-and-multiply backed by `SYS_UINT256_MODMUL`.
@@ -397,24 +419,36 @@ pub fn affine_double_hint(
     a_is_zero: bool,
     lambda: U256,
 ) -> Option<ShortWeierstrassAffine> {
+    affine_double_hint_ref(pt, &p, &a, a_is_zero, lambda)
+}
+
+#[inline]
+fn affine_double_hint_ref(
+    pt: &ShortWeierstrassAffine,
+    p: &U256,
+    a: &U256,
+    a_is_zero: bool,
+    lambda: U256,
+) -> Option<ShortWeierstrassAffine> {
     if pt.infinity || u256_is_zero(pt.y) {
         return Some(ShortWeierstrassAffine::IDENTITY);
     }
-    if !u256_lt(lambda, p) {
+    if !u256_lt(lambda, *p) {
         return None;
     }
-    let x2 = sq_mod(pt.x, p);
-    let mut num = add_mod(add_mod(x2, x2, p), x2, p);
+    let x2 = sq_mod_ref(pt.x, p);
+    let mut num = add_mod(add_mod(x2, x2, *p), x2, *p);
     if !a_is_zero {
-        num = add_mod(num, a, p);
+        num = add_mod(num, *a, *p);
     }
-    let den = add_mod(pt.y, pt.y, p);
-    if mul_mod(lambda, den, p) != num {
+    let den = add_mod(pt.y, pt.y, *p);
+    if mul_mod_ref(lambda, &den, p) != num {
         return None;
     }
-    let l2 = sq_mod(lambda, p);
-    let x3 = sub_mod(l2, add_mod(pt.x, pt.x, p), p);
-    let y3 = sub_mod(mul_mod(lambda, sub_mod(pt.x, x3, p), p), pt.y, p);
+    let l2 = sq_mod_ref(lambda, p);
+    let x3 = sub_mod(l2, add_mod(pt.x, pt.x, *p), *p);
+    let dx = sub_mod(pt.x, x3, *p);
+    let y3 = sub_mod(mul_mod_ref(lambda, &dx, p), pt.y, *p);
     Some(ShortWeierstrassAffine::new(x3, y3))
 }
 
@@ -429,6 +463,18 @@ pub fn affine_add_hint(
     a_is_zero: bool,
     next_slope: &mut (impl FnMut() -> U256 + ?Sized),
 ) -> Option<ShortWeierstrassAffine> {
+    affine_add_hint_ref(p1, p2, &p, &a, a_is_zero, next_slope)
+}
+
+#[inline]
+fn affine_add_hint_ref(
+    p1: &ShortWeierstrassAffine,
+    p2: &ShortWeierstrassAffine,
+    p: &U256,
+    a: &U256,
+    a_is_zero: bool,
+    next_slope: &mut (impl FnMut() -> U256 + ?Sized),
+) -> Option<ShortWeierstrassAffine> {
     if p1.infinity {
         return Some(*p2);
     }
@@ -438,24 +484,88 @@ pub fn affine_add_hint(
     if p1.x == p2.x {
         if p1.y == p2.y {
             let lambda = next_slope();
-            return affine_double_hint(p1, p, a, a_is_zero, lambda);
+            return affine_double_hint_ref(p1, p, a, a_is_zero, lambda);
         } else {
             return Some(ShortWeierstrassAffine::IDENTITY);
         }
     }
     let lambda = next_slope();
-    if !u256_lt(lambda, p) {
+    if !u256_lt(lambda, *p) {
         return None;
     }
-    let dx = sub_mod(p2.x, p1.x, p);
-    let dy = sub_mod(p2.y, p1.y, p);
-    if mul_mod(lambda, dx, p) != dy {
+    let dx = sub_mod(p2.x, p1.x, *p);
+    let dy = sub_mod(p2.y, p1.y, *p);
+    if mul_mod_ref(lambda, &dx, p) != dy {
         return None;
     }
-    let l2 = sq_mod(lambda, p);
-    let x3 = sub_mod(sub_mod(l2, p1.x, p), p2.x, p);
-    let y3 = sub_mod(mul_mod(lambda, sub_mod(p1.x, x3, p), p), p1.y, p);
+    let l2 = sq_mod_ref(lambda, p);
+    let x3 = sub_mod(sub_mod(l2, p1.x, *p), p2.x, *p);
+    let dx13 = sub_mod(p1.x, x3, *p);
+    let y3 = sub_mod(mul_mod_ref(lambda, &dx13, p), p1.y, *p);
     Some(ShortWeierstrassAffine::new(x3, y3))
+}
+
+/// Eisenträger–Lauter–Montgomery fused affine `2 * p1 + p2` (**5 modmuls** instead of `4 + 3 = 7`),
+/// omitting the intermediate ordinate `y_{p1 + p2}` via `(lambda_1 + lambda_2)(x_1 - x_3) == 2 y_1`.
+/// Handles all identity, doubling, and inverse point edge cases soundly.
+#[inline]
+fn affine_dbl_add_hint_ref(
+    p1: &ShortWeierstrassAffine,
+    p2: &ShortWeierstrassAffine,
+    p: &U256,
+    a: &U256,
+    a_is_zero: bool,
+    next_slope: &mut (impl FnMut() -> U256 + ?Sized),
+) -> Option<ShortWeierstrassAffine> {
+    if p1.infinity {
+        return Some(*p2);
+    }
+    if p2.infinity {
+        let s = next_slope();
+        return affine_double_hint_ref(p1, p, a, a_is_zero, s);
+    }
+    if p1.x == p2.x {
+        if p1.y == p2.y {
+            let s = next_slope();
+            let dbl = affine_double_hint_ref(p1, p, a, a_is_zero, s)?;
+            return affine_add_hint_ref(&dbl, p1, p, a, a_is_zero, next_slope);
+        } else {
+            // 2 * P + (-P) = P
+            return Some(*p1);
+        }
+    }
+    let lam1 = next_slope();
+    if !u256_lt(lam1, *p) {
+        return None;
+    }
+    let dx12 = sub_mod(p2.x, p1.x, *p);
+    let dy12 = sub_mod(p2.y, p1.y, *p);
+    if mul_mod_ref(lam1, &dx12, p) != dy12 {
+        return None;
+    }
+    let x3 = sub_mod(sub_mod(sq_mod_ref(lam1, p), p1.x, *p), p2.x, *p);
+    if x3 == p1.x {
+        // Since p2 != O and x1 != x2, x_{p1+p2} == x1 iff p1 + p2 = -p1 (or 2*p1 = O when y1 == 0).
+        return if u256_is_zero(p1.y) {
+            Some(*p2)
+        } else {
+            Some(ShortWeierstrassAffine::IDENTITY)
+        };
+    }
+    let lam2 = next_slope();
+    if !u256_lt(lam2, *p) {
+        return None;
+    }
+    let l12 = add_mod(lam1, lam2, *p);
+    let dx13 = sub_mod(p1.x, x3, *p);
+    let two_y1 = add_mod(p1.y, p1.y, *p);
+    if mul_mod_ref(l12, &dx13, p) != two_y1 {
+        return None;
+    }
+    let x4 = sub_mod(sub_mod(sq_mod_ref(lam2, p), p1.x, *p), x3, *p);
+    let dx14 = sub_mod(p1.x, x4, *p);
+    let y4 = sub_mod(mul_mod_ref(lam2, &dx14, p), p1.y, *p);
+    Some(ShortWeierstrassAffine::new(x4, y4))
 }
 
 /// Compute exact affine slope for doubling `pt` (host/hint-generator helper).
@@ -718,111 +828,529 @@ fn ecdsa_check_x_jac(pt: &ShortWeierstrassJacobian, r: U256, p: U256, n: U256) -
     false
 }
 
-/// Fast 4-bit windowed Shamir MSM `u1*G + u2*Q` in affine coordinates with verified slope hints.
-fn msm2_window4_affine_hint(
-    tg: &[ShortWeierstrassAffine; 16],
-    q: &ShortWeierstrassAffine,
-    u1: U256,
-    u2: U256,
-    p: U256,
-    a: U256,
-    a_is_zero: bool,
-    next_slope: &mut (impl FnMut() -> U256 + ?Sized),
-) -> Option<ShortWeierstrassAffine> {
-    let mut tq = [ShortWeierstrassAffine::IDENTITY; 16];
-    tq[1] = *q;
-    for i in 2..16 {
-        if (i & 1) == 0 {
-            let s = next_slope();
-            tq[i] = affine_double_hint(&tq[i / 2], p, a, a_is_zero, s)?;
-        } else {
-            tq[i] = affine_add_hint(&tq[i - 1], q, p, a, a_is_zero, next_slope)?;
-        }
-    }
-    let mut acc = ShortWeierstrassAffine::IDENTITY;
-    for w in (0..64).rev() {
-        if !acc.infinity {
-            for _ in 0..4 {
-                let s = next_slope();
-                acc = affine_double_hint(&acc, p, a, a_is_zero, s)?;
-            }
-        }
-        let d1 = ((u1[w >> 4] >> ((w & 15) * 4)) & 0xf) as usize;
-        let d2 = ((u2[w >> 4] >> ((w & 15) * 4)) & 0xf) as usize;
-        if d1 != 0 {
-            acc = affine_add_hint(&acc, &tg[d1], p, a, a_is_zero, next_slope)?;
-        }
-        if d2 != 0 {
-            acc = affine_add_hint(&acc, &tq[d2], p, a, a_is_zero, next_slope)?;
-        }
-    }
-    Some(acc)
+// ============================================================================
+// Exact 512-bit Signed Integer LLL Lattice Reducer & wNAF + `2P + Q` Engine
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct I512 {
+    neg: bool,
+    mag: [u64; 8],
 }
 
-/// Host/hint-generator counterpart of `msm2_window4_affine_hint`.
-#[allow(clippy::too_many_arguments)]
-fn gen_msm2_window4_slopes(
-    tg: &[ShortWeierstrassAffine; 16],
-    q: &ShortWeierstrassAffine,
-    u1: U256,
-    u2: U256,
-    p: U256,
-    a: U256,
-    a_is_zero: bool,
-    slopes: &mut alloc::vec::Vec<U256>,
-) {
-    let push_add = |p1: &ShortWeierstrassAffine,
-                    p2: &ShortWeierstrassAffine,
-                    sl: &mut alloc::vec::Vec<U256>|
-     -> ShortWeierstrassAffine {
-        if p1.infinity {
-            return *p2;
-        }
-        if p2.infinity {
-            return *p1;
-        }
-        if p1.x == p2.x {
-            if p1.y == p2.y {
-                let s = affine_double_slope(p1, p, a, a_is_zero);
-                sl.push(s);
-                affine_double_hint(p1, p, a, a_is_zero, s).unwrap()
-            } else {
-                ShortWeierstrassAffine::IDENTITY
-            }
-        } else {
-            let s = affine_add_slope(p1, p2, p);
-            sl.push(s);
-            affine_add_hint(p1, p2, p, a, a_is_zero, &mut || s).unwrap()
-        }
+impl I512 {
+    const ZERO: Self = Self {
+        neg: false,
+        mag: [0; 8],
     };
-    let mut tq = [ShortWeierstrassAffine::IDENTITY; 16];
-    tq[1] = *q;
-    for i in 2..16 {
-        if (i & 1) == 0 {
-            let s = affine_double_slope(&tq[i / 2], p, a, a_is_zero);
-            slopes.push(s);
-            tq[i] = affine_double_hint(&tq[i / 2], p, a, a_is_zero, s).unwrap();
-        } else {
-            tq[i] = push_add(&tq[i - 1], q, slopes);
+
+    #[inline]
+    fn from_u256(x: U256) -> Self {
+        Self {
+            neg: false,
+            mag: [x[0], x[1], x[2], x[3], 0, 0, 0, 0],
         }
     }
-    let mut acc = ShortWeierstrassAffine::IDENTITY;
-    for w in (0..64).rev() {
-        if !acc.infinity {
-            for _ in 0..4 {
-                let s = affine_double_slope(&acc, p, a, a_is_zero);
-                slopes.push(s);
-                acc = affine_double_hint(&acc, p, a, a_is_zero, s).unwrap();
+
+    #[inline]
+    fn from_i64(v: i64) -> Self {
+        if v == 0 {
+            Self::ZERO
+        } else if v < 0 {
+            Self {
+                neg: true,
+                mag: [v.wrapping_neg() as u64, 0, 0, 0, 0, 0, 0, 0],
+            }
+        } else {
+            Self {
+                neg: false,
+                mag: [v as u64, 0, 0, 0, 0, 0, 0, 0],
             }
         }
-        let d1 = ((u1[w >> 4] >> ((w & 15) * 4)) & 0xf) as usize;
-        let d2 = ((u2[w >> 4] >> ((w & 15) * 4)) & 0xf) as usize;
-        if d1 != 0 {
-            acc = push_add(&acc, &tg[d1], slopes);
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        (self.mag[0]
+            | self.mag[1]
+            | self.mag[2]
+            | self.mag[3]
+            | self.mag[4]
+            | self.mag[5]
+            | self.mag[6]
+            | self.mag[7])
+            == 0
+    }
+
+    #[inline]
+    fn mag_ge(a: &[u64; 8], b: &[u64; 8]) -> bool {
+        for i in (0..8).rev() {
+            if a[i] != b[i] {
+                return a[i] > b[i];
+            }
         }
-        if d2 != 0 {
-            acc = push_add(&acc, &tq[d2], slopes);
+        true
+    }
+
+    #[inline]
+    fn mag_add(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let mut c = 0u128;
+        for i in 0..8 {
+            let s = (a[i] as u128) + (b[i] as u128) + c;
+            out[i] = s as u64;
+            c = s >> 64;
         }
+        out
+    }
+
+    #[inline]
+    fn mag_sub(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let mut br = 0u128;
+        for i in 0..8 {
+            let ai = a[i] as u128;
+            let bi = (b[i] as u128) + br;
+            if ai >= bi {
+                out[i] = (ai - bi) as u64;
+                br = 0;
+            } else {
+                out[i] = ((1u128 << 64) + ai - bi) as u64;
+                br = 1;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        if self.is_zero() {
+            return rhs;
+        }
+        if rhs.is_zero() {
+            return self;
+        }
+        if self.neg == rhs.neg {
+            Self {
+                neg: self.neg,
+                mag: Self::mag_add(&self.mag, &rhs.mag),
+            }
+        } else if Self::mag_ge(&self.mag, &rhs.mag) {
+            let m = Self::mag_sub(&self.mag, &rhs.mag);
+            let mut r = Self {
+                neg: self.neg,
+                mag: m,
+            };
+            if r.is_zero() {
+                r.neg = false;
+            }
+            r
+        } else {
+            let m = Self::mag_sub(&rhs.mag, &self.mag);
+            let mut r = Self {
+                neg: rhs.neg,
+                mag: m,
+            };
+            if r.is_zero() {
+                r.neg = false;
+            }
+            r
+        }
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        let mut nr = rhs;
+        if !nr.is_zero() {
+            nr.neg = !nr.neg;
+        }
+        self.add(nr)
+    }
+
+    fn shl_mul_i64(self, q: i64, shift: u32) -> Self {
+        if self.is_zero() || q == 0 {
+            return Self::ZERO;
+        }
+        let q_neg = q < 0;
+        let q_abs = q.unsigned_abs() as u128;
+        let mut prod = [0u64; 8];
+        let mut carry = 0u128;
+        for i in 0..8 {
+            let v = (self.mag[i] as u128) * q_abs + carry;
+            prod[i] = v as u64;
+            carry = v >> 64;
+        }
+        let word_sh = (shift / 64) as usize;
+        let bit_sh = shift % 64;
+        let mut shifted = [0u64; 8];
+        if word_sh < 8 {
+            for i in word_sh..8 {
+                let mut w = prod[i - word_sh] << bit_sh;
+                if bit_sh > 0 && i > word_sh {
+                    w |= prod[i - word_sh - 1] >> (64 - bit_sh);
+                }
+                shifted[i] = w;
+            }
+        }
+        let mut out = Self {
+            neg: self.neg ^ q_neg,
+            mag: shifted,
+        };
+        if out.is_zero() {
+            out.neg = false;
+        }
+        out
+    }
+
+    #[inline]
+    fn to_f64(&self) -> f64 {
+        let mut hi_idx = None;
+        for i in (0..8).rev() {
+            if self.mag[i] != 0 {
+                hi_idx = Some(i);
+                break;
+            }
+        }
+        let Some(i) = hi_idx else {
+            return 0.0;
+        };
+        let scale_i = f64::from_bits((((i as i32) * 64 + 1023) as u64) << 52);
+        let mut val = (self.mag[i] as f64) * scale_i;
+        if i > 0 {
+            let scale_lo = f64::from_bits(((((i - 1) as i32) * 64 + 1023) as u64) << 52);
+            val += (self.mag[i - 1] as f64) * scale_lo;
+        }
+        if self.neg {
+            -val
+        } else {
+            val
+        }
+    }
+}
+
+#[inline]
+fn f64_abs_core(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff)
+}
+
+#[inline]
+fn f64_top_integer_step(mu: f64) -> (i64, u32) {
+    let bits = mu.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
+    if exp < -1 {
+        return (0, 0);
+    }
+    if exp <= 48 {
+        let a = f64::from_bits(bits & 0x7fff_ffff_ffff_ffff);
+        let mag = (a + 0.5) as i64;
+        return (if neg { -mag } else { mag }, 0);
+    }
+    let sig = ((bits & ((1u64 << 52) - 1)) | (1u64 << 52)) >> 8;
+    let shift = (exp - 44) as u32;
+    let q = sig as i64;
+    (if neg { -q } else { q }, shift)
+}
+
+fn compute_gs<const D: usize>(
+    basis: &[[I512; D]; D],
+    b_star: &mut [[f64; D]; D],
+    mu: &mut [[f64; D]; D],
+    b_norm: &mut [f64; D],
+    up_to: usize,
+) {
+    for i in 0..=up_to {
+        for c in 0..D {
+            b_star[i][c] = basis[i][c].to_f64();
+        }
+        for j in 0..i {
+            let mut dot = 0.0f64;
+            for c in 0..D {
+                dot += basis[i][c].to_f64() * b_star[j][c];
+            }
+            let m = if b_norm[j] > 0.0 { dot / b_norm[j] } else { 0.0 };
+            mu[i][j] = m;
+            for c in 0..D {
+                b_star[i][c] -= m * b_star[j][c];
+            }
+        }
+        let mut nrm = 0.0f64;
+        for c in 0..D {
+            nrm += b_star[i][c] * b_star[i][c];
+        }
+        b_norm[i] = nrm;
+    }
+}
+
+/// Exact-integer LLL basis reduction (`delta = 0.99`) using step-limited IEEE-754 Gram-Schmidt.
+/// Every row operation is applied in exact `I512` arithmetic so lattice membership is unconditional.
+fn lll_reduce<const D: usize>(basis: &mut [[I512; D]; D]) {
+    let mut b_star = [[0.0f64; D]; D];
+    let mut mu = [[0.0f64; D]; D];
+    let mut b_norm = [0.0f64; D];
+    compute_gs(basis, &mut b_star, &mut mu, &mut b_norm, D - 1);
+
+    let mut k = 1usize;
+    let mut iters = 0usize;
+    while k < D && iters < 1024 {
+        iters += 1;
+        for j in (0..k).rev() {
+            for _ in 0..8 {
+                if f64_abs_core(mu[k][j]) <= 0.501 {
+                    break;
+                }
+                let (q, sh) = f64_top_integer_step(mu[k][j]);
+                if q == 0 {
+                    break;
+                }
+                for c in 0..D {
+                    let sub_term = basis[j][c].shl_mul_i64(q, sh);
+                    basis[k][c] = basis[k][c].sub(sub_term);
+                }
+                compute_gs(basis, &mut b_star, &mut mu, &mut b_norm, k);
+            }
+        }
+        let m_prev = mu[k][k - 1];
+        if b_norm[k] >= (0.99 - m_prev * m_prev) * b_norm[k - 1] {
+            k += 1;
+        } else {
+            basis.swap(k, k - 1);
+            compute_gs(basis, &mut b_star, &mut mu, &mut b_norm, k);
+            if k > 1 {
+                k -= 1;
+            }
+        }
+    }
+}
+
+/// Fast `u128` width-`w` Non-Adjacent Form encoder using `trailing_zeros()` to skip zero runs.
+#[inline]
+fn encode_wnaf_u128<const MAX_BITS: usize>(mut k: u128, width: u32) -> ([i8; MAX_BITS], usize) {
+    let mut out = [0i8; MAX_BITS];
+    let mask = (1u128 << width) - 1;
+    let half = 1i64 << (width - 1);
+    let full = 1i64 << width;
+    let mut pos = 0usize;
+    let mut top = 0usize;
+    while k != 0 {
+        let tz = k.trailing_zeros() as usize;
+        pos += tz;
+        k >>= tz;
+        let rem = (k & mask) as i64;
+        let d = if rem >= half { rem - full } else { rem };
+        out[pos] = d as i8;
+        top = pos + 1;
+        if d > 0 {
+            k -= d as u128;
+        } else {
+            k += (-d) as u128;
+        }
+        k >>= width;
+        pos += width as usize;
+    }
+    (out, top)
+}
+
+/// Fast 192-bit (`[u64; 3]`) width-`w` Non-Adjacent Form encoder using `trailing_zeros()` to skip zero runs.
+#[inline]
+fn encode_wnaf_u192<const MAX_BITS: usize>(mut k: [u64; 3], width: u32) -> ([i8; MAX_BITS], usize) {
+    #[inline(always)]
+    fn shr_u192(a: [u64; 3], s: usize) -> [u64; 3] {
+        if s >= 192 {
+            [0, 0, 0]
+        } else if s >= 128 {
+            [a[2] >> (s - 128), 0, 0]
+        } else if s >= 64 {
+            let b = s - 64;
+            if b == 0 {
+                [a[1], a[2], 0]
+            } else {
+                [(a[1] >> b) | (a[2] << (64 - b)), a[2] >> b, 0]
+            }
+        } else if s == 0 {
+            a
+        } else {
+            [
+                (a[0] >> s) | (a[1] << (64 - s)),
+                (a[1] >> s) | (a[2] << (64 - s)),
+                a[2] >> s,
+            ]
+        }
+    }
+
+    let mut out = [0i8; MAX_BITS];
+    let mask = (1u64 << width) - 1;
+    let half = 1i64 << (width - 1);
+    let full = 1i64 << width;
+    let mut pos = 0usize;
+    let mut top = 0usize;
+    while (k[0] | k[1] | k[2]) != 0 {
+        let tz = if k[0] != 0 {
+            k[0].trailing_zeros() as usize
+        } else if k[1] != 0 {
+            64 + k[1].trailing_zeros() as usize
+        } else {
+            128 + k[2].trailing_zeros() as usize
+        };
+        pos += tz;
+        k = shr_u192(k, tz);
+        let rem = (k[0] & mask) as i64;
+        let d = if rem >= half { rem - full } else { rem };
+        out[pos] = d as i8;
+        top = pos + 1;
+        if d > 0 {
+            let (r0, b0) = k[0].overflowing_sub(d as u64);
+            let (r1, b1) = k[1].overflowing_sub(b0 as u64);
+            let r2 = k[2].wrapping_sub(b1 as u64);
+            k = [r0, r1, r2];
+        } else {
+            let (r0, c0) = k[0].overflowing_add((-d) as u64);
+            let (r1, c1) = k[1].overflowing_add(c0 as u64);
+            let r2 = k[2].wrapping_add(c1 as u64);
+            k = [r0, r1, r2];
+        }
+        k = shr_u192(k, width as usize);
+        pos += width as usize;
+    }
+    (out, top)
+}
+
+#[inline]
+fn affine_double_with_x2_hint_ref(
+    pt: &ShortWeierstrassAffine,
+    x2: U256,
+    p: &U256,
+    a: &U256,
+    a_is_zero: bool,
+    lambda: U256,
+) -> Option<ShortWeierstrassAffine> {
+    if pt.infinity || u256_is_zero(pt.y) {
+        return Some(ShortWeierstrassAffine::IDENTITY);
+    }
+    if !u256_lt(lambda, *p) {
+        return None;
+    }
+    let mut num = add_mod(add_mod(x2, x2, *p), x2, *p);
+    if !a_is_zero {
+        num = add_mod(num, *a, *p);
+    }
+    let den = add_mod(pt.y, pt.y, *p);
+    if mul_mod_ref(lambda, &den, p) != num {
+        return None;
+    }
+    let l2 = sq_mod_ref(lambda, p);
+    let x3 = sub_mod(l2, add_mod(pt.x, pt.x, *p), *p);
+    let dx = sub_mod(pt.x, x3, *p);
+    let y3 = sub_mod(mul_mod_ref(lambda, &dx, p), pt.y, *p);
+    Some(ShortWeierstrassAffine::new(x3, y3))
+}
+
+#[inline]
+fn push_affine_double_ref(
+    pt: &ShortWeierstrassAffine,
+    p: &U256,
+    a: &U256,
+    a_is_zero: bool,
+    slopes: &mut alloc::vec::Vec<U256>,
+) -> ShortWeierstrassAffine {
+    let s = affine_double_slope(pt, *p, *a, a_is_zero);
+    slopes.push(s);
+    affine_double_hint_ref(pt, p, a, a_is_zero, s).unwrap()
+}
+
+#[inline]
+fn push_affine_add_ref(
+    p1: &ShortWeierstrassAffine,
+    p2: &ShortWeierstrassAffine,
+    p: &U256,
+    a: &U256,
+    a_is_zero: bool,
+    slopes: &mut alloc::vec::Vec<U256>,
+) -> ShortWeierstrassAffine {
+    if p1.infinity {
+        return *p2;
+    }
+    if p2.infinity {
+        return *p1;
+    }
+    if p1.x == p2.x {
+        if p1.y == p2.y {
+            push_affine_double_ref(p1, p, a, a_is_zero, slopes)
+        } else {
+            ShortWeierstrassAffine::IDENTITY
+        }
+    } else {
+        let s = affine_add_slope(p1, p2, *p);
+        slopes.push(s);
+        affine_add_hint_ref(p1, p2, p, a, a_is_zero, &mut || s).unwrap()
+    }
+}
+
+#[inline]
+fn push_affine_dbl_add_ref(
+    p1: &ShortWeierstrassAffine,
+    p2: &ShortWeierstrassAffine,
+    p: &U256,
+    a: &U256,
+    a_is_zero: bool,
+    slopes: &mut alloc::vec::Vec<U256>,
+) -> ShortWeierstrassAffine {
+    if p1.infinity {
+        return *p2;
+    }
+    if p2.infinity {
+        return push_affine_double_ref(p1, p, a, a_is_zero, slopes);
+    }
+    if p1.x == p2.x {
+        if p1.y == p2.y {
+            let dbl = push_affine_double_ref(p1, p, a, a_is_zero, slopes);
+            return push_affine_add_ref(&dbl, p1, p, a, a_is_zero, slopes);
+        } else {
+            return *p1;
+        }
+    }
+    let lam1 = affine_add_slope(p1, p2, *p);
+    slopes.push(lam1);
+    let x3 = sub_mod(sub_mod(sq_mod_ref(lam1, p), p1.x, *p), p2.x, *p);
+    if x3 == p1.x {
+        return if u256_is_zero(p1.y) {
+            *p2
+        } else {
+            ShortWeierstrassAffine::IDENTITY
+        };
+    }
+    let dx13 = sub_mod(p1.x, x3, *p);
+    let two_y1 = add_mod(p1.y, p1.y, *p);
+    let inv_dx13 = gcd_inv_u256(dx13, *p).unwrap_or(U256_ZERO);
+    let lam2 = sub_mod(mul_mod_ref(two_y1, &inv_dx13, p), lam1, *p);
+    slopes.push(lam2);
+    let mut it = [lam1, lam2].into_iter();
+    affine_dbl_add_hint_ref(p1, p2, p, a, a_is_zero, &mut || it.next().unwrap()).unwrap()
+}
+
+#[inline]
+fn is_on_curve_x2_ref(
+    pt: &ShortWeierstrassAffine,
+    p: &U256,
+    a: &U256,
+    b: &U256,
+    a_is_zero: bool,
+) -> Option<U256> {
+    if pt.infinity || !u256_lt(pt.x, *p) || !u256_lt(pt.y, *p) {
+        return None;
+    }
+    let y2 = sq_mod_ref(pt.y, p);
+    let x2 = sq_mod_ref(pt.x, p);
+    let x3 = mul_mod_ref(x2, &pt.x, p);
+    let rhs = if a_is_zero {
+        add_mod(x3, *b, *p)
+    } else {
+        add_mod(add_mod(x3, mul_mod_ref(pt.x, a, p), *p), *b, *p)
+    };
+    if y2 == rhs {
+        Some(x2)
+    } else {
+        None
     }
 }
 
@@ -1095,29 +1623,120 @@ pub mod secp256k1 {
         (neg1, k1, neg2, k2)
     }
 
+    /// Pure-RV64IM Solinas multiplication modulo `P = 2^256 - 0x1_0000_03D1` (0 precompile calls).
+    #[inline]
+    pub fn mul_mod_k256_p_cpu(a: U256, b: U256) -> U256 {
+        const C_P: u128 = 0x1_0000_03D1;
+        let prod = u256_mul_wide(a, b);
+        let mut r = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let v = (prod[i] as u128) + (prod[4 + i] as u128) * C_P + carry;
+            r[i] = v as u64;
+            carry = v >> 64;
+        }
+        let mut c2 = carry * C_P;
+        let v0 = (r[0] as u128) + (c2 as u64 as u128);
+        r[0] = v0 as u64;
+        c2 = (c2 >> 64) + (v0 >> 64);
+        for item in r.iter_mut().skip(1) {
+            let vi = (*item as u128) + c2;
+            *item = vi as u64;
+            c2 = vi >> 64;
+        }
+        if c2 != 0 {
+            let (r2, _) = u256_add_carry(r, [0x1_0000_03D1, 0, 0, 0]);
+            r = r2;
+        }
+        if !u256_lt(r, P) {
+            let (r2, _) = u256_sub_borrow(r, P);
+            r = r2;
+        }
+        r
+    }
+
+    /// Pure-RV64IM Crandall/Solinas multiplication modulo `N = 2^256 - C_N` (0 precompile calls).
+    #[inline]
+    pub fn mul_mod_k256_n_cpu(a: U256, b: U256) -> U256 {
+        const C_N: U256 = [0x402D_A173_2FC9_BEBF, 0x4551_2319_50B7_5FC4, 1, 0];
+        let prod = u256_mul_wide(a, b);
+        let lo1 = [prod[0], prod[1], prod[2], prod[3], 0, 0, 0, 0];
+        let hi1 = [prod[4], prod[5], prod[6], prod[7]];
+        let p1 = u512_add(lo1, u256_mul_wide(hi1, C_N));
+        let lo2 = [p1[0], p1[1], p1[2], p1[3], 0, 0, 0, 0];
+        let hi2 = [p1[4], p1[5], p1[6], p1[7]];
+        let mut p2 = u512_add(lo2, u256_mul_wide(hi2, C_N));
+        while p2[4] != 0 {
+            let lo3 = [p2[0], p2[1], p2[2], p2[3], 0, 0, 0, 0];
+            let hi3 = [p2[4], 0, 0, 0];
+            p2 = u512_add(lo3, u256_mul_wide(hi3, C_N));
+        }
+        let mut r = [p2[0], p2[1], p2[2], p2[3]];
+        if !u256_lt(r, N) {
+            let (r2, _) = u256_sub_borrow(r, N);
+            r = r2;
+        }
+        r
+    }
+
     #[inline]
     pub fn glv_phi(pt: &AffinePoint) -> AffinePoint {
         if pt.infinity {
             *pt
         } else {
-            AffinePoint::new(mul_mod(GLV_BETA, pt.x, P), pt.y)
+            AffinePoint::new(mul_mod_ref(pt.x, &GLV_BETA_REF, &P_REF), pt.y)
         }
     }
 
-    #[inline]
-    fn get_2bit(k: U256, w: usize) -> usize {
-        let bit = w * 2;
-        if bit >= 128 {
-            (k[2] & 0x3) as usize
-        } else if bit >= 64 {
-            ((k[1] >> (bit - 64)) & 0x3) as usize
-        } else {
-            ((k[0] >> bit) & 0x3) as usize
-        }
-    }
+    static P_REF: U256 = P;
+    static N_REF: U256 = N;
+    static A_REF: U256 = A;
+    static B_REF: U256 = B;
+    static GLV_BETA_REF: U256 = GLV_BETA;
+    static GLV_LAMBDA_REF: U256 = GLV_LAMBDA;
+
+    /// Precomputed odd multiples `[1*G, 3*G, ..., 31*G]` (`w = 6` wNAF).
+    pub static TG_ODD_K256: [AffinePoint; 16] = [
+        ShortWeierstrassAffine::new([0x59F2815B16F81798, 0x029BFCDB2DCE28D9, 0x55A06295CE870B07, 0x79BE667EF9DCBBAC], [0x9C47D08FFB10D4B8, 0xFD17B448A6855419, 0x5DA4FBFC0E1108A8, 0x483ADA7726A3C465]),
+        ShortWeierstrassAffine::new([0x8601F113BCE036F9, 0xB531C845836F99B0, 0x49344F85F89D5229, 0xF9308A019258C310], [0x6CB9FD7584B8E672, 0x6500A99934C2231B, 0x0FE337E62A37F356, 0x388F7B0F632DE814]),
+        ShortWeierstrassAffine::new([0xCBA8D569B240EFE4, 0xE88B84BDDC619AB7, 0x55B4A7250A5C5128, 0x2F8BDE4D1A072093], [0xDCA87D3AA6AC62D6, 0xF788271BAB0D6840, 0xD4DBA9DDA6C9C426, 0xD8AC222636E5E3D6]),
+        ShortWeierstrassAffine::new([0xE92BDDEDCAC4F9BC, 0x3D419B7E0330E39C, 0xA398F365F2EA7A0E, 0x5CBDF0646E5DB4EA], [0xA5082628087264DA, 0xA813D0B813FDE7B5, 0xA3178D6D861A54DB, 0x6AEBCA40BA255960]),
+        ShortWeierstrassAffine::new([0xC35F110DFC27CCBE, 0xE09796974C57E714, 0x09AD178A9F559ABD, 0xACD484E2F0C7F653], [0x05CC262AC64F9C37, 0xADD888A4375F8E0F, 0x64380971763B61E9, 0xCC338921B0A7D9FD]),
+        ShortWeierstrassAffine::new([0xBBEC17895DA008CB, 0x5649980BE5C17891, 0x5EF4246B70C65AAC, 0x774AE7F858A9411E], [0x301D74C9C953C61B, 0x372DB1E2DFF9D6A8, 0x0243DD56D7B7B365, 0xD984A032EB6B5E19]),
+        ShortWeierstrassAffine::new([0xDEEDDF8F19405AA8, 0xB075FBC6610E58CD, 0xC7D1D205C3748651, 0xF28773C2D975288B], [0x29B5CB52DB03ED81, 0x3A1A06DA521FA91F, 0x758212EB65CDAF47, 0x0AB0902E8D880A89]),
+        ShortWeierstrassAffine::new([0x44ADBCF8E27E080E, 0x31E5946F3C85F79E, 0x5A465AE3095FF411, 0xD7924D4F7D43EA96], [0xC504DC9FF6A26B58, 0xEA40AF2BD896D3A5, 0x83842EC228CC6DEF, 0x581E2872A86C72A6]),
+        ShortWeierstrassAffine::new([0x66E4FAA04A2D4A34, 0xEB9898AE79B97687, 0xA420FEE807EACF21, 0xDEFDEA4CDB677750], [0xCFB199F69E56EB77, 0xCED1F4A04A95C0F6, 0xE997B0EAD2A93DAE, 0x4211AB0694635168]),
+        ShortWeierstrassAffine::new([0x7475656138385B6C, 0xF06ACFEBD7E86D27, 0x93EF5CFF444F4979, 0x2B4EA0A797A443D2], [0xB570C854E5C09B7A, 0x1A01F60C50269763, 0xB343083B5A1C8613, 0x85E89BC037945D93]),
+        ShortWeierstrassAffine::new([0x81340AEF25BE59D5, 0x1D9AD40271F81071, 0x4F93FA332CE33330, 0x352BBF4A4CDD1256], [0x67BD3D8BCF81998C, 0x4A1B3B2E71B1039C, 0xD59C18259DDA3E1F, 0x321EB4075348F534]),
+        ShortWeierstrassAffine::new([0xDC9CDADD4ECACC3F, 0xE42AB8DFEFF5FF29, 0x0230010559879124, 0x2FA2104D6B38D11B], [0x423BA76B532B7D67, 0x181D70ECFC882648, 0xB64569335BD5DD80, 0x02DE1068295DD865]),
+        ShortWeierstrassAffine::new([0x69CA0CD7F5453714, 0x263C3D84E09572E2, 0xAB21A9B066EDDA83, 0x9248279B09B4D68D], [0xE54A32CE97CB3402, 0x3FC0DE2A887912FF, 0x5D1AA71BDEA2B1FF, 0x73016F7BF234AADE]),
+        ShortWeierstrassAffine::new([0x7E996D443DEE8729, 0x2F570E144BF615C0, 0x8E70132FB0BEB752, 0xDAED4F2BE3A8BF27], [0xAB40E52290BE1C55, 0x3F83C230F3AFA726, 0xD4A1ACA87EF8D700, 0xA69DCE4A7D6C98E8]),
+        ShortWeierstrassAffine::new([0xE6A3B5E87D22E7DB, 0x11ECD9E9FDF281B0, 0x8ACF28D7CBB19F90, 0xC44D12C7065D812E], [0xA039063F0E0E6482, 0x0E106E861EDF61C5, 0x76C45926C982FDAC, 0x2119A460CE326CDC]),
+        ShortWeierstrassAffine::new([0xB61C65CBD269E6B4, 0x152B695336C28063, 0xC89A20CFDED60853, 0x6A245BF6DC698504], [0xFD5E6348100D8A82, 0x8B33BA48D0423B6E, 0x8B3F5126F16A24AD, 0xE022CF42C2BD4A70]),
+    ];
+
+    /// Precomputed odd multiples `[1*phi(G), 3*phi(G), ..., 31*phi(G)]` (`w = 6` wNAF).
+    pub static TG_PHI_ODD_K256: [AffinePoint; 16] = [
+        ShortWeierstrassAffine::new([0xA7BBA04400B88FCB, 0x872844067F15E98D, 0xAB0102B696902325, 0xBCACE2E99DA01887], [0x9C47D08FFB10D4B8, 0xFD17B448A6855419, 0x5DA4FBFC0E1108A8, 0x483ADA7726A3C465]),
+        ShortWeierstrassAffine::new([0xF7F0728C77206B2F, 0x8AF1E022C6DC8E1C, 0x8DCD8DCF2A28FA2F, 0xDF6EDF03731F9B4B], [0x6CB9FD7584B8E672, 0x6500A99934C2231B, 0x0FE337E62A37F356, 0x388F7B0F632DE814]),
+        ShortWeierstrassAffine::new([0x138C694695A83668, 0xA045693EE0D097CC, 0xF79F54FBCCB94671, 0x337B52E3ACDA49DF], [0xDCA87D3AA6AC62D6, 0xF788271BAB0D6840, 0xD4DBA9DDA6C9C426, 0xD8AC222636E5E3D6]),
+        ShortWeierstrassAffine::new([0x3BC4686E4E53BC94, 0x0D3B20E20FAF7AAA, 0xA4FEC4D1C095C06E, 0x13F26E754BEA0B77], [0xA5082628087264DA, 0xA813D0B813FDE7B5, 0xA3178D6D861A54DB, 0x6AEBCA40BA255960]),
+        ShortWeierstrassAffine::new([0x20CD912E65953A52, 0xB565CDF5EF6D44E1, 0x7B6558AFEC58AB20, 0x87B404037E44E819], [0x05CC262AC64F9C37, 0xADD888A4375F8E0F, 0x64380971763B61E9, 0xCC338921B0A7D9FD]),
+        ShortWeierstrassAffine::new([0xC5FF4334BB209CE7, 0x79859BB70B5FF620, 0x8D897C41BEBF1A26, 0x51F4D3D1171DAC1D], [0x301D74C9C953C61B, 0x372DB1E2DFF9D6A8, 0x0243DD56D7B7B365, 0xD984A032EB6B5E19]),
+        ShortWeierstrassAffine::new([0x60AAEE6A475FB678, 0x32907ED74A3D0562, 0x07046C4578FC783B, 0xF14D58374BB890A2], [0x29B5CB52DB03ED81, 0x3A1A06DA521FA91F, 0x758212EB65CDAF47, 0x0AB0902E8D880A89]),
+        ShortWeierstrassAffine::new([0x3AC0A40C71B1B3B4, 0x05CC3BC9C1C0A639, 0x0E1B4825512B6948, 0x805F1105F5F9454A], [0xC504DC9FF6A26B58, 0xEA40AF2BD896D3A5, 0x83842EC228CC6DEF, 0x581E2872A86C72A6]),
+        ShortWeierstrassAffine::new([0xC640B26AF6433CC9, 0x5CD58547A6754102, 0xDD08754CC8986867, 0xC2E95843A1F110E2], [0xCFB199F69E56EB77, 0xCED1F4A04A95C0F6, 0xE997B0EAD2A93DAE, 0x4211AB0694635168]),
+        ShortWeierstrassAffine::new([0x5D2EB9142ED76769, 0x57BAFB25D78EEB1C, 0x3272082DBFC45CC5, 0x54F51A8F5A6BB0F6], [0xB570C854E5C09B7A, 0x1A01F60C50269763, 0xB343083B5A1C8613, 0x85E89BC037945D93]),
+        ShortWeierstrassAffine::new([0x2FDEAAB069CBBC35, 0x592BC884809F2969, 0xA63D667A0A204325, 0x680EB70F9B7E452E], [0x67BD3D8BCF81998C, 0x4A1B3B2E71B1039C, 0xD59C18259DDA3E1F, 0x321EB4075348F534]),
+        ShortWeierstrassAffine::new([0xB6704DCE788930FC, 0x47C5360F34A09B26, 0xCFE162A03AED4DA4, 0xBAE0440B1659BC6E], [0x423BA76B532B7D67, 0x181D70ECFC882648, 0xB64569335BD5DD80, 0x02DE1068295DD865]),
+        ShortWeierstrassAffine::new([0x8D758E87EF3195BE, 0xE15B71F68400AA85, 0x1F7497E0301D395F, 0xF7554ECE5468C831], [0xE54A32CE97CB3402, 0x3FC0DE2A887912FF, 0x5D1AA71BDEA2B1FF, 0x73016F7BF234AADE]),
+        ShortWeierstrassAffine::new([0x837A2DFEF61B7229, 0x546322C61318A794, 0x1D6D435F1AC76911, 0x8CA980CFE497BE98], [0xAB40E52290BE1C55, 0x3F83C230F3AFA726, 0xD4A1ACA87EF8D700, 0xA69DCE4A7D6C98E8]),
+        ShortWeierstrassAffine::new([0xC5C56571D53BA020, 0x1B9C0525119BD70C, 0x188C807E0658F9EB, 0xE48590B373B31775], [0xA039063F0E0E6482, 0x0E106E861EDF61C5, 0x76C45926C982FDAC, 0x2119A460CE326CDC]),
+        ShortWeierstrassAffine::new([0x8F8022A6AFAC1B9B, 0x20BA50015945EB46, 0xE84D275183B19A3A, 0xE6034C74DAE527C2], [0xFD5E6348100D8A82, 0x8B33BA48D0423B6E, 0x8B3F5126F16A24AD, 0xE022CF42C2BD4A70]),
+    ];
 
     /// Precomputed `ja * G + jb * phi(G)` indexed by `ja | (jb << 2)`.
-    pub const TG_PP: [AffinePoint; 16] = [
+    pub static TG_PP: [AffinePoint; 16] = [
         ShortWeierstrassAffine::IDENTITY,
         ShortWeierstrassAffine::new([0x59F2815B16F81798, 0x029BFCDB2DCE28D9, 0x55A06295CE870B07, 0x79BE667EF9DCBBAC], [0x9C47D08FFB10D4B8, 0xFD17B448A6855419, 0x5DA4FBFC0E1108A8, 0x483ADA7726A3C465]),
         ShortWeierstrassAffine::new([0xABAC09B95C709EE5, 0x5C778E4B8CEF3CA7, 0x3045406E95C07CD8, 0xC6047F9441ED7D6D], [0x236431A950CFE52A, 0xF7F632653266D0E1, 0xA3C58419466CEAEE, 0x1AE168FEA63DC339]),
@@ -1137,7 +1756,7 @@ pub mod secp256k1 {
     ];
 
     /// Precomputed `ja * G - jb * phi(G)` indexed by `ja | (jb << 2)`.
-    pub const TG_PM: [AffinePoint; 16] = [
+    pub static TG_PM: [AffinePoint; 16] = [
         ShortWeierstrassAffine::IDENTITY,
         ShortWeierstrassAffine::new([0x59F2815B16F81798, 0x029BFCDB2DCE28D9, 0x55A06295CE870B07, 0x79BE667EF9DCBBAC], [0x9C47D08FFB10D4B8, 0xFD17B448A6855419, 0x5DA4FBFC0E1108A8, 0x483ADA7726A3C465]),
         ShortWeierstrassAffine::new([0xABAC09B95C709EE5, 0x5C778E4B8CEF3CA7, 0x3045406E95C07CD8, 0xC6047F9441ED7D6D], [0x236431A950CFE52A, 0xF7F632653266D0E1, 0xA3C58419466CEAEE, 0x1AE168FEA63DC339]),
@@ -1156,159 +1775,574 @@ pub mod secp256k1 {
         ShortWeierstrassAffine::new([0x5DF877F3E440D47F, 0xD8A36770D4D4A0F9, 0x9EBDB1C52E695561, 0x312F46731D933245], [0xE8B52E3A628D01F1, 0xE448D987896A6130, 0xF279CEB6510E7F57, 0x27FFF22A894BB1E5]),
     ];
 
-    fn msm2_glv_affine_hint(
-        q: &AffinePoint,
-        u1: U256,
-        u2: U256,
-        next_slope: &mut impl FnMut() -> U256,
-    ) -> Option<AffinePoint> {
-        let (n1, k1, n2, k2) = glv_split(u1);
-        let (n3, k3, n4, k4) = glv_split(u2);
-
-        let tg = if n1 == n2 { &TG_PP } else { &TG_PM };
-        let q1 = if n3 { q.neg(P) } else { *q };
-        let q2_base = glv_phi(q);
-        let q2 = if n4 { q2_base.neg(P) } else { q2_base };
-
-        let build_tbl = |b1: &AffinePoint, b2: &AffinePoint, ns: &mut dyn FnMut() -> U256| -> Option<[AffinePoint; 16]> {
-            let mut t = [AffinePoint::IDENTITY; 16];
-            t[1] = *b1;
-            let s = ns();
-            t[2] = affine_double_hint(b1, P, A, true, s)?;
-            t[3] = affine_add_hint(&t[2], b1, P, A, true, &mut *ns)?;
-            t[4] = *b2;
-            let s = ns();
-            t[8] = affine_double_hint(b2, P, A, true, s)?;
-            t[12] = affine_add_hint(&t[8], b2, P, A, true, &mut *ns)?;
-            for jb in 1..4 {
-                for ja in 1..4 {
-                    t[ja | (jb << 2)] = affine_add_hint(&t[ja], &t[jb << 2], P, A, true, &mut *ns)?;
-                }
-            }
-            Some(t)
-        };
-        let tq = build_tbl(&q1, &q2, next_slope)?;
-
-        let mut acc = AffinePoint::IDENTITY;
-        for w in (0..65).rev() {
-            if !acc.infinity {
-                for _ in 0..2 {
-                    let s = next_slope();
-                    acc = affine_double_hint(&acc, P, A, true, s)?;
-                }
-            }
-            let ig = get_2bit(k1, w) | (get_2bit(k2, w) << 2);
-            let iq = get_2bit(k3, w) | (get_2bit(k4, w) << 2);
-            if ig != 0 {
-                let pt_g = if n1 { tg[ig].neg(P) } else { tg[ig] };
-                acc = affine_add_hint(&acc, &pt_g, P, A, true, next_slope)?;
-            }
-            if iq != 0 {
-                acc = affine_add_hint(&acc, &tq[iq], P, A, true, next_slope)?;
-            }
+    #[inline]
+    fn encode_signed_112(v: &I512) -> Option<U256> {
+        if (v.mag[2] | v.mag[3] | v.mag[4] | v.mag[5] | v.mag[6] | v.mag[7]) != 0
+            || (v.mag[1] >> 48) != 0
+        {
+            return None;
         }
-        Some(acc)
+        Some([v.mag[0], v.mag[1], 0, u64::from(v.neg && !v.is_zero())])
     }
 
-    /// Generate exact affine slope hints (first entry = `s^-1 mod N`) for [`ecdsa_verify_prehashed_with_hints`].
+    #[inline]
+    fn decode_signed_112(raw: U256) -> Option<(bool, U256, U256)> {
+        if raw[2] != 0 || raw[3] > 1 || (raw[1] >> 48) != 0 {
+            return None;
+        }
+        let mag = [raw[0], raw[1], 0, 0];
+        let neg = raw[3] == 1;
+        if neg && u256_is_zero(mag) {
+            return None;
+        }
+        let mod_n = if neg { neg_mod(mag, N) } else { mag };
+        Some((neg, mag, mod_n))
+    }
+
+    #[inline]
+    fn u112_from_mag(m: U256) -> u128 {
+        (m[0] as u128) | ((m[1] as u128) << 64)
+    }
+
+    #[inline]
+    fn eff_k256_bit_cnt(da0: i8, da1: i8, db0: i8, db1: i8, dc0: i8, dc1: i8) -> usize {
+        let g_ops = if da0 != 0 && da1 != 0 && da0.unsigned_abs() <= 3 && da1.unsigned_abs() <= 3 {
+            1
+        } else {
+            usize::from(da0 != 0) + usize::from(da1 != 0)
+        };
+        g_ops
+            + usize::from(db0 != 0)
+            + usize::from(db1 != 0)
+            + usize::from(dc0 != 0)
+            + usize::from(dc1 != 0)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_k256_bit_ops(
+        da0: i8,
+        na0: bool,
+        da1: i8,
+        na1: bool,
+        db0: i8,
+        nb0: bool,
+        db1: i8,
+        nb1: bool,
+        dc0: i8,
+        nc0: bool,
+        dc1: i8,
+        nc1: bool,
+    ) -> ([(u8, u8, bool); 6], usize) {
+        let mut ops = [(0u8, 0u8, false); 6];
+        let mut cnt = 0usize;
+        if da0 != 0 && da1 != 0 && da0.unsigned_abs() <= 3 && da1.unsigned_abs() <= 3 {
+            let ja = da0.unsigned_abs();
+            let jb = da1.unsigned_abs();
+            let sa0 = (da0 < 0) ^ na0;
+            let sa1 = (da1 < 0) ^ na1;
+            let idx = ja | (jb << 2);
+            let sid = if sa0 == sa1 { 6 } else { 7 };
+            ops[cnt] = (sid, idx, sa0);
+            cnt += 1;
+            let mut push_d = |sid: u8, d: i8, sgn: bool| {
+                if d != 0 {
+                    let abs_d = d.unsigned_abs();
+                    let idx = if abs_d == 2 { 0x80 } else { abs_d >> 1 };
+                    ops[cnt] = (sid, idx, (d < 0) ^ sgn);
+                    cnt += 1;
+                }
+            };
+            push_d(2, db0, nb0);
+            push_d(3, db1, nb1);
+            push_d(4, dc0, nc0);
+            push_d(5, dc1, nc1);
+        } else {
+            let mut push_d = |sid: u8, d: i8, sgn: bool| {
+                if d != 0 {
+                    let abs_d = d.unsigned_abs();
+                    let idx = if abs_d == 2 { 0x80 } else { abs_d >> 1 };
+                    ops[cnt] = (sid, idx, (d < 0) ^ sgn);
+                    cnt += 1;
+                }
+            };
+            push_d(0, da0, na0);
+            push_d(1, da1, na1);
+            push_d(2, db0, nb0);
+            push_d(3, db1, nb1);
+            push_d(4, dc0, nc0);
+            push_d(5, dc1, nc1);
+        }
+        (ops, cnt)
+    }
+
+    #[inline]
+    fn plan_k256_schedule(
+        wa0: &mut [i8; 120],
+        wa1: &mut [i8; 120],
+        wb0: &mut [i8; 120],
+        wb1: &mut [i8; 120],
+        wc0: &mut [i8; 120],
+        wc1: &mut [i8; 120],
+        top: usize,
+    ) -> (usize, u8, bool, usize, u8, bool) {
+        let mut max_q = 0usize;
+        let mut mask_q = 0u8;
+        let mut phi_q2 = false;
+        let mut max_r = 0usize;
+        let mut mask_r = 0u8;
+        let mut phi_r2 = false;
+        for bit in 0..top {
+            if wb0[bit] != 0 {
+                let idx = (wb0[bit].unsigned_abs() as usize) >> 1;
+                if idx > max_q {
+                    max_q = idx;
+                }
+            }
+            if wb1[bit] != 0 {
+                let idx = (wb1[bit].unsigned_abs() as usize) >> 1;
+                if idx > max_q {
+                    max_q = idx;
+                }
+                mask_q |= 1u8 << idx;
+            }
+            if wc0[bit] != 0 {
+                let idx = (wc0[bit].unsigned_abs() as usize) >> 1;
+                if idx > max_r {
+                    max_r = idx;
+                }
+            }
+            if wc1[bit] != 0 {
+                let idx = (wc1[bit].unsigned_abs() as usize) >> 1;
+                if idx > max_r {
+                    max_r = idx;
+                }
+                mask_r |= 1u8 << idx;
+            }
+        }
+        // Slide colliding `±1` down 1 bit:
+        // 1) Zero-cost joint `TG_PP`/`TG_PM` merge slide into `bit - 1` (`-3` modmuls!).
+        // 2) Empty-slot slide into `bit - 1` (`-2` modmuls!).
+        for bit in (1..top.saturating_sub(1)).rev() {
+            if eff_k256_bit_cnt(wa0[bit], wa1[bit], wb0[bit], wb1[bit], wc0[bit], wc1[bit]) >= 2 {
+                if (wa0[bit] == 1 || wa0[bit] == -1)
+                    && (wa1[bit] == 0 || wa1[bit].unsigned_abs() > 3)
+                    && wa0[bit - 1] == 0
+                    && wa1[bit - 1] != 0
+                    && wa1[bit - 1].unsigned_abs() <= 3
+                {
+                    wa0[bit - 1] = wa0[bit] * 2;
+                    wa0[bit] = 0;
+                } else if (wa1[bit] == 1 || wa1[bit] == -1)
+                    && (wa0[bit] == 0 || wa0[bit].unsigned_abs() > 3)
+                    && wa1[bit - 1] == 0
+                    && wa0[bit - 1] != 0
+                    && wa0[bit - 1].unsigned_abs() <= 3
+                {
+                    wa1[bit - 1] = wa1[bit] * 2;
+                    wa1[bit] = 0;
+                }
+            }
+            let cnt = eff_k256_bit_cnt(wa0[bit], wa1[bit], wb0[bit], wb1[bit], wc0[bit], wc1[bit]);
+            if cnt < 2 {
+                continue;
+            }
+            let next_cnt = eff_k256_bit_cnt(
+                wa0[bit - 1],
+                wa1[bit - 1],
+                wb0[bit - 1],
+                wb1[bit - 1],
+                wc0[bit - 1],
+                wc1[bit - 1],
+            );
+            if next_cnt != 0 {
+                continue;
+            }
+            let g_merged = wa0[bit] != 0
+                && wa1[bit] != 0
+                && wa0[bit].unsigned_abs() <= 3
+                && wa1[bit].unsigned_abs() <= 3;
+            if g_merged && wa0[bit].unsigned_abs() == 1 && wa1[bit].unsigned_abs() == 1 {
+                wa0[bit - 1] = wa0[bit] * 2;
+                wa1[bit - 1] = wa1[bit] * 2;
+                wa0[bit] = 0;
+                wa1[bit] = 0;
+            } else if !g_merged && (wa0[bit] == 1 || wa0[bit] == -1) {
+                wa0[bit - 1] = wa0[bit] * 2;
+                wa0[bit] = 0;
+            } else if !g_merged && (wa1[bit] == 1 || wa1[bit] == -1) {
+                wa1[bit - 1] = wa1[bit] * 2;
+                wa1[bit] = 0;
+            } else if wb0[bit] == 1 || wb0[bit] == -1 {
+                wb0[bit - 1] = wb0[bit] * 2;
+                wb0[bit] = 0;
+            } else if wc0[bit] == 1 || wc0[bit] == -1 {
+                wc0[bit - 1] = wc0[bit] * 2;
+                wc0[bit] = 0;
+            } else if wb1[bit] == 1 || wb1[bit] == -1 {
+                wb1[bit - 1] = wb1[bit] * 2;
+                wb1[bit] = 0;
+                phi_q2 = true;
+            } else if wc1[bit] == 1 || wc1[bit] == -1 {
+                wc1[bit - 1] = wc1[bit] * 2;
+                wc1[bit] = 0;
+                phi_r2 = true;
+            }
+        }
+        (max_q, mask_q, phi_q2, max_r, mask_r, phi_r2)
+    }
+
+    /// Estimate exact modmul cost of a 6D GLV short vector `[c0, c1, a0, a1, b0, b1]`.
+    fn score_k256_vec(v: &[I512; 6], max_allowed_cost: usize) -> Option<usize> {
+        let mut enc = [U256_ZERO; 6];
+        for i in 0..6 {
+            enc[i] = encode_signed_112(&v[i])?;
+        }
+        let a0_m = [enc[2][0], enc[2][1], 0, 0];
+        let a1_m = [enc[3][0], enc[3][1], 0, 0];
+        let b0_m = [enc[4][0], enc[4][1], 0, 0];
+        let b1_m = [enc[5][0], enc[5][1], 0, 0];
+        let c0_m = [enc[0][0], enc[0][1], 0, 0];
+        let c1_m = [enc[1][0], enc[1][1], 0, 0];
+
+        let (mut wa0, ta0) = encode_wnaf_u128::<120>(u112_from_mag(a0_m), 6);
+        let (mut wa1, ta1) = encode_wnaf_u128::<120>(u112_from_mag(a1_m), 6);
+        let (mut wb0, tb0) = encode_wnaf_u128::<120>(u112_from_mag(b0_m), 4);
+        let (mut wb1, tb1) = encode_wnaf_u128::<120>(u112_from_mag(b1_m), 4);
+        let (mut wc0, tc0) = encode_wnaf_u128::<120>(u112_from_mag(c0_m), 4);
+        let (mut wc1, tc1) = encode_wnaf_u128::<120>(u112_from_mag(c1_m), 4);
+        let top = ta0.max(ta1).max(tb0).max(tb1).max(tc0).max(tc1);
+        if top == 0 || (top.saturating_sub(1) * 4 >= max_allowed_cost) {
+            return None;
+        }
+        let (max_q, mask_q, phi_q2, max_r, mask_r, phi_r2) = plan_k256_schedule(
+            &mut wa0, &mut wa1, &mut wb0, &mut wb1, &mut wc0, &mut wc1, top,
+        );
+        let mut cost = (3 + max_q * 3 + mask_q.count_ones() as usize + usize::from(phi_q2))
+            + (3 + max_r * 3 + mask_r.count_ones() as usize + usize::from(phi_r2));
+        let mut started = false;
+        for bit in (0..top).rev() {
+            let cnt = eff_k256_bit_cnt(wa0[bit], wa1[bit], wb0[bit], wb1[bit], wc0[bit], wc1[bit]);
+            if !started {
+                started = true;
+                cost += cnt.saturating_sub(1) * 3;
+            } else if cnt == 0 {
+                cost += 4;
+            } else {
+                cost += 5 + (cnt - 1) * 3;
+            }
+            if cost >= max_allowed_cost {
+                return None;
+            }
+        }
+        let (_, _, c0_n) = decode_signed_112(enc[0])?;
+        let (_, _, c1_n) = decode_signed_112(enc[1])?;
+        let nu = add_mod(c0_n, mul_mod_ref(c1_n, &GLV_LAMBDA_REF, &N_REF), N);
+        if u256_is_zero(nu) {
+            return None;
+        }
+        Some(cost)
+    }
+
+    #[inline]
+    fn i512_signed_u256(neg: bool, x: U256) -> I512 {
+        let mut r = I512::from_u256(x);
+        if !r.is_zero() {
+            r.neg = neg;
+        }
+        r
+    }
+
+    fn find_short_k256_scalars(u1: U256, u2: U256) -> [U256; 6] {
+        // Start from the GLV-pre-reduced 6x6 basis (det = N^2, all entries <= 129 bits!)
+        // so the remaining reduction down to ~84 bits spans only ~44 bits (well inside f64's 53-bit mantissa).
+        let (n1, k1, n2, k2) = glv_split(u1);
+        let (n3, k3, n4, k4) = glv_split(u2);
+        let lam_u1 = mul_mod_ref(u1, &GLV_LAMBDA_REF, &N_REF);
+        let lam_u2 = mul_mod_ref(u2, &GLV_LAMBDA_REF, &N_REF);
+        let (ln1, lk1, ln2, lk2) = glv_split(lam_u1);
+        let (ln3, lk3, ln4, lk4) = glv_split(lam_u2);
+
+        let z0 = I512::ZERO;
+        let one = I512::from_i64(1);
+        let a1 = I512::from_u256(GLV_A1);
+        let mb1 = i512_signed_u256(true, GLV_ABS_B1); // A1 - |B1| * LAMBDA == 0 (mod N)
+        let a2 = I512::from_u256(GLV_A2);
+        let pb2 = I512::from_u256(GLV_B2); // A2 + B2 * LAMBDA == N == 0 (mod N)
+
+        let mut basis: [[I512; 6]; 6] = [
+            [
+                one,
+                z0,
+                i512_signed_u256(n1, k1),
+                i512_signed_u256(n2, k2),
+                i512_signed_u256(n3, k3),
+                i512_signed_u256(n4, k4),
+            ],
+            [
+                z0,
+                one,
+                i512_signed_u256(ln1, lk1),
+                i512_signed_u256(ln2, lk2),
+                i512_signed_u256(ln3, lk3),
+                i512_signed_u256(ln4, lk4),
+            ],
+            [z0, z0, a1, mb1, z0, z0],
+            [z0, z0, a2, pb2, z0, z0],
+            [z0, z0, z0, z0, a1, mb1],
+            [z0, z0, z0, z0, a2, pb2],
+        ];
+        lll_reduce(&mut basis);
+
+        let mut best_cost = usize::MAX;
+        let mut best_vec = basis[0];
+        // Full 6D Voronoi cell search over `[-1, 0, 1]^6` (`364` projective sign patterns)
+        // followed by 3 rounds of greedy `±basis[i]` / `±2*basis[i]` local descent!
+        for idx in 1..729usize {
+            let mut rem = idx;
+            let mut coeffs = [0i64; 6];
+            let mut first_nz = 0i64;
+            for cf in &mut coeffs {
+                *cf = (rem % 3) as i64 - 1;
+                rem /= 3;
+                if first_nz == 0 && *cf != 0 {
+                    first_nz = *cf;
+                }
+            }
+            if first_nz < 0 {
+                continue;
+            }
+            let mut cand = [z0; 6];
+            for (bi, &cf) in coeffs.iter().enumerate() {
+                if cf == 1 {
+                    for d in 0..6 {
+                        cand[d] = cand[d].add(basis[bi][d]);
+                    }
+                } else if cf == -1 {
+                    for d in 0..6 {
+                        cand[d] = cand[d].sub(basis[bi][d]);
+                    }
+                }
+            }
+            if let Some(c) = score_k256_vec(&cand, best_cost) {
+                best_cost = c;
+                best_vec = cand;
+            }
+        }
+        for _ in 0..4 {
+            let cur = best_vec;
+            let prev_best = best_cost;
+            for bi in 0..6 {
+                for mult in [-2i64, -1, 1, 2] {
+                    let mut cand = cur;
+                    for d in 0..6 {
+                        cand[d] = cand[d].add(basis[bi][d].shl_mul_i64(mult, 0));
+                    }
+                    if let Some(c) = score_k256_vec(&cand, best_cost) {
+                        best_cost = c;
+                        best_vec = cand;
+                    }
+                }
+                for bj in (bi + 1)..6 {
+                    for s1 in [-1i64, 1] {
+                        for s2 in [-1i64, 1] {
+                            let mut cand = cur;
+                            for d in 0..6 {
+                                let delta = basis[bi][d]
+                                    .shl_mul_i64(s1, 0)
+                                    .add(basis[bj][d].shl_mul_i64(s2, 0));
+                                cand[d] = cand[d].add(delta);
+                            }
+                            if let Some(c) = score_k256_vec(&cand, best_cost) {
+                                best_cost = c;
+                                best_vec = cand;
+                            }
+                        }
+                    }
+                }
+            }
+            if best_cost == prev_best {
+                break;
+            }
+        }
+        let mut out = [U256_ZERO; 6];
+        for i in 0..6 {
+            out[i] = encode_signed_112(&best_vec[i]).expect("6D LLL short scalar exceeds 112 bits");
+        }
+        out
+    }
+
+    fn build_odd8_masked_and_phi_hint(
+        base: &AffinePoint,
+        base_x2: U256,
+        max_odd: usize,
+        phi_mask: u8,
+        need_phi_p2: bool,
+        next_slope: &mut impl FnMut() -> U256,
+    ) -> Option<(AffinePoint, AffinePoint, [AffinePoint; 4], [AffinePoint; 4])> {
+        let s2 = next_slope();
+        let p2 = affine_double_with_x2_hint_ref(base, base_x2, &P_REF, &A_REF, true, s2)?;
+        let phi_p2 = if need_phi_p2 {
+            glv_phi(&p2)
+        } else {
+            AffinePoint::IDENTITY
+        };
+        let mut odds = [AffinePoint::IDENTITY; 4];
+        odds[0] = *base;
+        for i in 1..=max_odd {
+            odds[i] = affine_add_hint_ref(&odds[i - 1], &p2, &P_REF, &A_REF, true, next_slope)?;
+        }
+        let mut phi_odds = [AffinePoint::IDENTITY; 4];
+        for i in 0..=max_odd {
+            if ((phi_mask >> i) & 1) != 0 {
+                phi_odds[i] = glv_phi(&odds[i]);
+            }
+        }
+        Some((p2, phi_p2, odds, phi_odds))
+    }
+
+    fn push_odd8_masked_and_phi(
+        base: &AffinePoint,
+        base_x2: U256,
+        max_odd: usize,
+        phi_mask: u8,
+        need_phi_p2: bool,
+        slopes: &mut alloc::vec::Vec<U256>,
+    ) -> (AffinePoint, AffinePoint, [AffinePoint; 4], [AffinePoint; 4]) {
+        let s2 = affine_double_slope(base, P, A, true);
+        slopes.push(s2);
+        let p2 = affine_double_with_x2_hint_ref(base, base_x2, &P_REF, &A_REF, true, s2).unwrap();
+        let phi_p2 = if need_phi_p2 {
+            glv_phi(&p2)
+        } else {
+            AffinePoint::IDENTITY
+        };
+        let mut odds = [AffinePoint::IDENTITY; 4];
+        odds[0] = *base;
+        for i in 1..=max_odd {
+            odds[i] = push_affine_add_ref(&odds[i - 1], &p2, &P_REF, &A_REF, true, slopes);
+        }
+        let mut phi_odds = [AffinePoint::IDENTITY; 4];
+        for i in 0..=max_odd {
+            if ((phi_mask >> i) & 1) != 0 {
+                phi_odds[i] = glv_phi(&odds[i]);
+            }
+        }
+        (p2, phi_p2, odds, phi_odds)
+    }
+
+    /// Generate exact affine hints (`R.x, R.y`, 6D GLV-LLL ~84-bit scalars, and `2P + Q` slopes)
+    /// for [`ecdsa_verify_prehashed_with_hints`] (`< 512` modmuls -> `2^9` coprocessor rows!).
     pub fn generate_ecdsa_slope_hints(
         msg_hash: &[u8; 32],
         r_bytes: &[u8; 32],
         s_bytes: &[u8; 32],
         pubkey: &AffinePoint,
     ) -> alloc::vec::Vec<U256> {
-        let mut slopes = alloc::vec::Vec::with_capacity(280);
+        let mut slopes = alloc::vec::Vec::with_capacity(200);
         let r = from_be_bytes(r_bytes);
         let s = from_be_bytes(s_bytes);
-        if pubkey.infinity || !pubkey.is_on_curve(P, A, B) || u256_is_zero(r) || !u256_lt(r, N) || u256_is_zero(s) || !u256_lt(s, N) {
+        let Some(qx2) = is_on_curve_x2_ref(pubkey, &P_REF, &A_REF, &B_REF, true) else {
+            return slopes;
+        };
+        if u256_is_zero(r) || !u256_lt(r, N) || u256_is_zero(s) || !u256_lt(s, N) {
             return slopes;
         }
         let z = reduce_mod(from_be_bytes(msg_hash), N);
-        let w = match inv_mod_prime(s, N) {
-            Some(w) => w,
-            None => return slopes,
+        let Some(w) = inv_mod_prime(s, N) else {
+            return slopes;
         };
-        slopes.push(w);
-        let u1 = mul_mod(z, w, N);
-        let u2 = mul_mod(r, w, N);
-        let (n1, k1, n2, k2) = glv_split(u1);
-        let (n3, k3, n4, k4) = glv_split(u2);
-        let tg = if n1 == n2 { &TG_PP } else { &TG_PM };
-        let q1 = if n3 { pubkey.neg(P) } else { *pubkey };
-        let q2_base = glv_phi(pubkey);
-        let q2 = if n4 { q2_base.neg(P) } else { q2_base };
+        let u1 = mul_mod_ref(z, &w, &N_REF);
+        let u2 = mul_mod_ref(r, &w, &N_REF);
+        let r_pt = msm2_window4_jac(&generator(), pubkey, u1, u2, P, A, true, false).to_affine(P);
+        let Some(rx2) = is_on_curve_x2_ref(&r_pt, &P_REF, &A_REF, &B_REF, true) else {
+            return slopes;
+        };
+        if reduce_mod(r_pt.x, N) != r {
+            return slopes;
+        }
+        let sc = find_short_k256_scalars(u1, u2);
+        slopes.push(r_pt.x);
+        slopes.push(r_pt.y);
+        slopes.extend_from_slice(&sc);
 
-        let push_add = |p1: &AffinePoint,
-                        p2: &AffinePoint,
-                        sl: &mut alloc::vec::Vec<U256>|
-         -> AffinePoint {
-            if p1.infinity {
-                return *p2;
-            }
-            if p2.infinity {
-                return *p1;
-            }
-            if p1.x == p2.x {
-                if p1.y == p2.y {
-                    let s = affine_double_slope(p1, P, A, true);
-                    sl.push(s);
-                    affine_double_hint(p1, P, A, true, s).unwrap()
-                } else {
-                    AffinePoint::IDENTITY
-                }
-            } else {
-                let s = affine_add_slope(p1, p2, P);
-                sl.push(s);
-                affine_add_hint(p1, p2, P, A, true, &mut || s).unwrap()
-            }
-        };
-        let build_tbl = |b1: &AffinePoint,
-                         b2: &AffinePoint,
-                         sl: &mut alloc::vec::Vec<U256>|
-         -> [AffinePoint; 16] {
-            let mut t = [AffinePoint::IDENTITY; 16];
-            t[1] = *b1;
-            let s = affine_double_slope(b1, P, A, true);
-            sl.push(s);
-            t[2] = affine_double_hint(b1, P, A, true, s).unwrap();
-            t[3] = push_add(&t[2], b1, sl);
-            t[4] = *b2;
-            let s = affine_double_slope(b2, P, A, true);
-            sl.push(s);
-            t[8] = affine_double_hint(b2, P, A, true, s).unwrap();
-            t[12] = push_add(&t[8], b2, sl);
-            for jb in 1..4 {
-                for ja in 1..4 {
-                    t[ja | (jb << 2)] = push_add(&t[ja], &t[jb << 2], sl);
-                }
-            }
-            t
-        };
-        let tq = build_tbl(&q1, &q2, &mut slopes);
+        let (nc0, mc0, _) = decode_signed_112(sc[0]).unwrap();
+        let (nc1, mc1, _) = decode_signed_112(sc[1]).unwrap();
+        let (na0, ma0, _) = decode_signed_112(sc[2]).unwrap();
+        let (na1, ma1, _) = decode_signed_112(sc[3]).unwrap();
+        let (nb0, mb0, _) = decode_signed_112(sc[4]).unwrap();
+        let (nb1, mb1, _) = decode_signed_112(sc[5]).unwrap();
+
+        let (mut wa0, ta0) = encode_wnaf_u128::<120>(u112_from_mag(ma0), 6);
+        let (mut wa1, ta1) = encode_wnaf_u128::<120>(u112_from_mag(ma1), 6);
+        let (mut wb0, tb0) = encode_wnaf_u128::<120>(u112_from_mag(mb0), 4);
+        let (mut wb1, tb1) = encode_wnaf_u128::<120>(u112_from_mag(mb1), 4);
+        let (mut wc0, tc0) = encode_wnaf_u128::<120>(u112_from_mag(mc0), 4);
+        let (mut wc1, tc1) = encode_wnaf_u128::<120>(u112_from_mag(mc1), 4);
+        let top = ta0.max(ta1).max(tb0).max(tb1).max(tc0).max(tc1);
+        let (max_q, mask_q, phi_q2, max_r, mask_r, phi_r2) = plan_k256_schedule(
+            &mut wa0, &mut wa1, &mut wb0, &mut wb1, &mut wc0, &mut wc1, top,
+        );
+
+        let neg_r = r_pt.neg(P);
+        let (q2, phi_q2_pt, tq, tq_phi) =
+            push_odd8_masked_and_phi(pubkey, qx2, max_q, mask_q, phi_q2, &mut slopes);
+        let (r2, phi_r2_pt, tr, tr_phi) =
+            push_odd8_masked_and_phi(&neg_r, rx2, max_r, mask_r, phi_r2, &mut slopes);
 
         let mut acc = AffinePoint::IDENTITY;
-        for w in (0..65).rev() {
-            if !acc.infinity {
-                for _ in 0..2 {
-                    let s = affine_double_slope(&acc, P, A, true);
-                    slopes.push(s);
-                    acc = affine_double_hint(&acc, P, A, true, s).unwrap();
+        for bit in (0..top).rev() {
+            let (ops, cnt) = collect_k256_bit_ops(
+                wa0[bit], na0, wa1[bit], na1, wb0[bit], nb0, wb1[bit], nb1, wc0[bit], nc0,
+                wc1[bit], nc1,
+            );
+
+            let lookup_pt = |(sid, idx, neg): (u8, u8, bool)| -> AffinePoint {
+                let base = match (sid, idx) {
+                    (0, 0x80) => TG_PP[2],
+                    (0, i) => TG_ODD_K256[i as usize],
+                    (1, 0x80) => TG_PP[8],
+                    (1, i) => TG_PHI_ODD_K256[i as usize],
+                    (2, 0x80) => q2,
+                    (2, i) => tq[i as usize],
+                    (3, 0x80) => phi_q2_pt,
+                    (3, i) => tq_phi[i as usize],
+                    (4, 0x80) => r2,
+                    (4, i) => tr[i as usize],
+                    (5, 0x80) => phi_r2_pt,
+                    (5, i) => tr_phi[i as usize],
+                    (6, i) => TG_PP[i as usize],
+                    (_, i) => TG_PM[i as usize],
+                };
+                if neg {
+                    base.neg(P)
+                } else {
+                    base
+                }
+            };
+
+            if acc.infinity {
+                for &op in ops.iter().take(cnt) {
+                    let pt = lookup_pt(op);
+                    acc = push_affine_add_ref(&acc, &pt, &P_REF, &A_REF, true, &mut slopes);
+                }
+            } else if cnt == 0 {
+                acc = push_affine_double_ref(&acc, &P_REF, &A_REF, true, &mut slopes);
+            } else {
+                let pt0 = lookup_pt(ops[0]);
+                acc = push_affine_dbl_add_ref(&acc, &pt0, &P_REF, &A_REF, true, &mut slopes);
+                for &op in ops.iter().take(cnt).skip(1) {
+                    let pt = lookup_pt(op);
+                    acc = push_affine_add_ref(&acc, &pt, &P_REF, &A_REF, true, &mut slopes);
                 }
             }
-            let ig = get_2bit(k1, w) | (get_2bit(k2, w) << 2);
-            let iq = get_2bit(k3, w) | (get_2bit(k4, w) << 2);
-            if ig != 0 {
-                let pt_g = if n1 { tg[ig].neg(P) } else { tg[ig] };
-                acc = push_add(&acc, &pt_g, &mut slopes);
-            }
-            if iq != 0 {
-                acc = push_add(&acc, &tq[iq], &mut slopes);
-            }
         }
+        debug_assert!(acc.infinity, "secp256k1 6D LLL MSM must sum to identity");
         slopes
     }
 
-    /// Ultra-fast sound ECDSA verification using prover-supplied `s^-1` + affine slopes (`~920` modmuls).
+    /// Ultra-fast sound ECDSA verification using 6D GLV-LLL ~84-bit scalars + fused `2P + Q`
+    /// affine slopes (`< 512` modmuls, unconditionally verified in-guest).
     ///
     /// Note: Matches SEC1 / FIPS 186-4 and accepts both `(r, s)` and `(r, N - s)`.
     /// Protocols requiring non-malleable signatures (e.g., Ethereum EIP-2) must enforce `s <= N / 2`.
@@ -1319,29 +2353,146 @@ pub mod secp256k1 {
         pubkey: &AffinePoint,
         next_slope: &mut impl FnMut() -> U256,
     ) -> bool {
-        if pubkey.infinity || !pubkey.is_on_curve(P, A, B) {
+        let Some(qx2) = is_on_curve_x2_ref(pubkey, &P_REF, &A_REF, &B_REF, true) else {
             return false;
-        }
+        };
         let r = from_be_bytes(r_bytes);
         let s = from_be_bytes(s_bytes);
         if u256_is_zero(r) || !u256_lt(r, N) || u256_is_zero(s) || !u256_lt(s, N) {
             return false;
         }
-        let z = reduce_mod(from_be_bytes(msg_hash), N);
-        let w = next_slope();
-        if u256_is_zero(w) || !u256_lt(w, N) || mul_mod(s, w, N) != U256_ONE {
+        let rx = next_slope();
+        let ry = next_slope();
+        let r_pt = AffinePoint::new(rx, ry);
+        let Some(rx2) = is_on_curve_x2_ref(&r_pt, &P_REF, &A_REF, &B_REF, true) else {
             return false;
-        }
-        let u1 = mul_mod(z, w, N);
-        let u2 = mul_mod(r, w, N);
-        let pt = match msm2_glv_affine_hint(pubkey, u1, u2, next_slope) {
-            Some(pt) => pt,
-            None => return false,
         };
-        if pt.infinity {
+        if reduce_mod(rx, N) != r {
             return false;
         }
-        reduce_mod(pt.x, N) == r
+        let (Some((nc0, mc0, c0_n)), Some((nc1, mc1, c1_n))) =
+            (decode_signed_112(next_slope()), decode_signed_112(next_slope()))
+        else {
+            return false;
+        };
+        let (Some((na0, ma0, a0_n)), Some((na1, ma1, a1_n))) =
+            (decode_signed_112(next_slope()), decode_signed_112(next_slope()))
+        else {
+            return false;
+        };
+        let (Some((nb0, mb0, b0_n)), Some((nb1, mb1, b1_n))) =
+            (decode_signed_112(next_slope()), decode_signed_112(next_slope()))
+        else {
+            return false;
+        };
+
+        let nu = add_mod(c0_n, mul_mod_k256_n_cpu(c1_n, GLV_LAMBDA), N);
+        if u256_is_zero(nu) {
+            return false;
+        }
+        let z = reduce_mod(from_be_bytes(msg_hash), N);
+        let a_comb = add_mod(a0_n, mul_mod_k256_n_cpu(a1_n, GLV_LAMBDA), N);
+        if mul_mod_k256_n_cpu(a_comb, s) != mul_mod_k256_n_cpu(nu, z) {
+            return false;
+        }
+        let b_comb = add_mod(b0_n, mul_mod_k256_n_cpu(b1_n, GLV_LAMBDA), N);
+        if mul_mod_k256_n_cpu(b_comb, s) != mul_mod_k256_n_cpu(nu, r) {
+            return false;
+        }
+
+        let (mut wa0, ta0) = encode_wnaf_u128::<120>(u112_from_mag(ma0), 6);
+        let (mut wa1, ta1) = encode_wnaf_u128::<120>(u112_from_mag(ma1), 6);
+        let (mut wb0, tb0) = encode_wnaf_u128::<120>(u112_from_mag(mb0), 4);
+        let (mut wb1, tb1) = encode_wnaf_u128::<120>(u112_from_mag(mb1), 4);
+        let (mut wc0, tc0) = encode_wnaf_u128::<120>(u112_from_mag(mc0), 4);
+        let (mut wc1, tc1) = encode_wnaf_u128::<120>(u112_from_mag(mc1), 4);
+        let top = ta0.max(ta1).max(tb0).max(tb1).max(tc0).max(tc1);
+        if top == 0 {
+            return false;
+        }
+        let (max_q, mask_q, phi_q2, max_r, mask_r, phi_r2) = plan_k256_schedule(
+            &mut wa0, &mut wa1, &mut wb0, &mut wb1, &mut wc0, &mut wc1, top,
+        );
+
+        let neg_r = r_pt.neg(P);
+        let Some((q2, phi_q2_pt, tq, tq_phi)) =
+            build_odd8_masked_and_phi_hint(pubkey, qx2, max_q, mask_q, phi_q2, next_slope)
+        else {
+            return false;
+        };
+        let Some((r2, phi_r2_pt, tr, tr_phi)) =
+            build_odd8_masked_and_phi_hint(&neg_r, rx2, max_r, mask_r, phi_r2, next_slope)
+        else {
+            return false;
+        };
+
+        let mut acc = AffinePoint::IDENTITY;
+        for bit in (0..top).rev() {
+            let (ops, cnt) = collect_k256_bit_ops(
+                wa0[bit], na0, wa1[bit], na1, wb0[bit], nb0, wb1[bit], nb1, wc0[bit], nc0,
+                wc1[bit], nc1,
+            );
+
+            let lookup_pt = |(sid, idx, neg): (u8, u8, bool)| -> AffinePoint {
+                let base = match (sid, idx) {
+                    (0, 0x80) => TG_PP[2],
+                    (0, i) => TG_ODD_K256[i as usize],
+                    (1, 0x80) => TG_PP[8],
+                    (1, i) => TG_PHI_ODD_K256[i as usize],
+                    (2, 0x80) => q2,
+                    (2, i) => tq[i as usize],
+                    (3, 0x80) => phi_q2_pt,
+                    (3, i) => tq_phi[i as usize],
+                    (4, 0x80) => r2,
+                    (4, i) => tr[i as usize],
+                    (5, 0x80) => phi_r2_pt,
+                    (5, i) => tr_phi[i as usize],
+                    (6, i) => TG_PP[i as usize],
+                    (_, i) => TG_PM[i as usize],
+                };
+                if neg {
+                    base.neg(P)
+                } else {
+                    base
+                }
+            };
+
+            if acc.infinity {
+                for &op in ops.iter().take(cnt) {
+                    let pt = lookup_pt(op);
+                    let Some(next_acc) =
+                        affine_add_hint_ref(&acc, &pt, &P_REF, &A_REF, true, next_slope)
+                    else {
+                        return false;
+                    };
+                    acc = next_acc;
+                }
+            } else if cnt == 0 {
+                let s_dbl = next_slope();
+                let Some(next_acc) = affine_double_hint_ref(&acc, &P_REF, &A_REF, true, s_dbl) else {
+                    return false;
+                };
+                acc = next_acc;
+            } else {
+                let pt0 = lookup_pt(ops[0]);
+                let Some(mut next_acc) =
+                    affine_dbl_add_hint_ref(&acc, &pt0, &P_REF, &A_REF, true, next_slope)
+                else {
+                    return false;
+                };
+                for &op in ops.iter().take(cnt).skip(1) {
+                    let pt = lookup_pt(op);
+                    let Some(added) =
+                        affine_add_hint_ref(&next_acc, &pt, &P_REF, &A_REF, true, next_slope)
+                    else {
+                        return false;
+                    };
+                    next_acc = added;
+                }
+                acc = next_acc;
+            }
+        }
+        acc.infinity
     }
 
     #[inline]
@@ -1422,7 +2573,7 @@ pub mod p256 {
     }
 
     /// Precomputed `i * G` table for `i in 0..16`.
-    pub const TG_P256: [AffinePoint; 16] = [
+    pub static TG_P256: [AffinePoint; 16] = [
         ShortWeierstrassAffine::IDENTITY,
         ShortWeierstrassAffine::new([0xF4A13945D898C296, 0x77037D812DEB33A0, 0xF8BCE6E563A440F2, 0x6B17D1F2E12C4247], [0xCBB6406837BF51F5, 0x2BCE33576B315ECE, 0x8EE7EB4A7C0F9E16, 0x4FE342E2FE1A7F9B]),
         ShortWeierstrassAffine::new([0xA60B48FC47669978, 0xC08969E277F21B35, 0x8A52380304B51AC3, 0x7CF27B188D034F7E], [0x9E04B79D227873D1, 0xBA7DADE63CE98229, 0x293D9AC69F7430DB, 0x07775510DB8ED040]),
@@ -1441,32 +2592,264 @@ pub mod p256 {
         ShortWeierstrassAffine::new([0x63668C63E59B9D5F, 0xAE03AF92DE3A0EF1, 0xADFB378999888265, 0xF0454DC6971ABAE7], [0x47E59CDE0D034F36, 0x2A3B21CE75B5FA3F, 0x4E6594E51F9643E6, 0xB5B93EE3592E2D1F]),
     ];
 
-    /// Generate exact affine slope hints (first entry = `s^-1 mod N`) for [`ecdsa_verify_prehashed_with_hints`].
+    static P_REF: U256 = P;
+    static N_REF: U256 = N;
+    static A_REF: U256 = A;
+    static B_REF: U256 = B;
+
+    /// Precomputed odd multiples `[1*G, 3*G, ..., 31*G]` (`w = 6` wNAF).
+    pub static TG_ODD_P256: [AffinePoint; 16] = [
+        ShortWeierstrassAffine::new([0xF4A13945D898C296, 0x77037D812DEB33A0, 0xF8BCE6E563A440F2, 0x6B17D1F2E12C4247], [0xCBB6406837BF51F5, 0x2BCE33576B315ECE, 0x8EE7EB4A7C0F9E16, 0x4FE342E2FE1A7F9B]),
+        ShortWeierstrassAffine::new([0xFB41661BC6E7FD6C, 0xE6C6B721EFADA985, 0xC8F7EF951D4BF165, 0x5ECBE4D1A6330A44], [0x9A79B127A27D5032, 0xD82AB036384FB83D, 0x374B06CE1A64A2EC, 0x8734640C4998FF7E]),
+        ShortWeierstrassAffine::new([0x21554A0DC3D033ED, 0xEF8C82FD1F5BE524, 0xD784C85608668FDF, 0x51590B7A515140D2], [0xD1D0BB44FDA16DA4, 0x0D012F00D4D80888, 0x8AE1BF36BF8A7926, 0xE0C17DA8904A727D]),
+        ShortWeierstrassAffine::new([0x300628703187B2A3, 0x7EF9F8B8A80FEF5B, 0x25BB30667C01FB60, 0x8E533B6FA0BF7B46], [0xC55E1A86C1F400B4, 0x53C73633CB041B21, 0x6D069F83A6F59000, 0x73EB1DBDE0331836]),
+        ShortWeierstrassAffine::new([0xD79E8A4B90949EE0, 0x9E0ACB8C2C6DF8B3, 0x878938D51D71F872, 0xEA68D7B6FEDF0B71], [0xE85A224A4DD048FA, 0x4D714FEAA4DE823F, 0x87014A964A8EA0C8, 0x2A2744C972C9FCE7]),
+        ShortWeierstrassAffine::new([0x433391D374BC21D1, 0x16742ED0255048BF, 0x0638379DB0C21CDA, 0x3ED113B7883B4C59], [0xE2F8EEFCE82A3740, 0x090D04DA5E9889DA, 0x24C843AFA4F4C68A, 0x9099209ACCC4C8A2]),
+        ShortWeierstrassAffine::new([0x98E15D9D46072C01, 0x792E284B65EAD58A, 0x61805DF2D85EE2FC, 0x177C837AE0AC495A], [0x9C43BBE2EFC7BFD8, 0x26EE14C3A1FB4DF3, 0xA24091ADB40F4E72, 0x63BB58CD4EBEA558]),
+        ShortWeierstrassAffine::new([0x63668C63E59B9D5F, 0xAE03AF92DE3A0EF1, 0xADFB378999888265, 0xF0454DC6971ABAE7], [0x47E59CDE0D034F36, 0x2A3B21CE75B5FA3F, 0x4E6594E51F9643E6, 0xB5B93EE3592E2D1F]),
+        ShortWeierstrassAffine::new([0xBA1ABCE34738A73E, 0x5FA68678F0D64AF8, 0x9C0984B66F75301A, 0x47776904C0F1CC3A], [0x32F787FF71F1FCDC, 0x81B2804428D5733F, 0x6231856577648E83, 0xAA005EE6B5B95728]),
+        ShortWeierstrassAffine::new([0xC1FC7B74AB03ED83, 0x782C452257884895, 0xCE39B7C17108C507, 0xCB6D2861102C0C25], [0xE39150752BCECDAA, 0xA496716E30FA3E03, 0x5C35E7100D6D6CE4, 0x58D7614B24D9EF51]),
+        ShortWeierstrassAffine::new([0xFD76364E67399E83, 0x3A582139F42B1523, 0x2E4AC86EB473BCA5, 0x3250FCF686637C7B], [0x15DE24A071D48C09, 0x897CD3C33B566A82, 0x97B3090D1D7EB88C, 0x42E7C342667D3593]),
+        ShortWeierstrassAffine::new([0x672E573045CA7896, 0x3C0BC0A5DF64A4FE, 0xD28A3E39D4583FA6, 0x0E91C7239C2640D7], [0x138046543140AD55, 0x7E68833575E7A5AE, 0x1A22733BB8E0BD6D, 0x5DF65C3B550DBA22]),
+        ShortWeierstrassAffine::new([0x84A4DC45F200D687, 0x41652FC5B76F1B24, 0x85F4F52D8C07FA84, 0x3A67E2554B0C0BB6], [0xA9ED16B302F79324, 0x8C188AF735A7618A, 0x26DAF267163AFB0D, 0x27D0F1872F1FCF43]),
+        ShortWeierstrassAffine::new([0xF2E201173B0883D1, 0x576355BD683E54AB, 0xDEBA2FAC4611F378, 0x184FFA5819D80D51], [0x20D242C260906E6F, 0x45BDECCC63F04916, 0xA4C6D90826CB9995, 0xC0A66E276688F359]),
+        ShortWeierstrassAffine::new([0xDEDD693D1C784DEF, 0xFD8CD1C688B58A41, 0xA7C36DA090853B8C, 0xD6D33ADEFA195B07], [0x550C124593D1BCA6, 0x09A166AB4B95EDED, 0x3F78245F558A5DCB, 0x84AABA16EE195D7E]),
+        ShortWeierstrassAffine::new([0x3E3F9AA0A1B45B8B, 0xFAC9DB7D52A95B3E, 0xA85DA026A7AE9AA0, 0x301D9E502DC7E05D], [0xD58DB6AEA17EE267, 0x298D9AE46887CA61, 0xE0D23C026B017D72, 0x6551B6F6B3061223]),
+    ];
+
+    #[inline]
+    fn encode_signed_188(v: &I512) -> Option<U256> {
+        if (v.mag[3] | v.mag[4] | v.mag[5] | v.mag[6] | v.mag[7]) != 0 || (v.mag[2] >> 60) != 0 {
+            return None;
+        }
+        Some([
+            v.mag[0],
+            v.mag[1],
+            v.mag[2],
+            u64::from(v.neg && !v.is_zero()),
+        ])
+    }
+
+    #[inline]
+    fn decode_signed_188(raw: U256) -> Option<(bool, U256, U256)> {
+        if raw[3] > 1 || (raw[2] >> 60) != 0 {
+            return None;
+        }
+        let mag = [raw[0], raw[1], raw[2], 0];
+        let neg = raw[3] == 1;
+        if neg && u256_is_zero(mag) {
+            return None;
+        }
+        let mod_n = if neg { neg_mod(mag, N) } else { mag };
+        Some((neg, mag, mod_n))
+    }
+
+    fn score_p256_vec(v: &[I512; 3]) -> Option<usize> {
+        let mut enc = [U256_ZERO; 3];
+        for i in 0..3 {
+            enc[i] = encode_signed_188(&v[i])?;
+        }
+        let (_, m_k1, _) = decode_signed_188(enc[0])?;
+        let (_, m_k2, _) = decode_signed_188(enc[1])?;
+        let (_, m_nu, _) = decode_signed_188(enc[2])?;
+        if u256_is_zero(m_nu) {
+            return None;
+        }
+        let (w1, t1) = encode_wnaf_u192::<200>([m_k1[0], m_k1[1], m_k1[2]], 6);
+        let (w2, t2) = encode_wnaf_u192::<200>([m_k2[0], m_k2[1], m_k2[2]], 5);
+        let (w3, t3) = encode_wnaf_u192::<200>([m_nu[0], m_nu[1], m_nu[2]], 5);
+        let top = t1.max(t2).max(t3);
+        if top == 0 {
+            return None;
+        }
+        let mut cost = 0usize;
+        let mut started = false;
+        for bit in (0..top).rev() {
+            let cnt = usize::from(w1[bit] != 0)
+                + usize::from(w2[bit] != 0)
+                + usize::from(w3[bit] != 0);
+            if !started {
+                started = true;
+                cost += cnt.saturating_sub(1) * 3;
+            } else if cnt == 0 {
+                cost += 4;
+            } else {
+                cost += 5 + (cnt - 1) * 3;
+            }
+        }
+        Some(cost)
+    }
+
+    fn find_short_p256_scalars(u1: U256, u2: U256) -> [U256; 3] {
+        let z0 = I512::ZERO;
+        let one = I512::from_i64(1);
+        let mut basis: [[I512; 3]; 3] = [
+            [I512::from_u256(u1), I512::from_u256(u2), one],
+            [I512::from_u256(N), z0, z0],
+            [z0, I512::from_u256(N), z0],
+        ];
+        lll_reduce(&mut basis);
+
+        let mut best_cost = usize::MAX;
+        let mut best_vec = basis[0];
+        let mut check = |cand: [I512; 3]| {
+            if let Some(c) = score_p256_vec(&cand) {
+                if c < best_cost {
+                    best_cost = c;
+                    best_vec = cand;
+                }
+            }
+        };
+        for i in 0..3 {
+            check(basis[i]);
+        }
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                let mut vp = [z0; 3];
+                let mut vm = [z0; 3];
+                for c in 0..3 {
+                    vp[c] = basis[i][c].add(basis[j][c]);
+                    vm[c] = basis[i][c].sub(basis[j][c]);
+                }
+                check(vp);
+                check(vm);
+            }
+        }
+        [
+            encode_signed_188(&best_vec[0]).expect("3D LLL k1 exceeds 188 bits"),
+            encode_signed_188(&best_vec[1]).expect("3D LLL k2 exceeds 188 bits"),
+            encode_signed_188(&best_vec[2]).expect("3D LLL nu exceeds 188 bits"),
+        ]
+    }
+
+    fn build_odd8_hint(
+        base: &AffinePoint,
+        base_x2: U256,
+        next_slope: &mut (impl FnMut() -> U256 + ?Sized),
+    ) -> Option<[AffinePoint; 8]> {
+        let s2 = next_slope();
+        let p2 = affine_double_with_x2_hint_ref(base, base_x2, &P_REF, &A_REF, false, s2)?;
+        let mut out = [AffinePoint::IDENTITY; 8];
+        out[0] = *base;
+        for i in 1..8 {
+            out[i] = affine_add_hint_ref(&out[i - 1], &p2, &P_REF, &A_REF, false, next_slope)?;
+        }
+        Some(out)
+    }
+
+    fn push_odd8(
+        base: &AffinePoint,
+        base_x2: U256,
+        slopes: &mut alloc::vec::Vec<U256>,
+    ) -> [AffinePoint; 8] {
+        let s2 = affine_double_slope(base, P, A, false);
+        slopes.push(s2);
+        let p2 = affine_double_with_x2_hint_ref(base, base_x2, &P_REF, &A_REF, false, s2).unwrap();
+        let mut out = [AffinePoint::IDENTITY; 8];
+        out[0] = *base;
+        for i in 1..8 {
+            out[i] = push_affine_add_ref(&out[i - 1], &p2, &P_REF, &A_REF, false, slopes);
+        }
+        out
+    }
+
+    /// Generate exact affine hints (`R.x, R.y`, 3D LLL ~171-bit scalars, and `2P + Q` slopes)
+    /// for [`ecdsa_verify_prehashed_with_hints`] (`~810 <= 1024` modmuls -> `2^10` coprocessor rows!).
     pub fn generate_ecdsa_slope_hints(
         msg_hash: &[u8; 32],
         r_bytes: &[u8; 32],
         s_bytes: &[u8; 32],
         pubkey: &AffinePoint,
     ) -> alloc::vec::Vec<U256> {
-        let mut slopes = alloc::vec::Vec::with_capacity(420);
+        let mut slopes = alloc::vec::Vec::with_capacity(320);
         let r = from_be_bytes(r_bytes);
         let s = from_be_bytes(s_bytes);
-        if pubkey.infinity || !pubkey.is_on_curve(P, A, B) || u256_is_zero(r) || !u256_lt(r, N) || u256_is_zero(s) || !u256_lt(s, N) {
+        let Some(qx2) = is_on_curve_x2_ref(pubkey, &P_REF, &A_REF, &B_REF, false) else {
+            return slopes;
+        };
+        if u256_is_zero(r) || !u256_lt(r, N) || u256_is_zero(s) || !u256_lt(s, N) {
             return slopes;
         }
         let z = reduce_mod(from_be_bytes(msg_hash), N);
-        let w = match inv_mod_prime(s, N) {
-            Some(w) => w,
-            None => return slopes,
+        let Some(w) = inv_mod_prime(s, N) else {
+            return slopes;
         };
-        slopes.push(w);
-        let u1 = mul_mod(z, w, N);
-        let u2 = mul_mod(r, w, N);
-        gen_msm2_window4_slopes(&TG_P256, pubkey, u1, u2, P, A, false, &mut slopes);
+        let u1 = mul_mod_ref(z, &w, &N_REF);
+        let u2 = mul_mod_ref(r, &w, &N_REF);
+        let r_pt = msm2_window4_jac(&generator(), pubkey, u1, u2, P, A, false, true).to_affine(P);
+        let Some(rx2) = is_on_curve_x2_ref(&r_pt, &P_REF, &A_REF, &B_REF, false) else {
+            return slopes;
+        };
+        if reduce_mod(r_pt.x, N) != r {
+            return slopes;
+        }
+        let sc = find_short_p256_scalars(u1, u2);
+        slopes.push(r_pt.x);
+        slopes.push(r_pt.y);
+        slopes.extend_from_slice(&sc);
+
+        let (nk1, mk1, _) = decode_signed_188(sc[0]).unwrap();
+        let (nk2, mk2, _) = decode_signed_188(sc[1]).unwrap();
+        let (nnu, mnu, _) = decode_signed_188(sc[2]).unwrap();
+
+        let neg_r = r_pt.neg(P);
+        let tq = push_odd8(pubkey, qx2, &mut slopes);
+        let tr = push_odd8(&neg_r, rx2, &mut slopes);
+
+        let (w1, t1) = encode_wnaf_u192::<200>([mk1[0], mk1[1], mk1[2]], 6);
+        let (w2, t2) = encode_wnaf_u192::<200>([mk2[0], mk2[1], mk2[2]], 5);
+        let (w3, t3) = encode_wnaf_u192::<200>([mnu[0], mnu[1], mnu[2]], 5);
+        let top = t1.max(t2).max(t3);
+
+        let mut acc = AffinePoint::IDENTITY;
+        for bit in (0..top).rev() {
+            let mut ops: [(u8, u8, bool); 3] = [(0, 0, false); 3];
+            let mut cnt = 0usize;
+            let mut push_d = |sid: u8, d: i8, sgn: bool| {
+                if d != 0 {
+                    ops[cnt] = (sid, d.unsigned_abs() >> 1, (d < 0) ^ sgn);
+                    cnt += 1;
+                }
+            };
+            push_d(0, w1[bit], nk1);
+            push_d(1, w2[bit], nk2);
+            push_d(2, w3[bit], nnu);
+
+            let lookup_pt = |(sid, idx, neg): (u8, u8, bool)| -> AffinePoint {
+                let base = match sid {
+                    0 => TG_ODD_P256[idx as usize],
+                    1 => tq[idx as usize],
+                    _ => tr[idx as usize],
+                };
+                if neg {
+                    base.neg(P)
+                } else {
+                    base
+                }
+            };
+
+            if acc.infinity {
+                for &op in ops.iter().take(cnt) {
+                    let pt = lookup_pt(op);
+                    acc = push_affine_add_ref(&acc, &pt, &P_REF, &A_REF, false, &mut slopes);
+                }
+            } else if cnt == 0 {
+                acc = push_affine_double_ref(&acc, &P_REF, &A_REF, false, &mut slopes);
+            } else {
+                let pt0 = lookup_pt(ops[0]);
+                acc = push_affine_dbl_add_ref(&acc, &pt0, &P_REF, &A_REF, false, &mut slopes);
+                for &op in ops.iter().take(cnt).skip(1) {
+                    let pt = lookup_pt(op);
+                    acc = push_affine_add_ref(&acc, &pt, &P_REF, &A_REF, false, &mut slopes);
+                }
+            }
+        }
+        debug_assert!(acc.infinity, "P-256 3D LLL MSM must sum to identity");
         slopes
     }
 
-    /// Ultra-fast sound P-256 ECDSA verification using prover-supplied `s^-1` + affine slopes.
+    /// Ultra-fast sound P-256 ECDSA verification using 3D LLL ~171-bit scalars + fused `2P + Q`
+    /// affine slopes (`~810 <= 1024` modmuls, unconditionally verified in-guest).
     pub fn ecdsa_verify_prehashed_with_hints(
         msg_hash: &[u8; 32],
         r_bytes: &[u8; 32],
@@ -1474,29 +2857,121 @@ pub mod p256 {
         pubkey: &AffinePoint,
         next_slope: &mut (impl FnMut() -> U256 + ?Sized),
     ) -> bool {
-        if pubkey.infinity || !pubkey.is_on_curve(P, A, B) {
+        let Some(qx2) = is_on_curve_x2_ref(pubkey, &P_REF, &A_REF, &B_REF, false) else {
             return false;
-        }
+        };
         let r = from_be_bytes(r_bytes);
         let s = from_be_bytes(s_bytes);
         if u256_is_zero(r) || !u256_lt(r, N) || u256_is_zero(s) || !u256_lt(s, N) {
             return false;
         }
-        let z = reduce_mod(from_be_bytes(msg_hash), N);
-        let w = next_slope();
-        if u256_is_zero(w) || !u256_lt(w, N) || mul_mod(s, w, N) != U256_ONE {
+        let rx = next_slope();
+        let ry = next_slope();
+        let r_pt = AffinePoint::new(rx, ry);
+        let Some(rx2) = is_on_curve_x2_ref(&r_pt, &P_REF, &A_REF, &B_REF, false) else {
             return false;
-        }
-        let u1 = mul_mod(z, w, N);
-        let u2 = mul_mod(r, w, N);
-        let pt = match msm2_window4_affine_hint(&TG_P256, pubkey, u1, u2, P, A, false, next_slope) {
-            Some(pt) => pt,
-            None => return false,
         };
-        if pt.infinity {
+        if reduce_mod(rx, N) != r {
             return false;
         }
-        reduce_mod(pt.x, N) == r
+        let (Some((nk1, mk1, k1_n)), Some((nk2, mk2, k2_n)), Some((nnu, mnu, nu_n))) = (
+            decode_signed_188(next_slope()),
+            decode_signed_188(next_slope()),
+            decode_signed_188(next_slope()),
+        ) else {
+            return false;
+        };
+        if u256_is_zero(mnu) {
+            return false;
+        }
+        let z = reduce_mod(from_be_bytes(msg_hash), N);
+        if mul_mod_ref(k1_n, &s, &N_REF) != mul_mod_ref(nu_n, &z, &N_REF) {
+            return false;
+        }
+        if mul_mod_ref(k2_n, &s, &N_REF) != mul_mod_ref(nu_n, &r, &N_REF) {
+            return false;
+        }
+
+        let neg_r = r_pt.neg(P);
+        let Some(tq) = build_odd8_hint(pubkey, qx2, next_slope) else {
+            return false;
+        };
+        let Some(tr) = build_odd8_hint(&neg_r, rx2, next_slope) else {
+            return false;
+        };
+
+        let (w1, t1) = encode_wnaf_u192::<200>([mk1[0], mk1[1], mk1[2]], 6);
+        let (w2, t2) = encode_wnaf_u192::<200>([mk2[0], mk2[1], mk2[2]], 5);
+        let (w3, t3) = encode_wnaf_u192::<200>([mnu[0], mnu[1], mnu[2]], 5);
+        let top = t1.max(t2).max(t3);
+        if top == 0 {
+            return false;
+        }
+
+        let mut acc = AffinePoint::IDENTITY;
+        for bit in (0..top).rev() {
+            let mut ops: [(u8, u8, bool); 3] = [(0, 0, false); 3];
+            let mut cnt = 0usize;
+            let mut push_d = |sid: u8, d: i8, sgn: bool| {
+                if d != 0 {
+                    ops[cnt] = (sid, d.unsigned_abs() >> 1, (d < 0) ^ sgn);
+                    cnt += 1;
+                }
+            };
+            push_d(0, w1[bit], nk1);
+            push_d(1, w2[bit], nk2);
+            push_d(2, w3[bit], nnu);
+
+            let lookup_pt = |(sid, idx, neg): (u8, u8, bool)| -> AffinePoint {
+                let base = match sid {
+                    0 => TG_ODD_P256[idx as usize],
+                    1 => tq[idx as usize],
+                    _ => tr[idx as usize],
+                };
+                if neg {
+                    base.neg(P)
+                } else {
+                    base
+                }
+            };
+
+            if acc.infinity {
+                for &op in ops.iter().take(cnt) {
+                    let pt = lookup_pt(op);
+                    let Some(next_acc) =
+                        affine_add_hint_ref(&acc, &pt, &P_REF, &A_REF, false, next_slope)
+                    else {
+                        return false;
+                    };
+                    acc = next_acc;
+                }
+            } else if cnt == 0 {
+                let s_dbl = next_slope();
+                let Some(next_acc) = affine_double_hint_ref(&acc, &P_REF, &A_REF, false, s_dbl)
+                else {
+                    return false;
+                };
+                acc = next_acc;
+            } else {
+                let pt0 = lookup_pt(ops[0]);
+                let Some(mut next_acc) =
+                    affine_dbl_add_hint_ref(&acc, &pt0, &P_REF, &A_REF, false, next_slope)
+                else {
+                    return false;
+                };
+                for &op in ops.iter().take(cnt).skip(1) {
+                    let pt = lookup_pt(op);
+                    let Some(added) =
+                        affine_add_hint_ref(&next_acc, &pt, &P_REF, &A_REF, false, next_slope)
+                    else {
+                        return false;
+                    };
+                    next_acc = added;
+                }
+                acc = next_acc;
+            }
+        }
+        acc.infinity
     }
 
     #[inline]
@@ -1725,6 +3200,28 @@ mod tests {
 
     #[test]
     fn secp256k1_curve_arithmetic_and_ecdsa() {
+        let pm1 = sub_mod(U256_ZERO, U256_ONE, secp256k1::P);
+        let nm1 = sub_mod(U256_ZERO, U256_ONE, secp256k1::N);
+        for &(a, b) in &[
+            (pm1, pm1),
+            (pm1, secp256k1::GLV_BETA),
+            (secp256k1::GX, secp256k1::GY),
+        ] {
+            assert_eq!(
+                secp256k1::mul_mod_k256_p_cpu(a, b),
+                mul_mod(a, b, secp256k1::P)
+            );
+        }
+        for &(a, b) in &[
+            (nm1, nm1),
+            (nm1, secp256k1::GLV_LAMBDA),
+            (secp256k1::GX, secp256k1::GLV_LAMBDA),
+        ] {
+            assert_eq!(
+                secp256k1::mul_mod_k256_n_cpu(a, b),
+                mul_mod(a, b, secp256k1::N)
+            );
+        }
         let g = secp256k1::generator();
         assert!(secp256k1::is_on_curve(&g));
         // 2*G known vector for secp256k1:

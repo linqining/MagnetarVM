@@ -3,7 +3,7 @@
 use crate::syscall::{
     sys_blake3_compress, sys_gf128_dot16, sys_gf128_mul, sys_gfb254_mul, sys_keccak_permute,
     sys_m31_mul8, sys_m31_mul8_words, sys_mul32_8, sys_ntt_bfly8, sys_sha256_compress,
-    sys_uint256_modmul,
+    sys_uint256_modmul, sys_uint256_modsqr,
 };
 
 const SHA256_IV: [u32; 8] = [
@@ -146,6 +146,21 @@ pub fn gfb254_mul(mut a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
 #[inline]
 pub fn uint256_modmul(mut a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
     sys_uint256_modmul(&mut a, &b, &m);
+    a
+}
+
+/// Zero-copy by-reference 256-bit modular multiplication `(a * *b) mod *m` (avoids copying
+/// `.rodata` constants `b` and `m` onto the stack on every precompile call).
+#[inline]
+pub fn uint256_modmul_ref(mut a: [u64; 4], b: &[u64; 4], m: &[u64; 4]) -> [u64; 4] {
+    sys_uint256_modmul(&mut a, b, m);
+    a
+}
+
+/// Zero-copy in-place 256-bit modular squaring `(a * a) mod *m` (`a0 == a1`).
+#[inline]
+pub fn uint256_modsqr_ref(mut a: [u64; 4], m: &[u64; 4]) -> [u64; 4] {
+    sys_uint256_modsqr(&mut a, m);
     a
 }
 

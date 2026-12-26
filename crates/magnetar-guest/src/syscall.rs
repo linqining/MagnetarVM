@@ -578,6 +578,27 @@ pub fn sys_uint256_modmul(a: &mut [u64; 4], b: &[u64; 4], m: &[u64; 4]) {
     }
 }
 
+/// Hardware-accelerated in-place 256-bit unsigned modular squaring (`*a = (*a * *a) mod *m`)
+/// backed by `SYS_UINT256_MODMUL` (`a0 == a1`, avoiding a duplicate 32-byte operand copy).
+#[inline]
+pub fn sys_uint256_modsqr(a: &mut [u64; 4], m: &[u64; 4]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a0") a.as_mut_ptr(),
+            in("a1") a.as_ptr(),
+            in("a2") m.as_ptr(),
+            in("a7") SYS_UINT256_MODMUL,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        *a = host_uint256_modmul(*a, *a, *m);
+    }
+}
+
 #[cfg(not(target_arch = "riscv64"))]
 fn host_gf128_mul(mut a: u128, mut b: u128) -> u128 {
     let mut res = 0u128;

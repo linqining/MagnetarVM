@@ -6,19 +6,42 @@
 //!   external matrix `[[2,1,1],[1,2,1],[1,1,2]]`, internal matrix `[[2,1,1],[1,2,1],[1,1,3]]`.
 //!   (Note: `x^5` S-box uses 3 `SYS_UINT256_MODMUL` calls; linear layers use pure-RV64I `add_mod`.)
 
-use crate::ec::{add_mod, from_be_bytes, mul_mod, reduce_mod, sq_mod, to_be_bytes, U256, U256_ZERO};
+use crate::ec::{
+    from_be_bytes, reduce_mod, to_be_bytes, u256_add_no_carry, u256_sub_borrow_pub, U256,
+    U256_ZERO,
+};
+use crate::syscall::{sys_uint256_modmul, sys_uint256_modsqr};
 
 /// BN254 scalar field prime `r = 21888242871839275222246405745257275088548364400416034343698204186575808495617`.
 pub const BN254_FR: U256 = [0x43E1F593F0000001, 0x2833E84879B97091, 0xB85045B68181585D, 0x30644E72E131A029];
 
+/// Static `.rodata` copy of [`BN254_FR`] so `SYS_UINT256_MODMUL` reads `m` directly by pointer
+/// without materializing 4 x `u64` stack stores on every modular multiplication.
+static BN254_FR_STATIC: U256 = BN254_FR;
+
 #[inline(always)]
-fn sbox5(x: U256) -> U256 {
-    let x2 = sq_mod(x, BN254_FR);
-    let x4 = sq_mod(x2, BN254_FR);
-    mul_mod(x4, x, BN254_FR)
+fn fr_mul_ref(mut a: U256, b: &U256) -> U256 {
+    sys_uint256_modmul(&mut a, b, &BN254_FR_STATIC);
+    a
 }
 
-const POSEIDON_MDS: [[U256; 3]; 3] = [
+/// In-place `x = x^5 mod BN254_FR` avoiding LP64 `[u64; 4]` `sret` copies between squarings.
+#[inline(always)]
+fn sbox5_in_place(x: &mut U256) {
+    let orig = *x;
+    sys_uint256_modsqr(x, &BN254_FR_STATIC);
+    sys_uint256_modsqr(x, &BN254_FR_STATIC);
+    sys_uint256_modmul(x, &orig, &BN254_FR_STATIC);
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn sbox5(mut x: U256) -> U256 {
+    sbox5_in_place(&mut x);
+    x
+}
+
+static POSEIDON_MDS: [[U256; 3]; 3] = [
     [
         [0x2D414E62A0000001, 0x70229ADAFBD0F5B6, 0xD03583CF0100E593, 0x2042DEF740CBC01B],
         [0xF2E9782EF4000001, 0xDE26EE365B4B146C, 0x4A3C3448E1210245, 0x244B3AD628E5381F],
@@ -36,7 +59,7 @@ const POSEIDON_MDS: [[U256; 3]; 3] = [
     ],
 ];
 
-const POSEIDON_RC: [U256; 195] = [
+static POSEIDON_RC: [U256; 195] = [
     [0x8D21D47304CD8E6E, 0x14C4993C11BB2993, 0xD05986D656F40C21, 0x0EE9A592BA9A9518],
     [0x5696FFF40956E864, 0x887B08D4D00868DF, 0x5986587169FC1BCD, 0x00F1445235F2148C],
     [0xE879F3890ECF73F5, 0x30C728730B7AB36C, 0x1F29A058D0FA80B9, 0x08DFF3487E8AC99E],
@@ -234,7 +257,7 @@ const POSEIDON_RC: [U256; 195] = [
     [0xF88E2E4228325161, 0x3C23B2AC773C6B3E, 0x4A3E694391918A1B, 0x1DA55CC900F0D21F],
 ];
 
-const POSEIDON2_RC_PRE: [U256; 12] = [
+static POSEIDON2_RC_PRE: [U256; 12] = [
     [0x59A09A1A97052816, 0x7F8FCDE48BB4C37A, 0x8BDDD3A93F7804EF, 0x1D066A255517B7FD],
     [0xB7238547D32C1610, 0xB7C6FEF31367B68E, 0xAC3F089CEBCC6120, 0x29DAEFB55F6F2DC6],
     [0x9E8B7AD7B0B4E1D1, 0x2572D76F08EC5C4F, 0x1ECBD88AD959D701, 0x1F2CB1624A78EE00],
@@ -249,7 +272,7 @@ const POSEIDON2_RC_PRE: [U256; 12] = [
     [0x0C63F0B2FFE5657E, 0xCC611160A394EA46, 0x26C11B9A0F5E39A5, 0x274982444157B867],
 ];
 
-const POSEIDON2_RC_PART: [U256; 56] = [
+static POSEIDON2_RC_PART: [U256; 56] = [
     [0x499573F23597D4B5, 0xCEDD192F47308731, 0xB63E1855BFF015B8, 0x1A1D063E54B1E764],
     [0xB91B002C5B257C37, 0x08235DCCC1AA3793, 0x839D109562590637, 0x26ABC66F3FDF8E68],
     [0x0B3C2B12FF4D7BE8, 0x0754427AABCA92A7, 0x81A578CFED5AED37, 0x0C7C64A9D8873853],
@@ -308,7 +331,7 @@ const POSEIDON2_RC_PART: [U256; 56] = [
     [0x5BDDE2299910A4C9, 0x50F27A6434B5DCEB, 0x67CEE9EA0E51E3AD, 0x268076B0054FB73F],
 ];
 
-const POSEIDON2_RC_POST: [U256; 12] = [
+static POSEIDON2_RC_POST: [U256; 12] = [
     [0x78D04AA6F8747AD0, 0x5DA18EA9D8E4F101, 0x626ED93491BDA32E, 0x1ACD63C67FBC9AB1],
     [0xCA8C86CD2A28B5A5, 0x1BF93375E2323EC3, 0xC4E3144BE58EF690, 0x19F8A5D670E8AB66],
     [0xE1CFBB5F7B9B6893, 0x068193EA51F6C92A, 0x6EFA40D2DF10A011, 0x1C0DC443519AD7A8],
@@ -323,9 +346,18 @@ const POSEIDON2_RC_POST: [U256; 12] = [
     [0x0E2D54DC1C84FDA6, 0x97C021A3A409926D, 0xABBDFFA6D3B35E32, 0x0FC1BBCEBA0590F5],
 ];
 
+/// In-place `*a = (*a + *b) mod BN254_FR` (`BN254_FR < 2^254`, so `*a + *b < 2^255`, zero top carry).
 #[inline(always)]
-fn fr_add(a: U256, b: U256) -> U256 {
-    add_mod(a, b, BN254_FR)
+fn fr_add_assign(a: &mut U256, b: &U256) {
+    let sum = u256_add_no_carry(*a, *b);
+    let (diff, borrow) = u256_sub_borrow_pub(sum, BN254_FR);
+    *a = if borrow { sum } else { diff };
+}
+
+#[inline(always)]
+fn fr_add(mut a: U256, b: U256) -> U256 {
+    fr_add_assign(&mut a, &b);
+    a
 }
 
 /// Apply the 3x3 Poseidon Cauchy MDS matrix (`POSEIDON_MDS`).
@@ -334,14 +366,16 @@ fn poseidon_mds(state: &mut [U256; 3]) {
     let [s0, s1, s2] = *state;
     for r in 0..3 {
         let m = &POSEIDON_MDS[r];
-        let a = mul_mod(m[0], s0, BN254_FR);
-        let b = mul_mod(m[1], s1, BN254_FR);
-        let c = mul_mod(m[2], s2, BN254_FR);
-        state[r] = fr_add(fr_add(a, b), c);
+        let mut acc = fr_mul_ref(s0, &m[0]);
+        let b = fr_mul_ref(s1, &m[1]);
+        let c = fr_mul_ref(s2, &m[2]);
+        fr_add_assign(&mut acc, &b);
+        fr_add_assign(&mut acc, &c);
+        state[r] = acc;
     }
 }
 
-const POSEIDON_OPT_M_PRE: [[U256; 3]; 3] = [
+static POSEIDON_OPT_M_PRE: [[U256; 3]; 3] = [
     [
         [0x2D414E62A0000001, 0x70229ADAFBD0F5B6, 0xD03583CF0100E593, 0x2042DEF740CBC01B],
         [0xF2E9782EF4000001, 0xDE26EE365B4B146C, 0x4A3C3448E1210245, 0x244B3AD628E5381F],
@@ -359,13 +393,13 @@ const POSEIDON_OPT_M_PRE: [[U256; 3]; 3] = [
     ],
 ];
 
-const POSEIDON_OPT_FIRST_PART_RC: [U256; 3] = [
+static POSEIDON_OPT_FIRST_PART_RC: [U256; 3] = [
     [0x17CB978D069DE559, 0xC76DA36C25789378, 0xE9EFF81B016FC34D, 0x10520B0AB721CADF],
     [0xA7500300C3083573, 0xA6710DAEC650F70D, 0x0A133CB9394095C8, 0x1FE4F6C84C4236D8],
     [0xFAC3D41D02077829, 0x15A86F8118F5E9DB, 0x0FEAC7AAEC8B6F70, 0x20CF90AFD0ED1306],
 ];
 
-const POSEIDON_OPT_RC_POST_SBOX: [U256; 57] = [
+static POSEIDON_OPT_RC_POST_SBOX: [U256; 57] = [
     [0xE8A8C62CBC4363EC, 0x2BF8997F6FDC2635, 0x9ACB774E5C94D9BF, 0x0F9E6CD03A2C8E4C],
     [0x840E5F2F3DB453AE, 0x7BD816817D42AC8A, 0x1CE78CF2CC6FF2ED, 0x1D5908CF95B78291],
     [0xCC6DA8B58B9623B1, 0xE70D65BD10A76A8A, 0x94E94FA67C8A211F, 0x0A4072E36867B6DC],
@@ -427,7 +461,7 @@ const POSEIDON_OPT_RC_POST_SBOX: [U256; 57] = [
 
 /// Sparse partial-round matrix coefficients `[a, w0, w1, v0, v1]` for:
 /// `s0' = a*s0 + w0*s1 + w1*s2`, `s1' = v0*s0 + s1`, `s2' = v1*s0 + s2`.
-const POSEIDON_OPT_SPARSE: [[U256; 5]; 57] = [
+static POSEIDON_OPT_SPARSE: [[U256; 5]; 57] = [
     [
         [0x2D414E62A0000001, 0x70229ADAFBD0F5B6, 0xD03583CF0100E593, 0x2042DEF740CBC01B],
         [0x091A508018A34588, 0x001EC867A13D59DF, 0x7E83341628F6900D, 0x0364AE3B983202D0],
@@ -835,59 +869,89 @@ fn poseidon_mds_mat(state: &mut [U256; 3], m: &[[U256; 3]; 3]) {
     let [s0, s1, s2] = *state;
     for r in 0..3 {
         let row = &m[r];
-        let a = mul_mod(row[0], s0, BN254_FR);
-        let b = mul_mod(row[1], s1, BN254_FR);
-        let c = mul_mod(row[2], s2, BN254_FR);
-        state[r] = fr_add(fr_add(a, b), c);
+        let mut acc = fr_mul_ref(s0, &row[0]);
+        let b = fr_mul_ref(s1, &row[1]);
+        let c = fr_mul_ref(s2, &row[2]);
+        fr_add_assign(&mut acc, &b);
+        fr_add_assign(&mut acc, &c);
+        state[r] = acc;
     }
 }
 
 /// Standard BN254 Fr Poseidon permutation (`t = 3, RF = 8, RP = 57, alpha = 5`)
-/// accelerated via Grassi et al. Appendix B sparse partial rounds (600 modmuls vs 828 naive).
+/// accelerated via Grassi et al. Appendix B sparse partial rounds (599 modmuls vs 828 naive).
 /// Output is bit-for-bit identical to the standard circomlib Poseidon permutation.
 pub fn poseidon_permute(state: &mut [U256; 3]) {
-    // First 3 full rounds
+    // First 3 full rounds (`state[i] < m`, so `state[i] + RC < 2*m`, valid input to `sbox5_in_place`)
     for r in 0..3 {
         let base = r * 3;
         for i in 0..3 {
-            state[i] = sbox5(fr_add(state[i], POSEIDON_RC[base + i]));
+            state[i] = u256_add_no_carry(state[i], POSEIDON_RC[base + i]);
+            sbox5_in_place(&mut state[i]);
         }
         poseidon_mds(state);
     }
     // Full round 3 with merged M_pre = M'_0 * M and folded initial partial constants
     for i in 0..3 {
-        state[i] = sbox5(fr_add(state[i], POSEIDON_RC[9 + i]));
+        state[i] = u256_add_no_carry(state[i], POSEIDON_RC[9 + i]);
+        sbox5_in_place(&mut state[i]);
     }
     poseidon_mds_mat(state, &POSEIDON_OPT_M_PRE);
-    for i in 0..3 {
-        state[i] = fr_add(state[i], POSEIDON_OPT_FIRST_PART_RC[i]);
-    }
-    // 57 sparse partial rounds (5 modmuls/round instead of 9, 1 add_mod instead of 3)
-    for r in 0..57 {
-        let x0 = fr_add(sbox5(state[0]), POSEIDON_OPT_RC_POST_SBOX[r]);
-        let [a, w0, w1, v0, v1] = POSEIDON_OPT_SPARSE[r];
+    fr_add_assign(&mut state[1], &POSEIDON_OPT_FIRST_PART_RC[1]);
+    fr_add_assign(&mut state[2], &POSEIDON_OPT_FIRST_PART_RC[2]);
+    state[0] = u256_add_no_carry(state[0], POSEIDON_OPT_FIRST_PART_RC[0]);
+    // 57 sparse partial rounds (`state[0] < 2*m` invariant; `4*m^2 < 2^256 * m` so `sbox5_in_place` is exact!).
+    for r in 0..56 {
+        sbox5_in_place(&mut state[0]);
+        let x0 = u256_add_no_carry(state[0], POSEIDON_OPT_RC_POST_SBOX[r]);
+        let row = &POSEIDON_OPT_SPARSE[r];
         let s1 = state[1];
         let s2 = state[2];
-        state[0] = fr_add(
-            fr_add(mul_mod(a, x0, BN254_FR), mul_mod(w0, s1, BN254_FR)),
-            mul_mod(w1, s2, BN254_FR),
-        );
-        state[1] = fr_add(mul_mod(v0, x0, BN254_FR), s1);
-        state[2] = fr_add(mul_mod(v1, x0, BN254_FR), s2);
+        let mut t01 = fr_mul_ref(x0, &row[0]);
+        let t1 = fr_mul_ref(s1, &row[1]);
+        let t2 = fr_mul_ref(s2, &row[2]);
+        fr_add_assign(&mut t01, &t1);
+        state[0] = u256_add_no_carry(t01, t2);
+        let mut n1 = fr_mul_ref(x0, &row[3]);
+        fr_add_assign(&mut n1, &s1);
+        state[1] = n1;
+        let mut n2 = fr_mul_ref(x0, &row[4]);
+        fr_add_assign(&mut n2, &s2);
+        state[2] = n2;
+    }
+    {
+        sbox5_in_place(&mut state[0]);
+        let x0 = u256_add_no_carry(state[0], POSEIDON_OPT_RC_POST_SBOX[56]);
+        let row = &POSEIDON_OPT_SPARSE[56];
+        let s1 = state[1];
+        let s2 = state[2];
+        let mut three_s1 = s1;
+        fr_add_assign(&mut three_s1, &s1);
+        fr_add_assign(&mut three_s1, &s1);
+        let mut t01 = fr_mul_ref(x0, &row[0]);
+        let t2 = fr_mul_ref(s2, &row[2]);
+        fr_add_assign(&mut t01, &three_s1);
+        state[0] = u256_add_no_carry(t01, t2);
+        let mut n1 = fr_mul_ref(x0, &row[3]);
+        fr_add_assign(&mut n1, &s1);
+        state[1] = n1;
+        let mut n2 = fr_mul_ref(x0, &row[4]);
+        fr_add_assign(&mut n2, &s2);
+        state[2] = n2;
     }
     // Final 4 full rounds (RC[61] already folded into partial rounds)
     for r in 0..3 {
         for i in 0..3 {
-            state[i] = sbox5(state[i]);
+            sbox5_in_place(&mut state[i]);
         }
         poseidon_mds(state);
         let base = (62 + r) * 3;
         for i in 0..3 {
-            state[i] = fr_add(state[i], POSEIDON_RC[base + i]);
+            fr_add_assign(&mut state[i], &POSEIDON_RC[base + i]);
         }
     }
     for i in 0..3 {
-        state[i] = sbox5(state[i]);
+        sbox5_in_place(&mut state[i]);
     }
     poseidon_mds(state);
 }
@@ -955,24 +1019,27 @@ fn poseidon2_internal_mds(state: &mut [U256; 3]) {
 pub fn poseidon2_permute(state: &mut [U256; 3]) {
     // Initial linear layer per Poseidon2 specification
     poseidon2_external_mds(state);
-    // First 4 full rounds
+    // First 4 full rounds (`state[i] < m`, so `state[i] + RC < 2*m`)
     for r in 0..4 {
         let base = r * 3;
         for i in 0..3 {
-            state[i] = sbox5(fr_add(state[i], POSEIDON2_RC_PRE[base + i]));
+            state[i] = u256_add_no_carry(state[i], POSEIDON2_RC_PRE[base + i]);
+            sbox5_in_place(&mut state[i]);
         }
         poseidon2_external_mds(state);
     }
     // 56 partial rounds (S-box only on lane 0)
     for r in 0..56 {
-        state[0] = sbox5(fr_add(state[0], POSEIDON2_RC_PART[r]));
+        state[0] = u256_add_no_carry(state[0], POSEIDON2_RC_PART[r]);
+        sbox5_in_place(&mut state[0]);
         poseidon2_internal_mds(state);
     }
     // Final 4 full rounds
     for r in 0..4 {
         let base = r * 3;
         for i in 0..3 {
-            state[i] = sbox5(fr_add(state[i], POSEIDON2_RC_POST[base + i]));
+            state[i] = u256_add_no_carry(state[i], POSEIDON2_RC_POST[base + i]);
+            sbox5_in_place(&mut state[i]);
         }
         poseidon2_external_mds(state);
     }

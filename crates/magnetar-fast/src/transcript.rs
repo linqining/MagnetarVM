@@ -161,17 +161,26 @@ impl Transcript {
         let state = self.state;
         let nonce = if pow_bits >= 14 {
             use rayon::prelude::*;
+            use std::sync::atomic::AtomicUsize;
             const CHUNK: u64 = 65_536;
             let mut base = 0u64;
-            let waves = rayon::current_num_threads().max(1) as u64 * 4;
+            let waves = rayon::current_num_threads().max(1) * 4;
             loop {
+                let best_wave = AtomicUsize::new(usize::MAX);
                 if let Some(found) = (0..waves).into_par_iter().find_map_first(|w| {
-                    let start = base.wrapping_add(w.wrapping_mul(CHUNK));
-                    crate::merkle::sha256_pow_find_in_range(&state, pow_bits, start, CHUNK)
+                    let start = base.wrapping_add((w as u64).wrapping_mul(CHUNK));
+                    crate::merkle::sha256_pow_find_in_range_cutoff(
+                        &state,
+                        pow_bits,
+                        start,
+                        CHUNK,
+                        w,
+                        Some(&best_wave),
+                    )
                 }) {
                     break found;
                 }
-                base = base.wrapping_add(waves.wrapping_mul(CHUNK));
+                base = base.wrapping_add((waves as u64).wrapping_mul(CHUNK));
             }
         } else {
             let mut base = 0u64;
