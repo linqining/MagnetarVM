@@ -140,10 +140,12 @@ impl MosaicLayout {
             let wlen = 1usize << (lb - 7);
             // Round cursor up to a multiple of `wlen` (already exact when sorted descending!).
             let aligned = (cursor_words + wlen - 1) & !(wlen - 1);
-            let next_cursor = aligned.checked_add(wlen).ok_or(MosaicError::LayoutTooLarge {
-                packed_log_len: max_packed_log + 1,
-                max_log_len: max_packed_log,
-            })?;
+            let next_cursor = aligned
+                .checked_add(wlen)
+                .ok_or(MosaicError::LayoutTooLarge {
+                    packed_log_len: max_packed_log + 1,
+                    max_log_len: max_packed_log,
+                })?;
             if next_cursor > max_words {
                 return Err(MosaicError::LayoutTooLarge {
                     packed_log_len: max_packed_log + 1,
@@ -162,7 +164,8 @@ impl MosaicLayout {
         // Ligerito requires `packed_log_len >= 6` (at least 64 `Gf128` words).
         let packed_words = cursor_words.max(64).next_power_of_two();
         let packed_log_len = packed_words.trailing_zeros() as usize;
-        if packed_log_len > max_packed_log || !LigeritoConfig::for_log_size(packed_log_len).is_valid()
+        if packed_log_len > max_packed_log
+            || !LigeritoConfig::for_log_size(packed_log_len).is_valid()
         {
             return Err(MosaicError::LayoutTooLarge {
                 packed_log_len,
@@ -235,7 +238,9 @@ impl MosaicLayout {
                 return Err(MosaicError::Verify("Mosaic component id mismatch"));
             }
             if spec.log_bits < 7 || spec.log_bits > self.total_log_bits {
-                return Err(MosaicError::Verify("Mosaic component log_bits out of range"));
+                return Err(MosaicError::Verify(
+                    "Mosaic component log_bits out of range",
+                ));
             }
             let wlen = 1usize << (spec.log_bits - 7);
             if (spec.word_offset & (wlen - 1)) != 0
@@ -441,37 +446,34 @@ const MOSAIC_QUARTER_FUSION_LEN: usize = 1usize << 24;
 
 /// Compute `S[u] = sum_{v=0}^{4*Q-1} bit(packed[v], u) * f[v & 3] * eq_q[v >> 2]`
 /// using 4 L1-resident 8 KiB branchless nibble-bucket tables (ZERO field multiplications in the inner loop!).
-fn accumulate_128_bit_sums_quad(
-    packed: &[Gf128],
-    eq_q: &[Gf128],
-    f: [Gf128; 4],
-) -> [Gf128; 128] {
+fn accumulate_128_bit_sums_quad(packed: &[Gf128], eq_q: &[Gf128], f: [Gf128; 4]) -> [Gf128; 128] {
     debug_assert_eq!(packed.len(), eq_q.len() * 4);
-    let accum_quad = |buckets: &mut [[[Gf128; 16]; 32]; 4], p_slice: &[Gf128], e_slice: &[Gf128]| {
-        for (i, &e) in e_slice.iter().enumerate() {
-            let ev = e.0;
-            let base = i * 4;
-            for lane in 0..4 {
-                let raw = p_slice[base + lane].0;
-                if raw == 0 {
-                    continue;
-                }
-                let b = &mut buckets[lane];
-                let lo = raw as u64;
-                if lo != 0 {
-                    for n in 0..16 {
-                        b[n][((lo >> (n * 4)) & 0xf) as usize].0 ^= ev;
+    let accum_quad =
+        |buckets: &mut [[[Gf128; 16]; 32]; 4], p_slice: &[Gf128], e_slice: &[Gf128]| {
+            for (i, &e) in e_slice.iter().enumerate() {
+                let ev = e.0;
+                let base = i * 4;
+                for lane in 0..4 {
+                    let raw = p_slice[base + lane].0;
+                    if raw == 0 {
+                        continue;
                     }
-                }
-                let hi = (raw >> 64) as u64;
-                if hi != 0 {
-                    for n in 0..16 {
-                        b[16 + n][((hi >> (n * 4)) & 0xf) as usize].0 ^= ev;
+                    let b = &mut buckets[lane];
+                    let lo = raw as u64;
+                    if lo != 0 {
+                        for n in 0..16 {
+                            b[n][((lo >> (n * 4)) & 0xf) as usize].0 ^= ev;
+                        }
+                    }
+                    let hi = (raw >> 64) as u64;
+                    if hi != 0 {
+                        for n in 0..16 {
+                            b[16 + n][((hi >> (n * 4)) & 0xf) as usize].0 ^= ev;
+                        }
                     }
                 }
             }
-        }
-    };
+        };
 
     let merged = if eq_q.len() >= 4096 {
         let chunk_q = if eq_q.len() >= 65_536 { 4096 } else { 2048 };
@@ -771,7 +773,8 @@ fn mosaic_p1b_build_quarter(
                     continue;
                 }
                 let spec = &layout.components[cid];
-                let dst = &mut w_quarter[spec.word_offset / 4..(spec.word_offset + spec.word_len()) / 4];
+                let dst =
+                    &mut w_quarter[spec.word_offset / 4..(spec.word_offset + spec.word_len()) / 4];
                 if dst.len() >= 8192 {
                     dst.par_chunks_mut(4096)
                         .zip(eq_q.par_chunks(4096))
@@ -1032,11 +1035,7 @@ fn inv_moore_matrix() -> &'static Vec<[Gf128; 128]> {
 }
 
 /// Evaluate `A_tilde(r_star)` where `A(v) = L_{r_pp}(eq(r_g_hi, v))` in `O(ell)` time!
-fn eval_ring_switch_eq_indicator(
-    r_pp: &[Gf128],
-    r_g_hi: &[Gf128],
-    r_star: &[Gf128],
-) -> Gf128 {
+fn eval_ring_switch_eq_indicator(r_pp: &[Gf128], r_g_hi: &[Gf128], r_star: &[Gf128]) -> Gf128 {
     let w = eq_table(r_pp); // length 128: w[j] = L(X^j)
     let inv_m = inv_moore_matrix();
 
@@ -1184,7 +1183,8 @@ fn open_mosaic_inner(
                 .iter()
                 .map(|&cid| {
                     let spec = &layout.components[cid];
-                    let slice = &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                    let slice =
+                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
                     (cid, accumulate_128_bit_sums(slice, eq_hi, true))
                 })
                 .collect()
@@ -1193,7 +1193,8 @@ fn open_mosaic_inner(
                 .par_iter()
                 .map(|&cid| {
                     let spec = &layout.components[cid];
-                    let slice = &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                    let slice =
+                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
                     (cid, accumulate_128_bit_sums(slice, eq_hi, false))
                 })
                 .collect()
@@ -1366,8 +1367,12 @@ fn open_mosaic_inner(
             &claim_lo_scales,
         );
         tm1_g = std::time::Instant::now();
-        let (rest_rounds, rest_chal) =
-            prove_product2_rounds(&mut g_quarter, &mut w_quarter, packed_log_len - 2, transcript);
+        let (rest_rounds, rest_chal) = prove_product2_rounds(
+            &mut g_quarter,
+            &mut w_quarter,
+            packed_log_len - 2,
+            transcript,
+        );
         let v_g = g_quarter[0];
         batch_rounds.extend(rest_rounds);
         r_g.extend(rest_chal);
@@ -1442,7 +1447,12 @@ fn open_mosaic_inner(
         let mut r_star = Vec::with_capacity(packed_log_len);
         r_star.push(rs_r0);
         r_star.extend(rs_rest_chal);
-        (rs_partials, SumcheckProof { rounds: rs_rounds }, v_star, r_star)
+        (
+            rs_partials,
+            SumcheckProof { rounds: rs_rounds },
+            v_star,
+            r_star,
+        )
     } else {
         // Reuse `w_work_buf` (capacity `quarter_words`) for `eq_q = eq_table(&r_g_hi[2..])`!
         let mut eq_q = w_work_buf;
@@ -1464,8 +1474,7 @@ fn open_mosaic_inner(
         transcript.absorb_gf128_slice(b"sc-round", &rs_rp0.coeffs);
         let rs_r0 = transcript.challenge_gf128();
 
-        let (rs_c0_1, rs_c2_1) =
-            mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+        let (rs_c0_1, rs_c2_1) = mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
         let rs_rp1 = RoundPoly {
             coeffs: vec![rs_c0_1, rs_c2_1],
         };
@@ -1502,7 +1511,12 @@ fn open_mosaic_inner(
         r_star.push(rs_r0);
         r_star.push(rs_r1);
         r_star.extend(rs_rest_chal);
-        (rs_partials, SumcheckProof { rounds: rs_rounds }, v_star, r_star)
+        (
+            rs_partials,
+            SumcheckProof { rounds: rs_rounds },
+            v_star,
+            r_star,
+        )
     };
     transcript.absorb_gf128(b"rs-vstar", v_star);
 
@@ -1511,13 +1525,9 @@ fn open_mosaic_inner(
     // Phase 3: Single Ligerito multilinear opening for `P_G(r*) = v*`.
     // =========================================================================
     let ligerito_proof = match owned_committed {
-        Some(owned) => open_multilinear(
-            owned.ligerito,
-            &owned.packed,
-            &r_star,
-            v_star,
-            transcript,
-        )?,
+        Some(owned) => {
+            open_multilinear(owned.ligerito, &owned.packed, &r_star, v_star, transcript)?
+        }
         None => {
             let c = ref_committed.unwrap();
             open_multilinear_ref(&c.ligerito, &c.packed, &r_star, v_star, transcript)?
@@ -2163,8 +2173,7 @@ pub fn open_mosaic_zk(
             &mut r_star,
             transcript,
         );
-        let (rs_c0_1, rs_c2_1) =
-            mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+        let (rs_c0_1, rs_c2_1) = mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
         let rs_r1 = push_masked_product2_round(
             rs_c0_1,
             rs_c2_1,
@@ -2468,29 +2477,16 @@ fn prove_product2_with_masker(
     challenges_out: &mut Vec<Gf128>,
     transcript: &mut Transcript,
 ) {
-    debug_assert_eq!(f.len(), g.len());
-    for k in start_round..end_round {
-        let half = f.len() / 2;
-        let (c0, c2) = if half >= 8192 {
-            f.par_chunks(8192)
-                .zip(g.par_chunks(8192))
-                .map(|(fc, gc)| Gf128::product2_sum(fc, gc))
-                .reduce(
-                    || (Gf128::ZERO, Gf128::ZERO),
-                    |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2),
-                )
-        } else {
-            Gf128::product2_sum(f, g)
-        };
-        let plain_rp = RoundPoly {
-            coeffs: vec![c0, c2],
-        };
-        let (sent_rp, r) = masker.mask_and_absorb_round(k, &plain_rp, transcript);
-        rounds_out.push(sent_rp);
-        challenges_out.push(r);
-        fold_lsb_in_place(f, r);
-        fold_lsb_in_place(g, r);
-    }
+    crate::zk_sumcheck::prove_product2_with_opt_masker(
+        f,
+        g,
+        start_round,
+        end_round,
+        Some(masker),
+        rounds_out,
+        challenges_out,
+        transcript,
+    );
 }
 
 /// Open all `ZkBitClaim`s simultaneously without absorbing secret claim values into the transcript,
@@ -2922,8 +2918,7 @@ pub fn open_mosaic_zk_with_ctx(
         rs_rounds.push(sent_rs0);
         r_star.push(rs_r0);
 
-        let (rs_c0_1, rs_c2_1) =
-            mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+        let (rs_c0_1, rs_c2_1) = mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
         let plain_rs1 = RoundPoly {
             coeffs: vec![rs_c0_1, rs_c2_1],
         };
@@ -3145,7 +3140,13 @@ mod tests {
             let words = &packed[spec.word_offset..spec.word_offset + spec.word_len()];
             for rep in 0..2 {
                 let pt: Vec<Gf128> = (0..lb)
-                    .map(|i| Gf128(((cid as u128 + 1) << 40) ^ ((rep as u128 + 1) << 20) ^ (i as u128 * 0x10101 + 7)))
+                    .map(|i| {
+                        Gf128(
+                            ((cid as u128 + 1) << 40)
+                                ^ ((rep as u128 + 1) << 20)
+                                ^ (i as u128 * 0x10101 + 7),
+                        )
+                    })
                     .collect();
                 let val = eval_bit_component(words, &pt);
                 claims.push(BitClaim {
@@ -3270,8 +3271,8 @@ mod tests {
         let mut packed = vec![Gf128::ZERO; layout.packed_len()];
         for (cid, spec) in layout.components.iter().enumerate() {
             for w in 0..spec.word_len() {
-                let v = ((cid as u128 + 1) << 96)
-                    ^ ((w as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let v =
+                    ((cid as u128 + 1) << 96) ^ ((w as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 packed[spec.word_offset + w] = Gf128(v);
             }
         }
@@ -3312,15 +3313,9 @@ mod tests {
             if flip_init {
                 inits[0] += Gf128::ONE;
             }
-            let mut zk_v = ZkVerifierCtx::new(
-                cm_aux,
-                aux_log_m,
-                num_rand_slots,
-                num_prods,
-                &inits,
-                &prods,
-            )
-            .unwrap();
+            let mut zk_v =
+                ZkVerifierCtx::new(cm_aux, aux_log_m, num_rand_slots, num_prods, &inits, &prods)
+                    .unwrap();
             let mut v_claims = Vec::new();
             for (i, (cid, pt_v, bv)) in meta.iter().enumerate() {
                 let b_use = if flip_claim && i == 1 {
@@ -3340,7 +3335,8 @@ mod tests {
                 mp.v_g += Gf128::ONE;
             }
             verify_mosaic_zk_with_ctx(&layout, &cm, &v_claims, &mp, &mut zk_v, &mut vt)?;
-            zk_v.finish(&aux_proof, &mut vt).map_err(MosaicError::Verify)
+            zk_v.finish(&aux_proof, &mut vt)
+                .map_err(MosaicError::Verify)
         };
 
         verify_once(false, false, false).unwrap();
@@ -3411,10 +3407,8 @@ mod tests {
                 hi_groups.push(vec![ci]);
             }
         }
-        let cached_eq_hi: Vec<Option<Vec<Gf128>>> = unique_hi_pts
-            .iter()
-            .map(|p| Some(eq_table(p)))
-            .collect();
+        let cached_eq_hi: Vec<Option<Vec<Gf128>>> =
+            unique_hi_pts.iter().map(|p| Some(eq_table(p))).collect();
 
         let r_g_lo: Vec<Gf128> = (0..7).map(|i| Gf128(0x1111 * (i as u128 + 1))).collect();
         let eq_r_g_lo = eq_table(&r_g_lo);
@@ -3433,10 +3427,7 @@ mod tests {
                 );
             }
         }
-        let mut g_full: Vec<Gf128> = packed
-            .iter()
-            .map(|&p| lut_g_lo.eval_u128(p.0))
-            .collect();
+        let mut g_full: Vec<Gf128> = packed.iter().map(|&p| lut_g_lo.eval_u128(p.0)).collect();
 
         // Check Round 7
         let ref_r7 = Gf128::product2_sum(&g_full, &w_full);

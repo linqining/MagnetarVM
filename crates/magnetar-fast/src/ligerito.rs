@@ -294,7 +294,10 @@ impl LigeritoProverState {
         if let Some(ref gpu) = self.gpu_commit {
             return gpu.root();
         }
-        self.tree.as_ref().expect("tree or gpu_commit present").root()
+        self.tree
+            .as_ref()
+            .expect("tree or gpu_commit present")
+            .root()
     }
 
     fn prove_merkle(&self, queries: &[usize]) -> PrunedMerkleProof {
@@ -302,7 +305,10 @@ impl LigeritoProverState {
         if let Some(ref gpu) = self.gpu_commit {
             return gpu.prove_merkle(queries);
         }
-        self.tree.as_ref().expect("tree or gpu_commit present").prove(queries)
+        self.tree
+            .as_ref()
+            .expect("tree or gpu_commit present")
+            .prove(queries)
     }
 
     fn extract_rows(&self, poly: &[Gf128], queries: &[usize]) -> Vec<Vec<Gf128>> {
@@ -455,9 +461,7 @@ fn commit_matrix_streaming(
     unsafe impl Sync for BufPtr {}
 
     MerkleTree::build_with_leaf_buf(block, |all_leaves| {
-        all_leaves
-            .par_chunks_mut(4096)
-            .for_each(sha256_stream_init);
+        all_leaves.par_chunks_mut(4096).for_each(sha256_stream_init);
 
         let mut work_buf: Vec<Gf128> = Vec::with_capacity(GROUP_COLS * block);
         unsafe {
@@ -664,6 +668,69 @@ pub struct LigeritoProof {
 }
 
 /// Commit a row-contiguous matrix `poly` (`m * n` elements) by RS-encoding its
+/// `n` columns to length `8 * m` and Merkle-committing the `8 * m` rows.
+/// Uses GPU-resident `GpuCommit` when available to avoid multi-MiB D2H transfers
+/// on recursive Ligerito levels!
+enum CommittedLevel {
+    #[cfg(feature = "cuda")]
+    Gpu(crate::gpu::GpuCommit),
+    Cpu {
+        cols: Vec<Gf128>,
+        rows: usize,
+        tree: MerkleTree,
+    },
+}
+
+impl CommittedLevel {
+    #[inline]
+    fn commit(poly: &[Gf128], m: usize, n: usize, rs: &BinaryRsCode) -> Self {
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m, n, rs, false) {
+            return Self::Gpu(gpu);
+        }
+        let (cols, rows, tree) = commit_matrix(poly, m, n, rs);
+        Self::Cpu { cols, rows, tree }
+    }
+
+    #[inline]
+    fn root(&self) -> Hash {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Gpu(g) => g.root(),
+            Self::Cpu { tree, .. } => tree.root(),
+        }
+    }
+
+    #[inline]
+    fn num_rows(&self) -> usize {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Gpu(g) => g.num_leaves(),
+            Self::Cpu { rows, .. } => *rows,
+        }
+    }
+
+    fn extract_rows(&self, n_cols: usize, queries: &[usize]) -> Vec<Vec<Gf128>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Gpu(g) => g.extract_rows(queries),
+            Self::Cpu { cols, rows, .. } => queries
+                .iter()
+                .map(|&q| (0..n_cols).map(|c| cols[c * (*rows) + q]).collect())
+                .collect(),
+        }
+    }
+
+    fn prove_merkle(&self, queries: &[usize]) -> PrunedMerkleProof {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Gpu(g) => g.prove_merkle(queries),
+            Self::Cpu { tree, .. } => tree.prove(queries),
+        }
+    }
+}
+
+/// Commit a row-contiguous matrix `poly` (`m * n` elements) by RS-encoding its
 /// `n` columns to length `4 * m` and Merkle-committing the `4 * m` rows.
 /// When `flip_rows == true`, physical row `r` comes from logical row `(m - 1) ^ r`.
 fn commit_matrix(
@@ -736,10 +803,12 @@ fn commit_matrix_opt(
 
     // 3. Encode ALL `n * num_cosets` cosets in parallel (4x finer work-stealing granularity,
     //    eliminating E-core tail latency on heterogeneous Apple Silicon!).
-    cols.par_chunks_mut(m).enumerate().for_each(|(idx, coset_buf)| {
-        let coset_idx = idx % num_cosets;
-        rs.ntt_coset_slice(coset_buf, coset_idx);
-    });
+    cols.par_chunks_mut(m)
+        .enumerate()
+        .for_each(|(idx, coset_buf)| {
+            let coset_idx = idx % num_cosets;
+            rs.ntt_coset_slice(coset_buf, coset_idx);
+        });
     let ntt_ms = t_ntt.elapsed().as_secs_f64() * 1000.0;
 
     let t_merkle = std::time::Instant::now();
@@ -798,7 +867,10 @@ fn commit_with_config_and_threshold(
     }
     let m0 = 1usize << config.initial_log_m;
     let n0 = 1usize << config.initial_k;
-    let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
+    let rs0 = BinaryRsCode::new(
+        config.initial_log_m,
+        config.initial_log_m + LIGERITO_LOG_INV_RATE,
+    );
     let block0 = rs0.block_len();
     #[cfg(feature = "cuda")]
     if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m0, n0, &rs0, false) {
@@ -1004,14 +1076,11 @@ fn open_multilinear_inner(
     }
 
     // Commit `v_1` as Level 1 (`dims[0]`).
-    let mut rs_prev = BinaryRsCode::new(
-        cfg.log_dims[0],
-        cfg.log_dims[0] + LIGERITO_LOG_INV_RATE,
-    );
+    let mut rs_prev = BinaryRsCode::new(cfg.log_dims[0], cfg.log_dims[0] + LIGERITO_LOG_INV_RATE);
     let m1 = 1usize << cfg.log_dims[0];
     let n1 = 1usize << cfg.ks[0];
-    let (mut cols_prev, mut rows_prev, mut tree_prev) = commit_matrix(&v, m1, n1, &rs_prev);
-    let cm1 = tree_prev.root();
+    let mut level_prev = CommittedLevel::commit(&v, m1, n1, &rs_prev);
+    let cm1 = level_prev.root();
     let mut recursive_commitments = vec![cm1];
     transcript.absorb_hash(b"ligerito-cm", &cm1);
 
@@ -1054,17 +1123,12 @@ fn open_multilinear_inner(
         if step == steps - 1 {
             transcript.absorb_gf128_slice(b"ligerito-yr", &v);
             let pow_nonce = transcript.grind_pow(LIGERITO_POW_BITS);
-            let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
+            let queries =
+                transcript.challenge_distinct_queries(level_prev.num_rows(), cfg.num_queries);
             let n_cur = 1usize << cfg.ks[step];
-            let opened_rows: Vec<Vec<Gf128>> = queries
-                .iter()
-                .map(|&q| {
-                    (0..n_cur)
-                        .map(|c| cols_prev[c * rows_prev + q])
-                        .collect()
-                })
-                .collect();
-            let merkle_proof = tree_prev.prove(&queries);
+            let opened_rows = level_prev.extract_rows(n_cur, &queries);
+            let merkle_proof = level_prev.prove_merkle(&queries);
+            drop(level_prev);
             let final_proof = LevelProof {
                 pow_nonce,
                 opened_rows,
@@ -1091,25 +1155,18 @@ fn open_multilinear_inner(
         );
         let m_next = 1usize << cfg.log_dims[step + 1];
         let n_next = 1usize << cfg.ks[step + 1];
-        let (cols_next, rows_next, tree_next) = commit_matrix(&v, m_next, n_next, &next_rs);
-        let cm_next = tree_next.root();
+        let level_next = CommittedLevel::commit(&v, m_next, n_next, &next_rs);
+        let cm_next = level_next.root();
         recursive_commitments.push(cm_next);
         transcript.absorb_hash(b"ligerito-cm", &cm_next);
 
         // Open previous level (`step`).
         let pow_nonce = transcript.grind_pow(LIGERITO_POW_BITS);
-        let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
+        let queries = transcript.challenge_distinct_queries(level_prev.num_rows(), cfg.num_queries);
         let alphas = transcript.challenge_vec(queries.len());
         let n_cur = 1usize << cfg.ks[step];
-        let opened_rows: Vec<Vec<Gf128>> = queries
-            .iter()
-            .map(|&q| {
-                (0..n_cur)
-                    .map(|c| cols_prev[c * rows_prev + q])
-                    .collect()
-            })
-            .collect();
-        let merkle_proof = tree_prev.prove(&queries);
+        let opened_rows = level_prev.extract_rows(n_cur, &queries);
+        let merkle_proof = level_prev.prove_merkle(&queries);
         let (b_step, s_step) =
             induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, &alphas);
         transcript.absorb_gf128(b"ligerito-s", s_step);
@@ -1123,21 +1180,14 @@ fn open_multilinear_inner(
         let beta = transcript.challenge_gf128();
         Gf128::axpy_slice(&mut basis, &b_step, beta);
 
-        cols_prev = cols_next;
-        rows_prev = rows_next;
-        tree_prev = tree_next;
+        level_prev = level_next;
         rs_prev = next_rs;
     }
 
     unreachable!()
 }
 
-fn compute_row_folded_cols(
-    poly: &[Gf128],
-    eq_r_row: &[Gf128],
-    m0: usize,
-    n0: usize,
-) -> Vec<Gf128> {
+fn compute_row_folded_cols(poly: &[Gf128], eq_r_row: &[Gf128], m0: usize, n0: usize) -> Vec<Gf128> {
     if m0 >= 2048 {
         poly.par_chunks(1024 * n0)
             .zip(eq_r_row.par_chunks(1024))
@@ -1298,7 +1348,9 @@ pub fn verify_multilinear_with_config(
         || cfg.log_size != commitment.log_size
         || cfg.num_queries < LIGERITO_QUERIES_120BIT
     {
-        return Err(LigeritoError::Verify("invalid or mismatched Ligerito config"));
+        return Err(LigeritoError::Verify(
+            "invalid or mismatched Ligerito config",
+        ));
     }
     if point.len() != cfg.log_size {
         return Err(LigeritoError::Verify("point length mismatch"));
@@ -1522,7 +1574,10 @@ fn commit_zk_with_threshold(
     let config = LigeritoConfig::for_log_size_zk(log_size);
     let m0 = 1usize << config.initial_log_m;
     let n0 = 1usize << config.initial_k;
-    let rs0 = BinaryRsCode::new(config.initial_log_m, config.initial_log_m + LIGERITO_LOG_INV_RATE);
+    let rs0 = BinaryRsCode::new(
+        config.initial_log_m,
+        config.initial_log_m + LIGERITO_LOG_INV_RATE,
+    );
     let block0 = rs0.block_len();
     // Flip rows so tail random rows `m0 - 256 .. m0` sit at low-degree basis rows `0 .. 256`!
     #[cfg(feature = "cuda")]
@@ -1675,10 +1730,22 @@ pub fn open_multilinear_zk_with_ctx(
             let mut step_masks = Vec::with_capacity(steps);
             for &k in &cfg.ks {
                 let len = k * 3;
-                step_masks.push(Char2MaskPoly::from_coeffs(k, 2, vals[off..off + len].to_vec()));
+                step_masks.push(Char2MaskPoly::from_coeffs(
+                    k,
+                    2,
+                    vals[off..off + len].to_vec(),
+                ));
                 off += len;
             }
-            (col_mask, m_u0, step_masks, Some(base), None, [0u8; 32], 0usize)
+            (
+                col_mask,
+                m_u0,
+                step_masks,
+                Some(base),
+                None,
+                [0u8; 32],
+                0usize,
+            )
         } else {
             let col_mask = Char2MaskPoly::random(cfg.initial_k, 2, rng);
             let step_masks: Vec<Char2MaskPoly> = cfg
@@ -1697,7 +1764,15 @@ pub fn open_multilinear_zk_with_ctx(
             let sc_mask_log_m = sc_mask_pcs.log_m;
             transcript.absorb_hash(b"ligerito-zk-sc-cm", &cm_sc_mask);
             transcript.absorb_u64(b"ligerito-zk-sc-logm", sc_mask_log_m as u64);
-            (col_mask, m_u0, step_masks, None, Some(sc_mask_pcs), cm_sc_mask, sc_mask_log_m)
+            (
+                col_mask,
+                m_u0,
+                step_masks,
+                None,
+                Some(sc_mask_pcs),
+                cm_sc_mask,
+                sc_mask_log_m,
+            )
         };
     let u0_idx = col_len;
     let mut step_mask_offsets = Vec::with_capacity(steps);
@@ -1792,8 +1867,8 @@ pub fn open_multilinear_zk_with_ctx(
     );
     let m1 = 1usize << cfg.log_dims[0];
     let n1 = 1usize << cfg.ks[0];
-    let (mut cols_prev, mut rows_prev, mut tree_prev) = commit_matrix(&v, 2 * m1, n1, &rs_prev);
-    let cm1 = tree_prev.root();
+    let mut level_prev = CommittedLevel::commit(&v, 2 * m1, n1, &rs_prev);
+    let cm1 = level_prev.root();
     let mut recursive_commitments = vec![cm1];
     transcript.absorb_hash(b"ligerito-cm", &cm1);
 
@@ -1871,13 +1946,8 @@ pub fn open_multilinear_zk_with_ctx(
                 s0_chals,
             )
         } else {
-            let (step_sc, rs_chal) = prove_masked_product2_rounds(
-                &mut v,
-                &mut basis,
-                k,
-                &step_masks[step],
-                transcript,
-            );
+            let (step_sc, rs_chal) =
+                prove_masked_product2_rounds(&mut v, &mut basis, k, &step_masks[step], transcript);
             sc_claims.push(ZkSmallLinearClaim {
                 offset: step_mask_offsets[step],
                 weights: Char2MaskPoly::linear_weights_for_sum(k, 2),
@@ -1911,13 +1981,12 @@ pub fn open_multilinear_zk_with_ctx(
             transcript.absorb_gf128_slice(b"ligerito-zk-yr-masked", &yr_masked);
 
             let pow_nonce = transcript.grind_pow(LIGERITO_POW_BITS);
-            let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
+            let queries =
+                transcript.challenge_distinct_queries(level_prev.num_rows(), cfg.num_queries);
             let n_cur = 1usize << k;
-            let opened_rows: Vec<Vec<Gf128>> = queries
-                .iter()
-                .map(|&q| (0..n_cur).map(|c| cols_prev[c * rows_prev + q]).collect())
-                .collect();
-            let merkle_proof = tree_prev.prove(&queries);
+            let opened_rows = level_prev.extract_rows(n_cur, &queries);
+            let merkle_proof = level_prev.prove_merkle(&queries);
+            drop(level_prev);
             let final_proof = LevelProof {
                 pow_nonce,
                 opened_rows,
@@ -1967,20 +2036,17 @@ pub fn open_multilinear_zk_with_ctx(
         );
         let m_next = 1usize << cfg.log_dims[step + 1];
         let n_next = 1usize << cfg.ks[step + 1];
-        let (cols_next, rows_next, tree_next) = commit_matrix(&v, 2 * m_next, n_next, &next_rs);
-        let cm_next = tree_next.root();
+        let level_next = CommittedLevel::commit(&v, 2 * m_next, n_next, &next_rs);
+        let cm_next = level_next.root();
         recursive_commitments.push(cm_next);
         transcript.absorb_hash(b"ligerito-cm", &cm_next);
 
         let pow_nonce = transcript.grind_pow(LIGERITO_POW_BITS);
-        let queries = transcript.challenge_distinct_queries(rows_prev, cfg.num_queries);
+        let queries = transcript.challenge_distinct_queries(level_prev.num_rows(), cfg.num_queries);
         let alphas = transcript.challenge_vec(queries.len());
         let n_cur = 1usize << k;
-        let opened_rows: Vec<Vec<Gf128>> = queries
-            .iter()
-            .map(|&q| (0..n_cur).map(|c| cols_prev[c * rows_prev + q]).collect())
-            .collect();
-        let merkle_proof = tree_prev.prove(&queries);
+        let opened_rows = level_prev.extract_rows(n_cur, &queries);
+        let merkle_proof = level_prev.prove_merkle(&queries);
         let (b_step, s_step) =
             induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, &alphas);
         transcript.absorb_gf128(b"ligerito-s", s_step);
@@ -1994,9 +2060,7 @@ pub fn open_multilinear_zk_with_ctx(
         let beta = transcript.challenge_gf128();
         Gf128::axpy_slice(&mut basis, &b_step, beta);
 
-        cols_prev = cols_next;
-        rows_prev = rows_next;
-        tree_prev = tree_next;
+        level_prev = level_next;
         rs_prev = next_rs;
     }
 
@@ -2100,8 +2164,7 @@ pub fn verify_multilinear_zk_with_ctx(
     mut zk: Option<&mut crate::zk_sumcheck::ZkVerifierCtx<'_>>,
     transcript: &mut Transcript,
 ) -> Result<(), LigeritoError> {
-    if commitment.log_size < LIGERITO_ZK_MIN_LOG_SIZE
-        || commitment.log_size > LIGERITO_MAX_LOG_SIZE
+    if commitment.log_size < LIGERITO_ZK_MIN_LOG_SIZE || commitment.log_size > LIGERITO_MAX_LOG_SIZE
     {
         return Err(LigeritoError::Verify("ZK commitment log_size out of range"));
     }
@@ -2120,7 +2183,9 @@ pub fn verify_multilinear_zk_with_ctx(
         || proof.recursive_s.len() != steps - 1
         || proof.step_sumchecks.len() != steps
     {
-        return Err(LigeritoError::Verify("ZK-Ligerito proof level count mismatch"));
+        return Err(LigeritoError::Verify(
+            "ZK-Ligerito proof level count mismatch",
+        ));
     }
 
     let (r_col, r_row) = point.split_at(cfg.initial_k);
@@ -2458,7 +2523,9 @@ pub fn simulate_zk_ligerito_proof(
         }
         let wi = crate::field::eq_eval_bool(point, idx);
         let cur_i = crate::field::mle_eval(&dummy, point);
-        dummy[idx] += (value + cur_i) * wi.inv().expect("point must avoid zero weight on chosen vertex");
+        dummy[idx] += (value + cur_i)
+            * wi.inv()
+                .expect("point must avoid zero weight on chosen vertex");
     }
 
     let state = commit_zk(&dummy)?;
@@ -2494,7 +2561,9 @@ mod tests {
 
             // Tamper value -> must reject
             let mut vt_bad = Transcript::new(b"test-ligerito");
-            assert!(verify_multilinear(&cm, &point, value + Gf128::ONE, &proof, &mut vt_bad).is_err());
+            assert!(
+                verify_multilinear(&cm, &point, value + Gf128::ONE, &proof, &mut vt_bad).is_err()
+            );
 
             // Tamper yr -> must reject
             let mut bad_proof = proof.clone();
@@ -2513,7 +2582,8 @@ mod tests {
             let weak_state = commit_with_config(&poly, weak_cfg).unwrap();
             let weak_cm = weak_state.commitment();
             let mut pt_weak = Transcript::new(b"test-ligerito");
-            let weak_proof = open_multilinear(weak_state, &poly, &point, value, &mut pt_weak).unwrap();
+            let weak_proof =
+                open_multilinear(weak_state, &poly, &point, value, &mut pt_weak).unwrap();
             let mut vt_weak = Transcript::new(b"test-ligerito");
             assert!(
                 verify_multilinear(&weak_cm, &point, value, &weak_proof, &mut vt_weak).is_err(),
@@ -2553,14 +2623,17 @@ mod tests {
             let state = commit_zk(&poly).unwrap();
             let cm = state.commitment();
             let mut pt = Transcript::new(b"test-zk-ligerito");
-            let proof = open_multilinear_zk(state, &poly, &point, value, &mut rng, &mut pt).unwrap();
+            let proof =
+                open_multilinear_zk(state, &poly, &point, value, &mut rng, &mut pt).unwrap();
 
             let mut vt = Transcript::new(b"test-zk-ligerito");
             verify_multilinear_zk(&cm, &point, value, &proof, &mut vt).unwrap();
 
             // Tamper value -> reject
             let mut vt_b1 = Transcript::new(b"test-zk-ligerito");
-            assert!(verify_multilinear_zk(&cm, &point, value + Gf128::ONE, &proof, &mut vt_b1).is_err());
+            assert!(
+                verify_multilinear_zk(&cm, &point, value + Gf128::ONE, &proof, &mut vt_b1).is_err()
+            );
 
             // Tamper yr_masked -> reject
             let mut bad_p = proof.clone();
@@ -2599,16 +2672,30 @@ mod tests {
             let val_z = mle_eval(&poly, &zero_hi_pt);
             let st_z = commit_zk(&poly).unwrap();
             let mut pt_z = Transcript::new(b"zk-zero-hi");
-            let pr_z = open_multilinear_zk(st_z, &poly, &zero_hi_pt, val_z, &mut rng, &mut pt_z).unwrap();
+            let pr_z =
+                open_multilinear_zk(st_z, &poly, &zero_hi_pt, val_z, &mut rng, &mut pt_z).unwrap();
             let mut vt_z = Transcript::new(b"zk-zero-hi");
             verify_multilinear_zk(&cm, &zero_hi_pt, val_z, &pr_z, &mut vt_z).unwrap();
 
             let ones_pt = vec![Gf128::ONE; log_size];
             let mut sim_ones_pt = Transcript::new(b"zk-ones-sim");
-            let (sim_ones_cm, sim_ones_pr) =
-                simulate_zk_ligerito_proof(log_size, &ones_pt, Gf128::ONE, &mut rng, &mut sim_ones_pt).unwrap();
+            let (sim_ones_cm, sim_ones_pr) = simulate_zk_ligerito_proof(
+                log_size,
+                &ones_pt,
+                Gf128::ONE,
+                &mut rng,
+                &mut sim_ones_pt,
+            )
+            .unwrap();
             let mut sim_ones_vt = Transcript::new(b"zk-ones-sim");
-            verify_multilinear_zk(&sim_ones_cm, &ones_pt, Gf128::ONE, &sim_ones_pr, &mut sim_ones_vt).unwrap();
+            verify_multilinear_zk(
+                &sim_ones_cm,
+                &ones_pt,
+                Gf128::ONE,
+                &sim_ones_pr,
+                &mut sim_ones_vt,
+            )
+            .unwrap();
         }
     }
 
@@ -2625,7 +2712,8 @@ mod tests {
             };
             let m0 = 1usize << cfg.initial_log_m;
             let n0 = 1usize << cfg.initial_k;
-            let rs0 = BinaryRsCode::new(cfg.initial_log_m, cfg.initial_log_m + LIGERITO_LOG_INV_RATE);
+            let rs0 =
+                BinaryRsCode::new(cfg.initial_log_m, cfg.initial_log_m + LIGERITO_LOG_INV_RATE);
             let poly: Vec<Gf128> = (0..(1usize << log_size))
                 .map(|i| Gf128(((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x1357_2468))
                 .collect();
@@ -2659,7 +2747,8 @@ mod tests {
         let val = mle_eval(&poly, &point);
 
         let st_mat = commit(&poly).unwrap();
-        let st = commit_with_config_and_threshold(&poly, LigeritoConfig::for_log_size(log_size), 0).unwrap();
+        let st = commit_with_config_and_threshold(&poly, LigeritoConfig::for_log_size(log_size), 0)
+            .unwrap();
         assert!(st.cols.is_none(), "expected streaming zero-codeword state");
         assert_eq!(st.commitment(), st_mat.commitment());
         let cm = st.commitment();
@@ -2675,7 +2764,8 @@ mod tests {
         let cm_zk = st_zk.commitment();
         let mut rng = ZkRng::from_seed([0x33u8; 32]);
         let mut pt_zk = Transcript::new(b"stream-zk");
-        let proof_zk = open_multilinear_zk(st_zk, &poly, &point, val, &mut rng, &mut pt_zk).unwrap();
+        let proof_zk =
+            open_multilinear_zk(st_zk, &poly, &point, val, &mut rng, &mut pt_zk).unwrap();
         let mut vt_zk = Transcript::new(b"stream-zk");
         verify_multilinear_zk(&cm_zk, &point, val, &proof_zk, &mut vt_zk).unwrap();
     }

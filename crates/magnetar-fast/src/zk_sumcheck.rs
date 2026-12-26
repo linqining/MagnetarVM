@@ -3,7 +3,9 @@
 //! and blinded scalar product proof (`BlindedProductProof`).
 
 use crate::field::{eq_table, fold_lsb_in_place, Gf128};
-use crate::merkle::{hash_leaf_batch, hash_leaf_bytes, verify_pruned, Hash, MerkleTree, PrunedMerkleProof};
+use crate::merkle::{
+    hash_leaf_batch, hash_leaf_bytes, verify_pruned, Hash, MerkleTree, PrunedMerkleProof,
+};
 use crate::ntt::BinaryRsCode;
 use crate::rng::ZkRng;
 use crate::sumcheck::{verify_sumcheck, RoundPoly, SumcheckProof};
@@ -240,6 +242,62 @@ pub fn prove_masked_product2_with_state(
     debug_assert_eq!(f.len(), g.len());
     debug_assert_eq!(mask.degree, 2);
 
+    #[cfg(feature = "cuda")]
+    if end_round > start_round && f.len() >= (1usize << 16) {
+        let num_rounds = end_round - start_round;
+        let init_state = (
+            transcript.clone(),
+            *acc_mask,
+            Vec::with_capacity(num_rounds),
+            Vec::with_capacity(num_rounds),
+        );
+        if let Some(((t_after, acc_after, gpu_rounds, gpu_chals), mut f_rem, mut g_rem, done)) =
+            crate::gpu::prove_product2_rounds_with_cb_cuda(
+                f,
+                g,
+                num_rounds,
+                init_state,
+                |(t_loc, acc_loc, r_vec, c_vec), rel_idx, c0, c2| {
+                    push_masked_product2_round(
+                        c0,
+                        c2,
+                        start_round + rel_idx,
+                        mask,
+                        rho,
+                        acc_loc,
+                        r_vec,
+                        c_vec,
+                        t_loc,
+                    )
+                },
+            )
+        {
+            *transcript = t_after;
+            *acc_mask = acc_after;
+            rounds_out.extend(gpu_rounds);
+            challenges_out.extend(gpu_chals);
+            for k in (start_round + done)..end_round {
+                let (c0, c2) = Gf128::product2_sum(&f_rem, &g_rem);
+                let r = push_masked_product2_round(
+                    c0,
+                    c2,
+                    k,
+                    mask,
+                    rho,
+                    acc_mask,
+                    rounds_out,
+                    challenges_out,
+                    transcript,
+                );
+                fold_lsb_in_place(&mut f_rem, r);
+                fold_lsb_in_place(&mut g_rem, r);
+            }
+            *f = f_rem;
+            *g = g_rem;
+            return;
+        }
+    }
+
     for k in start_round..end_round {
         let half = f.len() / 2;
         let (c0, c2) = if half >= 8192 {
@@ -329,6 +387,62 @@ pub fn prove_product2_with_opt_masker(
 ) {
     use rayon::prelude::*;
     debug_assert_eq!(f.len(), g.len());
+
+    #[cfg(feature = "cuda")]
+    if end_round > start_round && f.len() >= (1usize << 16) {
+        let num_rounds = end_round - start_round;
+        let init_state = (
+            transcript.clone(),
+            masker.as_deref().cloned(),
+            Vec::with_capacity(num_rounds),
+            Vec::with_capacity(num_rounds),
+        );
+        if let Some(((t_after, m_after, gpu_rounds, gpu_chals), mut f_rem, mut g_rem, done)) =
+            crate::gpu::prove_product2_rounds_with_cb_cuda(
+                f,
+                g,
+                num_rounds,
+                init_state,
+                |(t_loc, m_loc, r_vec, c_vec), rel_idx, c0, c2| {
+                    let plain_rp = RoundPoly {
+                        coeffs: vec![c0, c2],
+                    };
+                    let (sent_rp, r) = ZkRoundMasker::opt_mask_round(
+                        m_loc.as_mut(),
+                        start_round + rel_idx,
+                        plain_rp,
+                        t_loc,
+                    );
+                    r_vec.push(sent_rp);
+                    c_vec.push(r);
+                    r
+                },
+            )
+        {
+            *transcript = t_after;
+            if let (Some(dst_m), Some(src_m)) = (masker.as_deref_mut(), m_after) {
+                *dst_m = src_m;
+            }
+            rounds_out.extend(gpu_rounds);
+            challenges_out.extend(gpu_chals);
+            for k in (start_round + done)..end_round {
+                let (c0, c2) = Gf128::product2_sum(&f_rem, &g_rem);
+                let plain_rp = RoundPoly {
+                    coeffs: vec![c0, c2],
+                };
+                let (sent_rp, r) =
+                    ZkRoundMasker::opt_mask_round(masker.as_deref_mut(), k, plain_rp, transcript);
+                rounds_out.push(sent_rp);
+                challenges_out.push(r);
+                fold_lsb_in_place(&mut f_rem, r);
+                fold_lsb_in_place(&mut g_rem, r);
+            }
+            *f = f_rem;
+            *g = g_rem;
+            return;
+        }
+    }
+
     for k in start_round..end_round {
         let half = f.len() / 2;
         let (c0, c2) = if half >= 8192 {
@@ -365,9 +479,15 @@ pub fn prove_product2_rounds_opt(
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
 ) -> (Vec<RoundPoly>, Vec<Gf128>, Option<ZkVal>) {
-    let mut masker = zk
-        .as_deref_mut()
-        .map(|z| z.begin_sumcheck(num_rounds, 2, plain_init.unwrap(), init_lin.unwrap(), transcript));
+    let mut masker = zk.as_deref_mut().map(|z| {
+        z.begin_sumcheck(
+            num_rounds,
+            2,
+            plain_init.unwrap(),
+            init_lin.unwrap(),
+            transcript,
+        )
+    });
     let mut rounds = Vec::with_capacity(num_rounds);
     let mut challenges = Vec::with_capacity(num_rounds);
     prove_product2_with_opt_masker(
@@ -382,6 +502,164 @@ pub fn prove_product2_rounds_opt(
     );
     let final_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &challenges, f[0] * g[0]));
     (rounds, challenges, final_zv)
+}
+
+/// Run 5-array Dual-R1CS Gruen Split-Eq degree-3 sumcheck rounds `start_round..tau_cyc.len()` on:
+///   `sum_x eq(tau_cyc[start_round..], x) * (a1[x]*b1[x] + gamma*(a2[x]*b2[x]) + cc[x])`
+/// optionally masked via `ZkRoundMasker`, accelerating large instances (`>= 32,768` cycles/rows)
+/// on CUDA while keeping exact bit-for-bit transcript & `ZkProverCtx` parity with CPU!
+#[allow(clippy::too_many_arguments)]
+pub fn prove_dual_r1cs_gruen_with_opt_masker(
+    a1: &mut Vec<Gf128>,
+    b1: &mut Vec<Gf128>,
+    a2: &mut Vec<Gf128>,
+    b2: &mut Vec<Gf128>,
+    cc: &mut Vec<Gf128>,
+    gamma: Gf128,
+    tau_cyc: &[Gf128],
+    start_round: usize,
+    claim: &mut Gf128,
+    eq_prefix: &mut Gf128,
+    mut masker: Option<&mut ZkRoundMasker>,
+    rounds_out: &mut Vec<RoundPoly>,
+    challenges_out: &mut Vec<Gf128>,
+    transcript: &mut Transcript,
+) {
+    use rayon::prelude::*;
+    let end_round = tau_cyc.len();
+    debug_assert!(start_round <= end_round);
+    debug_assert_eq!(a1.len(), 1usize << (end_round - start_round));
+    debug_assert_eq!(b1.len(), a1.len());
+    debug_assert_eq!(a2.len(), a1.len());
+    debug_assert_eq!(b2.len(), a1.len());
+    debug_assert_eq!(cc.len(), a1.len());
+
+    #[allow(unused_mut)]
+    let mut cur_round = start_round;
+
+    #[cfg(feature = "cuda")]
+    if end_round > start_round && a1.len() >= (1usize << 15) {
+        let rem_rounds = end_round - start_round;
+        let init_state = (
+            transcript.clone(),
+            masker.as_deref().cloned(),
+            *claim,
+            *eq_prefix,
+            Vec::with_capacity(rem_rounds),
+            Vec::with_capacity(rem_rounds),
+        );
+        if let Some((
+            (t_after, m_after, claim_after, eq_after, gpu_rounds, gpu_chals),
+            [r_a1, r_b1, r_a2, r_b2, r_cc],
+            done,
+        )) = crate::gpu::prove_eq_dual_r1cs_gruen_with_cb_cuda(
+            a1,
+            b1,
+            a2,
+            b2,
+            cc,
+            gamma,
+            &tau_cyc[start_round..end_round],
+            init_state,
+            |(t_loc, m_loc, cl_loc, eq_loc, r_vec, c_vec), rel_idx, q0_raw, q1_raw, q2_raw| {
+                let round = start_round + rel_idx;
+                let tau_i = tau_cyc[round];
+                let rp = crate::sumcheck::gruen_deg3_round(
+                    tau_i, *cl_loc, *eq_loc, q0_raw, q2_raw, q1_raw,
+                );
+                let (sent_rp, r) =
+                    ZkRoundMasker::opt_mask_round(m_loc.as_mut(), round, rp.clone(), t_loc);
+                *cl_loc = rp.eval_at(*cl_loc, r);
+                *eq_loc *= Gf128::ONE + tau_i + r;
+                r_vec.push(sent_rp);
+                c_vec.push(r);
+                r
+            },
+        ) {
+            *transcript = t_after;
+            if let (Some(dst_m), Some(src_m)) = (masker.as_deref_mut(), m_after) {
+                *dst_m = src_m;
+            }
+            *claim = claim_after;
+            *eq_prefix = eq_after;
+            rounds_out.extend(gpu_rounds);
+            challenges_out.extend(gpu_chals);
+            *a1 = r_a1;
+            *b1 = r_b1;
+            *a2 = r_a2;
+            *b2 = r_b2;
+            *cc = r_cc;
+            cur_round = start_round + done;
+        }
+    }
+
+    let fx_gamma = crate::field::FixedGf128::new(gamma);
+    for round in cur_round..end_round {
+        let half = a1.len() / 2;
+        let tau_i = tau_cyc[round];
+        let need_q1 = tau_i.is_zero();
+        let rem = &tau_cyc[round + 1..];
+        let lo_bits = rem.len() / 2;
+        let eq_lo = eq_table(&rem[..lo_bits]);
+        let eq_hi = eq_table(&rem[lo_bits..]);
+        let lo_mask = (1usize << lo_bits) - 1;
+
+        let eval_range = |start: usize, end: usize| {
+            let mut s0 = Gf128::ZERO;
+            let mut s1 = Gf128::ZERO;
+            let mut s2 = Gf128::ZERO;
+            for i in start..end {
+                let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
+                let u0 = a1[2 * i];
+                let u1 = a1[2 * i + 1];
+                let v0 = b1[2 * i];
+                let v1 = b1[2 * i + 1];
+                let x0 = a2[2 * i];
+                let x1 = a2[2 * i + 1];
+                let y0 = b2[2 * i];
+                let y1 = b2[2 * i + 1];
+                let z0 = cc[2 * i];
+                let du = u0 + u1;
+                let dv = v0 + v1;
+                let dx = x0 + x1;
+                let dy = y0 + y1;
+                s0 += w * (u0 * v0 + fx_gamma.mul(x0 * y0) + z0);
+                s2 += w * (du * dv + fx_gamma.mul(dx * dy));
+                if need_q1 {
+                    let z1 = cc[2 * i + 1];
+                    s1 += w * ((u0 * dv + du * v0) + fx_gamma.mul(x0 * dy + dx * y0) + (z0 + z1));
+                }
+            }
+            (s0, s1, s2)
+        };
+
+        let (q0, q1, q2) = if half >= 4096 {
+            let nc = half.div_ceil(1024);
+            (0..nc)
+                .into_par_iter()
+                .map(|ci| eval_range(ci * 1024, ((ci + 1) * 1024).min(half)))
+                .reduce(
+                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                    |(p0, p1, p2), (r0, r1, r2)| (p0 + r0, p1 + r1, p2 + r2),
+                )
+        } else {
+            eval_range(0, half)
+        };
+
+        let rp = crate::sumcheck::gruen_deg3_round(tau_i, *claim, *eq_prefix, q0, q2, q1);
+        let (sent_rp, r) =
+            ZkRoundMasker::opt_mask_round(masker.as_deref_mut(), round, rp.clone(), transcript);
+        *claim = rp.eval_at(*claim, r);
+        *eq_prefix *= Gf128::ONE + tau_i + r;
+        rounds_out.push(sent_rp);
+        challenges_out.push(r);
+
+        fold_lsb_in_place(a1, r);
+        fold_lsb_in_place(b1, r);
+        fold_lsb_in_place(a2, r);
+        fold_lsb_in_place(b2, r);
+        fold_lsb_in_place(cc, r);
+    }
 }
 
 /// Verify a masked sumcheck proof given `initial_claim`.
@@ -724,9 +1002,7 @@ impl ZkSmallVectorPcs {
         transcript: &mut Transcript,
     ) -> ZkSmallVectorProof {
         assert!(
-            !self
-                .opened
-                .swap(true, std::sync::atomic::Ordering::Relaxed),
+            !self.opened.swap(true, std::sync::atomic::Ordering::Relaxed),
             "ZkSmallVectorPcs one-time blinding columns must not be opened more than once"
         );
         let (log_r, log_data, log_k) = zk_small_dims(self.log_m);
@@ -748,8 +1024,8 @@ impl ZkSmallVectorPcs {
             transcript.absorb_gf128_slice(b"zk-small-zm", &m_masked);
 
             let pow_nonce = transcript.grind_pow(ZK_SMALL_POW_BITS);
-            let queries = transcript
-                .challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
+            let queries =
+                transcript.challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
             let mut m_openings = Vec::with_capacity(queries.len());
             let mut u_openings = Vec::with_capacity(queries.len());
@@ -848,11 +1124,13 @@ impl ZkSmallVectorPcs {
             .zip(&w_geval)
             .map(|(&ws, &we)| lambda_g * ws + rho * we)
             .collect();
-        let s_u = Gf128::dot(&self.u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d], w_fold)
-            + Gf128::dot(
-                &u_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()],
-                &w_g,
-            );
+        let s_u = Gf128::dot(
+            &self.u_m[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + d],
+            w_fold,
+        ) + Gf128::dot(
+            &u_g[ZK_SMALL_BLIND_LEN..ZK_SMALL_BLIND_LEN + w_g.len()],
+            &w_g,
+        );
 
         transcript.absorb_gf128(b"zk-small-su", s_u);
         let zeta = transcript.challenge_nonzero();
@@ -871,8 +1149,8 @@ impl ZkSmallVectorPcs {
         transcript.absorb_gf128_slice(b"zk-small-zg", &z_g);
         let _eta = transcript.challenge_gf128();
         let pow_nonce = transcript.grind_pow(ZK_SMALL_POW_BITS);
-        let queries = transcript
-            .challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
+        let queries =
+            transcript.challenge_distinct_queries(self.rs.block_len(), ZK_SMALL_QUERIES_120BIT);
 
         let total_cols = k + 3;
         let mut m_openings = Vec::with_capacity(queries.len() * k);
@@ -1000,7 +1278,10 @@ pub fn verify_sparse_linear_claims(
     for c in claims {
         h.update((c.terms.len() as u64).to_le_bytes());
         for &(slot, w) in &c.terms {
-            if slot.checked_add(ZK_SMALL_BLIND_LEN).map_or(true, |idx| idx >= m) {
+            if slot
+                .checked_add(ZK_SMALL_BLIND_LEN)
+                .map_or(true, |idx| idx >= m)
+            {
                 return Err("ZkSmallVectorPcs sparse claim slot exceeds m");
             }
             h.update((slot as u32).to_le_bytes());
@@ -1075,7 +1356,8 @@ where
         if !transcript.verify_pow(proof.pow_nonce, ZK_SMALL_POW_BITS) {
             return Err("ZkSmallVectorPcs invalid PoW nonce");
         }
-        let queries = transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
+        let queries =
+            transcript.challenge_distinct_queries(rs.block_len(), ZK_SMALL_QUERIES_120BIT);
         if proof.m_openings.len() != queries.len() || proof.u_openings.len() != queries.len() {
             return Err("ZkSmallVectorPcs query opening count mismatch");
         }
@@ -1098,11 +1380,7 @@ where
         }
         let mut cw_masked = vec![Gf128::ZERO; rs.block_len()];
         rs.encode_into(&proof.m_masked, &mut cw_masked);
-        for ((&q, &mq), &uq) in queries
-            .iter()
-            .zip(&proof.m_openings)
-            .zip(&proof.u_openings)
-        {
+        for ((&q, &mq), &uq) in queries.iter().zip(&proof.m_openings).zip(&proof.u_openings) {
             if cw_masked[q] != mq + zeta * uq {
                 return Err("ZkSmallVectorPcs RS consistency check failed");
             }
@@ -1507,6 +1785,7 @@ impl ZkVal {
 }
 
 /// Per-sumcheck prover masker holding the active `Char2MaskPoly` and running accumulator.
+#[derive(Clone)]
 pub struct ZkRoundMasker {
     mask_slot: usize,
     mask: Char2MaskPoly,
@@ -1692,8 +1971,7 @@ impl ZkProverCtx {
         plain_final: Gf128,
     ) -> ZkVal {
         let masked_final = plain_final + masker.rho * masker.acc;
-        let eval_w =
-            Char2MaskPoly::linear_weights_for_eval(challenges, masker.mask.degree);
+        let eval_w = Char2MaskPoly::linear_weights_for_eval(challenges, masker.mask.degree);
         let mut terms = Vec::with_capacity(eval_w.len());
         for (i, &w) in eval_w.iter().enumerate() {
             if !w.is_zero() {
@@ -1759,12 +2037,7 @@ impl ZkProverCtx {
         self.claims.push(lhs.add(rhs).into_zero_claim());
     }
 
-    pub fn prove_product(
-        &mut self,
-        a: &ZkVal,
-        b: &ZkVal,
-        transcript: &mut Transcript,
-    ) -> ZkVal {
+    pub fn prove_product(&mut self, a: &ZkVal, b: &ZkVal, transcript: &mut Transcript) -> ZkVal {
         debug_assert_eq!(self.eval_lin(&a.lin), a.val);
         debug_assert_eq!(self.eval_lin(&b.lin), b.val);
         let pidx = self.next_prod;
@@ -1891,7 +2164,9 @@ impl<'a> ZkVerifierCtx<'a> {
             return Err("zk_aux log_m out of valid range");
         }
         let m = 1usize << log_m;
-        let prods_slots = num_prods.checked_mul(6).ok_or("zk_aux num_prods overflow")?;
+        let prods_slots = num_prods
+            .checked_mul(6)
+            .ok_or("zk_aux num_prods overflow")?;
         let needed = ZK_SMALL_BLIND_LEN
             .checked_add(num_rand_slots)
             .and_then(|x| x.checked_add(prods_slots))
@@ -2148,10 +2423,7 @@ mod tests {
                 let w_sum = Char2MaskPoly::linear_weights_for_sum(n, d);
                 assert_eq!(Gf128::dot(&mask.coeffs, &w_sum), mask.total_sum());
                 let w_eval = Char2MaskPoly::linear_weights_for_eval(&challenges, d);
-                assert_eq!(
-                    Gf128::dot(&mask.coeffs, &w_eval),
-                    mask.eval_at(&challenges)
-                );
+                assert_eq!(Gf128::dot(&mask.coeffs, &w_eval), mask.eval_at(&challenges));
             }
         }
     }
@@ -2256,8 +2528,7 @@ mod tests {
         let mut bad_prod = prod_proof.clone();
         bad_prod.z += Gf128::ONE;
         let mut vt_bad2 = Transcript::new(b"test-zk-sc");
-        let (bc2, bu2, _) =
-            verify_masked_sumcheck(&sc_proof, target, n, 2, &mut vt_bad2).unwrap();
+        let (bc2, bu2, _) = verify_masked_sumcheck(&sc_proof, target, n, 2, &mut vt_bad2).unwrap();
         let mut bad_claims2 = vec![
             ZkSmallLinearClaim {
                 offset: 0,
@@ -2313,13 +2584,7 @@ mod tests {
             c_blind: c_bl,
             z: s_a_b + e_f * m_a_b,
         };
-        append_blinded_product_claims(
-            &p_f,
-            f_r * g_r + Gf128::ONE,
-            prod_off,
-            e_f,
-            &mut f_claims,
-        );
+        append_blinded_product_claims(&p_f, f_r * g_r + Gf128::ONE, prod_off, e_f, &mut f_claims);
         let fpcs_proof = forged_pcs.open_linear_claims(&f_claims, &mut rng, &mut pt_f);
         let mut vt_f = Transcript::new(b"test-zk-sc");
         let (vc_f, vu_f, _) = verify_masked_sumcheck(&sc_f, target, n, 2, &mut vt_f).unwrap();
@@ -2439,7 +2704,9 @@ mod tests {
     fn zk_small_vector_2d_matrix_roundtrip_and_tamper() {
         let mut rng = ZkRng::from_seed([0x9Du8; 32]);
         // Exercises 2D matrix mode (log_m = 13 -> log_r = 10, log_data = 9, log_k = 4, K = 16).
-        let vals: Vec<Gf128> = (0..5000).map(|i| Gf128((i as u128 + 1) * 0x10001 + 7)).collect();
+        let vals: Vec<Gf128> = (0..5000)
+            .map(|i| Gf128((i as u128 + 1) * 0x10001 + 7))
+            .collect();
         let pcs = ZkSmallVectorPcs::commit(&vals, &mut rng);
         assert_eq!(pcs.log_m, 13);
         let cm = pcs.commitment();
@@ -2453,7 +2720,9 @@ mod tests {
                         (slot, w)
                     })
                     .collect();
-                let value = terms.iter().fold(Gf128::ZERO, |acc, &(s, w)| acc + w * vals[s]);
+                let value = terms
+                    .iter()
+                    .fold(Gf128::ZERO, |acc, &(s, w)| acc + w * vals[s]);
                 ZkSparseLinearClaim { terms, value }
             })
             .collect();
@@ -2469,7 +2738,9 @@ mod tests {
         let cases: Vec<Box<dyn Fn(&mut ZkSmallVectorProof)>> = vec![
             Box::new(|p| p.col_sc.as_mut().unwrap().g_sum += Gf128::ONE),
             Box::new(|p| p.col_sc.as_mut().unwrap().z_g[0] += Gf128::ONE),
-            Box::new(|p| p.col_sc.as_mut().unwrap().masked_rounds.rounds[0].coeffs[0] += Gf128::ONE),
+            Box::new(|p| {
+                p.col_sc.as_mut().unwrap().masked_rounds.rounds[0].coeffs[0] += Gf128::ONE
+            }),
             Box::new(|p| p.s_u += Gf128::ONE),
             Box::new(|p| p.m_masked[0] += Gf128::ONE),
             Box::new(|p| p.m_openings[0] += Gf128::ONE),
@@ -2497,6 +2768,13 @@ mod tests {
         let pr257 = pcs257.open_sparse_linear_claims(&claims257, &mut rng, &mut pt257);
         assert!(pr257.col_sc.is_some());
         let mut vt257 = Transcript::new(b"zk1-reg");
-        verify_sparse_linear_claims(&pcs257.commitment(), pcs257.log_m, &claims257, &pr257, &mut vt257).unwrap();
+        verify_sparse_linear_claims(
+            &pcs257.commitment(),
+            pcs257.log_m,
+            &claims257,
+            &pr257,
+            &mut vt257,
+        )
+        .unwrap();
     }
 }

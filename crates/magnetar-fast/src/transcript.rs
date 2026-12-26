@@ -159,6 +159,13 @@ impl Transcript {
         }
         assert!(pow_bits <= 32, "pow_bits must be <= 32");
         let state = self.state;
+        #[cfg(feature = "cuda")]
+        if pow_bits >= 16 {
+            if let Some(nonce) = crate::gpu::grind_pow_cuda(&state, pow_bits) {
+                self.absorb_u64(b"pow-nonce", nonce);
+                return nonce;
+            }
+        }
         let nonce = if pow_bits >= 14 {
             use rayon::prelude::*;
             use std::sync::atomic::AtomicUsize;

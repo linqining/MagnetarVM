@@ -18,9 +18,10 @@ fn find_nvcc() -> PathBuf {
         }
     }
     if let Ok(cuda_path) = env::var("CUDA_PATH") {
-        let candidate = Path::new(&cuda_path)
-            .join("bin")
-            .join(if cfg!(windows) { "nvcc.exe" } else { "nvcc" });
+        let candidate =
+            Path::new(&cuda_path)
+                .join("bin")
+                .join(if cfg!(windows) { "nvcc.exe" } else { "nvcc" });
         if candidate.exists() {
             return candidate;
         }
@@ -93,6 +94,26 @@ fn find_msvc_bin() -> Option<PathBuf> {
     None
 }
 
+fn detect_gpu_compute_arch() -> Option<String> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next()?.trim();
+    let (maj_s, min_s) = first.split_once('.')?;
+    let maj: u32 = maj_s.parse().ok()?;
+    let min: u32 = min_s.parse().ok()?;
+    if (maj, min) >= (7, 5) {
+        Some(format!("compute_{maj}{min}"))
+    } else {
+        None
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=cuda/magnetar_kernels.cu");
     println!("cargo:rerun-if-env-changed=NVCC");
@@ -108,7 +129,11 @@ fn main() {
     let cu_path = PathBuf::from("cuda/magnetar_kernels.cu");
     let ptx_path = out_dir.join("magnetar_kernels.ptx");
 
-    let arch = env::var("MAGNETAR_CUDA_ARCH").unwrap_or_else(|_| "compute_75".to_string());
+    let arch = env::var("MAGNETAR_CUDA_ARCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(detect_gpu_compute_arch)
+        .unwrap_or_else(|| "compute_75".to_string());
 
     let mut cmd = Command::new(&nvcc);
     cmd.arg("-O3")

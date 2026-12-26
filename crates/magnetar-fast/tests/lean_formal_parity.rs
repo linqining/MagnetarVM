@@ -41,7 +41,9 @@ fn run_lean_magnetar_check() -> HashMap<String, String> {
         .parent()
         .and_then(|p| p.parent())
         .expect("workspace root");
-    let lean_bin = repo_root.join("formal/.lake/build/bin/magnetar_check");
+    let lean_bin = repo_root
+        .join("formal/.lake/build/bin/magnetar_check")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     assert!(
         lean_bin.exists(),
         "Lean 4 binary {:?} not found; run `cd formal && lake build magnetar_check` first",
@@ -114,7 +116,10 @@ fn layer1_gf128_rabin_ntt_and_shout_parity_with_lean4() {
     assert_eq!(prod_rust, prod_fixed_rust);
     assert_eq!(a.square().raw(), parse_u128(&lean, "GF_SQA"));
     assert_eq!(a.inv().unwrap().raw(), parse_u128(&lean, "GF_INVA"));
-    assert_eq!((a * a.inv().unwrap()).raw(), parse_u128(&lean, "GF_CHECK_ONE"));
+    assert_eq!(
+        (a * a.inv().unwrap()).raw(),
+        parse_u128(&lean, "GF_CHECK_ONE")
+    );
     assert_eq!(b.mul_x().raw(), parse_u128(&lean, "GF_MULX_B"));
 
     // 3. Lin-Chung-Han Additive NTT subspace pivots `sk_vk[0..4]` parity
@@ -526,7 +531,10 @@ fn security_audit_regressions_critical1_high2_high3_low1() {
         .expect("exec hint_prog");
     assert_eq!(trace.final_regs[10], ram_base);
     assert_eq!(trace.final_regs[11], 3, "initial SYS_HINT_LEN must be 3");
-    assert_eq!(trace.final_regs[12], 2, "post-1-read SYS_HINT_LEN must be 2");
+    assert_eq!(
+        trace.final_regs[12], 2,
+        "post-1-read SYS_HINT_LEN must be 2"
+    );
 
     // Prove & verify segmented with tightest 16-cycle window (`window_log_cycles = 4`)
     let mut seg_tape = HintTape::new(vec![11, 22, 33]);

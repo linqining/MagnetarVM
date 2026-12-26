@@ -19,14 +19,10 @@ use crate::bus::{
     prove_bus_leaf_inner, prove_grand_product_inner, verify_bus_leaf, verify_bus_leaf_inner,
     verify_grand_product, verify_grand_product_inner, BusError, BusLeafProof, GrandProductProof,
 };
-use crate::field::{
-    eq_eval, eq_table, fold_lsb_in_place, mle_eval, ByteBitLut, Gf128,
-};
+use crate::field::{eq_eval, eq_table, fold_lsb_in_place, mle_eval, ByteBitLut, Gf128};
 use crate::mosaic::{BitClaim, ZkBitClaim, ZkVerifyBitClaim};
 use crate::rv64i::SparseRow;
-use crate::sumcheck::{
-    gruen_deg3_round, verify_sumcheck, SumcheckProof,
-};
+use crate::sumcheck::{gruen_deg3_round, verify_sumcheck, SumcheckProof};
 use crate::transcript::Transcript;
 use crate::zk_sumcheck::{
     prove_product2_rounds_opt, ZkLinear, ZkProverCtx, ZkRoundMasker, ZkVal, ZkVerifierCtx,
@@ -398,8 +394,7 @@ impl PrecompileConfig {
                     }
                     magnetar_spec::Op::Addiw if rd != 0 && rd < 32 && rs1 < 32 => {
                         if let RegVal::Const(base) = regs[rs1] {
-                            let val =
-                                ((base.wrapping_add(instr.imm as u64)) as i32 as i64) as u64;
+                            let val = ((base.wrapping_add(instr.imm as u64)) as i32 as i64) as u64;
                             record_const(rd, val, &mut regs);
                         } else {
                             regs[rd] = RegVal::Unknown;
@@ -1103,7 +1098,8 @@ fn build_s1_masks_bitsliced(
         } else {
             for local_j in 0..chunk_len {
                 let bit_j = 1u64 << local_j;
-                let row = &flat_rows[(j_base + local_j) * row_words..(j_base + local_j + 1) * row_words];
+                let row =
+                    &flat_rows[(j_base + local_j) * row_words..(j_base + local_j + 1) * row_words];
                 for (wi, &word) in row.iter().enumerate() {
                     let mut x = word;
                     let base = wi * 64;
@@ -1282,8 +1278,7 @@ pub(crate) fn prove_coproc_r1cs_inner(
         assert!(spec.s1_log_rows >= 3);
 
         // 1. 64-call bit-sliced evaluation of `s1` A/B matrices via FlatF2Csr.
-        let mut s1_masks =
-            build_s1_masks_bitsliced(s1, s1_bytes, flat_rows, row_words, c1, t_m);
+        let mut s1_masks = build_s1_masks_bitsliced(s1, s1_bytes, flat_rows, row_words, c1, t_m);
 
         // 2. O(nnz(C1)) `c1_folded` via linearity of `w_folded`.
         let mut c1_folded = vec![Gf128::ZERO; s1_rows_padded];
@@ -1312,7 +1307,13 @@ pub(crate) fn prove_coproc_r1cs_inner(
         let mut s1_folded: Option<Vec<(Vec<Gf128>, Vec<Gf128>)>> = None;
 
         let mut s1_masker = zk.as_deref_mut().map(|z| {
-            z.begin_sumcheck(spec.s1_log_rows, 3, Gf128::ZERO, &ZkLinear::zero(), transcript)
+            z.begin_sumcheck(
+                spec.s1_log_rows,
+                3,
+                Gf128::ZERO,
+                &ZkLinear::zero(),
+                transcript,
+            )
         });
         let mut rounds = Vec::with_capacity(spec.s1_log_rows);
         let mut r_row = Vec::with_capacity(spec.s1_log_rows);
@@ -1382,8 +1383,7 @@ pub(crate) fn prove_coproc_r1cs_inner(
                                 let a1 = aa[2 * p + 1];
                                 let b0 = bb[2 * p];
                                 let b1 = bb[2 * p + 1];
-                                if (a0.is_zero() && a1.is_zero())
-                                    || (b0.is_zero() && b1.is_zero())
+                                if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero())
                                 {
                                     continue;
                                 }
@@ -1581,14 +1581,7 @@ pub(crate) fn prove_coproc_r1cs_inner(
                     c_q1 += eq_hi[p] * (c1_folded[2 * p] + c1_folded[2 * p + 1]);
                 }
             }
-            let rp = gruen_deg3_round(
-                tau_i,
-                claim,
-                eq_prefix,
-                ab_q0 + c_q0,
-                ab_q2,
-                ab_q1 + c_q1,
-            );
+            let rp = gruen_deg3_round(tau_i, claim, eq_prefix, ab_q0 + c_q0, ab_q2, ab_q1 + c_q1);
             let (sent_rp, r) =
                 ZkRoundMasker::opt_mask_round(s1_masker.as_mut(), round, rp.clone(), transcript);
             claim = rp.eval_at(claim, r);
@@ -1731,7 +1724,13 @@ pub(crate) fn prove_coproc_r1cs_inner(
             });
 
         let mut s2_masker = zk.as_deref_mut().map(|z| {
-            z.begin_sumcheck(spec.s2_log_rows, 3, Gf128::ZERO, &ZkLinear::zero(), transcript)
+            z.begin_sumcheck(
+                spec.s2_log_rows,
+                3,
+                Gf128::ZERO,
+                &ZkLinear::zero(),
+                transcript,
+            )
         });
         let mut rounds = Vec::with_capacity(spec.s2_log_rows);
         let mut r_row = Vec::with_capacity(spec.s2_log_rows);
@@ -1781,14 +1780,7 @@ pub(crate) fn prove_coproc_r1cs_inner(
                     c_q1 += eq_hi[p] * (c2_folded[2 * p] + c2_folded[2 * p + 1]);
                 }
             }
-            let rp = gruen_deg3_round(
-                tau_i,
-                claim,
-                eq_prefix,
-                ab_q0 + c_q0,
-                ab_q2,
-                ab_q1 + c_q1,
-            );
+            let rp = gruen_deg3_round(tau_i, claim, eq_prefix, ab_q0 + c_q0, ab_q2, ab_q1 + c_q1);
             let (sent_rp, r) =
                 ZkRoundMasker::opt_mask_round(s2_masker.as_mut(), round, rp.clone(), transcript);
             claim = rp.eval_at(claim, r);
@@ -1847,8 +1839,16 @@ pub(crate) fn prove_coproc_r1cs_inner(
     // `va1/vb1` come directly from folded `s1_folded[j].0[0] / .1[0]`;
     // `va2/vb2` come directly from folded `s2_per_cyc[j].0[0] / .1[0]`;
     // `vc_comb[j]` uses ONE O(nnz(C1) + nnz(C2)) column-weight build + O(row_words) dot product!
-    let eq_r1 = if has_s1 { eq_table(&r_row_1) } else { Vec::new() };
-    let eq_r2 = if has_s2 { eq_table(&r_row_2) } else { Vec::new() };
+    let eq_r1 = if has_s1 {
+        eq_table(&r_row_1)
+    } else {
+        Vec::new()
+    };
+    let eq_r2 = if has_s2 {
+        eq_table(&r_row_2)
+    } else {
+        Vec::new()
+    };
     let mut col_w_c = vec![Gf128::ZERO; row_bits + 1];
     if has_s1 {
         let s1 = spec.flat_s1();
@@ -1910,46 +1910,33 @@ pub(crate) fn prove_coproc_r1cs_inner(
         .collect();
 
     let mut cyc_masker = zk.as_deref_mut().map(|z| {
-        z.begin_sumcheck(log_rows, 3, comb_claim, comb_lin.as_ref().unwrap(), transcript)
+        z.begin_sumcheck(
+            log_rows,
+            3,
+            comb_claim,
+            comb_lin.as_ref().unwrap(),
+            transcript,
+        )
     });
     let mut cyc_rounds = Vec::with_capacity(log_rows);
     let mut r_cyc = Vec::with_capacity(log_rows);
     let mut eq_prefix = Gf128::ONE;
-    for round in 0..log_rows {
-        let tau_i = tau_cyc[round];
-        let rem = &tau_cyc[round + 1..];
-        let eq_rem = eq_table(rem);
-        let half = ca1.len() / 2;
-        let need_q1 = tau_i.is_zero();
-        let mut q0 = Gf128::ZERO;
-        let mut q1 = Gf128::ZERO;
-        let mut q2 = Gf128::ZERO;
-        for i in 0..half {
-            let w = eq_rem[i];
-            let (x0, dx) = (ca1[2 * i], ca1[2 * i] + ca1[2 * i + 1]);
-            let (y0, dy) = (cb1[2 * i], cb1[2 * i] + cb1[2 * i + 1]);
-            let (u0, du) = (ca2[2 * i], ca2[2 * i] + ca2[2 * i + 1]);
-            let (v0, dv) = (cb2[2 * i], cb2[2 * i] + cb2[2 * i + 1]);
-            let (z0, dz) = (cc_comb[2 * i], cc_comb[2 * i] + cc_comb[2 * i + 1]);
-            q0 += w * (x0 * y0 + gamma_sc * (u0 * v0) + z0);
-            q2 += w * (dx * dy + gamma_sc * (du * dv));
-            if need_q1 {
-                q1 += w * (x0 * dy + dx * y0 + gamma_sc * (u0 * dv + du * v0) + dz);
-            }
-        }
-        let rp = gruen_deg3_round(tau_i, comb_claim, eq_prefix, q0, q2, q1);
-        let (sent_rp, r) =
-            ZkRoundMasker::opt_mask_round(cyc_masker.as_mut(), round, rp.clone(), transcript);
-        comb_claim = rp.eval_at(comb_claim, r);
-        eq_prefix *= Gf128::ONE + tau_i + r;
-        cyc_rounds.push(sent_rp);
-        r_cyc.push(r);
-        fold_lsb_in_place(&mut ca1, r);
-        fold_lsb_in_place(&mut cb1, r);
-        fold_lsb_in_place(&mut ca2, r);
-        fold_lsb_in_place(&mut cb2, r);
-        fold_lsb_in_place(&mut cc_comb, r);
-    }
+    crate::zk_sumcheck::prove_dual_r1cs_gruen_with_opt_masker(
+        &mut ca1,
+        &mut cb1,
+        &mut ca2,
+        &mut cb2,
+        &mut cc_comb,
+        gamma_sc,
+        &tau_cyc[..log_rows],
+        0,
+        &mut comb_claim,
+        &mut eq_prefix,
+        cyc_masker.as_mut(),
+        &mut cyc_rounds,
+        &mut r_cyc,
+        transcript,
+    );
     let cyc_evals = [ca1[0], cb1[0], ca2[0], cb2[0], cc_comb[0]];
     let cyc_final_zv = cyc_masker.map(|m_sk| {
         zk.as_deref_mut()
@@ -2161,7 +2148,10 @@ pub(crate) fn verify_coproc_r1cs_inner(
         let row_w_lin = z
             .unblind_wire(proof.row_w_eval, b"cp-row-w", transcript)
             .map_err(PrecompileError::Verify)?;
-        z.assert_eq(&inner_final_lin, &row_w_lin.scale(mle_eval(&m_comb, &r_col)));
+        z.assert_eq(
+            &inner_final_lin,
+            &row_w_lin.scale(mle_eval(&m_comb, &r_col)),
+        );
 
         let mut pt = Vec::with_capacity(spec.row_log_bits + n);
         pt.extend_from_slice(&r_col);
@@ -2210,8 +2200,7 @@ pub(crate) fn verify_coproc_r1cs_inner(
     let (r_cyc, cyc_final) = verify_sumcheck(&proof.cyc_proof, comb_claim, n, 3, transcript)
         .ok_or(PrecompileError::Verify("coproc cyc sumcheck failed"))?;
     let [va1, vb1, va2, vb2, vc_comb] = proof.cyc_evals;
-    let expected_cyc =
-        eq_eval(&tau_cyc, &r_cyc) * (va1 * vb1 + gamma_sc * (va2 * vb2) + vc_comb);
+    let expected_cyc = eq_eval(&tau_cyc, &r_cyc) * (va1 * vb1 + gamma_sc * (va2 * vb2) + vc_comb);
     if cyc_final != expected_cyc {
         return Err(PrecompileError::Verify("coproc cyc final mismatch"));
     }
@@ -2237,9 +2226,7 @@ pub(crate) fn verify_coproc_r1cs_inner(
         fold_lsb_in_place(&mut m_comb, r);
     }
     if inner_final != m_comb[0] * proof.row_w_eval {
-        return Err(PrecompileError::Verify(
-            "coproc inner col final mismatch",
-        ));
+        return Err(PrecompileError::Verify("coproc inner col final mismatch"));
     }
     transcript.absorb_gf128(b"cp-row-w", proof.row_w_eval);
 
@@ -2545,16 +2532,11 @@ fn build_coproc_half_bus_weights(
             }
         }
     }
-    let const_term =
-        bv * (gamma_bus + beta_bus[0].mul_u64(tag)) + beta_bus[1] * beat_idx_mix;
+    let const_term = bv * (gamma_bus + beta_bus[0].mul_u64(tag)) + beta_bus[1] * beat_idx_mix;
     (w, const_term, bv)
 }
 
-fn eval_coproc_bus_cols_at_rj(
-    spec: &CoprocSpec,
-    flat_rows: &[u64],
-    r_row: &[Gf128],
-) -> Vec<Gf128> {
+fn eval_coproc_bus_cols_at_rj(spec: &CoprocSpec, flat_rows: &[u64], r_row: &[Gf128]) -> Vec<Gf128> {
     let row_words = spec.row_u64_words();
     let bus_words = (1usize << spec.bus_col_log_bits) / 64;
     let t_m = 1usize << r_row.len();
@@ -2627,7 +2609,11 @@ fn prove_half_bus_inner(
     gamma_bus: Gf128,
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
-) -> (CoprocBusHalfProof, [BitClaim; 2], Option<(ZkVal, [ZkBitClaim; 2])>) {
+) -> (
+    CoprocBusHalfProof,
+    [BitClaim; 2],
+    Option<(ZkVal, [ZkBitClaim; 2])>,
+) {
     let t_m = 1usize << log_rows;
     let row_words = spec.row_u64_words();
     let n_beats_pow2 = 1usize << log_beats;
@@ -2797,7 +2783,14 @@ fn verify_half_bus_inner(
     half: &CoprocBusHalfProof,
     mut zk: Option<&mut ZkVerifierCtx<'_>>,
     transcript: &mut Transcript,
-) -> Result<(Gf128, [BitClaim; 2], Option<(ZkLinear, [ZkVerifyBitClaim; 2])>), PrecompileError> {
+) -> Result<
+    (
+        Gf128,
+        [BitClaim; 2],
+        Option<(ZkLinear, [ZkVerifyBitClaim; 2])>,
+    ),
+    PrecompileError,
+> {
     if let Some(z) = zk.as_deref_mut() {
         let (r_gp_leaf, _, gp_zk) =
             verify_grand_product_inner(log_beats + log_rows, &half.gp_proof, Some(z), transcript)?;
@@ -2825,7 +2818,9 @@ fn verify_half_bus_inner(
             beta_bus,
             gamma_bus,
         );
-        let bv_inv = bv.inv().ok_or(PrecompileError::Verify("zero beat_valid_mle"))?;
+        let bv_inv = bv
+            .inv()
+            .ok_or(PrecompileError::Verify("zero beat_valid_mle"))?;
         let en_row_lin = en_lin.scale(bv_inv);
 
         let bus_lin = h_lin.add(&ZkLinear::public(const_term));
@@ -2897,7 +2892,9 @@ fn verify_half_bus_inner(
         beta_bus,
         gamma_bus,
     );
-    let bv_inv = bv.inv().ok_or(PrecompileError::Verify("zero beat_valid_mle"))?;
+    let bv_inv = bv
+        .inv()
+        .ok_or(PrecompileError::Verify("zero beat_valid_mle"))?;
     let en_row_eval = half.leaf_proof.en_eval * bv_inv;
 
     let expected_bus_sc_claim = half.leaf_proof.h_eval + const_term;
@@ -2961,18 +2958,8 @@ pub fn prove_coproc_bus(
     transcript: &mut Transcript,
 ) -> (CoprocProof, Vec<BitClaim>) {
     let (proof, claims, _) = prove_coproc_bus_inner(
-        spec,
-        comp_id,
-        flat_rows,
-        log_rows,
-        r_in_bit,
-        beta_in,
-        gamma_in,
-        r_out_bit,
-        beta_out,
-        gamma_out,
-        None,
-        transcript,
+        spec, comp_id, flat_rows, log_rows, r_in_bit, beta_in, gamma_in, r_out_bit, beta_out,
+        gamma_out, None, transcript,
     );
     (proof, claims)
 }
@@ -2993,7 +2980,11 @@ pub(crate) fn prove_coproc_bus_inner(
     gamma_out: Gf128,
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
-) -> (CoprocProof, Vec<BitClaim>, Option<(ZkVal, ZkVal, Vec<ZkBitClaim>)>) {
+) -> (
+    CoprocProof,
+    Vec<BitClaim>,
+    Option<(ZkVal, ZkVal, Vec<ZkBitClaim>)>,
+) {
     assert_eq!(r_in_bit.len(), 6);
     assert_eq!(r_out_bit.len(), 6);
 
@@ -3083,16 +3074,7 @@ pub fn verify_coproc_bus(
     transcript: &mut Transcript,
 ) -> Result<(Gf128, Gf128, Vec<BitClaim>), PrecompileError> {
     let (in_root, out_root, claims, _) = verify_coproc_bus_inner(
-        spec,
-        comp_id,
-        r_in_bit,
-        beta_in,
-        gamma_in,
-        r_out_bit,
-        beta_out,
-        gamma_out,
-        proof,
-        None,
+        spec, comp_id, r_in_bit, beta_in, gamma_in, r_out_bit, beta_out, gamma_out, proof, None,
         transcript,
     )?;
     Ok((in_root, out_root, claims))
@@ -3316,7 +3298,15 @@ mod tests {
     fn precompile_auto_detects_wrappers_and_avoids_false_positives() {
         use magnetar_spec::{Instruction, Op, ProgramImage};
         let enc = |op, rd, rs1, rs2, imm| {
-            Instruction { op, rd, rs1, rs2, imm, shamt: 0 }.encode()
+            Instruction {
+                op,
+                rd,
+                rs1,
+                rs2,
+                imm,
+                shamt: 0,
+            }
+            .encode()
         };
 
         // 1. Plain exit `li a7, 93; ecall` -> none
@@ -3337,7 +3327,10 @@ mod tests {
                 enc(Op::Ecall, 0, 0, 0, 0),
             ],
         );
-        assert_eq!(PrecompileConfig::auto(&prog_arith), PrecompileConfig::none());
+        assert_eq!(
+            PrecompileConfig::auto(&prog_arith),
+            PrecompileConfig::none()
+        );
 
         // 3. Syscall wrapper `li a0, 0x0101; jal ra, helper; ... helper: mv a7, a0; ecall`
         let prog_wrap = ProgramImage::new(
@@ -3375,7 +3368,15 @@ mod tests {
         // 5. Shift-synthesized (`li s0, 1; slli s0, s0, 8; addi a7, s0, 3; ecall`) and
         // `xori` + `mv` (`add a7, x0, t0`) across a branch target must detect `gf128` and `sha256`!
         let enc_sh = |op, rd, rs1, shamt| {
-            Instruction { op, rd, rs1, rs2: 0, imm: 0, shamt }.encode()
+            Instruction {
+                op,
+                rd,
+                rs1,
+                rs2: 0,
+                imm: 0,
+                shamt,
+            }
+            .encode()
         };
         let prog_shift_and_xori = ProgramImage::new(
             0x1000,
@@ -3401,21 +3402,24 @@ mod tests {
         let prog_hoisted_loop = ProgramImage::new(
             0x1000,
             vec![
-                enc(Op::Addi, 7, 0, 0, 0x0102), // unrelated constant 258 in t2
-                enc(Op::Addi, 6, 0, 0, 4),      // loop counter in t1
+                enc(Op::Addi, 7, 0, 0, 0x0102),  // unrelated constant 258 in t2
+                enc(Op::Addi, 6, 0, 0, 4),       // loop counter in t1
                 enc(Op::Addi, 17, 0, 0, 0x0103), // hoisted SYS_GF128_MUL in a7
-                enc(Op::Jal, 0, 0, 0, 12),      // j .Lcheck (+3 insns = +12 bytes)
+                enc(Op::Jal, 0, 0, 0, 12),       // j .Lcheck (+3 insns = +12 bytes)
                 // .Lbody:
                 enc(Op::Ecall, 0, 0, 0, 0),
                 enc(Op::Addi, 6, 6, 0, -1),
                 // .Lcheck:
-                enc(Op::Bne, 0, 6, 0, -8),      // bne x0, t1, .Lbody (-2 insns = -8 bytes)
+                enc(Op::Bne, 0, 6, 0, -8), // bne x0, t1, .Lbody (-2 insns = -8 bytes)
                 enc(Op::Addi, 17, 0, 0, 93),
                 enc(Op::Ecall, 0, 0, 0, 0),
             ],
         );
         let cfg_loop = PrecompileConfig::auto(&prog_hoisted_loop);
         assert!(cfg_loop.gf128);
-        assert!(!cfg_loop.keccak, "unrelated 0x0102 in t2 must not falsely enable keccak");
+        assert!(
+            !cfg_loop.keccak,
+            "unrelated 0x0102 in t2 must not falsely enable keccak"
+        );
     }
 }

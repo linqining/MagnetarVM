@@ -3,7 +3,9 @@ use magnetar_fast::gpu::{
     device_name, gf128_mul_batch_cuda, prove_eq_r1cs_gruen_cuda, prove_product2_rounds_cuda,
 };
 use magnetar_fast::ligerito::{commit, open_multilinear, verify_multilinear};
-use magnetar_fast::sumcheck::{prove_eq_r1cs_gruen, prove_product2, verify_sumcheck, SumcheckProof};
+use magnetar_fast::sumcheck::{
+    prove_eq_r1cs_gruen, prove_product2, verify_sumcheck, SumcheckProof,
+};
 use magnetar_fast::transcript::Transcript;
 use std::time::Instant;
 
@@ -70,14 +72,15 @@ fn main() {
             let (v_ch, v_claim) =
                 verify_sumcheck(&proof, initial_claim, log_n, 2, &mut vt).expect("verify failed");
             assert_eq!(v_ch, challenges, "prod2 challenges mismatch!");
-            assert_eq!(gt.challenge_gf128(), vt.challenge_gf128(), "prod2 post-call transcript mismatch!");
+            assert_eq!(
+                gt.challenge_gf128(),
+                vt.challenge_gf128(),
+                "prod2 post-call transcript mismatch!"
+            );
             assert_eq!(f_out.len(), 1);
             assert_eq!(g_out.len(), 1);
             assert_eq!(v_claim, f_out[0] * g_out[0], "prod2 final claim mismatch!");
-            println!(
-                "  [VERIFIED: claim={:016x}..]",
-                (v_claim.0 as u64)
-            );
+            println!("  [VERIFIED: claim={:016x}..]", (v_claim.0 as u64));
         } else {
             let mut ct = Transcript::new(b"sc-prod2-bench");
             let tc = Instant::now();
@@ -120,9 +123,17 @@ fn main() {
             let (v_ch, v_claim) =
                 verify_sumcheck(&proof, claim, log_n, 3, &mut vt).expect("gruen verify failed");
             assert_eq!(v_ch, ch, "gruen challenges mismatch!");
-            assert_eq!(gt.challenge_gf128(), vt.challenge_gf128(), "gruen post-call transcript mismatch!");
+            assert_eq!(
+                gt.challenge_gf128(),
+                vt.challenge_gf128(),
+                "gruen post-call transcript mismatch!"
+            );
             let eq_r = magnetar_fast::field::eq_eval(&tau, &ch);
-            assert_eq!(v_claim, eq_r * (a0 * b0 + c0), "gruen final claim mismatch!");
+            assert_eq!(
+                v_claim,
+                eq_r * (a0 * b0 + c0),
+                "gruen final claim mismatch!"
+            );
             println!("  [VERIFIED: eq*(a*b+c)={:016x}..]", (v_claim.0 as u64));
         } else {
             let mut ct = Transcript::new(b"sc-gruen-bench");
@@ -135,6 +146,111 @@ fn main() {
                 ((eq_r * (a0 * b0 + c0)).0 as u64)
             );
         }
+    }
+
+    // 3b. Verify & benchmark 5-array Dual-R1CS Gruen + ZK (`ZkProverCtx`) Sumcheck (2^18, 2^20, 2^22)
+    for log_n in [18usize, 20, 22] {
+        use magnetar_fast::rng::ZkRng;
+        use magnetar_fast::zk_sumcheck::{
+            prove_dual_r1cs_gruen_with_opt_masker, ZkLinear, ZkProverCtx, ZkVerifierCtx,
+        };
+        let len = 1usize << log_n;
+        let a1: Vec<Gf128> = (0..len)
+            .map(|i| Gf128(((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x1111))
+            .collect();
+        let b1: Vec<Gf128> = (0..len)
+            .map(|i| Gf128(((i as u128).wrapping_mul(0xbf58_476d_1ce4_e5b9)) ^ 0x2222))
+            .collect();
+        let a2: Vec<Gf128> = (0..len)
+            .map(|i| Gf128(((i as u128).wrapping_mul(0x94d0_49bb_1331_11eb)) ^ 0x3333))
+            .collect();
+        let b2: Vec<Gf128> = (0..len)
+            .map(|i| Gf128(((i as u128).wrapping_mul(0x2545_f491_4f6c_dd1d)) ^ 0x4444))
+            .collect();
+        let gamma = Gf128(0x7137_4491_b5c0_fbcf_e9b5_dba5_3956_c25b);
+        let cc: Vec<Gf128> = (0..len)
+            .map(|i| a1[i] * b1[i] + gamma * (a2[i] * b2[i]))
+            .collect();
+        let tau: Vec<Gf128> = (0..log_n)
+            .map(|i| Gf128(0x6660 + (i as u128) * 0x10205))
+            .collect();
+
+        let mut rng = ZkRng::from_seed([0x77u8; 32]);
+        let mut p_ctx = ZkProverCtx::new(128, 4, &mut rng);
+        let cm = p_ctx.commitment();
+        let log_m = p_ctx.log_m();
+        let mut pt = Transcript::new(b"sc-dual-gruen-zk-bench");
+        let mut masker = p_ctx.begin_sumcheck(
+            log_n,
+            3,
+            Gf128::ZERO,
+            &ZkLinear::public(Gf128::ZERO),
+            &mut pt,
+        );
+        let (mut wa1, mut wb1, mut wa2, mut wb2, mut wcc) = (a1, b1, a2, b2, cc);
+        let mut claim = Gf128::ZERO;
+        let mut eq_prefix = Gf128::ONE;
+        let mut rounds = Vec::with_capacity(log_n);
+        let mut chals = Vec::with_capacity(log_n);
+
+        let tg = Instant::now();
+        prove_dual_r1cs_gruen_with_opt_masker(
+            &mut wa1,
+            &mut wb1,
+            &mut wa2,
+            &mut wb2,
+            &mut wcc,
+            gamma,
+            &tau,
+            0,
+            &mut claim,
+            &mut eq_prefix,
+            Some(&mut masker),
+            &mut rounds,
+            &mut chals,
+            &mut pt,
+        );
+        let sc_ms = tg.elapsed().as_secs_f64() * 1000.0;
+
+        let sc_proof = SumcheckProof { rounds };
+        let evals = [wa1[0], wb1[0], wa2[0], wb2[0], wcc[0]];
+        let final_zv = p_ctx.finish_sumcheck(masker, &chals, claim);
+        let (sent_evals, zvs) = p_ctx.blind_wires(&evals, b"dual-evals", &mut pt);
+        let p1 = p_ctx.prove_product(&zvs[0], &zvs[1], &mut pt);
+        let p2 = p_ctx.prove_product(&zvs[2], &zvs[3], &mut pt);
+        let mut rhs = p1.lin.add(&zvs[4].lin);
+        rhs.add_scaled_in_place(&p2.lin, gamma);
+        p_ctx.assert_eq(
+            &final_zv.lin,
+            &rhs.scale(magnetar_fast::field::eq_eval(&tau, &chals)),
+        );
+        let (sc_inits, prods, aux_proof) = p_ctx.finish(&mut rng, &mut pt);
+
+        let mut vt = Transcript::new(b"sc-dual-gruen-zk-bench");
+        let mut v_ctx = ZkVerifierCtx::new(cm, log_m, 128, 4, &sc_inits, &prods).unwrap();
+        let (v_ch, v_lin) = v_ctx
+            .verify_sumcheck(&sc_proof, &ZkLinear::public(Gf128::ZERO), log_n, 3, &mut vt)
+            .unwrap();
+        let vzvs = v_ctx
+            .unblind_wires(&sent_evals, b"dual-evals", &mut vt)
+            .unwrap();
+        let vp1 = v_ctx.verify_product(&vzvs[0], &vzvs[1], &mut vt).unwrap();
+        let vp2 = v_ctx.verify_product(&vzvs[2], &vzvs[3], &mut vt).unwrap();
+        let mut vrhs = vp1.add(&vzvs[4]);
+        vrhs.add_scaled_in_place(&vp2, gamma);
+        v_ctx.assert_eq(
+            &v_lin,
+            &vrhs.scale(magnetar_fast::field::eq_eval(&tau, &v_ch)),
+        );
+        v_ctx.finish(&aux_proof, &mut vt).unwrap();
+        let mode = if device_name().is_some() {
+            "GPU"
+        } else {
+            "CPU"
+        };
+        println!(
+            "Dual-R1CS ZK Gruen (all {log_n} rounds) 2^{log_n}: {mode}={sc_ms:.1} ms [ZK VERIFIED]"
+        );
     }
 
     // 4. Ligerito commit + open + verify (2^18, 2^20, 2^22)

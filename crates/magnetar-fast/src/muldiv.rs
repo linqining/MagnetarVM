@@ -18,9 +18,7 @@ use crate::bus::{
     verify_grand_product, verify_grand_product_inner, BusError, BusLeafProof, GrandProductProof,
     TAG_MULDIV,
 };
-use crate::field::{
-    eq_eval, eq_table, fold_lsb_in_place, mle_eval, ByteBitLut, Gf128,
-};
+use crate::field::{eq_eval, eq_table, fold_lsb_in_place, mle_eval, ByteBitLut, Gf128};
 use crate::mosaic::{BitClaim, ZkBitClaim, ZkVerifyBitClaim};
 use crate::rv64i::{compute_adder, SparseRow};
 use crate::sumcheck::{gruen_deg3_round, verify_sumcheck, SumcheckProof};
@@ -244,36 +242,36 @@ const M_BIT_RD_S31: usize = 35; // low-32 sign bit for sext32(rd) on W-ops
 
 // Partial products & 6-level binary ripple adder tree (`words 32..236`):
 const W_PP_BASE: usize = 32; // 64 words (`32..96`)
-// Level 0: 32 adds of 65 bits (`pp[2t] + (pp[2t+1] << 1)`), 66-bit result:
+                             // Level 0: 32 adds of 65 bits (`pp[2t] + (pp[2t+1] << 1)`), 66-bit result:
 const W_L0_SUM_LO: usize = 96; // 32 words
 const W_L0_CAR_LO: usize = 128; // 32 words
 const W_L0_SUM64: usize = 160; // bit t = sum0[t][64]
 const W_L0_CAR64: usize = 161; // bit t = car0[t][64]
 const W_L0_COUT: usize = 162; // bit t = car0[t][65] (= sum0[t][65])
-// Level 1: 16 adds of 68 bits (`L0[2t] + (L0[2t+1] << 2)`), 69-bit result:
+                              // Level 1: 16 adds of 68 bits (`L0[2t] + (L0[2t+1] << 2)`), 69-bit result:
 const W_L1_SUM_LO: usize = 163; // 16 words (`163..179`)
 const W_L1_CAR_LO: usize = 179; // 16 words (`179..195`)
 const W_L1_TOP: usize = 195; // 2 words: for t in 0..16, bits `64..68` of sum in w[195] (4b each!), `64..69` of car in w[196] (5b each -> 16*5 = 80b! Use 2 words!)
-// Actually let's give L1 top bits cleanly aligned `u8` / nibble words:
-// `w[195]`: sum[t][64..68] (16 * 4b = 64 bits -> 1 exact word!)
-// `w[196]`: car[t][64..68] (16 * 4b = 64 bits -> 1 exact word!)
-// `w[197]`: bit t = car[t][68] (cout68 = sum[t][68], 16 bits!)
-// Level 2: 8 adds of 73 bits (`L1[2t] + (L1[2t+1] << 4)`), 74-bit result:
+                             // Actually let's give L1 top bits cleanly aligned `u8` / nibble words:
+                             // `w[195]`: sum[t][64..68] (16 * 4b = 64 bits -> 1 exact word!)
+                             // `w[196]`: car[t][64..68] (16 * 4b = 64 bits -> 1 exact word!)
+                             // `w[197]`: bit t = car[t][68] (cout68 = sum[t][68], 16 bits!)
+                             // Level 2: 8 adds of 73 bits (`L1[2t] + (L1[2t+1] << 4)`), 74-bit result:
 const W_L2_SUM_LO: usize = 198; // 8 words (`198..206`)
 const W_L2_SUM_HI: usize = 206; // 1 word: 8 * 10 bits = 80b? Split cleanly: 8 x 9b? Wait `73 - 64 = 9` bits sum + 1 cout = 10 bits! Use 2 words (`w[206]` has t=0..4 * 10b, `w[207]` has t=4..8 * 10b -> wait: even cleaner, 8 x `10b` packed at `t * 16` in 2 words `w[206..208]`: 4 per u64 -> 16 bits/item!)
 const W_L2_CAR_LO: usize = 208; // 8 words (`208..216`)
 const W_L2_CAR_HI: usize = 216; // 2 words (`216..218`, 4 items/word * 16b: bits 0..10 = car[64..74])
-// Level 3: 4 adds of 81 bits -> 82-bit result (2 x 64b words each for sum & car):
+                                // Level 3: 4 adds of 81 bits -> 82-bit result (2 x 64b words each for sum & car):
 const W_L3_SUM_LO: usize = 218; // 4 words (`218..222`)
 const W_L3_SUM_HI: usize = 222; // 4 words (`222..226`)
 const W_L3_CAR_LO: usize = 226; // 4 words (`226..230`)
 const W_L3_CAR_HI: usize = 230; // 4 words (`230..234`)
-// Level 4: 2 adds of 97 bits -> 98-bit result:
+                                // Level 4: 2 adds of 97 bits -> 98-bit result:
 const W_L4_SUM_LO: usize = 234; // 2 words (`234..236`)
 const W_L4_SUM_HI: usize = 236; // 2 words (`236..238`)
 const W_L4_CAR_LO: usize = 238; // 2 words (`238..240`)
 const W_L4_CAR_HI: usize = 240; // 2 words (`240..242`)
-// Level 5: 1 add of 128 bits (`L4[0] + (L4[1] << 64)`) -> sum IS `(W_PLO, W_PHI)`!
+                                // Level 5: 1 add of 128 bits (`L4[0] + (L4[1] << 64)`) -> sum IS `(W_PLO, W_PHI)`!
 const W_L5_CAR_LO: usize = 242;
 const W_L5_CAR_HI: usize = 243;
 // Total words used: `244` of `256` (`244..256` unused zero padding)!
@@ -284,7 +282,13 @@ fn col(word: usize, bit: usize) -> u16 {
     (word * 64 + bit) as u16
 }
 
-fn push_packed_mul(dst: &mut Vec<(u16, Gf128)>, word: usize, start_bit: usize, num_bits: usize, gf_shift: usize) {
+fn push_packed_mul(
+    dst: &mut Vec<(u16, Gf128)>,
+    word: usize,
+    start_bit: usize,
+    num_bits: usize,
+    gf_shift: usize,
+) {
     for i in 0..num_bits {
         dst.push((col(word, start_bit + i), Gf128(1u128 << (gf_shift + i))));
     }
@@ -704,7 +708,11 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     let mut s1 = Vec::with_capacity(MULDIV_S1_ROWS);
 
     // Helper: add 1-bit ripple-carry step `(a ^ cin) * (b ^ cin) = cout ^ cin`
-    let push_ripple_step = |rows: &mut Vec<SparseRow>, a: Option<usize>, b: Option<usize>, cin: Option<usize>, cout: usize| {
+    let push_ripple_step = |rows: &mut Vec<SparseRow>,
+                            a: Option<usize>,
+                            b: Option<usize>,
+                            cin: Option<usize>,
+                            cout: usize| {
         let mut ta = Vec::new();
         let mut tb = Vec::new();
         let mut tc = vec![(cout as u16, one)];
@@ -719,7 +727,11 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
             tb.push((ci as u16, one));
             tc.push((ci as u16, one));
         }
-        rows.push(SparseRow { a: ta, b: tb, c: tc });
+        rows.push(SparseRow {
+            a: ta,
+            b: tb,
+            c: tc,
+        });
     };
 
     // 1. 4,096 Partial products: `u_x[i] * u_y[k] = pp[k][i]`
@@ -788,8 +800,18 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     for b in 0..128 {
         let va = (b < 98).then(|| l4_sum_bit(0, b));
         let vb = (b >= 32).then(|| l4_sum_bit(1, b - 32));
-        let cin = (b > 0).then(|| if b - 1 < 64 { W_L5_CAR_LO * 64 + (b - 1) } else { W_L5_CAR_HI * 64 + (b - 65) });
-        let cout = if b < 64 { W_L5_CAR_LO * 64 + b } else { W_L5_CAR_HI * 64 + (b - 64) };
+        let cin = (b > 0).then(|| {
+            if b - 1 < 64 {
+                W_L5_CAR_LO * 64 + (b - 1)
+            } else {
+                W_L5_CAR_HI * 64 + (b - 65)
+            }
+        });
+        let cout = if b < 64 {
+            W_L5_CAR_LO * 64 + b
+        } else {
+            W_L5_CAR_HI * 64 + (b - 64)
+        };
         push_ripple_step(&mut s1, va, vb, cin, cout);
     }
 
@@ -800,8 +822,16 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     let b2 = col(W_CTRL, M_BIT_OP + 2);
     let b3 = col(W_CTRL, M_BIT_OP + 3);
     for idx in 0..4usize {
-        let mut a = if (idx & 1) != 0 { vec![(b0, one)] } else { vec![(c1, one), (b0, one)] };
-        let b = if (idx & 2) != 0 { vec![(b1, one)] } else { vec![(c1, one), (b1, one)] };
+        let mut a = if (idx & 1) != 0 {
+            vec![(b0, one)]
+        } else {
+            vec![(c1, one), (b0, one)]
+        };
+        let b = if (idx & 2) != 0 {
+            vec![(b1, one)]
+        } else {
+            vec![(c1, one), (b1, one)]
+        };
         s1.push(SparseRow {
             a: core::mem::take(&mut a),
             b,
@@ -809,8 +839,16 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
         });
     }
     for idx in 0..4usize {
-        let a = if (idx & 1) != 0 { vec![(b2, one)] } else { vec![(c1, one), (b2, one)] };
-        let b = if (idx & 2) != 0 { vec![(b3, one)] } else { vec![(c1, one), (b3, one)] };
+        let a = if (idx & 1) != 0 {
+            vec![(b2, one)]
+        } else {
+            vec![(c1, one), (b2, one)]
+        };
+        let b = if (idx & 2) != 0 {
+            vec![(b3, one)]
+        } else {
+            vec![(c1, one), (b3, one)]
+        };
         s1.push(SparseRow {
             a,
             b,
@@ -847,7 +885,10 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     });
     s1.push(SparseRow {
         a: vec![(col(W_CTRL, M_BIT_IS_DIV), one)],
-        b: vec![(col(W_CTRL, M_BIT_A_NEG), one), (col(W_CTRL, M_BIT_B_NEG), one)],
+        b: vec![
+            (col(W_CTRL, M_BIT_A_NEG), one),
+            (col(W_CTRL, M_BIT_B_NEG), one),
+        ],
         c: vec![(col(W_CTRL, M_BIT_Q_NEG), one)],
     });
     s1.push(SparseRow {
@@ -867,36 +908,94 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     });
 
     // 4. 64-bit ripple adders (`a_abs`, `b_abs`, `s_lo`, `s_hi`, `q_s`, `r_s`, `div_sum`, `div_lt`, `b_is_zero`) = 9 * 64 = 576 rows!
-    let push_neg_carries = |rows: &mut Vec<SparseRow>, src_w: usize, flag_bit: usize, cin_opt: Option<usize>, car_w: usize| {
+    let push_neg_carries = |rows: &mut Vec<SparseRow>,
+                            src_w: usize,
+                            flag_bit: usize,
+                            cin_opt: Option<usize>,
+                            car_w: usize| {
         for i in 0..64 {
             // Addend A = `src[i] ^ flag_bit`, Addend B = 0, cin = (if i == 0 { cin_opt } else { Some(car_w[i-1]) })
             let mut ta = vec![(col(src_w, i), one), (col(W_CTRL, flag_bit), one)];
             let mut tb = Vec::new();
             let cout = col(car_w, i);
             let mut tc = vec![(cout, one)];
-            if let Some(ci) = if i == 0 { cin_opt } else { Some(car_w * 64 + i - 1) } {
+            if let Some(ci) = if i == 0 {
+                cin_opt
+            } else {
+                Some(car_w * 64 + i - 1)
+            } {
                 ta.push((ci as u16, one));
                 tb.push((ci as u16, one));
                 tc.push((ci as u16, one));
             }
-            rows.push(SparseRow { a: ta, b: tb, c: tc });
+            rows.push(SparseRow {
+                a: ta,
+                b: tb,
+                c: tc,
+            });
         }
     };
-    push_neg_carries(&mut s1, W_EFF_A, M_BIT_A_NEG, Some(W_CTRL * 64 + M_BIT_A_NEG), W_CAR_AABS);
-    push_neg_carries(&mut s1, W_EFF_B, M_BIT_B_NEG, Some(W_CTRL * 64 + M_BIT_B_NEG), W_CAR_BABS);
-    push_neg_carries(&mut s1, W_PLO, M_BIT_P_NEG, Some(W_CTRL * 64 + M_BIT_P_NEG), W_CAR_SLO);
-    push_neg_carries(&mut s1, W_PHI, M_BIT_P_NEG, Some(W_CTRL * 64 + M_BIT_SLO_COUT), W_CAR_SHI);
-    push_neg_carries(&mut s1, W_QU, M_BIT_Q_NEG, Some(W_CTRL * 64 + M_BIT_Q_NEG), W_CAR_QS);
-    push_neg_carries(&mut s1, W_RU, M_BIT_R_NEG, Some(W_CTRL * 64 + M_BIT_R_NEG), W_CAR_RS);
+    push_neg_carries(
+        &mut s1,
+        W_EFF_A,
+        M_BIT_A_NEG,
+        Some(W_CTRL * 64 + M_BIT_A_NEG),
+        W_CAR_AABS,
+    );
+    push_neg_carries(
+        &mut s1,
+        W_EFF_B,
+        M_BIT_B_NEG,
+        Some(W_CTRL * 64 + M_BIT_B_NEG),
+        W_CAR_BABS,
+    );
+    push_neg_carries(
+        &mut s1,
+        W_PLO,
+        M_BIT_P_NEG,
+        Some(W_CTRL * 64 + M_BIT_P_NEG),
+        W_CAR_SLO,
+    );
+    push_neg_carries(
+        &mut s1,
+        W_PHI,
+        M_BIT_P_NEG,
+        Some(W_CTRL * 64 + M_BIT_SLO_COUT),
+        W_CAR_SHI,
+    );
+    push_neg_carries(
+        &mut s1,
+        W_QU,
+        M_BIT_Q_NEG,
+        Some(W_CTRL * 64 + M_BIT_Q_NEG),
+        W_CAR_QS,
+    );
+    push_neg_carries(
+        &mut s1,
+        W_RU,
+        M_BIT_R_NEG,
+        Some(W_CTRL * 64 + M_BIT_R_NEG),
+        W_CAR_RS,
+    );
 
     // `div_sum`: `p_lo + r_u` (`cin = 0`)
     for i in 0..64 {
         let cin = (i > 0).then(|| W_CAR_DIVSUM * 64 + i - 1);
-        push_ripple_step(&mut s1, Some(W_PLO * 64 + i), Some(W_RU * 64 + i), cin, W_CAR_DIVSUM * 64 + i);
+        push_ripple_step(
+            &mut s1,
+            Some(W_PLO * 64 + i),
+            Some(W_RU * 64 + i),
+            cin,
+            W_CAR_DIVSUM * 64 + i,
+        );
     }
     // `div_lt`: `r_u + (!b_abs) + 1`
     for i in 0..64 {
-        let cin = if i == 0 { MULDIV_COL_CONST_ONE } else { W_CAR_DIVLT * 64 + i - 1 };
+        let cin = if i == 0 {
+            MULDIV_COL_CONST_ONE
+        } else {
+            W_CAR_DIVLT * 64 + i - 1
+        };
         let cout = col(W_CAR_DIVLT, i);
         s1.push(SparseRow {
             a: vec![(col(W_RU, i), one), (cin as u16, one)],
@@ -906,7 +1005,11 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     }
     // `b_is_zero`: `(!eff_b) + 1`
     for i in 0..64 {
-        let cin = if i == 0 { MULDIV_COL_CONST_ONE } else { W_CAR_BZERO * 64 + i - 1 };
+        let cin = if i == 0 {
+            MULDIV_COL_CONST_ONE
+        } else {
+            W_CAR_BZERO * 64 + i - 1
+        };
         let cout = col(W_CAR_BZERO, i);
         s1.push(SparseRow {
             a: vec![(c1, one), (col(W_EFF_B, i), one), (cin as u16, one)],
@@ -986,12 +1089,23 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     let push_bit_gf = |dst: &mut Vec<(u16, Gf128)>, bit_idx: usize, gf_pos: usize| {
         dst.push((bit_idx as u16, Gf128(1u128 << gf_pos)));
     };
-    let push_sum_bits_gf = |dst: &mut Vec<(u16, Gf128)>, f: &dyn Fn(usize, usize) -> usize, t: usize, len: usize| {
-        for b in 0..len {
-            dst.push((f(t, b) as u16, Gf128(1u128 << b)));
-        }
-    };
-    let push_add_pair_gf = |dst: &mut Vec<(u16, Gf128)>, fa: &dyn Fn(usize, usize) -> usize, ta: usize, len_a: usize, fb: &dyn Fn(usize, usize) -> usize, tb: usize, len_b: usize, sh_b: usize, fcar: &dyn Fn(usize, usize) -> usize, tc: usize, car_steps: usize| {
+    let push_sum_bits_gf =
+        |dst: &mut Vec<(u16, Gf128)>, f: &dyn Fn(usize, usize) -> usize, t: usize, len: usize| {
+            for b in 0..len {
+                dst.push((f(t, b) as u16, Gf128(1u128 << b)));
+            }
+        };
+    let push_add_pair_gf = |dst: &mut Vec<(u16, Gf128)>,
+                            fa: &dyn Fn(usize, usize) -> usize,
+                            ta: usize,
+                            len_a: usize,
+                            fb: &dyn Fn(usize, usize) -> usize,
+                            tb: usize,
+                            len_b: usize,
+                            sh_b: usize,
+                            fcar: &dyn Fn(usize, usize) -> usize,
+                            tc: usize,
+                            car_steps: usize| {
         for b in 0..len_a {
             dst.push((fa(ta, b) as u16, Gf128(1u128 << b)));
         }
@@ -1014,31 +1128,99 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
         for b in 0..65 {
             push_bit_gf(&mut r, l0_car_bit(t, b), b + 1);
         }
-        s2.push(SparseRow { a: vec![(c1, one)], b: r, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b: r,
+            c: vec![],
+        });
     }
     for t in 0..16 {
         let mut r = Vec::new();
         push_sum_bits_gf(&mut r, &l1_sum_bit, t, 69);
-        push_add_pair_gf(&mut r, &l0_sum_bit, 2 * t, 66, &l0_sum_bit, 2 * t + 1, 66, 2, &l1_car_bit, t, 68);
-        s2.push(SparseRow { a: vec![(c1, one)], b: r, c: vec![] });
+        push_add_pair_gf(
+            &mut r,
+            &l0_sum_bit,
+            2 * t,
+            66,
+            &l0_sum_bit,
+            2 * t + 1,
+            66,
+            2,
+            &l1_car_bit,
+            t,
+            68,
+        );
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b: r,
+            c: vec![],
+        });
     }
     for t in 0..8 {
         let mut r = Vec::new();
         push_sum_bits_gf(&mut r, &l2_sum_bit, t, 74);
-        push_add_pair_gf(&mut r, &l1_sum_bit, 2 * t, 69, &l1_sum_bit, 2 * t + 1, 69, 4, &l2_car_bit, t, 73);
-        s2.push(SparseRow { a: vec![(c1, one)], b: r, c: vec![] });
+        push_add_pair_gf(
+            &mut r,
+            &l1_sum_bit,
+            2 * t,
+            69,
+            &l1_sum_bit,
+            2 * t + 1,
+            69,
+            4,
+            &l2_car_bit,
+            t,
+            73,
+        );
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b: r,
+            c: vec![],
+        });
     }
     for t in 0..4 {
         let mut r = Vec::new();
         push_sum_bits_gf(&mut r, &l3_sum_bit, t, 82);
-        push_add_pair_gf(&mut r, &l2_sum_bit, 2 * t, 74, &l2_sum_bit, 2 * t + 1, 74, 8, &l3_car_bit, t, 81);
-        s2.push(SparseRow { a: vec![(c1, one)], b: r, c: vec![] });
+        push_add_pair_gf(
+            &mut r,
+            &l2_sum_bit,
+            2 * t,
+            74,
+            &l2_sum_bit,
+            2 * t + 1,
+            74,
+            8,
+            &l3_car_bit,
+            t,
+            81,
+        );
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b: r,
+            c: vec![],
+        });
     }
     for t in 0..2 {
         let mut r = Vec::new();
         push_sum_bits_gf(&mut r, &l4_sum_bit, t, 98);
-        push_add_pair_gf(&mut r, &l3_sum_bit, 2 * t, 82, &l3_sum_bit, 2 * t + 1, 82, 16, &l4_car_bit, t, 97);
-        s2.push(SparseRow { a: vec![(c1, one)], b: r, c: vec![] });
+        push_add_pair_gf(
+            &mut r,
+            &l3_sum_bit,
+            2 * t,
+            82,
+            &l3_sum_bit,
+            2 * t + 1,
+            82,
+            16,
+            &l4_car_bit,
+            t,
+            97,
+        );
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b: r,
+            c: vec![],
+        });
     }
     // Level 5 -> `(W_PLO, W_PHI)` (1 row)
     {
@@ -1055,10 +1237,18 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
             push_bit_gf(&mut r, W_L5_CAR_LO * 64 + b, b + 1);
         }
         for b in 0..64 {
-            let car = if b == 0 { W_L5_CAR_LO * 64 + 63 } else { W_L5_CAR_HI * 64 + (b - 1) };
+            let car = if b == 0 {
+                W_L5_CAR_LO * 64 + 63
+            } else {
+                W_L5_CAR_HI * 64 + (b - 1)
+            };
             push_bit_gf(&mut r, car, 64 + b);
         }
-        s2.push(SparseRow { a: vec![(c1, one)], b: r, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b: r,
+            c: vec![],
+        });
     }
 
     // 2. Forbid invalid opcodes >= 13 & derive linear control flags (~15 rows)
@@ -1074,7 +1264,11 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
         for &o in ops {
             b.push((col(W_CTRL, M_BIT_OH + o), one));
         }
-        rows.push(SparseRow { a: vec![(c1, one)], b, c: vec![] });
+        rows.push(SparseRow {
+            a: vec![(c1, one)],
+            b,
+            c: vec![],
+        });
     };
     oh_sum_check(&mut s2, M_BIT_IS_MUL, &[0, 1, 2, 3, 4]);
     oh_sum_check(&mut s2, M_BIT_IS_DIV, &[5, 6, 7, 8, 9, 10, 11, 12]);
@@ -1109,40 +1303,46 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     });
 
     // 3. `eff_a` & `eff_b` checks (word_u -> low 32b zero-ext; word_s -> low 32b sign-ext; else copy a/b) (6 rows)
-    let push_eff_checks = |rows: &mut Vec<SparseRow>, raw_w: usize, eff_w: usize, word_s31_bit: usize| {
-        // 64b full: `(1 ^ is_word) * (eff + raw) = 0`
-        let mut b_full = Vec::new();
-        push_packed_mul(&mut b_full, eff_w, 0, 64, 0);
-        push_packed_mul(&mut b_full, raw_w, 0, 64, 0);
-        rows.push(SparseRow {
-            a: vec![(c1, one), (col(W_CTRL, M_BIT_IS_WORD), one)],
-            b: b_full,
-            c: vec![],
-        });
-        // word_u: `word_u * (eff[0..64] + raw[0..32]) = 0`
-        let mut b_wu = Vec::new();
-        push_packed_mul(&mut b_wu, eff_w, 0, 64, 0);
-        push_packed_mul(&mut b_wu, raw_w, 0, 32, 0);
-        rows.push(SparseRow {
-            a: vec![(col(W_CTRL, M_BIT_WORD_U), one)],
-            b: b_wu,
-            c: vec![],
-        });
-        // word_s: `word_s * (eff[0..64] + raw[0..32] + word_s31 * 0xffffffff_00000000) = 0`
-        let mut b_ws = vec![(col(W_CTRL, word_s31_bit), Gf128(0xffff_ffff_0000_0000))];
-        push_packed_mul(&mut b_ws, eff_w, 0, 64, 0);
-        push_packed_mul(&mut b_ws, raw_w, 0, 32, 0);
-        rows.push(SparseRow {
-            a: vec![(col(W_CTRL, M_BIT_WORD_S), one)],
-            b: b_ws,
-            c: vec![],
-        });
-    };
+    let push_eff_checks =
+        |rows: &mut Vec<SparseRow>, raw_w: usize, eff_w: usize, word_s31_bit: usize| {
+            // 64b full: `(1 ^ is_word) * (eff + raw) = 0`
+            let mut b_full = Vec::new();
+            push_packed_mul(&mut b_full, eff_w, 0, 64, 0);
+            push_packed_mul(&mut b_full, raw_w, 0, 64, 0);
+            rows.push(SparseRow {
+                a: vec![(c1, one), (col(W_CTRL, M_BIT_IS_WORD), one)],
+                b: b_full,
+                c: vec![],
+            });
+            // word_u: `word_u * (eff[0..64] + raw[0..32]) = 0`
+            let mut b_wu = Vec::new();
+            push_packed_mul(&mut b_wu, eff_w, 0, 64, 0);
+            push_packed_mul(&mut b_wu, raw_w, 0, 32, 0);
+            rows.push(SparseRow {
+                a: vec![(col(W_CTRL, M_BIT_WORD_U), one)],
+                b: b_wu,
+                c: vec![],
+            });
+            // word_s: `word_s * (eff[0..64] + raw[0..32] + word_s31 * 0xffffffff_00000000) = 0`
+            let mut b_ws = vec![(col(W_CTRL, word_s31_bit), Gf128(0xffff_ffff_0000_0000))];
+            push_packed_mul(&mut b_ws, eff_w, 0, 64, 0);
+            push_packed_mul(&mut b_ws, raw_w, 0, 32, 0);
+            rows.push(SparseRow {
+                a: vec![(col(W_CTRL, M_BIT_WORD_S), one)],
+                b: b_ws,
+                c: vec![],
+            });
+        };
     push_eff_checks(&mut s2, W_A, W_EFF_A, M_BIT_EFF_A_S31);
     push_eff_checks(&mut s2, W_B, W_EFF_B, M_BIT_EFF_B_S31);
 
     // 4. Sum constraints for conditional negations (`a_abs`, `b_abs`, `s_lo`, `s_hi`, `q_s`, `r_s`) (6 rows)
-    let push_cond_neg_sum = |rows: &mut Vec<SparseRow>, out_w: usize, src_w: usize, flag_bit: usize, cin_bit: usize, car_w: usize| {
+    let push_cond_neg_sum = |rows: &mut Vec<SparseRow>,
+                             out_w: usize,
+                             src_w: usize,
+                             flag_bit: usize,
+                             cin_bit: usize,
+                             car_w: usize| {
         let mut b = vec![
             (col(W_CTRL, flag_bit), Gf128(u64::MAX as u128)),
             (col(W_CTRL, cin_bit), one),
@@ -1150,12 +1350,37 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
         push_packed_mul(&mut b, out_w, 0, 64, 0);
         push_packed_mul(&mut b, src_w, 0, 64, 0);
         push_packed_mul(&mut b, car_w, 0, 63, 1);
-        rows.push(SparseRow { a: vec![(c1, one)], b, c: vec![] });
+        rows.push(SparseRow {
+            a: vec![(c1, one)],
+            b,
+            c: vec![],
+        });
     };
-    push_cond_neg_sum(&mut s2, W_A_ABS, W_EFF_A, M_BIT_A_NEG, M_BIT_A_NEG, W_CAR_AABS);
-    push_cond_neg_sum(&mut s2, W_B_ABS, W_EFF_B, M_BIT_B_NEG, M_BIT_B_NEG, W_CAR_BABS);
+    push_cond_neg_sum(
+        &mut s2,
+        W_A_ABS,
+        W_EFF_A,
+        M_BIT_A_NEG,
+        M_BIT_A_NEG,
+        W_CAR_AABS,
+    );
+    push_cond_neg_sum(
+        &mut s2,
+        W_B_ABS,
+        W_EFF_B,
+        M_BIT_B_NEG,
+        M_BIT_B_NEG,
+        W_CAR_BABS,
+    );
     push_cond_neg_sum(&mut s2, W_SLO, W_PLO, M_BIT_P_NEG, M_BIT_P_NEG, W_CAR_SLO);
-    push_cond_neg_sum(&mut s2, W_SHI, W_PHI, M_BIT_P_NEG, M_BIT_SLO_COUT, W_CAR_SHI);
+    push_cond_neg_sum(
+        &mut s2,
+        W_SHI,
+        W_PHI,
+        M_BIT_P_NEG,
+        M_BIT_SLO_COUT,
+        W_CAR_SHI,
+    );
     push_cond_neg_sum(&mut s2, W_QS, W_QU, M_BIT_Q_NEG, M_BIT_Q_NEG, W_CAR_QS);
     push_cond_neg_sum(&mut s2, W_RS, W_RU, M_BIT_R_NEG, M_BIT_R_NEG, W_CAR_RS);
 
@@ -1164,19 +1389,31 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
         let mut b = Vec::new();
         push_packed_mul(&mut b, W_UY, 0, 64, 0);
         push_packed_mul(&mut b, W_B_ABS, 0, 64, 0);
-        s2.push(SparseRow { a: vec![(c1, one)], b, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(c1, one)],
+            b,
+            c: vec![],
+        });
     }
     {
         let mut b = Vec::new();
         push_packed_mul(&mut b, W_UX, 0, 64, 0);
         push_packed_mul(&mut b, W_A_ABS, 0, 64, 0);
-        s2.push(SparseRow { a: vec![(col(W_CTRL, M_BIT_IS_MUL), one)], b, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(col(W_CTRL, M_BIT_IS_MUL), one)],
+            b,
+            c: vec![],
+        });
     }
     {
         let mut b = Vec::new();
         push_packed_mul(&mut b, W_UX, 0, 64, 0);
         push_packed_mul(&mut b, W_QU, 0, 64, 0);
-        s2.push(SparseRow { a: vec![(col(W_CTRL, M_BIT_IS_DIV), one)], b, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(col(W_CTRL, M_BIT_IS_DIV), one)],
+            b,
+            c: vec![],
+        });
     }
 
     // 6. Division verification when `div_nz == 1`:
@@ -1186,7 +1423,11 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     {
         let mut b = Vec::new();
         push_packed_mul(&mut b, W_PHI, 0, 64, 0);
-        s2.push(SparseRow { a: vec![(col(W_CTRL, M_BIT_DIV_NZ), one)], b, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(col(W_CTRL, M_BIT_DIV_NZ), one)],
+            b,
+            c: vec![],
+        });
     }
     {
         let mut b = Vec::new();
@@ -1194,7 +1435,11 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
         push_packed_mul(&mut b, W_RU, 0, 64, 0);
         push_packed_mul(&mut b, W_A_ABS, 0, 64, 0);
         push_packed_mul(&mut b, W_CAR_DIVSUM, 0, 64, 1); // bit 64 is overflow `car_divsum[63]`!
-        s2.push(SparseRow { a: vec![(col(W_CTRL, M_BIT_DIV_NZ), one)], b, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(col(W_CTRL, M_BIT_DIV_NZ), one)],
+            b,
+            c: vec![],
+        });
     }
     s2.push(SparseRow {
         a: vec![(col(W_CTRL, M_BIT_DIV_NZ), one)],
@@ -1208,7 +1453,11 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
         let mut b = Vec::new();
         push_packed_mul(&mut b, W_RD, 0, 64, 0);
         push_packed_mul(&mut b, W_SLO, 0, 64, 0);
-        s2.push(SparseRow { a: vec![(col(W_CTRL, M_BIT_OH), one)], b, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(col(W_CTRL, M_BIT_OH), one)],
+            b,
+            c: vec![],
+        });
     }
     // - Mulh/Mulhsu/Mulhu (oh[1], oh[2], oh[3]): rd == s_hi
     {
@@ -1230,7 +1479,11 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
         let mut b = vec![(col(W_CTRL, M_BIT_RD_S31), Gf128(0xffff_ffff_0000_0000))];
         push_packed_mul(&mut b, W_RD, 0, 64, 0);
         push_packed_mul(&mut b, W_PLO, 0, 32, 0);
-        s2.push(SparseRow { a: vec![(col(W_CTRL, M_BIT_OH + 4), one)], b, c: vec![] });
+        s2.push(SparseRow {
+            a: vec![(col(W_CTRL, M_BIT_OH + 4), one)],
+            b,
+            c: vec![],
+        });
     }
     // - W-op sign bit check: `is_word * (rd_s31 + rd[31]) = 0`
     s2.push(SparseRow {
@@ -1436,7 +1689,11 @@ fn eval_combined_muldiv_matrices(
             return;
         }
         for &(c_idx, coeff) in terms {
-            let v = if coeff == Gf128::ONE { scale } else { scale * coeff };
+            let v = if coeff == Gf128::ONE {
+                scale
+            } else {
+                scale * coeff
+            };
             if (c_idx as usize) == MULDIV_COL_CONST_ONE {
                 c_const += v;
             } else {
@@ -1607,15 +1864,7 @@ pub fn prove_muldiv(
     transcript: &mut Transcript,
 ) -> (MulDivProof, Vec<BitClaim>) {
     let (proof, claims, _) = prove_muldiv_inner(
-        comp_id,
-        rows,
-        log_rows,
-        r_bus_bit,
-        beta_bus,
-        gamma_bus,
-        r1cs,
-        None,
-        transcript,
+        comp_id, rows, log_rows, r_bus_bit, beta_bus, gamma_bus, r1cs, None, transcript,
     );
     (proof, claims)
 }
@@ -1691,7 +1940,13 @@ pub(crate) fn prove_muldiv_inner(
         );
 
     let mut s1_masker = zk.as_deref_mut().map(|z| {
-        z.begin_sumcheck(MULDIV_S1_LOG_ROWS, 3, Gf128::ZERO, &ZkLinear::zero(), transcript)
+        z.begin_sumcheck(
+            MULDIV_S1_LOG_ROWS,
+            3,
+            Gf128::ZERO,
+            &ZkLinear::zero(),
+            transcript,
+        )
     });
     let mut s1_rounds = Vec::with_capacity(MULDIV_S1_LOG_ROWS);
     let mut r_row_1 = Vec::with_capacity(MULDIV_S1_LOG_ROWS);
@@ -1893,7 +2148,13 @@ pub(crate) fn prove_muldiv_inner(
 
     let eq_cyc_2 = eq_table(&tau_cyc);
     let mut s2_masker = zk.as_deref_mut().map(|z| {
-        z.begin_sumcheck(MULDIV_S2_LOG_ROWS, 3, Gf128::ZERO, &ZkLinear::zero(), transcript)
+        z.begin_sumcheck(
+            MULDIV_S2_LOG_ROWS,
+            3,
+            Gf128::ZERO,
+            &ZkLinear::zero(),
+            transcript,
+        )
     });
     let mut s2_rounds = Vec::with_capacity(MULDIV_S2_LOG_ROWS);
     let mut r_row_2 = Vec::with_capacity(MULDIV_S2_LOG_ROWS);
@@ -1989,103 +2250,95 @@ pub(crate) fn prove_muldiv_inner(
     let eq_r1 = eq_table(&r_row_1);
     let eq_r2 = eq_table(&r_row_2);
 
-    let (mut ca1, mut cb1, mut ca2, mut cb2, mut cc_comb): (Vec<Gf128>, Vec<Gf128>, Vec<Gf128>, Vec<Gf128>, Vec<Gf128>) =
-        (0..t_m)
-            .into_par_iter()
-            .map(|j| {
-                let w = &rows[j];
-                let mut va1 = Gf128::ZERO;
-                let mut vb1 = Gf128::ZERO;
-                let mut vc1 = Gf128::ZERO;
-                for (r, row) in r1cs.s1_rows.iter().enumerate() {
-                    let er = eq_r1[r];
-                    let (ab, bb, cb) = eval_s1_bit_row(row, w);
-                    if ab != 0 {
-                        va1 += er;
-                    }
-                    if bb != 0 {
-                        vb1 += er;
-                    }
-                    if cb != 0 {
-                        vc1 += er;
-                    }
+    let (mut ca1, mut cb1, mut ca2, mut cb2, mut cc_comb): (
+        Vec<Gf128>,
+        Vec<Gf128>,
+        Vec<Gf128>,
+        Vec<Gf128>,
+        Vec<Gf128>,
+    ) = (0..t_m)
+        .into_par_iter()
+        .map(|j| {
+            let w = &rows[j];
+            let mut va1 = Gf128::ZERO;
+            let mut vb1 = Gf128::ZERO;
+            let mut vc1 = Gf128::ZERO;
+            for (r, row) in r1cs.s1_rows.iter().enumerate() {
+                let er = eq_r1[r];
+                let (ab, bb, cb) = eval_s1_bit_row(row, w);
+                if ab != 0 {
+                    va1 += er;
                 }
-                let mut va2 = Gf128::ZERO;
-                let mut vb2 = Gf128::ZERO;
-                let mut vc2 = Gf128::ZERO;
-                for (r, row) in r1cs.s2_rows.iter().enumerate() {
-                    let er = eq_r2[r];
-                    let (sa, sb, sc) = eval_muldiv_sparse_row(row, w);
-                    va2 += er * sa;
-                    vb2 += er * sb;
-                    vc2 += er * sc;
+                if bb != 0 {
+                    vb1 += er;
                 }
-                (va1, vb1, va2, vb2, vc1 + gamma_sc * vc2)
-            })
-            .fold(
-                || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-                |mut acc, item| {
-                    acc.0.push(item.0);
-                    acc.1.push(item.1);
-                    acc.2.push(item.2);
-                    acc.3.push(item.3);
-                    acc.4.push(item.4);
-                    acc
-                },
-            )
-            .reduce(
-                || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-                |mut l, r| {
-                    l.0.extend(r.0);
-                    l.1.extend(r.1);
-                    l.2.extend(r.2);
-                    l.3.extend(r.3);
-                    l.4.extend(r.4);
-                    l
-                },
-            );
+                if cb != 0 {
+                    vc1 += er;
+                }
+            }
+            let mut va2 = Gf128::ZERO;
+            let mut vb2 = Gf128::ZERO;
+            let mut vc2 = Gf128::ZERO;
+            for (r, row) in r1cs.s2_rows.iter().enumerate() {
+                let er = eq_r2[r];
+                let (sa, sb, sc) = eval_muldiv_sparse_row(row, w);
+                va2 += er * sa;
+                vb2 += er * sb;
+                vc2 += er * sc;
+            }
+            (va1, vb1, va2, vb2, vc1 + gamma_sc * vc2)
+        })
+        .fold(
+            || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            |mut acc, item| {
+                acc.0.push(item.0);
+                acc.1.push(item.1);
+                acc.2.push(item.2);
+                acc.3.push(item.3);
+                acc.4.push(item.4);
+                acc
+            },
+        )
+        .reduce(
+            || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            |mut l, r| {
+                l.0.extend(r.0);
+                l.1.extend(r.1);
+                l.2.extend(r.2);
+                l.3.extend(r.3);
+                l.4.extend(r.4);
+                l
+            },
+        );
 
     let mut cyc_masker = zk.as_deref_mut().map(|z| {
-        z.begin_sumcheck(log_rows, 3, comb_claim, comb_lin.as_ref().unwrap(), transcript)
+        z.begin_sumcheck(
+            log_rows,
+            3,
+            comb_claim,
+            comb_lin.as_ref().unwrap(),
+            transcript,
+        )
     });
     let mut cyc_rounds = Vec::with_capacity(log_rows);
     let mut r_cyc = Vec::with_capacity(log_rows);
     let mut eq_prefix = Gf128::ONE;
-    for round in 0..log_rows {
-        let tau_i = tau_cyc[round];
-        let rem = &tau_cyc[round + 1..];
-        let eq_rem = eq_table(rem);
-        let half = ca1.len() / 2;
-        let need_q1 = tau_i.is_zero();
-        let mut q0 = Gf128::ZERO;
-        let mut q1 = Gf128::ZERO;
-        let mut q2 = Gf128::ZERO;
-        for i in 0..half {
-            let w = eq_rem[i];
-            let (x0, dx) = (ca1[2 * i], ca1[2 * i] + ca1[2 * i + 1]);
-            let (y0, dy) = (cb1[2 * i], cb1[2 * i] + cb1[2 * i + 1]);
-            let (u0, du) = (ca2[2 * i], ca2[2 * i] + ca2[2 * i + 1]);
-            let (v0, dv) = (cb2[2 * i], cb2[2 * i] + cb2[2 * i + 1]);
-            let (z0, dz) = (cc_comb[2 * i], cc_comb[2 * i] + cc_comb[2 * i + 1]);
-            q0 += w * (x0 * y0 + gamma_sc * (u0 * v0) + z0);
-            q2 += w * (dx * dy + gamma_sc * (du * dv));
-            if need_q1 {
-                q1 += w * (x0 * dy + dx * y0 + gamma_sc * (u0 * dv + du * v0) + dz);
-            }
-        }
-        let rp = gruen_deg3_round(tau_i, comb_claim, eq_prefix, q0, q2, q1);
-        let (sent_rp, r) =
-            ZkRoundMasker::opt_mask_round(cyc_masker.as_mut(), round, rp.clone(), transcript);
-        comb_claim = rp.eval_at(comb_claim, r);
-        eq_prefix *= Gf128::ONE + tau_i + r;
-        cyc_rounds.push(sent_rp);
-        r_cyc.push(r);
-        fold_lsb_in_place(&mut ca1, r);
-        fold_lsb_in_place(&mut cb1, r);
-        fold_lsb_in_place(&mut ca2, r);
-        fold_lsb_in_place(&mut cb2, r);
-        fold_lsb_in_place(&mut cc_comb, r);
-    }
+    crate::zk_sumcheck::prove_dual_r1cs_gruen_with_opt_masker(
+        &mut ca1,
+        &mut cb1,
+        &mut ca2,
+        &mut cb2,
+        &mut cc_comb,
+        gamma_sc,
+        &tau_cyc[..log_rows],
+        0,
+        &mut comb_claim,
+        &mut eq_prefix,
+        cyc_masker.as_mut(),
+        &mut cyc_rounds,
+        &mut r_cyc,
+        transcript,
+    );
     let cyc_evals = [ca1[0], cb1[0], ca2[0], cb2[0], cc_comb[0]];
     let cyc_final_zv = cyc_masker.map(|m_sk| {
         zk.as_deref_mut()
@@ -2227,7 +2480,11 @@ pub(crate) fn prove_muldiv_inner(
     // Claim 2: Bus `en` bit `(bool_pt(M_BIT_EN) || r_leaf_prime)`
     let mut pt2 = Vec::with_capacity(MULDIV_ROW_LOG_BITS + log_rows);
     for b in 0..MULDIV_ROW_LOG_BITS {
-        pt2.push(if ((M_BIT_EN >> b) & 1) != 0 { Gf128::ONE } else { Gf128::ZERO });
+        pt2.push(if ((M_BIT_EN >> b) & 1) != 0 {
+            Gf128::ONE
+        } else {
+            Gf128::ZERO
+        });
     }
     pt2.extend_from_slice(&r_leaf_prime);
     claims.push(BitClaim {
@@ -2301,14 +2558,7 @@ pub fn verify_muldiv(
     transcript: &mut Transcript,
 ) -> Result<(Gf128, Vec<BitClaim>), MulDivError> {
     let (root, claims, _) = verify_muldiv_inner(
-        comp_id,
-        r_bus_bit,
-        beta_bus,
-        gamma_bus,
-        r1cs,
-        proof,
-        None,
-        transcript,
+        comp_id, r_bus_bit, beta_bus, gamma_bus, r1cs, proof, None, transcript,
     )?;
     Ok((root, claims))
 }
@@ -2325,7 +2575,14 @@ pub(crate) fn verify_muldiv_inner(
     proof: &MulDivProof,
     mut zk: Option<&mut ZkVerifierCtx<'_>>,
     transcript: &mut Transcript,
-) -> Result<(Gf128, Vec<BitClaim>, Option<(ZkLinear, Vec<ZkVerifyBitClaim>)>), MulDivError> {
+) -> Result<
+    (
+        Gf128,
+        Vec<BitClaim>,
+        Option<(ZkLinear, Vec<ZkVerifyBitClaim>)>,
+    ),
+    MulDivError,
+> {
     let log_rows = proof.log_rows;
     if log_rows < 4 || log_rows > 27 || r_bus_bit.len() != 6 {
         return Err(MulDivError::Verify("invalid MulDiv log_rows or r_bus_bit"));
@@ -2402,7 +2659,10 @@ pub(crate) fn verify_muldiv_inner(
         let row_w_lin = z
             .unblind_wire(proof.row_w_eval, b"md-row-w", transcript)
             .map_err(MulDivError::Verify)?;
-        z.assert_eq(&inner_final_lin, &row_w_lin.scale(mle_eval(&m_comb, &r_col)));
+        z.assert_eq(
+            &inner_final_lin,
+            &row_w_lin.scale(mle_eval(&m_comb, &r_col)),
+        );
 
         let (r_gp_leaf, _, gp_zk) =
             verify_grand_product_inner(log_rows, &proof.gp_proof, Some(z), transcript)?;
@@ -2418,7 +2678,9 @@ pub(crate) fn verify_muldiv_inner(
         let (en_lin, h_lin) = leaf_zk.unwrap();
 
         let w_col_bus = build_muldiv_bus_col_weights(r_bus_bit, beta_bus);
-        let bus_lin = h_lin.add(&ZkLinear::public(gamma_bus + beta_bus[0].mul_u64(TAG_MULDIV)));
+        let bus_lin = h_lin.add(&ZkLinear::public(
+            gamma_bus + beta_bus[0].mul_u64(TAG_MULDIV),
+        ));
         let (r_col_bus, bus_final_lin) = z
             .verify_sumcheck(&proof.bus_col_proof, &bus_lin, 8, 2, transcript)
             .map_err(MulDivError::Verify)?;
@@ -2435,7 +2697,11 @@ pub(crate) fn verify_muldiv_inner(
         pt1.extend_from_slice(&r_cyc);
         let mut pt2 = Vec::with_capacity(MULDIV_ROW_LOG_BITS + log_rows);
         for b in 0..MULDIV_ROW_LOG_BITS {
-            pt2.push(if ((M_BIT_EN >> b) & 1) != 0 { Gf128::ONE } else { Gf128::ZERO });
+            pt2.push(if ((M_BIT_EN >> b) & 1) != 0 {
+                Gf128::ONE
+            } else {
+                Gf128::ZERO
+            });
         }
         pt2.extend_from_slice(&r_leaf_prime);
         let mut pt3 = Vec::with_capacity(MULDIV_ROW_LOG_BITS + log_rows);
@@ -2491,9 +2757,8 @@ pub(crate) fn verify_muldiv_inner(
 
     let gamma_sc = transcript.challenge_gf128();
     let comb_claim = claim_1_cyc + gamma_sc * claim_2_cyc;
-    let (r_cyc, cyc_final) =
-        verify_sumcheck(&proof.cyc_proof, comb_claim, log_rows, 3, transcript)
-            .ok_or(MulDivError::Verify("cyc sumcheck failed"))?;
+    let (r_cyc, cyc_final) = verify_sumcheck(&proof.cyc_proof, comb_claim, log_rows, 3, transcript)
+        .ok_or(MulDivError::Verify("cyc sumcheck failed"))?;
     let [va1, vb1, va2, vb2, vc_comb] = proof.cyc_evals;
     let expected_cyc = eq_eval(&tau_cyc, &r_cyc) * (va1 * vb1 + gamma_sc * (va2 * vb2) + vc_comb);
     if cyc_final != expected_cyc {
@@ -2528,9 +2793,8 @@ pub(crate) fn verify_muldiv_inner(
 
     let w_col_bus = build_muldiv_bus_col_weights(r_bus_bit, beta_bus);
     let bus_claim = proof.leaf_proof.h_eval + gamma_bus + beta_bus[0].mul_u64(TAG_MULDIV);
-    let (r_col_bus, bus_final) =
-        verify_sumcheck(&proof.bus_col_proof, bus_claim, 8, 2, transcript)
-            .ok_or(MulDivError::Verify("bus col sumcheck failed"))?;
+    let (r_col_bus, bus_final) = verify_sumcheck(&proof.bus_col_proof, bus_claim, 8, 2, transcript)
+        .ok_or(MulDivError::Verify("bus col sumcheck failed"))?;
     if bus_final != mle_eval(&w_col_bus, &r_col_bus) * proof.bus_col_eval {
         return Err(MulDivError::Verify("bus col final mismatch"));
     }
@@ -2547,7 +2811,11 @@ pub(crate) fn verify_muldiv_inner(
     });
     let mut pt2 = Vec::with_capacity(MULDIV_ROW_LOG_BITS + log_rows);
     for b in 0..MULDIV_ROW_LOG_BITS {
-        pt2.push(if ((M_BIT_EN >> b) & 1) != 0 { Gf128::ONE } else { Gf128::ZERO });
+        pt2.push(if ((M_BIT_EN >> b) & 1) != 0 {
+            Gf128::ONE
+        } else {
+            Gf128::ZERO
+        });
     }
     pt2.extend_from_slice(&r_leaf_prime);
     claims.push(BitClaim {
@@ -2571,7 +2839,9 @@ pub(crate) fn verify_muldiv_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mosaic::{commit_mosaic, open_mosaic, verify_mosaic, warm_up_ring_switch, MosaicLayout};
+    use crate::mosaic::{
+        commit_mosaic, open_mosaic, verify_mosaic, warm_up_ring_switch, MosaicLayout,
+    };
 
     #[test]
     fn muldiv_r1cs_all_13_ops_and_edge_cases() {
@@ -2601,9 +2871,9 @@ mod tests {
             ((-100i64) as u64, 7),
             (100, (-7i64) as u64),
             ((-100i64) as u64, (-7i64) as u64),
-            (i64::MIN as u64, u64::MAX),       // signed 64b overflow MIN / -1!
+            (i64::MIN as u64, u64::MAX), // signed 64b overflow MIN / -1!
             (i32::MIN as i64 as u64, u64::MAX), // signed 32b overflow MIN / -1!
-            (0x8000_0000, 0xffff_ffff),         // 32b u32 edge
+            (0x8000_0000, 0xffff_ffff),  // 32b u32 edge
             (u64::MAX, u64::MAX),
             (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3211),
         ];
@@ -2614,11 +2884,19 @@ mod tests {
                 let w = build_muldiv_row_words(MulDivEvent { op, a, b, rd }, true);
                 for (r, row) in r1cs.s1_rows.iter().enumerate() {
                     let (sa, sb, sc) = eval_muldiv_sparse_row(row, &w);
-                    assert_eq!(sa * sb, sc, "s1 failed for op={op:?} a={a:#x} b={b:#x} row={r}");
+                    assert_eq!(
+                        sa * sb,
+                        sc,
+                        "s1 failed for op={op:?} a={a:#x} b={b:#x} row={r}"
+                    );
                 }
                 for (r, row) in r1cs.s2_rows.iter().enumerate() {
                     let (sa, sb, sc) = eval_muldiv_sparse_row(row, &w);
-                    assert_eq!(sa * sb, sc, "s2 failed for op={op:?} a={a:#x} b={b:#x} row={r}");
+                    assert_eq!(
+                        sa * sb,
+                        sc,
+                        "s2 failed for op={op:?} a={a:#x} b={b:#x} row={r}"
+                    );
                 }
 
                 // Adversarial: flipping a bit in `rd` MUST break `s2`!
@@ -2679,21 +2957,15 @@ mod tests {
 
         let mut pt = Transcript::new(b"md-e2e");
         let (md_proof, p_claims) = prove_muldiv(
-            0,
-            &rows,
-            log_rows,
-            &r_bus_bit,
-            &beta_bus,
-            gamma_bus,
-            &r1cs,
-            &mut pt,
+            0, &rows, log_rows, &r_bus_bit, &beta_bus, gamma_bus, &r1cs, &mut pt,
         );
         let mproof = open_mosaic(committed, &p_claims, &mut pt).unwrap();
 
         let mut vt = Transcript::new(b"md-e2e");
-        let (root_prod, v_claims) =
-            verify_muldiv(0, &r_bus_bit, &beta_bus, gamma_bus, &r1cs, &md_proof, &mut vt)
-                .expect("honest MulDiv proof must verify");
+        let (root_prod, v_claims) = verify_muldiv(
+            0, &r_bus_bit, &beta_bus, gamma_bus, &r1cs, &md_proof, &mut vt,
+        )
+        .expect("honest MulDiv proof must verify");
         assert_eq!(p_claims, v_claims);
         assert_ne!(root_prod, Gf128::ONE);
         verify_mosaic(&layout, &commitment, &v_claims, &mproof, &mut vt)
@@ -2703,15 +2975,21 @@ mod tests {
         let mut bad_md = md_proof.clone();
         bad_md.bus_col_eval += Gf128::ONE;
         let mut vt_bad = Transcript::new(b"md-e2e");
-        let res = verify_muldiv(0, &r_bus_bit, &beta_bus, gamma_bus, &r1cs, &bad_md, &mut vt_bad);
+        let res = verify_muldiv(
+            0,
+            &r_bus_bit,
+            &beta_bus,
+            gamma_bus,
+            &r1cs,
+            &bad_md,
+            &mut vt_bad,
+        );
         assert!(res.is_err());
     }
 
     #[test]
     fn muldiv_zk_roundtrip_and_tamper() {
-        use crate::mosaic::{
-            commit_mosaic_zk, open_mosaic_zk_with_ctx, verify_mosaic_zk_with_ctx,
-        };
+        use crate::mosaic::{commit_mosaic_zk, open_mosaic_zk_with_ctx, verify_mosaic_zk_with_ctx};
         use crate::rng::ZkRng;
 
         warm_up_ring_switch();
@@ -2768,8 +3046,9 @@ mod tests {
             &mut pt,
         );
         let (_root_zv, bit_claims) = md_zk.unwrap();
-        let mosaic_proof = open_mosaic_zk_with_ctx(committed, &bit_claims, &mut ctx, &mut rng, &mut pt)
-            .expect("open_mosaic_zk_with_ctx must succeed");
+        let mosaic_proof =
+            open_mosaic_zk_with_ctx(committed, &bit_claims, &mut ctx, &mut rng, &mut pt)
+                .expect("open_mosaic_zk_with_ctx must succeed");
         let (sc_masked_inits, zk_products, aux_proof) = ctx.finish(&mut rng, &mut pt);
 
         let run_verify = |flip_w: bool| -> Result<(), String> {

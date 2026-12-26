@@ -28,10 +28,9 @@ use crate::field::{
 use crate::rv64i::build_dual_cpu_r1cs;
 use crate::rv64i::{
     cached_dual_cpu_r1cs, eval_s1_cycle_bits, eval_s2_a_mask_and_c, eval_s2_cycle_u64,
-    CompactTrace,
-    DualCpuR1cs, PreprocessedRom, COL_CONST_ONE, F_BR_GES, F_BR_NOT_CARRY, F_CIN, F_IS_JAL,
-    F_IS_JALR, ROM_PAGE_BITS, S1_LOG_ROWS, S1_NUM_ROWS, S2_C_ROWS, S2_LIVE_ROWS, S2_LOG_ROWS,
-    S2_NUM_ROWS,
+    CompactTrace, DualCpuR1cs, PreprocessedRom, COL_CONST_ONE, F_BR_GES, F_BR_NOT_CARRY, F_CIN,
+    F_IS_JAL, F_IS_JALR, ROM_PAGE_BITS, S1_LOG_ROWS, S1_NUM_ROWS, S2_C_ROWS, S2_LIVE_ROWS,
+    S2_LOG_ROWS, S2_NUM_ROWS,
 };
 use crate::sumcheck::{gruen_deg3_round, verify_sumcheck, RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
@@ -921,8 +920,8 @@ fn prove_s1_row_rounds(
                                 t0 += lut[(a0 << 4) | b0];
                                 t2 += lut[((a0 ^ a1_n) << 4) | (b0 ^ b1_n)];
                                 if need_q1 {
-                                    t1 += lut[(a0 << 4) | (b0 ^ b1_n)]
-                                        + lut[((a0 ^ a1_n) << 4) | b0];
+                                    t1 +=
+                                        lut[(a0 << 4) | (b0 ^ b1_n)] + lut[((a0 ^ a1_n) << 4) | b0];
                                 }
                             }
                             s0 += w * t0;
@@ -1017,14 +1016,7 @@ fn prove_s1_row_rounds(
             }
         }
 
-        let rp = gruen_deg3_round(
-            tau_i,
-            claim,
-            eq_prefix,
-            ab_q0 + c_q0,
-            ab_q2,
-            ab_q1 + c_q1,
-        );
+        let rp = gruen_deg3_round(tau_i, claim, eq_prefix, ab_q0 + c_q0, ab_q2, ab_q1 + c_q1);
         let (sent_rp, r) =
             ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
         claim = rp.eval_at(claim, r);
@@ -1036,11 +1028,7 @@ fn prove_s1_row_rounds(
 
     let eq_inv = eq_prefix.inv().unwrap();
     let final_s1_claim = claim * eq_inv;
-    let claim_zv = masker.map(|m| {
-        zk.unwrap()
-            .finish_sumcheck(m, &r_row, claim)
-            .scale(eq_inv)
-    });
+    let claim_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &r_row, claim).scale(eq_inv));
     (SumcheckProof { rounds }, r_row, final_s1_claim, claim_zv)
 }
 
@@ -1311,14 +1299,7 @@ fn prove_s2_row_rounds(
             }
         }
 
-        let rp = gruen_deg3_round(
-            tau_i,
-            claim,
-            eq_prefix,
-            ab_q0 + c_q0,
-            ab_q2,
-            ab_q1 + c_q1,
-        );
+        let rp = gruen_deg3_round(tau_i, claim, eq_prefix, ab_q0 + c_q0, ab_q2, ab_q1 + c_q1);
         let (sent_rp, r) =
             ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
         claim = rp.eval_at(claim, r);
@@ -1330,11 +1311,7 @@ fn prove_s2_row_rounds(
 
     let eq_inv = eq_prefix.inv().unwrap();
     let final_s2_claim = claim * eq_inv;
-    let claim_zv = masker.map(|m| {
-        zk.unwrap()
-            .finish_sumcheck(m, &r_row, claim)
-            .scale(eq_inv)
-    });
+    let claim_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &r_row, claim).scale(eq_inv));
     (SumcheckProof { rounds }, r_row, final_s2_claim, claim_zv)
 }
 
@@ -1580,76 +1557,23 @@ fn prove_combined_cycle_rounds(
         (a1, b1, a2, b2, cc, 1usize)
     };
 
-    let fx_gamma = crate::field::FixedGf128::new(gamma);
-
-    // --- Rounds `start_round..n` (Split-Eq in-place folding) ---
-    for round in start_round..n {
-        let half = a1.len() / 2;
-        let tau_i = tau_cyc[round];
-        let need_q1 = tau_i.is_zero();
-        let rem = &tau_cyc[round + 1..];
-        let lo_bits = rem.len() / 2;
-        let eq_lo = eq_table(&rem[..lo_bits]);
-        let eq_hi = eq_table(&rem[lo_bits..]);
-        let lo_mask = (1usize << lo_bits) - 1;
-
-        let eval_range = |start: usize, end: usize| {
-            let mut s0 = Gf128::ZERO;
-            let mut s1 = Gf128::ZERO;
-            let mut s2 = Gf128::ZERO;
-            for i in start..end {
-                let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
-                let u0 = a1[2 * i];
-                let u1 = a1[2 * i + 1];
-                let v0 = b1[2 * i];
-                let v1 = b1[2 * i + 1];
-                let x0 = a2[2 * i];
-                let x1 = a2[2 * i + 1];
-                let y0 = b2[2 * i];
-                let y1 = b2[2 * i + 1];
-                let z0 = cc[2 * i];
-                let du = u0 + u1;
-                let dv = v0 + v1;
-                let dx = x0 + x1;
-                let dy = y0 + y1;
-                s0 += w * (u0 * v0 + fx_gamma.mul(x0 * y0) + z0);
-                s2 += w * (du * dv + fx_gamma.mul(dx * dy));
-                if need_q1 {
-                    let z1 = cc[2 * i + 1];
-                    s1 += w
-                        * ((u0 * dv + du * v0) + fx_gamma.mul(x0 * dy + dx * y0) + (z0 + z1));
-                }
-            }
-            (s0, s1, s2)
-        };
-
-        let (q0, q1, q2) = if half >= 4096 {
-            let nc = half.div_ceil(1024);
-            (0..nc)
-                .into_par_iter()
-                .map(|ci| eval_range(ci * 1024, ((ci + 1) * 1024).min(half)))
-                .reduce(
-                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                    |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                )
-        } else {
-            eval_range(0, half)
-        };
-
-        let rp = gruen_deg3_round(tau_i, claim, eq_prefix, q0, q2, q1);
-        let (sent_rp, r) =
-            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
-        claim = rp.eval_at(claim, r);
-        eq_prefix *= Gf128::ONE + tau_i + r;
-        rounds.push(sent_rp);
-        challenges.push(r);
-
-        fold_lsb_in_place(&mut a1, r);
-        fold_lsb_in_place(&mut b1, r);
-        fold_lsb_in_place(&mut a2, r);
-        fold_lsb_in_place(&mut b2, r);
-        fold_lsb_in_place(&mut cc, r);
-    }
+    // --- Rounds `start_round..n` (CUDA Dual-R1CS Gruen + Split-Eq tail folding) ---
+    crate::zk_sumcheck::prove_dual_r1cs_gruen_with_opt_masker(
+        &mut a1,
+        &mut b1,
+        &mut a2,
+        &mut b2,
+        &mut cc,
+        gamma,
+        &tau_cyc,
+        start_round,
+        &mut claim,
+        &mut eq_prefix,
+        masker.as_mut(),
+        &mut rounds,
+        &mut challenges,
+        transcript,
+    );
 
     let final_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &challenges, claim));
     (
@@ -2119,7 +2043,11 @@ fn prove_pc_continuity(
                 a
             },
         );
-    let pc_final_zv = pc_masker.map(|m| zk.as_deref_mut().unwrap().finish_sumcheck(m, &r_pc, pc_claim));
+    let pc_final_zv = pc_masker.map(|m| {
+        zk.as_deref_mut()
+            .unwrap()
+            .finish_sumcheck(m, &r_pc, pc_claim)
+    });
     let (pc_cont_sent, pc_cont_zvs) = if let Some(z) = zk.as_deref_mut() {
         let (sent_v, zvs) = z.blind_wires(&pc_cont_evals, b"pc-cont-evals", transcript);
         let (w_pc_eval, end_sm_term, end_sa_term) = if let Some((esm, esa)) = next_after_end {
@@ -2140,14 +2068,15 @@ fn prove_pc_continuity(
             }
         } else {
             (
-                eq_eval(&tau_pc, &r_pc)
-                    + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(&r_pc, t - 1),
+                eq_eval(&tau_pc, &r_pc) + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(&r_pc, t - 1),
                 Gf128::ZERO,
                 Gf128::ZERO,
             )
         };
         let d0_zv = zvs[1].add(&zvs[3]).add_public(end_sm_term);
-        let d1_zv = zvs[2].add(&zvs[4]).add_public(Gf128(1u128 << 31) + end_sa_term);
+        let d1_zv = zvs[2]
+            .add(&zvs[4])
+            .add_public(Gf128(1u128 << 31) + end_sa_term);
         let d_sum_zv = d0_zv.add(&d1_zv);
         let prod_zv = z.prove_product(&zvs[0], &d_sum_zv, transcript);
         let pc_rhs = d0_zv.lin.add(&prod_zv.lin).scale(w_pc_eval);
@@ -2224,11 +2153,7 @@ fn prove_pc_continuity(
                 ac[k] = a0 + r_sh0 * (a0 + a1);
                 let b0 = rom_comb_meta[trace.mpc[2 * i] as usize];
                 let b1 = rom_comb_meta[trace.mpc[2 * i + 1] as usize];
-                bc[k] = if b0 == b1 {
-                    b0
-                } else {
-                    b0 + r_sh0 * (b0 + b1)
-                };
+                bc[k] = if b0 == b1 { b0 } else { b0 + r_sh0 * (b0 + b1) };
             }
         });
     drop(eq_r_pc);
@@ -2405,7 +2330,11 @@ pub(crate) fn prove_virtual_spartan_with_boundaries_zk(
     r1cs: &DualCpuR1cs,
     zk: &mut ZkProverCtx,
     transcript: &mut Transcript,
-) -> (VirtualSpartanProof, VirtualSpartanClaims, VirtualSpartanZkClaims) {
+) -> (
+    VirtualSpartanProof,
+    VirtualSpartanClaims,
+    VirtualSpartanZkClaims,
+) {
     let (proof, claims, zk_opt) = prove_virtual_spartan_with_boundaries_inner(
         rom,
         trace,
@@ -2914,14 +2843,9 @@ fn verify_virtual_spartan_with_boundaries_inner(
             .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_1, r_row_1)"))?;
         (r1, Gf128::ZERO, Some(flin.scale(eq1_inv)))
     } else {
-        let (r1, s1_f) = verify_sumcheck(
-            &proof.s1_row_proof,
-            Gf128::ZERO,
-            S1_LOG_ROWS,
-            3,
-            transcript,
-        )
-        .ok_or(VirtualSpartanError::Verify("s1 row sumcheck failed"))?;
+        let (r1, s1_f) =
+            verify_sumcheck(&proof.s1_row_proof, Gf128::ZERO, S1_LOG_ROWS, 3, transcript)
+                .ok_or(VirtualSpartanError::Verify("s1 row sumcheck failed"))?;
         let eq1_inv = eq_eval(&tau_row_1, &r1)
             .inv()
             .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_1, r_row_1)"))?;
@@ -2943,14 +2867,9 @@ fn verify_virtual_spartan_with_boundaries_inner(
             .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_2, r_row_2)"))?;
         (r2, Gf128::ZERO, Some(flin.scale(eq2_inv)))
     } else {
-        let (r2, s2_f) = verify_sumcheck(
-            &proof.s2_row_proof,
-            Gf128::ZERO,
-            S2_LOG_ROWS,
-            3,
-            transcript,
-        )
-        .ok_or(VirtualSpartanError::Verify("s2 row sumcheck failed"))?;
+        let (r2, s2_f) =
+            verify_sumcheck(&proof.s2_row_proof, Gf128::ZERO, S2_LOG_ROWS, 3, transcript)
+                .ok_or(VirtualSpartanError::Verify("s2 row sumcheck failed"))?;
         let eq2_inv = eq_eval(&tau_row_2, &r2)
             .inv()
             .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_2, r_row_2)"))?;
@@ -2960,9 +2879,7 @@ fn verify_virtual_spartan_with_boundaries_inner(
     // Phase 2: Combined n-round cycle sum-check
     let gamma = transcript.challenge_gf128();
     let (r_cyc, cyc_lins) = if let Some(z) = zk.as_deref_mut() {
-        let comb_lin = claim_1_lin
-            .unwrap()
-            .add(&claim_2_lin.unwrap().scale(gamma));
+        let comb_lin = claim_1_lin.unwrap().add(&claim_2_lin.unwrap().scale(gamma));
         let (rc, cyc_final_lin) = z
             .verify_sumcheck(&proof.cyc_proof, &comb_lin, n, 3, transcript)
             .map_err(VirtualSpartanError::Verify)?;
@@ -2986,8 +2903,7 @@ fn verify_virtual_spartan_with_boundaries_inner(
         let (rc, cyc_final) = verify_sumcheck(&proof.cyc_proof, comb_claim, n, 3, transcript)
             .ok_or(VirtualSpartanError::Verify("cycle sumcheck failed"))?;
         let [va1, vb1, va2, vb2, vc_comb] = proof.cyc_evals;
-        let expected_cyc =
-            eq_eval(&tau_cyc, &rc) * (va1 * vb1 + gamma * (va2 * vb2) + vc_comb);
+        let expected_cyc = eq_eval(&tau_cyc, &rc) * (va1 * vb1 + gamma * (va2 * vb2) + vc_comb);
         if cyc_final != expected_cyc {
             return Err(VirtualSpartanError::Verify("cycle sumcheck final mismatch"));
         }
@@ -3056,8 +2972,7 @@ fn verify_virtual_spartan_with_boundaries_inner(
         for &r in &rb {
             fold_lsb_in_place(&mut m_comb, r);
         }
-        let seg15_eval =
-            (Gf128::ONE + rb[5]) * proof.bc_flags_eval + rb[5] * proof.ram_addr_eval;
+        let seg15_eval = (Gf128::ONE + rb[5]) * proof.bc_flags_eval + rb[5] * proof.ram_addr_eval;
         let mut expected_inner = m_comb[15] * seg15_eval;
         for s in 0..15 {
             expected_inner += m_comb[s] * proof.seg_evals[s];
@@ -3102,8 +3017,7 @@ fn verify_virtual_spartan_with_boundaries_inner(
             }
         } else {
             (
-                eq_eval(&tau_pc, r_pc)
-                    + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(r_pc, t - 1),
+                eq_eval(&tau_pc, r_pc) + eq_eval_bool(&tau_pc, t - 1) * eq_eval_bool(r_pc, t - 1),
                 Gf128::ZERO,
                 Gf128::ZERO,
             )
@@ -3142,9 +3056,8 @@ fn verify_virtual_spartan_with_boundaries_inner(
         z.assert_eq(&shift_final_lin, &expected_sh);
         (rpc, Some(pclins), rsh, Some(pslins))
     } else {
-        let (rpc, pc_final) =
-            verify_sumcheck(&proof.pc_cont_proof, Gf128::ZERO, n, 3, transcript)
-                .ok_or(VirtualSpartanError::Verify("pc continuity sumcheck failed"))?;
+        let (rpc, pc_final) = verify_sumcheck(&proof.pc_cont_proof, Gf128::ZERO, n, 3, transcript)
+            .ok_or(VirtualSpartanError::Verify("pc continuity sumcheck failed"))?;
         let [v_is_jalr, v_next_mpc, v_jalr_tgt, v_sh_mpc, v_sh_af] = proof.pc_cont_evals;
         let (w_pc_eval, end_sm_term, end_sa_term) = compute_pc_weights(&rpc);
         let d0_eval = v_next_mpc + v_sh_mpc + end_sm_term;
@@ -3517,7 +3430,9 @@ mod tests {
             for s in 0..8 {
                 direct_vecs[s][cyc] = w[s];
             }
-            if (rom.entries[trace.mpc[cyc] as usize].flags & (1u32 << crate::rv64i::F_RD_MULDIV)) != 0 {
+            if (rom.entries[trace.mpc[cyc] as usize].flags & (1u32 << crate::rv64i::F_RD_MULDIV))
+                != 0
+            {
                 bus_aux[cyc] = trace.rd_val[cyc];
             }
         }
@@ -3619,7 +3534,9 @@ mod tests {
             for s in 0..8 {
                 direct_vecs[s][cyc] = w[s];
             }
-            if (rom.entries[trace.mpc[cyc] as usize].flags & (1u32 << crate::rv64i::F_RD_MULDIV)) != 0 {
+            if (rom.entries[trace.mpc[cyc] as usize].flags & (1u32 << crate::rv64i::F_RD_MULDIV))
+                != 0
+            {
                 bus_aux[cyc] = trace.rd_val[cyc];
             }
         }
@@ -3650,10 +3567,7 @@ mod tests {
             &mut pt,
         );
         // Bind all output claims linearly to make sure `p_zk_claims` equals `raw_claims`
-        zk_p.assert_eq(
-            &p_zk_claims.reg_rs1,
-            &ZkLinear::public(raw_claims.reg_rs1),
-        );
+        zk_p.assert_eq(&p_zk_claims.reg_rs1, &ZkLinear::public(raw_claims.reg_rs1));
         zk_p.assert_eq(
             &p_zk_claims.bus_aux.as_ref().unwrap(),
             &ZkLinear::public(raw_claims.bus_aux.unwrap()),
@@ -3697,4 +3611,3 @@ mod tests {
         assert!(verify_once(true).is_err());
     }
 }
-
