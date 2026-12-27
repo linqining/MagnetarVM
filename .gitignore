@@ -19,6 +19,8 @@
 /benchmarks/stark_comparison/risc0_bench/target
 /benchmarks/stark_comparison/risc0_bench/guest/target
 /benchmarks/ethproofs_csp/guests/target
+/benchmarks/revm_block/guest/target
+/benchmarks/revm_block/host/target
 /patches/*/target
 /patches/*/Cargo.lock
 /formal/.lake/

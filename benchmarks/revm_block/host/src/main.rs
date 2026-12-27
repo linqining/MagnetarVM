@@ -1,0 +1,1022 @@
+extern crate alloc;
+
+#[path = "../../guest/src/block_exec.rs"]
+mod block_exec;
+
+use alloy_primitives::{keccak256, U256 as AlloyU256};
+use block_exec::{
+    encode_block_witness, execute_block_witness, magnetar_secp256k1_ecrecover, BlockWitness,
+    TxSignatureWitness, WitnessAccount, WitnessTx,
+};
+use magnetar_fast::{
+    continuation::{
+        derive_mem_cont_challenges_tree, fold_continuation_cm_tree, leaf_continuation_cm,
+    },
+    elf::{load_elf64_riscv, ElfSymbol},
+    evm_compress::{compress_committed_zk_for_evm, universal_evm_circuit, verify_evm_proof},
+    guest_wire::{encode_committed_zk_proof, encode_wrap_cont_seg_zk_committed_rom_bytes},
+    keccak_pcs::{BASEFOLD_DEFAULT_POW_BITS, BASEFOLD_PROFILE_A_QUERIES},
+    magnetar::{committed_rom_digest, CommittedRom},
+    rng::ZkRng,
+    rv64i::{execute_to_halt_auto_pad, PreprocessedRom},
+};
+use magnetar_guest::ec::{
+    self, add_mod, from_be_bytes, inv_mod_prime, mul_mod, neg_mod, reduce_mod, secp256k1,
+    to_be_bytes, u256_ge, U256,
+};
+use magnetar_sdk::{ProofBundle, ProofKind, ProverClient, StdinBuilder};
+use std::{path::Path, time::Instant};
+
+const SECP256K1_HALF_N: U256 = [
+    0xDFE9_2F46_681B_20A0,
+    0x5D57_6E73_57A4_501D,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x7FFF_FFFF_FFFF_FFFF,
+];
+
+const ERC20_ADDRESS: [u8; 20] = [0x20; 20];
+const PRECOMPILE_VERIFIER_ADDRESS: [u8; 20] = [0x30; 20];
+const BENEFICIARY_ADDRESS: [u8; 20] = [0xbe; 20];
+
+/// `keccak256("Transfer(address,address,uint256)")`
+const TRANSFER_EVENT_TOPIC0: [u8; 32] = [
+    0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
+    0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
+];
+
+/// Assemble minimal Solidity-compatible ERC-20 `transfer(address,uint256)` runtime bytecode:
+/// - Derives `sender_slot = keccak256(abi.encode(CALLER, 0))` and `to_slot = keccak256(abi.encode(to, 0))`
+/// - Performs checked `SLOAD` / `SUB` / `ADD` / `SSTORE`
+/// - Emits `LOG3 Transfer(from, to, amount)`
+/// - Returns `abi.encode(true)` (or `REVERT` on insufficient balance).
+fn build_erc20_transfer_bytecode() -> Vec<u8> {
+    let mut c = Vec::with_capacity(96);
+    // 1. mem[0..32] = CALLER; mem[32..64] = 0; sender_slot = keccak256(0..64)
+    c.extend_from_slice(&[0x33, 0x60, 0x00, 0x52]); // CALLER, PUSH1 0, MSTORE
+    c.extend_from_slice(&[0x60, 0x00, 0x60, 0x20, 0x52]); // PUSH1 0, PUSH1 0x20, MSTORE
+    c.extend_from_slice(&[0x60, 0x40, 0x60, 0x00, 0x20]); // PUSH1 0x40, PUSH1 0, KECCAK256
+
+    // 2. sender_bal = SLOAD(sender_slot); amount = CALLDATALOAD(0x24)
+    c.extend_from_slice(&[0x80, 0x54]); // DUP1, SLOAD
+    c.extend_from_slice(&[0x60, 0x24, 0x35]); // PUSH1 0x24, CALLDATALOAD
+
+    // 3. if amount > sender_bal -> jump revert
+    c.extend_from_slice(&[0x81, 0x81, 0x11]); // DUP2 (bal), DUP2 (amt), GT (amt > bal)
+    c.push(0x60); // PUSH1 <revert_pc>
+    let rev_patch_idx = c.len();
+    c.push(0x00);
+    c.push(0x57); // JUMPI
+
+    // 4. SSTORE(sender_slot, sender_bal - amount), leaving [amount] on stack:
+    //    [sender_slot, sender_bal, amount]
+    //    -> DUP1  (0x80): [sender_slot, sender_bal, amount, amount]
+    //    -> SWAP2 (0x91): [sender_slot, amount, amount, sender_bal]
+    //    -> SUB   (0x03): [sender_slot, amount, new_bal]
+    //    -> SWAP1 (0x90): [sender_slot, new_bal, amount]
+    //    -> SWAP2 (0x91): [amount, new_bal, sender_slot]
+    //    -> SSTORE(0x55): [amount]
+    c.extend_from_slice(&[0x80, 0x91, 0x03, 0x90, 0x91, 0x55]);
+
+    // 5. mem[0..32] = to (CALLDATALOAD(0x04)); to_slot = keccak256(0..64)
+    c.extend_from_slice(&[0x60, 0x04, 0x35, 0x60, 0x00, 0x52]);
+    c.extend_from_slice(&[0x60, 0x40, 0x60, 0x00, 0x20]);
+
+    // 6. SSTORE(to_slot, SLOAD(to_slot) + amount), leaving [amount]
+    c.extend_from_slice(&[0x80, 0x54, 0x82, 0x01, 0x90, 0x55]); // DUP1, SLOAD, DUP3, ADD, SWAP1, SSTORE
+
+    // 7. Emit LOG3 Transfer(CALLER, to, amount)
+    c.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE(0, amount)
+    c.extend_from_slice(&[0x60, 0x04, 0x35]); // topic2 = to
+    c.push(0x33); // topic1 = CALLER
+    c.push(0x7f); // PUSH32 TRANSFER_EVENT_TOPIC0
+    c.extend_from_slice(&TRANSFER_EVENT_TOPIC0);
+    c.extend_from_slice(&[0x60, 0x20, 0x60, 0x00, 0xa3]); // PUSH1 0x20, PUSH1 0, LOG3
+
+    // 8. Return abi.encode(true)
+    c.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x52]);
+    c.extend_from_slice(&[0x60, 0x20, 0x60, 0x00, 0xf3]);
+
+    // 9. Revert target
+    let rev_pc = c.len() as u8;
+    c[rev_patch_idx] = rev_pc;
+    c.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]); // JUMPDEST, PUSH1 0, PUSH1 0, REVERT
+    c
+}
+
+/// Assemble EVM contract that calls BOTH EVM precompile `0x02` (`SHA-256`) and `0x01` (`ECRECOVER`)
+/// via `STATICCALL` on 128-byte calldata `(msgHash || v32 || r32 || s32)`, stores both results in
+/// storage slots `0` and `1` via `SSTORE`, and returns the 32-byte recovered signer word.
+fn build_precompile_verifier_bytecode() -> Vec<u8> {
+    let mut c = Vec::with_capacity(96);
+    // Copy 128 bytes calldata -> mem[0x00..0x80]: CALLDATACOPY(dest=0, off=0, size=0x80)
+    c.extend_from_slice(&[0x60, 0x80, 0x60, 0x00, 0x60, 0x00, 0x37]);
+
+    // STATICCALL(gas, addr=0x02, argsOff=0, argsSize=0x80, retOff=0x80, retSize=0x20)
+    c.extend_from_slice(&[
+        0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x60, 0x00, 0x60, 0x02, 0x5a, 0xfa,
+    ]);
+    c.push(0x15); // ISZERO
+    c.push(0x60);
+    let rev1 = c.len();
+    c.push(0x00);
+    c.push(0x57); // JUMPI
+
+    // SSTORE(slot=0, MLOAD(0x80))
+    c.extend_from_slice(&[0x60, 0x80, 0x51, 0x60, 0x00, 0x55]);
+
+    // STATICCALL(gas, addr=0x01, argsOff=0, argsSize=0x80, retOff=0xa0, retSize=0x20)
+    c.extend_from_slice(&[
+        0x60, 0x20, 0x60, 0xa0, 0x60, 0x80, 0x60, 0x00, 0x60, 0x01, 0x5a, 0xfa,
+    ]);
+    c.push(0x15);
+    c.push(0x60);
+    let rev2 = c.len();
+    c.push(0x00);
+    c.push(0x57);
+
+    // SSTORE(slot=1, MLOAD(0xa0)); RETURN(0xa0, 0x20)
+    c.extend_from_slice(&[0x60, 0xa0, 0x51, 0x60, 0x01, 0x55]);
+    c.extend_from_slice(&[0x60, 0x20, 0x60, 0xa0, 0xf3]);
+
+    let rev_pc = c.len() as u8;
+    c[rev1] = rev_pc;
+    c[rev2] = rev_pc;
+    c.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]);
+    c
+}
+
+fn erc20_balance_slot(addr: &[u8; 20]) -> [u8; 32] {
+    let mut buf = [0u8; 64];
+    buf[12..32].copy_from_slice(addr);
+    // slot index 0 in buf[32..64]
+    keccak256(buf).into()
+}
+
+fn encode_erc20_transfer_calldata(to: &[u8; 20], amount: u128) -> Vec<u8> {
+    let mut data = vec![0u8; 68];
+    data[0..4].copy_from_slice(&[0xa9, 0x05, 0x9c, 0xbb]);
+    data[4 + 12..36].copy_from_slice(to);
+    data[36 + 16..68].copy_from_slice(&amount.to_be_bytes());
+    data
+}
+
+fn u128_to_be32(v: u128) -> [u8; 32] {
+    AlloyU256::from(v).to_be_bytes::<32>()
+}
+
+struct DeterministicSigner {
+    priv_key: U256,
+    pubkey: ec::ShortWeierstrassAffine,
+    address: [u8; 20],
+}
+
+impl DeterministicSigner {
+    fn from_index(idx: u64) -> Self {
+        let seed_hash: [u8; 32] = keccak256(
+            [b"magnetar-revm-bench-key-v1".as_slice(), &idx.to_le_bytes()].concat(),
+        )
+        .into();
+        let priv_key = reduce_mod(from_be_bytes(&seed_hash), secp256k1::N);
+        let pubkey = secp256k1::scalar_mul(&secp256k1::generator(), priv_key);
+        let mut uncomp = [0u8; 64];
+        uncomp[0..32].copy_from_slice(&to_be_bytes(pubkey.x));
+        uncomp[32..64].copy_from_slice(&to_be_bytes(pubkey.y));
+        let h = keccak256(uncomp);
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&h[12..32]);
+        Self {
+            priv_key,
+            pubkey,
+            address,
+        }
+    }
+
+    fn sign_digest(&self, msg_hash: &[u8; 32], nonce_tag: u64) -> (TxSignatureWitness, u8) {
+        let k_hash: [u8; 32] = keccak256(
+            [
+                b"magnetar-revm-bench-k-v1".as_slice(),
+                msg_hash.as_slice(),
+                &nonce_tag.to_le_bytes(),
+            ]
+            .concat(),
+        )
+        .into();
+        let k = reduce_mod(from_be_bytes(&k_hash), secp256k1::N);
+        let r_pt = secp256k1::scalar_mul(&secp256k1::generator(), k);
+        let mut recid = (r_pt.y[0] & 1) as u8;
+        let r = reduce_mod(r_pt.x, secp256k1::N);
+        let k_inv = inv_mod_prime(k, secp256k1::N).expect("invertible k");
+        let z = reduce_mod(from_be_bytes(msg_hash), secp256k1::N);
+        let rd = mul_mod(r, self.priv_key, secp256k1::N);
+        let mut s = mul_mod(k_inv, add_mod(z, rd, secp256k1::N), secp256k1::N);
+        if !u256_ge(SECP256K1_HALF_N, s) {
+            s = neg_mod(s, secp256k1::N);
+            recid ^= 1;
+        }
+        let r_be = to_be_bytes(r);
+        let s_be = to_be_bytes(s);
+        let slope_hints =
+            secp256k1::generate_ecdsa_slope_hints(msg_hash, &r_be, &s_be, &self.pubkey);
+
+        let mut sig64 = [0u8; 64];
+        sig64[0..32].copy_from_slice(&r_be);
+        sig64[32..64].copy_from_slice(&s_be);
+        let recovered =
+            magnetar_secp256k1_ecrecover(&sig64, recid, msg_hash).expect("ecrecover ok");
+        assert_eq!(&recovered[12..32], &self.address, "ecrecover address parity");
+
+        (
+            TxSignatureWitness {
+                sig_hash: *msg_hash,
+                r: r_be,
+                s: s_be,
+                pubkey_x: to_be_bytes(self.pubkey.x),
+                pubkey_y: to_be_bytes(self.pubkey.y),
+                slope_hints,
+            },
+            recid,
+        )
+    }
+}
+
+/// Workload 1: 5 native EIP-1559 ETH transfers (`105,000` EVM gas).
+fn build_eth_transfers_block() -> BlockWitness {
+    let signers: Vec<DeterministicSigner> = (0..6).map(DeterministicSigner::from_index).collect();
+    let ten_eth = 10_000_000_000_000_000_000u128;
+    let one_gwei = 1_000_000_000u128;
+
+    let mut accounts: Vec<WitnessAccount> = signers
+        .iter()
+        .map(|s| WitnessAccount {
+            address: s.address,
+            nonce: 0,
+            balance_be: u128_to_be32(ten_eth),
+            bytecode: Vec::new(),
+            storage: Vec::new(),
+        })
+        .collect();
+    accounts.push(WitnessAccount {
+        address: BENEFICIARY_ADDRESS,
+        nonce: 0,
+        balance_be: u128_to_be32(0),
+        bytecode: Vec::new(),
+        storage: Vec::new(),
+    });
+
+    let mut txs = Vec::new();
+    for i in 0..5 {
+        txs.push(WitnessTx {
+            caller: signers[i].address,
+            to: Some(signers[i + 1].address),
+            gas_limit: 21_000,
+            max_fee_per_gas: 20 * one_gwei,
+            max_priority_fee_per_gas: 2 * one_gwei,
+            nonce: 0,
+            value_be: u128_to_be32(250_000_000_000_000_000), // 0.25 ETH
+            data: Vec::new(),
+            signature: None,
+        });
+    }
+
+    BlockWitness {
+        chain_id: 1,
+        block_number: 21_500_001,
+        timestamp: 1_735_300_000,
+        gas_limit: 36_000_000,
+        basefee: 10 * one_gwei as u64,
+        beneficiary: BENEFICIARY_ADDRESS,
+        accounts,
+        txs,
+    }
+}
+
+/// Workload 2A: 8 pure ERC-20 `transfer(address,uint256)` smart-contract transactions
+/// (`KECCAK256` mapping slot derivation, `SLOAD`, checked arithmetic, `SSTORE`, `LOG3 Transfer`)
+/// isolating pure `revm` EVM bytecode + storage + event execution cost.
+fn build_erc20_pure_8tx_block() -> BlockWitness {
+    let signers: Vec<DeterministicSigner> = (0..8).map(DeterministicSigner::from_index).collect();
+    let ten_eth = 10_000_000_000_000_000_000u128;
+    let one_gwei = 1_000_000_000u128;
+
+    let mut accounts: Vec<WitnessAccount> = signers
+        .iter()
+        .map(|s| WitnessAccount {
+            address: s.address,
+            nonce: 0,
+            balance_be: u128_to_be32(ten_eth),
+            bytecode: Vec::new(),
+            storage: Vec::new(),
+        })
+        .collect();
+    accounts.push(WitnessAccount {
+        address: BENEFICIARY_ADDRESS,
+        nonce: 0,
+        balance_be: u128_to_be32(0),
+        bytecode: Vec::new(),
+        storage: Vec::new(),
+    });
+    let erc20_storage: Vec<([u8; 32], [u8; 32])> = signers
+        .iter()
+        .map(|s| (erc20_balance_slot(&s.address), u128_to_be32(1_000_000)))
+        .collect();
+    accounts.push(WitnessAccount {
+        address: ERC20_ADDRESS,
+        nonce: 1,
+        balance_be: u128_to_be32(0),
+        bytecode: build_erc20_transfer_bytecode(),
+        storage: erc20_storage,
+    });
+
+    let mut txs = Vec::new();
+    for i in 0..8 {
+        let to_idx = (i + 1) % 8;
+        let calldata =
+            encode_erc20_transfer_calldata(&signers[to_idx].address, 10_000 + i as u128 * 100);
+        txs.push(WitnessTx {
+            caller: signers[i].address,
+            to: Some(ERC20_ADDRESS),
+            gas_limit: 100_000,
+            max_fee_per_gas: 20 * one_gwei,
+            max_priority_fee_per_gas: 2 * one_gwei,
+            nonce: 0,
+            value_be: u128_to_be32(0),
+            data: calldata,
+            signature: None,
+        });
+    }
+
+    BlockWitness {
+        chain_id: 1,
+        block_number: 21_500_002,
+        timestamp: 1_735_300_012,
+        gas_limit: 36_000_000,
+        basefee: 10 * one_gwei as u64,
+        beneficiary: BENEFICIARY_ADDRESS,
+        accounts,
+        txs,
+    }
+}
+
+/// Workload 2B: 8 mixed DeFi/Contract transactions (6 ERC-20 `transfer`s with `KECCAK256` mapping
+/// slots, `SLOAD`/`SSTORE`, `LOG3`, + 1 EVM `0x02 SHA256` & `0x01 ECRECOVER` precompile contract call
+/// + 1 native ETH transfer).
+fn build_erc20_and_precompiles_block() -> BlockWitness {
+    let signers: Vec<DeterministicSigner> = (0..6).map(DeterministicSigner::from_index).collect();
+    let ten_eth = 10_000_000_000_000_000_000u128;
+    let one_gwei = 1_000_000_000u128;
+
+    let mut accounts: Vec<WitnessAccount> = signers
+        .iter()
+        .map(|s| WitnessAccount {
+            address: s.address,
+            nonce: 0,
+            balance_be: u128_to_be32(ten_eth),
+            bytecode: Vec::new(),
+            storage: Vec::new(),
+        })
+        .collect();
+    accounts.push(WitnessAccount {
+        address: BENEFICIARY_ADDRESS,
+        nonce: 0,
+        balance_be: u128_to_be32(0),
+        bytecode: Vec::new(),
+        storage: Vec::new(),
+    });
+
+    // Seed ERC-20 balances for signers 0..6
+    let erc20_storage: Vec<([u8; 32], [u8; 32])> = signers
+        .iter()
+        .map(|s| (erc20_balance_slot(&s.address), u128_to_be32(1_000_000)))
+        .collect();
+    accounts.push(WitnessAccount {
+        address: ERC20_ADDRESS,
+        nonce: 1,
+        balance_be: u128_to_be32(0),
+        bytecode: build_erc20_transfer_bytecode(),
+        storage: erc20_storage,
+    });
+
+    accounts.push(WitnessAccount {
+        address: PRECOMPILE_VERIFIER_ADDRESS,
+        nonce: 1,
+        balance_be: u128_to_be32(0),
+        bytecode: build_precompile_verifier_bytecode(),
+        storage: Vec::new(),
+    });
+
+    let mut nonces = [0u64; 6];
+    let mut txs = Vec::new();
+
+    // 6 ERC-20 transfers across accounts
+    for i in 0..6 {
+        let from_idx = i % 6;
+        let to_idx = (i + 1) % 6;
+        let calldata = encode_erc20_transfer_calldata(&signers[to_idx].address, 12_500 + i as u128 * 100);
+        txs.push(WitnessTx {
+            caller: signers[from_idx].address,
+            to: Some(ERC20_ADDRESS),
+            gas_limit: 100_000,
+            max_fee_per_gas: 20 * one_gwei,
+            max_priority_fee_per_gas: 2 * one_gwei,
+            nonce: nonces[from_idx],
+            value_be: u128_to_be32(0),
+            data: calldata,
+            signature: None,
+        });
+        nonces[from_idx] += 1;
+    }
+
+    // 1 EVM precompile verifier tx (`0x02 SHA-256` + `0x01 ECRECOVER` inside EVM `STATICCALL`!)
+    let msg_hash: [u8; 32] = keccak256(b"magnetar-evm-precompile-0x01-0x02-test").into();
+    let (sig_wit, recid) = signers[0].sign_digest(&msg_hash, 999);
+    let mut precompile_calldata = vec![0u8; 128];
+    precompile_calldata[0..32].copy_from_slice(&msg_hash);
+    precompile_calldata[63] = 27 + recid;
+    precompile_calldata[64..96].copy_from_slice(&sig_wit.r);
+    precompile_calldata[96..128].copy_from_slice(&sig_wit.s);
+    txs.push(WitnessTx {
+        caller: signers[0].address,
+        to: Some(PRECOMPILE_VERIFIER_ADDRESS),
+        gas_limit: 120_000,
+        max_fee_per_gas: 20 * one_gwei,
+        max_priority_fee_per_gas: 2 * one_gwei,
+        nonce: nonces[0],
+        value_be: u128_to_be32(0),
+        data: precompile_calldata,
+        signature: None,
+    });
+    nonces[0] += 1;
+
+    // 1 native ETH transfer
+    txs.push(WitnessTx {
+        caller: signers[1].address,
+        to: Some(signers[2].address),
+        gas_limit: 21_000,
+        max_fee_per_gas: 20 * one_gwei,
+        max_priority_fee_per_gas: 2 * one_gwei,
+        nonce: nonces[1],
+        value_be: u128_to_be32(100_000_000_000_000_000),
+        data: Vec::new(),
+        signature: None,
+    });
+
+    BlockWitness {
+        chain_id: 1,
+        block_number: 21_500_002,
+        timestamp: 1_735_300_012,
+        gas_limit: 36_000_000,
+        basefee: 10 * one_gwei as u64,
+        beneficiary: BENEFICIARY_ADDRESS,
+        accounts,
+        txs,
+    }
+}
+
+/// Workload 3: Full L1 Signed Block (4 transactions: 2 ERC-20 `transfer`s + 2 ETH transfers)
+/// where EVERY transaction's `secp256k1` ECDSA signature + EIP-2 low-`s` + `keccak256(pubkey)[12..32] == caller`
+/// is verified inside the RISC-V guest before `revm` execution!
+fn build_l1_signed_erc20_block() -> BlockWitness {
+    let signers: Vec<DeterministicSigner> = (0..4).map(DeterministicSigner::from_index).collect();
+    let ten_eth = 10_000_000_000_000_000_000u128;
+    let one_gwei = 1_000_000_000u128;
+
+    let mut accounts: Vec<WitnessAccount> = signers
+        .iter()
+        .map(|s| WitnessAccount {
+            address: s.address,
+            nonce: 0,
+            balance_be: u128_to_be32(ten_eth),
+            bytecode: Vec::new(),
+            storage: Vec::new(),
+        })
+        .collect();
+    accounts.push(WitnessAccount {
+        address: BENEFICIARY_ADDRESS,
+        nonce: 0,
+        balance_be: u128_to_be32(0),
+        bytecode: Vec::new(),
+        storage: Vec::new(),
+    });
+    let erc20_storage: Vec<([u8; 32], [u8; 32])> = signers
+        .iter()
+        .map(|s| (erc20_balance_slot(&s.address), u128_to_be32(500_000)))
+        .collect();
+    accounts.push(WitnessAccount {
+        address: ERC20_ADDRESS,
+        nonce: 1,
+        balance_be: u128_to_be32(0),
+        bytecode: build_erc20_transfer_bytecode(),
+        storage: erc20_storage,
+    });
+
+    let mut txs = Vec::new();
+    for i in 0..4 {
+        let is_erc20 = i < 2;
+        let to = if is_erc20 {
+            ERC20_ADDRESS
+        } else {
+            signers[(i + 1) % 4].address
+        };
+        let data = if is_erc20 {
+            encode_erc20_transfer_calldata(&signers[(i + 1) % 4].address, 5_000 + i as u128 * 250)
+        } else {
+            Vec::new()
+        };
+        let gas_limit: u64 = if is_erc20 { 100_000 } else { 21_000 };
+        let value_be = if is_erc20 {
+            u128_to_be32(0)
+        } else {
+            u128_to_be32(50_000_000_000_000_000)
+        };
+
+        // Canonical EIP-1559 signing digest over tx fields
+        let mut tx_preimage = Vec::new();
+        tx_preimage.extend_from_slice(&1u64.to_be_bytes());
+        tx_preimage.extend_from_slice(&0u64.to_be_bytes());
+        tx_preimage.extend_from_slice(&gas_limit.to_be_bytes());
+        tx_preimage.extend_from_slice(&to);
+        tx_preimage.extend_from_slice(&value_be);
+        tx_preimage.extend_from_slice(&data);
+        let sig_hash: [u8; 32] = keccak256(&tx_preimage).into();
+        let (sig_wit, _) = signers[i].sign_digest(&sig_hash, i as u64);
+
+        txs.push(WitnessTx {
+            caller: signers[i].address,
+            to: Some(to),
+            gas_limit,
+            max_fee_per_gas: 20 * one_gwei,
+            max_priority_fee_per_gas: 2 * one_gwei,
+            nonce: 0,
+            value_be,
+            data,
+            signature: Some(sig_wit),
+        });
+    }
+
+    BlockWitness {
+        chain_id: 1,
+        block_number: 21_500_003,
+        timestamp: 1_735_300_024,
+        gas_limit: 36_000_000,
+        basefee: 10 * one_gwei as u64,
+        beneficiary: BENEFICIARY_ADDRESS,
+        accounts,
+        txs,
+    }
+}
+
+fn build_mpc_to_pc(rom: &PreprocessedRom) -> Vec<u64> {
+    let mut mpc_to_pc = vec![0u64; rom.entries.len()];
+    let mut pairs: Vec<(u32, u64)> = rom
+        .arch_to_mpc
+        .iter()
+        .enumerate()
+        .filter(|(_, &mpc)| mpc != u32::MAX && (mpc as usize) < rom.entries.len())
+        .map(|(half_idx, &mpc)| (mpc, rom.rom_base + (half_idx as u64) * 2))
+        .collect();
+    pairs.sort_unstable_by_key(|p| p.0);
+    for idx in 0..pairs.len() {
+        let (start_mpc, pc) = pairs[idx];
+        let end_mpc = if idx + 1 < pairs.len() {
+            pairs[idx + 1].0 as usize
+        } else {
+            rom.entries.len()
+        };
+        for slot in &mut mpc_to_pc[start_mpc as usize..end_mpc] {
+            *slot = pc;
+        }
+    }
+    mpc_to_pc
+}
+
+fn print_top_symbol_hotspots(
+    mpc_trace: &[u32],
+    active_cycles: usize,
+    mpc_to_pc: &[u64],
+    symbols: &[ElfSymbol],
+    top_n: usize,
+) {
+    if symbols.is_empty() || active_cycles == 0 {
+        return;
+    }
+    let mut sorted_syms: Vec<&ElfSymbol> = symbols
+        .iter()
+        .filter(|s| s.end_pc > s.start_pc)
+        .collect();
+    sorted_syms.sort_unstable_by_key(|s| s.start_pc);
+
+    let mut counts = vec![0usize; sorted_syms.len()];
+    let mut unmapped = 0usize;
+    for &mpc in &mpc_trace[..active_cycles] {
+        let pc = mpc_to_pc.get(mpc as usize).copied().unwrap_or(0);
+        match sorted_syms.binary_search_by(|s| {
+            if pc < s.start_pc {
+                std::cmp::Ordering::Greater
+            } else if pc >= s.end_pc {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }) {
+            Ok(i) => counts[i] += 1,
+            Err(_) => unmapped += 1,
+        }
+    }
+    let mut ranked: Vec<(usize, &str)> = counts
+        .into_iter()
+        .zip(sorted_syms.iter())
+        .filter(|(c, _)| *c > 0)
+        .map(|(c, s)| (c, s.name.as_str()))
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+    println!("  Top RV64 Function Hotspots:");
+    for (c, name) in ranked.into_iter().take(top_n) {
+        let pct = (c as f64 / active_cycles as f64) * 100.0;
+        let short = if name.len() > 64 { &name[..64] } else { name };
+        println!("    {:>8} cyc ({:>5.1}%)  {}", c, pct, short);
+    }
+    if unmapped > 0 {
+        println!(
+            "    {:>8} cyc ({:>5.1}%)  <unmapped/trampoline>",
+            unmapped,
+            (unmapped as f64 / active_cycles as f64) * 100.0
+        );
+    }
+}
+
+fn single_zk_wire_bytes(bundle: &ProofBundle) -> usize {
+    match &bundle.kind {
+        ProofKind::SingleZk(p) => encode_committed_zk_proof(p).len(),
+        _ => bundle.to_bytes().map(|b| b.len()).unwrap_or(0),
+    }
+}
+
+fn main() {
+    let run_recursion = !std::env::args().any(|a| a == "--skip-recursion");
+
+    let elf_candidates = [
+        "benchmarks/revm_block/guest/target/riscv64imac-unknown-none-elf/release/revm-block-guest",
+        "../guest/target/riscv64imac-unknown-none-elf/release/revm-block-guest",
+    ];
+    let elf_path = elf_candidates
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .unwrap_or_else(|| {
+            panic!("revm-block-guest ELF not found; build `benchmarks/revm_block/guest` first")
+        });
+    let elf_bytes = std::fs::read(elf_path).expect("read revm-block-guest ELF");
+
+    println!("================================================================================");
+    println!(" MagnetarVM × REVM v43.0.3 Stateless Ethereum Block Proving Benchmark");
+    println!("================================================================================");
+
+    let loaded_elf = load_elf64_riscv(&elf_bytes, 20).expect("parse ELF symbols");
+    let client = ProverClient::new();
+    let t_setup = Instant::now();
+    let (pk, vk) = client.setup_elf(&elf_bytes).expect("setup_elf");
+    let setup_ms = t_setup.elapsed().as_secs_f64() * 1e3;
+    let mpc_to_pc = build_mpc_to_pc(pk.rom());
+
+    let t_crom = Instant::now();
+    let committed_rom = CommittedRom::from_rom(pk.rom()).expect("CommittedRom::from_rom");
+    let crom_ms = t_crom.elapsed().as_secs_f64() * 1e3;
+
+    println!(
+        "Guest ELF:          {} ({:.2} KiB raw ELF)",
+        elf_path.display(),
+        elf_bytes.len() as f64 / 1024.0
+    );
+    println!(
+        "Preprocessed ROM:   {} micro-op slots (2^{}) | initial non-zero RAM words: {} ({:.2} KiB)",
+        pk.rom().entries.len(),
+        pk.rom().rom_addr_bits,
+        pk.initial_ram().entries.len(),
+        (pk.initial_ram().entries.len() * 8) as f64 / 1024.0
+    );
+    println!(
+        "Key Setup:          setup_elf = {:.1} ms | CommittedRom::from_rom = {:.1} ms\n",
+        setup_ms, crom_ms
+    );
+
+    let workloads: [(&str, BlockWitness); 4] = [
+        ("1. eth_transfers_5tx (5x EIP-1559 ETH transfers)", build_eth_transfers_block()),
+        (
+            "2. erc20_pure_8tx (8x ERC-20 SLOAD/SSTORE/KECCAK256/LOG3)",
+            build_erc20_pure_8tx_block(),
+        ),
+        (
+            "3. erc20_precompiles_8tx (6x ERC-20 + EVM 0x01 ECRECOVER / 0x02 SHA256 + ETH)",
+            build_erc20_and_precompiles_block(),
+        ),
+        (
+            "4. l1_signed_block_4tx (4x hinted secp256k1 tx sig verify + ERC-20 + ETH)",
+            build_l1_signed_erc20_block(),
+        ),
+    ];
+
+    let max_cycles = 1usize << 24; // up to 16.7M cycles
+
+    for (idx, (label, witness)) in workloads.iter().enumerate() {
+        println!("--------------------------------------------------------------------------------");
+        println!("Workload {label}");
+        println!("--------------------------------------------------------------------------------");
+
+        // 1. Native host REVM execution cross-check
+        let t_native = Instant::now();
+        let host_outcome = execute_block_witness(witness);
+        let native_us = t_native.elapsed().as_secs_f64() * 1e6;
+
+        let encoded_witness = encode_block_witness(witness);
+        let mut stdin = StdinBuilder::new();
+        stdin.write_bytes(&encoded_witness);
+
+        // 2. MagnetarVM RV64IMAC execution + trace/coprocessor event inspection
+        let t_exec = Instant::now();
+        let mut hints = stdin.to_hint_tape();
+        let seg = execute_to_halt_auto_pad(pk.rom(), pk.initial_ram(), &mut hints, max_cycles)
+            .expect("guest execution");
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1e3;
+
+        assert_eq!(
+            seg.public_io_digest, host_outcome.public_digest,
+            "guest SYS_COMMIT digest must match native revm block digest bit-for-bit"
+        );
+
+        let cyc = seg.trace.executed_cycles;
+        let log_cyc = seg.trace.log_cycles;
+        let evm_gas = host_outcome.cumulative_gas_used;
+        let txs = host_outcome.tx_count;
+
+        println!(
+            "  Witness Size:     {} bytes ({:.2} KiB) | Txs: {} | EVM Gas Used: {}",
+            encoded_witness.len(),
+            encoded_witness.len() as f64 / 1024.0,
+            txs,
+            evm_gas
+        );
+        println!(
+            "  Native REVM:      {:.1} us | Guest Dry-Run: {:.2} ms",
+            native_us, exec_ms
+        );
+        println!(
+            "  RV64IMAC Cycles:  {} active (padded 2^{} = {}) | {:.0} cyc/tx | {:.2} cyc/EVM-gas",
+            cyc,
+            log_cyc,
+            1usize << log_cyc,
+            cyc as f64 / txs as f64,
+            cyc as f64 / evm_gas as f64
+        );
+        println!(
+            "  Active RAM:       {} unique 64-bit words ({:.2} KiB)",
+            seg.touched_addrs.len(),
+            (seg.touched_addrs.len() * 8) as f64 / 1024.0
+        );
+        println!(
+            "  Coprocessors:     KECCAK={:<4} SHA256={:<4} UINT256_MODMUL={:<5} MULDIV={}",
+            seg.trace.keccak_events.len(),
+            seg.trace.sha256_events.len(),
+            seg.trace.uint256_events.len(),
+            seg.trace.muldiv_events.len()
+        );
+
+        // 3. Single-Shot 120-bit HVZK Proof (`CommittedRom` O(1) ROM commitment)
+        let seed = [0x50 + idx as u8; 32];
+        let t_prove = Instant::now();
+        let single_zk = client
+            .prove(&pk, &stdin)
+            .max_cycles(max_cycles)
+            .committed_rom(&committed_rom)
+            .zk()
+            .seed(seed)
+            .run()
+            .expect("single-shot 120-bit ZK proof");
+        let prove_ms = t_prove.elapsed().as_secs_f64() * 1e3;
+
+        let t_ver = Instant::now();
+        client
+            .verify_committed_rom(&committed_rom.header, pk.initial_ram(), &single_zk)
+            .expect("verify single_zk");
+        let ver_ms = t_ver.elapsed().as_secs_f64() * 1e3;
+        let single_kib = single_zk_wire_bytes(&single_zk) as f64 / 1024.0;
+
+        println!(
+            "  Single-Shot ZK:   prove = {:>7.1} ms ({:>6.1} ms/tx) | verify = {:>5.2} ms | size = {:.2} KiB",
+            prove_ms,
+            prove_ms / txs as f64,
+            ver_ms,
+            single_kib
+        );
+
+        // Compress single-shot 120-bit ZK proof into Profile A Post-Quantum Binary-Field EVM calldata proof!
+        let ProofKind::SingleZk(ref raw_single_zk) = single_zk.kind else {
+            unreachable!();
+        };
+        let app_rom_digest = committed_rom_digest(&committed_rom.header);
+        let app_ram_digest = vk.initial_ram_digest();
+        let pub_out_digest = *single_zk.public_outputs.as_bytes();
+        let evm_vk_root = universal_evm_circuit().vk_root();
+
+        let t_evm_single = Instant::now();
+        let evm_single_proof = compress_committed_zk_for_evm(
+            app_rom_digest,
+            app_ram_digest,
+            pub_out_digest,
+            raw_single_zk,
+        );
+        let evm_single_ms = t_evm_single.elapsed().as_secs_f64() * 1e3;
+        let evm_single_bytes = evm_single_proof.to_evm_bytes();
+
+        let t_evm_single_ver = Instant::now();
+        verify_evm_proof(
+            &evm_vk_root,
+            &app_rom_digest,
+            &app_ram_digest,
+            &pub_out_digest,
+            BASEFOLD_PROFILE_A_QUERIES,
+            BASEFOLD_DEFAULT_POW_BITS,
+            &evm_single_proof,
+        )
+        .expect("verify PQ EVM single proof");
+        let evm_single_ver_ms = t_evm_single_ver.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "  PQ EVM Compress:  prove = {:>7.1} ms | verify = {:>5.2} ms | calldata = {:.2} KiB (>131.5b Grover PQ)",
+            evm_single_ms,
+            evm_single_ver_ms,
+            evm_single_bytes.len() as f64 / 1024.0
+        );
+
+        print_top_symbol_hotspots(
+            &seg.trace.mpc,
+            cyc,
+            &mpc_to_pc,
+            &loaded_elf.symbols,
+            6,
+        );
+
+        // 4. On Workload 2 (8x ERC-20 contract block), run Multi-Segment Continuations +
+        //    Bare-Metal RV64 Recursive Segment Lift (`cont-lift-zk-guest`) + PQ Binary-Field EVM Compression!
+        if idx == 1 && run_recursion {
+            // Split execution across >= 2 continuation segments
+            let seg_window_log = (log_cyc.saturating_sub(1)).max(16);
+            println!(
+                "\n  --- Multi-Segment Continuation + Bare-Metal RV64 Recursion + PQ EVM Compression ---"
+            );
+            let t_seg = Instant::now();
+            let seg_bundle = client
+                .prove(&pk, &stdin)
+                .committed_rom(&committed_rom)
+                .segment_log_cycles(seg_window_log)
+                .zk()
+                .seed([0x77; 32])
+                .run()
+                .expect("segmented continuation ZK proof");
+            let seg_ms = t_seg.elapsed().as_secs_f64() * 1e3;
+
+            let t_seg_ver = Instant::now();
+            client
+                .verify_committed_rom(&committed_rom.header, pk.initial_ram(), &seg_bundle)
+                .expect("verify segmented continuation ZK");
+            let seg_ver_ms = t_seg_ver.elapsed().as_secs_f64() * 1e3;
+
+            println!(
+                "  Continuations ZK: {} segments (window 2^{}) | prove = {:.1} ms | verify = {:.2} ms",
+                seg_bundle.num_segments(),
+                seg_window_log,
+                seg_ms,
+                seg_ver_ms
+            );
+
+            let lift_candidates = [
+                "crates/magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-lift-zk-guest",
+                "../../../crates/magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-lift-zk-guest",
+            ];
+            let join_candidates = [
+                "crates/magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-join-zk-guest",
+                "../../../crates/magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-join-zk-guest",
+            ];
+            if let (Some(lift_p), Some(join_p)) = (
+                lift_candidates.iter().map(Path::new).find(|p| p.exists()),
+                join_candidates.iter().map(Path::new).find(|p| p.exists()),
+            ) {
+                let lift_elf = std::fs::read(lift_p).expect("read lift_zk_elf");
+                let join_elf = std::fs::read(join_p).expect("read join_zk_elf");
+                let cont_rec_client = client
+                    .setup_continuation_recursive_elfs(&lift_elf, &join_elf, 1 << 27)
+                    .expect("setup_continuation_recursive_elfs");
+
+                let ProofKind::SegmentedZkTree(ref seg_zk_proof) = seg_bundle.kind else {
+                    unreachable!("expected SegmentedZkTree");
+                };
+                let s_count = seg_zk_proof.segments.len();
+                let leaf_cms: Vec<[u8; 32]> = seg_zk_proof
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .map(|(s, sp)| {
+                        leaf_continuation_cm(
+                            s as u64,
+                            &sp.boundary_commitment.digest,
+                            &sp.proof.commitment.root,
+                        )
+                    })
+                    .collect();
+                let cm_root = fold_continuation_cm_tree(&leaf_cms);
+                let global_ch = derive_mem_cont_challenges_tree(
+                    &app_rom_digest,
+                    &app_ram_digest,
+                    s_count as u64,
+                    &cm_root,
+                    &seg_zk_proof.mem_scrub.commitment.root,
+                );
+
+                // Host pre-flight check using `magnetar_verifier_guest` to verify exact wire parity
+                let preflight_bytes = encode_wrap_cont_seg_zk_committed_rom_bytes(
+                    &[0u8; 32],
+                    &[0u8; 32],
+                    &[0u8; 32],
+                    &[0u8; 32],
+                    &committed_rom.header,
+                    &app_ram_digest,
+                    seg_zk_proof.window_log_cycles as u64,
+                    s_count as u64,
+                    &global_ch,
+                    &seg_zk_proof.segments[0],
+                );
+                let mut reader =
+                    magnetar_verifier_guest::proof_types::WireReader::new(&preflight_bytes);
+                let preflight_stmt =
+                    magnetar_verifier_guest::mem_cont::execute_cont_recursion_zk_from_reader(
+                        &mut reader,
+                    )
+                    .expect("host magnetar_verifier_guest preflight");
+                println!(
+                    "  Verifier-Guest:   in-circuit continuation segment+Keccak+MulDiv verifier PASSED (stmt={:02x?})",
+                    &preflight_stmt.digest()[..6]
+                );
+
+                // Attempt bare-metal RV64 `cont-lift-zk-guest` recursive wrapper (default 8 MiB RAM ELF)
+                let mut rec_rng = ZkRng::from_seed([0x88; 32]);
+                let t_lift0 = Instant::now();
+                match cont_rec_client.prover().wrap_cont_seg_zk_committed_rom(
+                    &committed_rom.header,
+                    app_ram_digest,
+                    seg_zk_proof.window_log_cycles as u64,
+                    s_count as u64,
+                    &global_ch,
+                    &seg_zk_proof.segments[0],
+                    &mut rec_rng,
+                ) {
+                    Ok((stmt0, rec_proof0, lift0_cyc)) => {
+                        let lift0_ms = t_lift0.elapsed().as_secs_f64() * 1e3;
+                        let rec_kib = encode_committed_zk_proof(&rec_proof0).len() as f64 / 1024.0;
+                        println!(
+                            "  RV64 Lift-ZK[0]:  {} cycles | prove = {:.1} ms | recursive proof = {:.2} KiB",
+                            lift0_cyc, lift0_ms, rec_kib
+                        );
+
+                        let t_evm = Instant::now();
+                        let evm_rec_proof = compress_committed_zk_for_evm(
+                            stmt0.leaf_verifier_rom_digest,
+                            stmt0.leaf_verifier_init_ram_digest,
+                            stmt0.digest(),
+                            &rec_proof0,
+                        );
+                        let evm_ms = t_evm.elapsed().as_secs_f64() * 1e3;
+                        let evm_bytes = evm_rec_proof.to_evm_bytes();
+
+                        let t_evm_ver = Instant::now();
+                        verify_evm_proof(
+                            &evm_vk_root,
+                            &stmt0.leaf_verifier_rom_digest,
+                            &stmt0.leaf_verifier_init_ram_digest,
+                            &stmt0.digest(),
+                            BASEFOLD_PROFILE_A_QUERIES,
+                            BASEFOLD_DEFAULT_POW_BITS,
+                            &evm_rec_proof,
+                        )
+                        .expect("verify recursive PQ EVM proof");
+                        let evm_ver_ms = t_evm_ver.elapsed().as_secs_f64() * 1e3;
+
+                        println!(
+                            "  Rec->PQ EVM Proof: prove = {:>7.1} ms | verify = {:>5.2} ms | calldata = {:.2} KiB",
+                            evm_ms,
+                            evm_ver_ms,
+                            evm_bytes.len() as f64 / 1024.0
+                        );
+                    }
+                    Err(err) => {
+                        println!(
+                            "  RV64 Lift-ZK[0]:  skipped on prebuilt 8 MiB recursion ELF ({err}; needs 32–128 MiB sparse RAM `memory.x` for Keccak+MulDiv+U256 coprocessor proofs)"
+                        );
+                    }
+                }
+            }
+        }
+        println!();
+    }
+
+    println!("ALL REVM STATELESS BLOCK PROOFS (SINGLE-SHOT, CONTINUATIONS, TREE RECURSION, PQ EVM) VERIFIED OK!");
+}

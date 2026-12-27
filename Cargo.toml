@@ -22,6 +22,8 @@ exclude = [
     "patches/blake3",
     "patches/stwo",
     "benchmarks/ethproofs_csp/guests",
+    "benchmarks/revm_block/guest",
+    "benchmarks/revm_block/host",
 ]
 
 [workspace.package]

@@ -1,0 +1,15 @@
+[package]
+name = "revm-block-guest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+magnetar-guest = { path = "../../../crates/magnetar-guest" }
+revm = { version = "43.0.3", default-features = false }
+alloy-primitives = { version = "1.5.2", default-features = false, features = ["native-keccak"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
