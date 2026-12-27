@@ -35,16 +35,19 @@ use crate::proof_types::{
 };
 #[cfg(feature = "nonzk")]
 use crate::r1cs::{
-    build_muldiv_bus_col_weights, eval_dual_cpu_matrices, eval_muldiv_matrices_comb, eval_sha256_at,
-    eval_shift_table_at, eval_store_table_at, CoprocMatrixEval, GuestCoprocKind, MULDIV_BIT_EN,
-    MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS, MULDIV_S2_LOG_ROWS, REG_ADDR_BITS, S1_LOG_ROWS,
-    S2_LOG_ROWS, W_COPROC_CID,
+    build_muldiv_bus_col_weights, eval_dual_cpu_matrices_with_weights, eval_muldiv_matrices_comb,
+    eval_sha256_at, eval_shift_table_at, eval_store_table_at, CoprocMatrixEval, GuestCoprocKind,
+    MULDIV_BIT_EN, MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS, MULDIV_S2_LOG_ROWS, REG_ADDR_BITS,
+    W_COPROC_CID,
 };
 #[cfg(all(feature = "nonzk", not(feature = "verifier_core_only")))]
 use crate::r1cs::{eval_blake3_at, eval_uint256_at};
 use crate::r1cs::{decode_dma_op, F_IS_JALR, F_RD_MULDIV};
 #[cfg(feature = "nonzk")]
-use crate::transcript::verify_sumcheck;
+use crate::transcript::{
+    univariate_skip_row_weights, verify_sumcheck, verify_univariate_skip_sumcheck, S1_REM_LOG_ROWS,
+    S1_SKIP_K, S2_REM_LOG_ROWS, S2_SKIP_K,
+};
 use crate::{GuestGf128, GuestSha256, GuestTranscript};
 
 pub const MAX_LOG_CYCLES: usize = 28;
@@ -708,21 +711,33 @@ fn verify_virtual_spartan_with_boundaries(
         }
     }
     let tau_cyc = transcript.challenge_vec(n);
-    let tau_row_1 = transcript.challenge_vec(S1_LOG_ROWS);
-    let tau_row_2 = transcript.challenge_vec(S2_LOG_ROWS);
+    let tau_hi_1 = transcript.challenge_vec(S1_REM_LOG_ROWS);
+    let tau_hi_2 = transcript.challenge_vec(S2_REM_LOG_ROWS);
 
-    let (r_row_1, s1_final) = verify_sumcheck(&proof.s1_row_proof, GuestGf128::ZERO, S1_LOG_ROWS, 3, transcript)
-        .ok_or("s1 row sumcheck failed")?;
-    let eq1_inv = eq_eval(&tau_row_1, &r_row_1)
+    let (r_uni_1, r_hi_1, s1_final) = verify_univariate_skip_sumcheck(
+        &proof.s1_row_proof,
+        S1_SKIP_K,
+        S1_REM_LOG_ROWS,
+        3,
+        transcript,
+    )
+    .ok_or("s1 row sumcheck failed")?;
+    let eq1_inv = eq_eval(&tau_hi_1, &r_hi_1)
         .inv()
-        .ok_or("zero eq(tau_row_1, r_row_1)")?;
+        .ok_or("zero eq(tau_hi_1, r_hi_1)")?;
     let claim_1 = s1_final * eq1_inv;
 
-    let (r_row_2, s2_final) = verify_sumcheck(&proof.s2_row_proof, GuestGf128::ZERO, S2_LOG_ROWS, 3, transcript)
-        .ok_or("s2 row sumcheck failed")?;
-    let eq2_inv = eq_eval(&tau_row_2, &r_row_2)
+    let (r_uni_2, r_hi_2, s2_final) = verify_univariate_skip_sumcheck(
+        &proof.s2_row_proof,
+        S2_SKIP_K,
+        S2_REM_LOG_ROWS,
+        3,
+        transcript,
+    )
+    .ok_or("s2 row sumcheck failed")?;
+    let eq2_inv = eq_eval(&tau_hi_2, &r_hi_2)
         .inv()
-        .ok_or("zero eq(tau_row_2, r_row_2)")?;
+        .ok_or("zero eq(tau_hi_2, r_hi_2)")?;
     let claim_2 = s2_final * eq2_inv;
 
     let gamma = transcript.challenge_gf128();
@@ -739,11 +754,13 @@ fn verify_virtual_spartan_with_boundaries(
 
     let alpha_v = transcript.challenge_vec(5);
     let alpha: [GuestGf128; 5] = [alpha_v[0], alpha_v[1], alpha_v[2], alpha_v[3], alpha_v[4]];
-    let (mut m_comb, c_const) = eval_dual_cpu_matrices(
+    let s1_weights = univariate_skip_row_weights(S1_SKIP_K, r_uni_1, &r_hi_1);
+    let s2_weights = univariate_skip_row_weights(S2_SKIP_K, r_uni_2, &r_hi_2);
+    let (mut m_comb, c_const) = eval_dual_cpu_matrices_with_weights(
         rom_base,
         ram_base,
-        &r_row_1,
-        &r_row_2,
+        s1_weights,
+        s2_weights,
         &alpha,
         gamma,
         expect_bus_aux,

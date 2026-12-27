@@ -21,18 +21,22 @@
 //!   16-bit claims to bit-level MLE claims for free via the rank-1 `R_PACK16` identity!
 
 use crate::field::{
-    eq_eval, eq_eval_bool, eq_table, fold_lsb_in_place, inc_eval, mle_u32_bits,
-    pack32_point_and_scale, ByteBitLut, Gf128,
+    clmul_u128_unreduced, eq_eval, eq_eval_bool, eq_table, fold_lsb_in_place, inc_eval,
+    mle_u32_bits, pack32_point_and_scale, reduce_gf128_256, ByteBitLut, Gf128,
 };
 #[cfg(test)]
 use crate::rv64i::build_dual_cpu_r1cs;
 use crate::rv64i::{
-    cached_dual_cpu_r1cs, eval_s1_cycle_bits, eval_s2_a_mask_and_c, eval_s2_cycle_u64,
-    CompactTrace, DualCpuR1cs, PreprocessedRom, COL_CONST_ONE, F_BR_GES, F_BR_NOT_CARRY, F_CIN,
-    F_IS_JAL, F_IS_JALR, ROM_PAGE_BITS, S1_LOG_ROWS, S1_NUM_ROWS, S2_C_ROWS, S2_LIVE_ROWS,
-    S2_LOG_ROWS, S2_NUM_ROWS,
+    cached_dual_cpu_r1cs, eval_s1_cycle_bits, eval_s2_a_mask_and_c, CompactTrace, DualCpuR1cs,
+    PreprocessedRom, COL_CONST_ONE, F_BR_GES, F_BR_NOT_CARRY, F_CIN, F_IS_JAL, F_IS_JALR,
+    ROM_PAGE_BITS, S1_LOG_ROWS, S1_NUM_ROWS, S2_C_ROWS, S2_LIVE_ROWS, S2_LOG_ROWS, S2_NUM_ROWS,
 };
-use crate::sumcheck::{gruen_deg3_round, verify_sumcheck, RoundPoly, SumcheckProof};
+use crate::sumcheck::{
+    eval_poly_monomial, gruen_deg3_round, univariate_skip_lagrange_evals,
+    univariate_skip_quotient_from_coset_evals, univariate_skip_row_weights,
+    univariate_skip_vanishing_eval, verify_sumcheck, verify_univariate_skip_sumcheck, RoundPoly,
+    SumcheckProof,
+};
 use crate::transcript::Transcript;
 use crate::zk_sumcheck::{
     prove_product2_with_opt_masker, ZkLinear, ZkProverCtx, ZkRoundMasker, ZkVal, ZkVerifierCtx,
@@ -186,104 +190,6 @@ fn load_cycle_words(
         0,
         e.meta_hi_word(),
     ]
-}
-
-/// Fast `s1` bitmasks `(a1, b1, c1)` directly from `direct_segs[0..4]` and `rom`.
-#[inline(always)]
-fn load_s1_bits(
-    rom: &PreprocessedRom,
-    trace: &CompactTrace,
-    direct_segs: &[&[u64]; 8],
-    cyc: usize,
-) -> (u128, u128, u128) {
-    let alu_a = direct_segs[0][cyc];
-    let alu_b = direct_segs[1][cyc];
-    let carries = direct_segs[2][cyc];
-    let and_out = direct_segs[3][cyc];
-    let cin = ((rom.entries[trace.mpc[cyc] as usize].flags >> F_CIN) & 1) as u64;
-    let c_in_word = (carries << 1) | cin;
-    let a1 = ((alu_a ^ c_in_word) as u128) | ((alu_a as u128) << 64);
-    let b1 = ((alu_b ^ c_in_word) as u128) | ((alu_b as u128) << 64);
-    let c1 = ((carries ^ c_in_word) as u128) | ((and_out as u128) << 64);
-    (a1, b1, c1)
-}
-
-/// Compact the 32 even-indexed bits (`0, 2, 4, ..., 62`) of `x` into bits `0..32`.
-#[inline(always)]
-fn compact_even_bits_u64(mut x: u64) -> u32 {
-    x &= 0x5555_5555_5555_5555;
-    x = (x | (x >> 1)) & 0x3333_3333_3333_3333;
-    x = (x | (x >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
-    x = (x | (x >> 4)) & 0x00ff_00ff_00ff_00ff;
-    x = (x | (x >> 8)) & 0x0000_ffff_0000_ffff;
-    x = (x | (x >> 16)) & 0x0000_0000_ffff_ffff;
-    x as u32
-}
-
-/// Compact the 64 even-indexed bits of a `u128` into a `u64`.
-#[inline(always)]
-fn compact_even_bits_u128(x: u128) -> u64 {
-    let lo = compact_even_bits_u64(x as u64) as u64;
-    let hi = compact_even_bits_u64((x >> 64) as u64) as u64;
-    lo | (hi << 32)
-}
-
-/// Compact every 4th bit (`0, 4, 8, ..., 60`) of `x` into bits `0..16`.
-#[inline(always)]
-fn compact_quad_bits_u64(mut x: u64) -> u16 {
-    x &= 0x1111_1111_1111_1111;
-    x = (x | (x >> 3)) & 0x0303_0303_0303_0303;
-    x = (x | (x >> 6)) & 0x000f_000f_000f_000f;
-    x = (x | (x >> 12)) & 0x0000_00ff_0000_00ff;
-    x = (x | (x >> 24)) & 0x0000_0000_0000_ffff;
-    x as u16
-}
-
-#[inline(always)]
-fn compact_quad_bits_u128(x: u128) -> u32 {
-    let lo = compact_quad_bits_u64(x as u64) as u32;
-    let hi = compact_quad_bits_u64((x >> 64) as u64) as u32;
-    lo | (hi << 16)
-}
-
-/// Fold a 16-nibble bucket table `buckets[n][nib]` (64 bits total) against `weights[0..64]`.
-fn fold_nibble_buckets_64(buckets: &[[Gf128; 16]; 16], weights: &[Gf128]) -> Gf128 {
-    debug_assert_eq!(weights.len(), 64);
-    let mut total = Gf128::ZERO;
-    for n in 0..16 {
-        let w = &weights[n * 4..n * 4 + 4];
-        let mut w_nib = [Gf128::ZERO; 16];
-        for b in 0..4 {
-            let bit = 1usize << b;
-            for prev in 0..bit {
-                w_nib[prev | bit] = w_nib[prev] + w[b];
-            }
-        }
-        for nib in 1..16 {
-            total += buckets[n][nib] * w_nib[nib];
-        }
-    }
-    total
-}
-
-/// Fold an 8-nibble bucket table `buckets[n][nib]` (32 bits total) against `weights[0..32]`.
-fn fold_nibble_buckets_32(buckets: &[[Gf128; 16]; 8], weights: &[Gf128]) -> Gf128 {
-    debug_assert_eq!(weights.len(), 32);
-    let mut total = Gf128::ZERO;
-    for n in 0..8 {
-        let w = &weights[n * 4..n * 4 + 4];
-        let mut w_nib = [Gf128::ZERO; 16];
-        for b in 0..4 {
-            let bit = 1usize << b;
-            for prev in 0..bit {
-                w_nib[prev | bit] = w_nib[prev] + w[b];
-            }
-        }
-        for nib in 1..16 {
-            total += buckets[n][nib] * w_nib[nib];
-        }
-    }
-    total
 }
 
 /// Fold a 16-nibble bucket table into the 64 individual bit sums `out[0..64]`.
@@ -659,660 +565,824 @@ impl S2B2Combiner {
     }
 }
 
-/// Phase 1A: 7 Gruen eq-factored row rounds on `s1` (128 bit rows), ZERO large allocations!
+/// Quotient Univariate-Skip width on `s1` (`128 = 2^7` rows -> skip `k_1 = 4` bits `K_1 = 16`, `m_1 = 3` remaining multilinear rounds).
+pub const S1_SKIP_K: usize = 4;
+pub const S1_REM_LOG_ROWS: usize = S1_LOG_ROWS - S1_SKIP_K;
+
+/// Quotient Univariate-Skip width on `s2` (`64 = 2^6` rows -> skip `k_2 = 3` bits `K_2 = 8`, `m_2 = 3` remaining multilinear rounds).
+pub const S2_SKIP_K: usize = 3;
+pub const S2_REM_LOG_ROWS: usize = S2_LOG_ROWS - S2_SKIP_K;
+
+/// Phase 1A: Quotient Univariate-Skip (`k_1 = 4`, `K_1 = 16`) + `3` Gruen eq-factored row rounds on `s1` (`128` bit rows)!
+///
+/// - **Pass 1 (Round 0, Univariate Skip `k_1 = 4`)**: zero-`pmull` 4-bit nibble-pair bucket accumulation
+///   (`buckets[8][16][256]`, skipping zero 16-bit blocks & zero nibbles!) + `c1` nibble buckets (`8 KiB`)
+///   -> unpacks into `D_1[8][16][16]` (`32 KiB`) and emits degree-`14` quotient `h_1(t)`.
+/// - **Pass 2 (All 3 remaining Gruen rounds `8 -> 4 -> 2 -> 1` in ONE pass!)**: evaluates the `8` block projections
+///   `A_blk[0..8](r_uni, j)` and `B_blk[0..8](r_uni, j)` via ONE shared `8 KiB` L1 LUT (`lag_byte0`, `lag_byte1`),
+///   accumulates the `8 x 8` bilinear correlation matrix `M_1[8][8]` (`1 KiB`) using unreduced 256-bit `clmul`,
+///   and folds `8x8 -> 4x4 -> 2x2 -> 1x1` in `< 0.01 ms` (eliminating 2 full trace scans!).
+/// Returns `(proof, s1_row_weights[0..128], final_s1_claim, claim_zv)`.
 fn prove_s1_row_rounds(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
     eq_cyc: &[Gf128],
-    tau_row_1: &[Gf128],
+    tau_hi_1: &[Gf128],
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
 ) -> (SumcheckProof, Vec<Gf128>, Gf128, Option<ZkVal>) {
+    debug_assert_eq!(tau_hi_1.len(), S1_REM_LOG_ROWS);
     let t = trace.num_cycles;
+    let k1_size = 1usize << S1_SKIP_K; // 16
+    let num_blks = 1usize << S1_REM_LOG_ROWS; // 8
 
-    let mut masker = zk
-        .as_deref_mut()
-        .map(|z| z.begin_sumcheck(S1_LOG_ROWS, 3, Gf128::ZERO, &ZkLinear::zero(), transcript));
+    // --- Pass 1: Zero-`pmull` 4-bit nibble-pair bucket accumulation for Round 0 ---
+    let chunk_sz = 4096usize;
+    let num_chunks = t.div_ceil(chunk_sz);
+    let (pair_buckets, c_buckets) = (0..num_chunks)
+        .into_par_iter()
+        .fold(
+            || (vec![Gf128::ZERO; 128 * 256], vec![[Gf128::ZERO; 16]; 32]),
+            |(mut pb, mut cb), ci| {
+                let start = ci * chunk_sz;
+                let end = (start + chunk_sz).min(t);
+                for cyc in start..end {
+                    let ew = eq_cyc[cyc];
+                    let alu_a = direct_segs[0][cyc];
+                    let alu_b = direct_segs[1][cyc];
+                    let carries = direct_segs[2][cyc];
+                    let and_out = direct_segs[3][cyc];
+                    let cin = ((rom.entries[trace.mpc[cyc] as usize].flags >> F_CIN) & 1) as u64;
+                    let c_in_word = (carries << 1) | cin;
+
+                    let a_lo = alu_a ^ c_in_word;
+                    let b_lo = alu_b ^ c_in_word;
+                    let c_lo = carries ^ c_in_word;
+
+                    // Accumulate `c1` nibble buckets (`32 * 16 = 8 KiB`, L1-resident!)
+                    if c_lo != 0 {
+                        for n in 0..16 {
+                            let nib = ((c_lo >> (n * 4)) & 0xf) as usize;
+                            if nib != 0 {
+                                cb[n][nib] += ew;
+                            }
+                        }
+                    }
+                    if and_out != 0 {
+                        for n in 0..16 {
+                            let nib = ((and_out >> (n * 4)) & 0xf) as usize;
+                            if nib != 0 {
+                                cb[16 + n][nib] += ew;
+                            }
+                        }
+                    }
+
+                    // Accumulate 8 diagonal `16 x 16` `(A_1, B_1)` blocks via 4-bit nibble pairs!
+                    for v in 0..4 {
+                        let sh = v * 16;
+                        let ablk = ((a_lo >> sh) & 0xffff) as u16;
+                        let bblk = ((b_lo >> sh) & 0xffff) as u16;
+                        if ablk != 0 && bblk != 0 {
+                            let v_off = v * 16 * 256;
+                            let bn0 = (bblk & 0xf) as usize;
+                            let bn1 = ((bblk >> 4) & 0xf) as usize;
+                            let bn2 = ((bblk >> 8) & 0xf) as usize;
+                            let bn3 = ((bblk >> 12) & 0xf) as usize;
+                            for na in 0..4 {
+                                let an = ((ablk >> (na * 4)) & 0xf) as usize;
+                                if an == 0 {
+                                    continue;
+                                }
+                                let an_hi = an << 4;
+                                let row_off = v_off + (na * 4) * 256;
+                                if bn0 != 0 {
+                                    pb[row_off + (an_hi | bn0)] += ew;
+                                }
+                                if bn1 != 0 {
+                                    pb[row_off + 256 + (an_hi | bn1)] += ew;
+                                }
+                                if bn2 != 0 {
+                                    pb[row_off + 512 + (an_hi | bn2)] += ew;
+                                }
+                                if bn3 != 0 {
+                                    pb[row_off + 768 + (an_hi | bn3)] += ew;
+                                }
+                            }
+                        }
+
+                        let ablk_hi = ((alu_a >> sh) & 0xffff) as u16;
+                        let bblk_hi = ((alu_b >> sh) & 0xffff) as u16;
+                        if ablk_hi != 0 && bblk_hi != 0 {
+                            let v_off = (4 + v) * 16 * 256;
+                            let bn0 = (bblk_hi & 0xf) as usize;
+                            let bn1 = ((bblk_hi >> 4) & 0xf) as usize;
+                            let bn2 = ((bblk_hi >> 8) & 0xf) as usize;
+                            let bn3 = ((bblk_hi >> 12) & 0xf) as usize;
+                            for na in 0..4 {
+                                let an = ((ablk_hi >> (na * 4)) & 0xf) as usize;
+                                if an == 0 {
+                                    continue;
+                                }
+                                let an_hi = an << 4;
+                                let row_off = v_off + (na * 4) * 256;
+                                if bn0 != 0 {
+                                    pb[row_off + (an_hi | bn0)] += ew;
+                                }
+                                if bn1 != 0 {
+                                    pb[row_off + 256 + (an_hi | bn1)] += ew;
+                                }
+                                if bn2 != 0 {
+                                    pb[row_off + 512 + (an_hi | bn2)] += ew;
+                                }
+                                if bn3 != 0 {
+                                    pb[row_off + 768 + (an_hi | bn3)] += ew;
+                                }
+                            }
+                        }
+                    }
+                }
+                (pb, cb)
+            },
+        )
+        .reduce(
+            || (vec![Gf128::ZERO; 128 * 256], vec![[Gf128::ZERO; 16]; 32]),
+            |(mut pa, mut ca), (pb, cb)| {
+                Gf128::xor_assign_slice(&mut pa, &pb);
+                for n in 0..32 {
+                    for nib in 1..16 {
+                        ca[n][nib] += cb[n][nib];
+                    }
+                }
+                (pa, ca)
+            },
+        );
 
     let mut c1_folded = vec![Gf128::ZERO; S1_NUM_ROWS];
-    let mut rounds = Vec::with_capacity(S1_LOG_ROWS);
-    let mut r_row: Vec<Gf128> = Vec::with_capacity(S1_LOG_ROWS);
-    let mut claim = Gf128::ZERO;
+    let cb_lo: &[[Gf128; 16]; 16] = c_buckets[0..16].try_into().unwrap();
+    let cb_hi: &[[Gf128; 16]; 16] = c_buckets[16..32].try_into().unwrap();
+    unpack_nibble_buckets_64(cb_lo, &mut c1_folded[0..64]);
+    unpack_nibble_buckets_64(cb_hi, &mut c1_folded[64..128]);
+    drop(c_buckets);
+
+    // Unpack `pair_buckets[8 * 16][256]` -> `d1_flat[8][16][16]` (`32 KiB`, ~0.03 ms!)
+    let mut d1_flat = vec![Gf128::ZERO; num_blks * k1_size * k1_size];
+    for v in 0..num_blks {
+        for na in 0..4 {
+            for nb in 0..4 {
+                let tbl = &pair_buckets[(v * 16 + na * 4 + nb) * 256..(v * 16 + na * 4 + nb + 1) * 256];
+                let mut col_sums = [[Gf128::ZERO; 4]; 16];
+                for an in 1..16 {
+                    let row = &tbl[an << 4..(an << 4) + 16];
+                    for bn in 1..16 {
+                        let val = row[bn];
+                        if !val.is_zero() {
+                            if (bn & 1) != 0 {
+                                col_sums[an][0] += val;
+                            }
+                            if (bn & 2) != 0 {
+                                col_sums[an][1] += val;
+                            }
+                            if (bn & 4) != 0 {
+                                col_sums[an][2] += val;
+                            }
+                            if (bn & 8) != 0 {
+                                col_sums[an][3] += val;
+                            }
+                        }
+                    }
+                }
+                for ba in 0..4 {
+                    let u = na * 4 + ba;
+                    let mask_a = 1usize << ba;
+                    for bb in 0..4 {
+                        let u2 = nb * 4 + bb;
+                        let mut acc = Gf128::ZERO;
+                        for an in 1..16 {
+                            if (an & mask_a) != 0 {
+                                acc += col_sums[an][bb];
+                            }
+                        }
+                        d1_flat[v * 256 + u * 16 + u2] = acc;
+                    }
+                }
+            }
+        }
+    }
+    drop(pair_buckets);
+
+    let eq_hi_init = eq_table(tau_hi_1);
+    let mut coset_evals = Vec::with_capacity(k1_size - 1);
+    for ell in 0..(k1_size - 1) {
+        let x = Gf128((k1_size + ell) as u128);
+        let lag = univariate_skip_lagrange_evals(S1_SKIP_K, x);
+        let mut q_val = Gf128::ZERO;
+        for v in 0..num_blks {
+            let d_blk = &d1_flat[v * 256..(v + 1) * 256];
+            let mut quad_v = Gf128::ZERO;
+            let mut lin_v = Gf128::ZERO;
+            for u in 0..k1_size {
+                let row_sum = Gf128::dot(&d_blk[u * 16..(u + 1) * 16], &lag);
+                quad_v += lag[u] * row_sum;
+                lin_v += lag[u] * c1_folded[v * 16 + u];
+            }
+            q_val += eq_hi_init[v] * (quad_v + lin_v);
+        }
+        coset_evals.push(q_val);
+    }
+    drop(d1_flat);
+
+    let h_coeffs = univariate_skip_quotient_from_coset_evals(S1_SKIP_K, &coset_evals);
+    let mut rounds = Vec::with_capacity(1 + S1_REM_LOG_ROWS);
+    let (r_uni, mut claim, mut masker) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_h, r_u, q0_zv) =
+            z.blind_univariate_skip_quotient(S1_SKIP_K, &h_coeffs, transcript);
+        rounds.push(sent_h);
+        let m_sk = z.begin_sumcheck(S1_REM_LOG_ROWS, 3, q0_zv.val, &q0_zv.lin, transcript);
+        (r_u, q0_zv.val, Some(m_sk))
+    } else {
+        transcript.absorb_gf128_slice(b"uskip-h", &h_coeffs);
+        let r_u = transcript.challenge_gf128();
+        let q0 =
+            univariate_skip_vanishing_eval(S1_SKIP_K, r_u) * eval_poly_monomial(&h_coeffs, r_u);
+        rounds.push(RoundPoly { coeffs: h_coeffs });
+        (r_u, q0, None)
+    };
+
+    let lag_r_uni = univariate_skip_lagrange_evals(S1_SKIP_K, r_uni);
+    let mut c1_hi: Vec<Gf128> = (0..num_blks)
+        .map(|v| Gf128::dot(&c1_folded[v * 16..(v + 1) * 16], &lag_r_uni))
+        .collect();
+    drop(c1_folded);
+
+    // --- Pass 2: Single-pass `8 x 8` bilinear correlation matrix `cur_m[8][8]` (`1 KiB`!) ---
+    // Shared `8 KiB` L1 LUT evaluating `sum_{u=0}^{15} lag_r_uni[u] * bit(blk16, u)` in 1 XOR!
+    let mut lag_b0 = [Gf128::ZERO; 256];
+    let mut lag_b1 = [Gf128::ZERO; 256];
+    for b in 0..8usize {
+        let w0 = lag_r_uni[b];
+        let w1 = lag_r_uni[8 + b];
+        let bit = 1usize << b;
+        for prev in 0..bit {
+            lag_b0[prev | bit] = lag_b0[prev] + w0;
+            lag_b1[prev | bit] = lag_b1[prev] + w1;
+        }
+    }
+
+    let m8_unred = (0..num_chunks)
+        .into_par_iter()
+        .fold(
+            || [[0u128; 2]; 64],
+            |mut acc, ci| {
+                let start = ci * chunk_sz;
+                let end = (start + chunk_sz).min(t);
+                let mut nz_a = [0usize; 8];
+                let mut nz_b = [0usize; 8];
+                let mut wa_vals = [0u128; 8];
+                let mut b_vals = [0u128; 8];
+                for cyc in start..end {
+                    let ew = eq_cyc[cyc];
+                    let alu_a = direct_segs[0][cyc];
+                    let alu_b = direct_segs[1][cyc];
+                    let carries = direct_segs[2][cyc];
+                    let cin = ((rom.entries[trace.mpc[cyc] as usize].flags >> F_CIN) & 1) as u64;
+                    let c_in_word = (carries << 1) | cin;
+                    let a_lo = alu_a ^ c_in_word;
+                    let b_lo = alu_b ^ c_in_word;
+
+                    let mut na_cnt = 0usize;
+                    let mut nb_cnt = 0usize;
+                    for v in 0..4 {
+                        let sh = v * 16;
+                        let ab0 = ((a_lo >> sh) & 0xffff) as u16;
+                        if ab0 != 0 {
+                            let val = lag_b0[(ab0 & 0xff) as usize] + lag_b1[(ab0 >> 8) as usize];
+                            if !val.is_zero() {
+                                nz_a[na_cnt] = v;
+                                wa_vals[na_cnt] = (ew * val).0;
+                                na_cnt += 1;
+                            }
+                        }
+                        let ab1 = ((alu_a >> sh) & 0xffff) as u16;
+                        if ab1 != 0 {
+                            let val = lag_b0[(ab1 & 0xff) as usize] + lag_b1[(ab1 >> 8) as usize];
+                            if !val.is_zero() {
+                                nz_a[na_cnt] = 4 + v;
+                                wa_vals[na_cnt] = (ew * val).0;
+                                na_cnt += 1;
+                            }
+                        }
+                        let bb0 = ((b_lo >> sh) & 0xffff) as u16;
+                        if bb0 != 0 {
+                            let val = lag_b0[(bb0 & 0xff) as usize] + lag_b1[(bb0 >> 8) as usize];
+                            if !val.is_zero() {
+                                nz_b[nb_cnt] = v;
+                                b_vals[nb_cnt] = val.0;
+                                nb_cnt += 1;
+                            }
+                        }
+                        let bb1 = ((alu_b >> sh) & 0xffff) as u16;
+                        if bb1 != 0 {
+                            let val = lag_b0[(bb1 & 0xff) as usize] + lag_b1[(bb1 >> 8) as usize];
+                            if !val.is_zero() {
+                                nz_b[nb_cnt] = 4 + v;
+                                b_vals[nb_cnt] = val.0;
+                                nb_cnt += 1;
+                            }
+                        }
+                    }
+
+                    for ia in 0..na_cnt {
+                        let row_base = nz_a[ia] * 8;
+                        let wa = wa_vals[ia];
+                        for ib in 0..nb_cnt {
+                            let (lo, hi) = clmul_u128_unreduced(wa, b_vals[ib]);
+                            let dst = &mut acc[row_base + nz_b[ib]];
+                            dst[0] ^= lo;
+                            dst[1] ^= hi;
+                        }
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || [[0u128; 2]; 64],
+            |mut a, b| {
+                for i in 0..64 {
+                    a[i][0] ^= b[i][0];
+                    a[i][1] ^= b[i][1];
+                }
+                a
+            },
+        );
+
+    let mut cur_m: Vec<Gf128> = m8_unred
+        .iter()
+        .map(|&[lo, hi]| Gf128(reduce_gf128_256(lo, hi)))
+        .collect();
+    let mut cur_dim = num_blks; // 8 -> 4 -> 2 -> 1
+
+    // --- Rounds 1..=3 (`S1_REM_LOG_ROWS = 3` in-memory `8x8 -> 4x4 -> 2x2 -> 1x1` Gruen rounds, < 0.01 ms!) ---
+    let mut r_hi: Vec<Gf128> = Vec::with_capacity(S1_REM_LOG_ROWS);
     let mut eq_prefix = Gf128::ONE;
 
-    for round in 0..S1_LOG_ROWS {
-        let tau_i = tau_row_1[round];
+    for rem_round in 0..S1_REM_LOG_ROWS {
+        let tau_i = tau_hi_1[rem_round];
         let need_q1 = tau_i.is_zero();
-        let eq_hi = eq_table(&tau_row_1[round + 1..]);
-        let num_pairs = eq_hi.len();
+        let eq_hi = eq_table(&tau_hi_1[rem_round + 1..]);
+        let half = cur_dim / 2;
 
-        let (ab_q0, ab_q1, ab_q2) = match round {
-            0 => {
-                // Fused Round 0 + `c1_acc` in ONE single pass over `T` (ZERO `Gf128` multiplies per cycle!)
-                let chunk_sz = 2048usize.min(t);
-                let num_chunks = t / chunk_sz;
-                let (c1_buckets, b0, b1, b2) = (0..num_chunks)
-                    .into_par_iter()
-                    .map(|cid| {
-                        let start = cid * chunk_sz;
-                        let mut c_acc = vec![[Gf128::ZERO; 16]; 32];
-                        let mut acc0 = vec![[Gf128::ZERO; 16]; 16];
-                        let mut acc1 = if need_q1 {
-                            vec![[Gf128::ZERO; 16]; 16]
-                        } else {
-                            Vec::new()
-                        };
-                        let mut acc2 = vec![[Gf128::ZERO; 16]; 16];
-                        for cyc in start..start + chunk_sz {
-                            let (a1, b1, c1) = load_s1_bits(rom, trace, direct_segs, cyc);
-                            let w = eq_cyc[cyc];
-                            let c_lo = c1 as u64;
-                            let c_hi = (c1 >> 64) as u64;
-                            for n in 0..16 {
-                                c_acc[n][((c_lo >> (n * 4)) & 0xf) as usize] += w;
-                                c_acc[16 + n][((c_hi >> (n * 4)) & 0xf) as usize] += w;
-                            }
-                            let m0 = compact_even_bits_u128(a1 & b1);
-                            let da = a1 ^ (a1 >> 1);
-                            let db = b1 ^ (b1 >> 1);
-                            let m2 = compact_even_bits_u128(da & db);
-                            for n in 0..16 {
-                                acc0[n][((m0 >> (n * 4)) & 0xf) as usize] += w;
-                                acc2[n][((m2 >> (n * 4)) & 0xf) as usize] += w;
-                            }
-                            if need_q1 {
-                                let m1 = compact_even_bits_u128((a1 & db) ^ (da & b1));
-                                for n in 0..16 {
-                                    acc1[n][((m1 >> (n * 4)) & 0xf) as usize] += w;
-                                }
-                            }
-                        }
-                        (c_acc, acc0, acc1, acc2)
-                    })
-                    .reduce(
-                        || {
-                            (
-                                vec![[Gf128::ZERO; 16]; 32],
-                                vec![[Gf128::ZERO; 16]; 16],
-                                if need_q1 {
-                                    vec![[Gf128::ZERO; 16]; 16]
-                                } else {
-                                    Vec::new()
-                                },
-                                vec![[Gf128::ZERO; 16]; 16],
-                            )
-                        },
-                        |(mut ca, mut a0, mut a1, mut a2), (cb, b0, b1, b2)| {
-                            for n in 0..32 {
-                                for nib in 0..16 {
-                                    ca[n][nib] += cb[n][nib];
-                                }
-                            }
-                            for n in 0..16 {
-                                for nib in 0..16 {
-                                    a0[n][nib] += b0[n][nib];
-                                    a2[n][nib] += b2[n][nib];
-                                    if need_q1 {
-                                        a1[n][nib] += b1[n][nib];
-                                    }
-                                }
-                            }
-                            (ca, a0, a1, a2)
-                        },
-                    );
-                let c_lo: &[[Gf128; 16]; 16] = c1_buckets[0..16].try_into().unwrap();
-                let c_hi: &[[Gf128; 16]; 16] = c1_buckets[16..32].try_into().unwrap();
-                unpack_nibble_buckets_64(c_lo, &mut c1_folded[0..64]);
-                unpack_nibble_buckets_64(c_hi, &mut c1_folded[64..128]);
-                let arr0: &[[Gf128; 16]; 16] = b0.as_slice().try_into().unwrap();
-                let arr2: &[[Gf128; 16]; 16] = b2.as_slice().try_into().unwrap();
-                let q0 = fold_nibble_buckets_64(arr0, &eq_hi);
-                let q2 = fold_nibble_buckets_64(arr2, &eq_hi);
-                let q1 = if need_q1 {
-                    let arr1: &[[Gf128; 16]; 16] = b1.as_slice().try_into().unwrap();
-                    fold_nibble_buckets_64(arr1, &eq_hi)
-                } else {
-                    Gf128::ZERO
-                };
-                (q0, q1, q2)
-            }
-            1 => {
-                // Round 1 (32 pairs, ZERO `Gf128` multiplies per cycle via 3 degree-2 bit-masks in r0!)
-                let r0 = r_row[0];
-                let r0_sq = r0.square();
-                let chunk_sz = 2048usize.min(t);
-                let num_chunks = t / chunk_sz;
-                let sums = (0..num_chunks)
-                    .into_par_iter()
-                    .map(|cid| {
-                        let start = cid * chunk_sz;
-                        let mut acc = vec![[Gf128::ZERO; 16]; if need_q1 { 9 * 8 } else { 6 * 8 }];
-                        for cyc in start..start + chunk_sz {
-                            let (a1, b1, _) = load_s1_bits(rom, trace, direct_segs, cyc);
-                            let w = eq_cyc[cyc];
-                            let a00 = compact_quad_bits_u128(a1);
-                            let a01 = compact_quad_bits_u128(a1 >> 1);
-                            let a10 = compact_quad_bits_u128(a1 >> 2);
-                            let a11 = compact_quad_bits_u128(a1 >> 3);
-                            let b00 = compact_quad_bits_u128(b1);
-                            let b01 = compact_quad_bits_u128(b1 >> 1);
-                            let b10 = compact_quad_bits_u128(b1 >> 2);
-                            let b11 = compact_quad_bits_u128(b1 >> 3);
+        let mut q0 = Gf128::ZERO;
+        let mut q1 = Gf128::ZERO;
+        let mut q2 = Gf128::ZERO;
+        for p in 0..half {
+            let wp = eq_hi[p];
+            let m00 = cur_m[(2 * p) * cur_dim + (2 * p)];
+            let m01 = cur_m[(2 * p) * cur_dim + (2 * p + 1)];
+            let m10 = cur_m[(2 * p + 1) * cur_dim + (2 * p)];
+            let m11 = cur_m[(2 * p + 1) * cur_dim + (2 * p + 1)];
+            let c0 = c1_hi[2 * p];
+            let c1 = c1_hi[2 * p + 1];
 
-                            let da0 = a00 ^ a01;
-                            let db0 = b00 ^ b01;
-                            let d0 = a00 ^ a10;
-                            let d1 = da0 ^ a10 ^ a11;
-                            let e0 = b00 ^ b10;
-                            let e1 = db0 ^ b10 ^ b11;
-
-                            let masks = [
-                                a00 & b00,
-                                (a00 & db0) ^ (da0 & b00),
-                                da0 & db0,
-                                d0 & e0,
-                                (d0 & e1) ^ (d1 & e0),
-                                d1 & e1,
-                            ];
-                            for (mi, &m) in masks.iter().enumerate() {
-                                let base = mi * 8;
-                                for n in 0..8 {
-                                    acc[base + n][((m >> (n * 4)) & 0xf) as usize] += w;
-                                }
-                            }
-                            if need_q1 {
-                                let q1_masks = [
-                                    (a00 & e0) ^ (d0 & b00),
-                                    (a00 & e1) ^ (da0 & e0) ^ (d0 & db0) ^ (d1 & b00),
-                                    (da0 & e1) ^ (d1 & db0),
-                                ];
-                                for (mi, &m) in q1_masks.iter().enumerate() {
-                                    let base = (6 + mi) * 8;
-                                    for n in 0..8 {
-                                        acc[base + n][((m >> (n * 4)) & 0xf) as usize] += w;
-                                    }
-                                }
-                            }
-                        }
-                        acc
-                    })
-                    .reduce(
-                        || vec![[Gf128::ZERO; 16]; if need_q1 { 9 * 8 } else { 6 * 8 }],
-                        |mut a, b| {
-                            for i in 0..a.len() {
-                                for nib in 0..16 {
-                                    a[i][nib] += b[i][nib];
-                                }
-                            }
-                            a
-                        },
-                    );
-                let eval_3 = |base_idx: usize| {
-                    let s0 = fold_nibble_buckets_32(
-                        sums[base_idx * 8..(base_idx + 1) * 8].try_into().unwrap(),
-                        &eq_hi,
-                    );
-                    let s1 = fold_nibble_buckets_32(
-                        sums[(base_idx + 1) * 8..(base_idx + 2) * 8]
-                            .try_into()
-                            .unwrap(),
-                        &eq_hi,
-                    );
-                    let s2 = fold_nibble_buckets_32(
-                        sums[(base_idx + 2) * 8..(base_idx + 3) * 8]
-                            .try_into()
-                            .unwrap(),
-                        &eq_hi,
-                    );
-                    s0 + r0 * s1 + r0_sq * s2
-                };
-                let q0 = eval_3(0);
-                let q2 = eval_3(3);
-                let q1 = if need_q1 { eval_3(6) } else { Gf128::ZERO };
-                (q0, q1, q2)
-            }
-            2 => {
-                // Round 2 (16 pairs of 4-bit nibbles): 256-entry weighted product LUT -> ONLY 2 muls/cycle!
-                let eq_r = eq_table(&r_row);
-                let mut nib_lut = [Gf128::ZERO; 16];
-                for b in 0..4 {
-                    let bit = 1usize << b;
-                    for prev in 0..bit {
-                        nib_lut[prev | bit] = nib_lut[prev] + eq_r[b];
-                    }
-                }
-                let mut w_prod_lut = vec![[Gf128::ZERO; 256]; 16];
-                for p in 0..16 {
-                    let wp = eq_hi[p];
-                    for a in 0..16 {
-                        let wa = wp * nib_lut[a];
-                        for b in 0..16 {
-                            w_prod_lut[p][(a << 4) | b] = wa * nib_lut[b];
-                        }
-                    }
-                }
-                let nc_t = t.div_ceil(1024);
-                (0..nc_t)
-                    .into_par_iter()
-                    .map(|ci| {
-                        let start = ci * 1024;
-                        let end = (start + 1024).min(t);
-                        let mut s0 = Gf128::ZERO;
-                        let mut s1 = Gf128::ZERO;
-                        let mut s2 = Gf128::ZERO;
-                        for cyc in start..end {
-                            let (a1, b1, _) = load_s1_bits(rom, trace, direct_segs, cyc);
-                            let w = eq_cyc[cyc];
-                            let a_bytes = a1.to_le_bytes();
-                            let b_bytes = b1.to_le_bytes();
-                            let mut t0 = Gf128::ZERO;
-                            let mut t1 = Gf128::ZERO;
-                            let mut t2 = Gf128::ZERO;
-                            for p in 0..16 {
-                                let ab = a_bytes[p] as usize;
-                                let bb = b_bytes[p] as usize;
-                                let a0 = ab & 0xf;
-                                let a1_n = ab >> 4;
-                                let b0 = bb & 0xf;
-                                let b1_n = bb >> 4;
-                                let lut = &w_prod_lut[p];
-                                t0 += lut[(a0 << 4) | b0];
-                                t2 += lut[((a0 ^ a1_n) << 4) | (b0 ^ b1_n)];
-                                if need_q1 {
-                                    t1 +=
-                                        lut[(a0 << 4) | (b0 ^ b1_n)] + lut[((a0 ^ a1_n) << 4) | b0];
-                                }
-                            }
-                            s0 += w * t0;
-                            s2 += w * t2;
-                            if need_q1 {
-                                s1 += w * t1;
-                            }
-                        }
-                        (s0, s1, s2)
-                    })
-                    .reduce(
-                        || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                        |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                    )
-            }
-            _ => {
-                // Rounds 3..6 (`num_pairs` = 8, 4, 2, 1; group size = 1, 2, 4, 8 bytes)
-                // Bake `eq_hi[p]` into per-pair `a_luts_w` (`<= 32 KiB` total!) -> ONLY 2 muls/pair!
-                let eq_r = eq_table(&r_row);
-                let b_lut = ByteBitLut::from_weights(&eq_r);
-                let bytes_per_grp = 1usize << (round - 3);
-                let a_luts_w: Vec<ByteBitLut> = (0..num_pairs)
-                    .map(|p| {
-                        let wp = eq_hi[p];
-                        let scaled: Vec<Gf128> = eq_r.iter().map(|&v| v * wp).collect();
-                        ByteBitLut::from_weights(&scaled)
-                    })
-                    .collect();
-                let nc_t = t.div_ceil(1024);
-                (0..nc_t)
-                    .into_par_iter()
-                    .map(|ci| {
-                        let start = ci * 1024;
-                        let end = (start + 1024).min(t);
-                        let mut s0 = Gf128::ZERO;
-                        let mut s1 = Gf128::ZERO;
-                        let mut s2 = Gf128::ZERO;
-                        for cyc in start..end {
-                            let (a1, b1, _) = load_s1_bits(rom, trace, direct_segs, cyc);
-                            let w = eq_cyc[cyc];
-                            let a_bytes = a1.to_le_bytes();
-                            let b_bytes = b1.to_le_bytes();
-                            let mut t0 = Gf128::ZERO;
-                            let mut t1 = Gf128::ZERO;
-                            let mut t2 = Gf128::ZERO;
-                            for p in 0..num_pairs {
-                                let base0 = (2 * p) * bytes_per_grp;
-                                let base1 = base0 + bytes_per_grp;
-                                let alut = &a_luts_w[p];
-                                let mut a0 = Gf128::ZERO;
-                                let mut a1_v = Gf128::ZERO;
-                                let mut b0 = Gf128::ZERO;
-                                let mut b1_v = Gf128::ZERO;
-                                for bi in 0..bytes_per_grp {
-                                    let at = &alut.tables[bi];
-                                    let bt = &b_lut.tables[bi];
-                                    a0 += at[a_bytes[base0 + bi] as usize];
-                                    a1_v += at[a_bytes[base1 + bi] as usize];
-                                    b0 += bt[b_bytes[base0 + bi] as usize];
-                                    b1_v += bt[b_bytes[base1 + bi] as usize];
-                                }
-                                let da = a0 + a1_v;
-                                let db = b0 + b1_v;
-                                t0 += a0 * b0;
-                                t2 += da * db;
-                                if need_q1 {
-                                    t1 += a0 * db + da * b0;
-                                }
-                            }
-                            s0 += w * t0;
-                            s2 += w * t2;
-                            if need_q1 {
-                                s1 += w * t1;
-                            }
-                        }
-                        (s0, s1, s2)
-                    })
-                    .reduce(
-                        || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                        |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                    )
-            }
-        };
-
-        // Linear `c1` contribution to `q0_raw` (and `q1_raw` if `tau_i == 0`).
-        let mut c_q0 = Gf128::ZERO;
-        let mut c_q1 = Gf128::ZERO;
-        for p in 0..num_pairs {
-            c_q0 += eq_hi[p] * c1_folded[2 * p];
+            q0 += wp * (m00 + c0);
+            q2 += wp * (m00 + m01 + m10 + m11);
             if need_q1 {
-                c_q1 += eq_hi[p] * (c1_folded[2 * p] + c1_folded[2 * p + 1]);
+                q1 += wp * (m01 + m10 + c0 + c1);
             }
         }
 
-        let rp = gruen_deg3_round(tau_i, claim, eq_prefix, ab_q0 + c_q0, ab_q2, ab_q1 + c_q1);
+        let rp = gruen_deg3_round(tau_i, claim, eq_prefix, q0, q2, q1);
         let (sent_rp, r) =
-            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), rem_round, rp.clone(), transcript);
         claim = rp.eval_at(claim, r);
         eq_prefix *= Gf128::ONE + tau_i + r;
         rounds.push(sent_rp);
-        r_row.push(r);
-        fold_lsb_in_place(&mut c1_folded, r);
+        r_hi.push(r);
+
+        let mut next_m = vec![Gf128::ZERO; half * half];
+        for p in 0..half {
+            for q in 0..half {
+                let m00 = cur_m[(2 * p) * cur_dim + (2 * q)];
+                let m01 = cur_m[(2 * p) * cur_dim + (2 * q + 1)];
+                let m10 = cur_m[(2 * p + 1) * cur_dim + (2 * q)];
+                let m11 = cur_m[(2 * p + 1) * cur_dim + (2 * q + 1)];
+                let top = m00 + r * (m00 + m10);
+                let bot = m01 + r * (m01 + m11);
+                next_m[p * half + q] = top + r * (top + bot);
+            }
+        }
+        cur_m = next_m;
+        fold_lsb_in_place(&mut c1_hi, r);
+        cur_dim = half;
     }
 
     let eq_inv = eq_prefix.inv().unwrap();
     let final_s1_claim = claim * eq_inv;
-    let claim_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &r_row, claim).scale(eq_inv));
-    (SumcheckProof { rounds }, r_row, final_s1_claim, claim_zv)
+    let claim_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &r_hi, claim).scale(eq_inv));
+    let s1_weights = univariate_skip_row_weights(S1_SKIP_K, r_uni, &r_hi);
+    (SumcheckProof { rounds }, s1_weights, final_s1_claim, claim_zv)
 }
 
-/// Phase 1B: 6 Gruen eq-factored row rounds on `s2` (64 packed rows), ZERO large allocations!
+/// Number of `GF(2)` / `u64` small-field features spanning all 58 `B_2` rows in `prove_s2_row_rounds`.
+const NUM_S2_FEATS: usize = 52;
+
+/// Expand one row `G2[u][0..52]` of accumulated cycle-weighted `B_2` features into all 64 `B_2` row correlations
+/// `M2[u][0..64] = sum_j eq_cyc[j] * A_2(u, j) * B_2(v, j)`!
+fn expand_s2_feat_row(f: &[Gf128; NUM_S2_FEATS], rom_base: u64, ram_base: u64) -> [Gf128; S2_NUM_ROWS] {
+    // Multi-bit `u64` features `f[0..29]`:
+    //  0: alu_a, 1: alu_b, 2: rs1, 3: rs2, 4: imm, 5: mem_old_copy, 6: ram_old, 7: rs2_copy,
+    //  8: rd, 9: and_out, 10: shift_out, 11: adder_sum, 12: adder_sum_lo32, 13: low_addr ^ (adder_sum & 7),
+    // 14: ram_addr, 15: adder_sum >> 3, 16: mem_old_lo ^ mem_old_hi, 17: w32_lo ^ w32_hi,
+    // 18: w16_lo ^ w16_hi, 19: fall_mpc ^ br_mpc, 20: (adder_sum >> 1) ^ jalr_target,
+    // 21: w32, 22: w16, 23: w8, 24: cshift_mask, 25: br_mpc & 0x3f, 26: align_mask, 27: br_mpc & 0x7, 28: bus_aux.
+    // Single-bit `{0, 1}` features `f[29..52]`:
+    // 29: const_1, 30: rd_sign_bit, 31: adder_sum[31], 32: w32[31], 33: w16[15], 34: w8[7],
+    // 35: alu_a[63], 36: cout, 37: branch_taken, 38: F_BR_NOT_CARRY, 39: lt_signed, 40: F_BR_GES,
+    // 41: F_IS_JAL, 42: cond_shift_bit, 43..49: rs2[0..6], 49..52: low_addr[0..3].
+    let c1 = f[29];
+    let c_u64_max = c1.mul_u64(u64::MAX);
+    let sign32 = f[30].mul_u64(0xffff_ffff_0000_0000);
+    let sign16 = f[30].mul_u64(0xffff_ffff_ffff_0000);
+    let sign8 = f[30].mul_u64(0xffff_ffff_ffff_ff00);
+
+    let mut out = [Gf128::ZERO; S2_NUM_ROWS];
+    out[0] = f[0] + f[2];
+    out[1] = c_u64_max + f[0] + f[2] + f[3];
+    out[2] = f[0];
+    out[3] = f[1] + f[3];
+    out[4] = c_u64_max + f[1] + f[3];
+    out[5] = f[1] + f[4];
+    out[6] = c_u64_max + f[1] + f[4];
+    out[7] = f[1];
+    out[8] = f[5] + f[6];
+    out[9] = f[7] + f[3];
+    out[10] = f[13];
+    out[11] = f[14] + f[15] + c1.mul_u64(ram_base >> 3);
+    out[12] = f[14];
+    out[13] = f[16];
+    out[14] = f[17];
+    out[15] = f[18];
+    out[16] = f[30] + f[31];
+    out[17] = f[30] + f[32];
+    out[18] = f[30] + f[33];
+    out[19] = f[30] + f[34];
+    out[20] = f[30];
+    out[21] = f[35] + c1 + f[36];
+    out[22] = f[37] + f[36] + f[38];
+    out[23] = f[37] + f[39] + f[40];
+    out[24] = f[37] + f[41];
+    out[25] = f[19];
+    out[26] = f[20] + c1.mul_u64((rom_base >> ROM_PAGE_BITS) << 23);
+    out[27] = f[8] + f[11];
+    out[28] = f[8] + f[12] + sign32;
+    out[29] = f[8] + f[9];
+    out[30] = f[8] + f[0] + f[1];
+    out[31] = f[8] + f[0] + f[1] + f[9];
+    out[32] = f[8] + c1 + f[36];
+    out[33] = f[8] + f[39];
+    out[34] = f[8] + f[10];
+    out[35] = f[42];
+    out[36] = f[8] + f[10];
+    out[37] = f[8] + f[2];
+    out[38] = f[8] + f[4];
+    out[39] = f[8] + f[5];
+    out[40] = f[8] + f[21] + sign32;
+    out[41] = f[8] + f[22] + sign16;
+    out[42] = f[8] + f[23] + sign8;
+    out[43] = f[8];
+    out[44] = f[24] + f[25];
+    out[45] = f[24];
+    for s in 0..6 {
+        out[46 + s] = f[42] + f[43 + s];
+    }
+    out[52] = f[26] + f[27];
+    out[53] = f[26];
+    for s in 0..3 {
+        out[54 + s] = f[49 + s];
+    }
+    out[57] = f[8] + f[28];
+    out
+}
+
+/// Phase 1B: Quotient Univariate-Skip (`k_2 = 3`, `K_2 = 8`) + `3` Gruen eq-factored row rounds on `s2` (`64` packed rows)!
+///
+/// Accumulates the exact `GF(2) x u64` small-field Feature-Gram matrix `G2[58][52]` (`48 KiB`, 100% L1-resident;
+/// constant `A_2 == 1` rows `8, 9, 10` hoisted!) in **ONE SINGLE PASS** over `T` cycles (~10x faster than 6 passes!),
+/// expands to `M2[64][64]`, and completes all rounds in `< 0.05 ms`!
+/// Returns `(proof, s2_row_weights[0..64], final_s2_claim, claim_zv)`.
 fn prove_s2_row_rounds(
     rom: &PreprocessedRom,
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
     bus_aux: Option<&[u64]>,
     eq_cyc: &[Gf128],
-    tau_row_2: &[Gf128],
+    tau_hi_2: &[Gf128],
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
 ) -> (SumcheckProof, Vec<Gf128>, Gf128, Option<ZkVal>) {
+    debug_assert_eq!(tau_hi_2.len(), S2_REM_LOG_ROWS);
     let t = trace.num_cycles;
     let rom_base = rom.rom_base;
     let ram_base = rom.ram_base;
+    let k2_size = 1usize << S2_SKIP_K; // 8
+    let num_blks = 1usize << S2_REM_LOG_ROWS; // 8
 
-    let mut masker = zk
-        .as_deref_mut()
-        .map(|z| z.begin_sumcheck(S2_LOG_ROWS, 3, Gf128::ZERO, &ZkLinear::zero(), transcript));
+    // Constant-1 `A_2` rows `{8, 9, 10}` (`0x700`) are hoisted into `tot_feats` so per-cycle
+    // accumulation only touches the ~7 variable set bits of `a_mask & !0x700`!
+    const CONST_A2_MASK: u64 = (1u64 << 8) | (1u64 << 9) | (1u64 << 10);
+
+    let chunk_sz = 2048usize.min(t.max(1));
+    let num_chunks = t.div_ceil(chunk_sz);
+    let (mut g2, tot_feats, c2_six) = (0..num_chunks)
+        .into_par_iter()
+        .map(|cid| {
+            let start = cid * chunk_sz;
+            let end = (start + chunk_sz).min(t);
+            let mut g_acc = vec![[Gf128::ZERO; NUM_S2_FEATS]; S2_LIVE_ROWS];
+            let mut tot_f = [Gf128::ZERO; NUM_S2_FEATS];
+            let mut c_acc = [Gf128::ZERO; 6];
+            let mut nz = [(0u8, Gf128::ZERO); NUM_S2_FEATS];
+
+            for cyc in start..end {
+                let w = load_cycle_words(rom, trace, direct_segs, cyc);
+                let ba = bus_aux.map_or(0, |v| v[cyc]);
+                let ew = eq_cyc[cyc];
+                if ew.is_zero() {
+                    continue;
+                }
+                let (a_mask, c_vals) = eval_s2_a_mask_and_c(&w);
+                for i in 0..6 {
+                    if c_vals[i] != 0 {
+                        c_acc[i] += ew.mul_u64(c_vals[i]);
+                    }
+                }
+
+                let alu_a = w[0];
+                let alu_b = w[1];
+                let carries = w[2];
+                let and_out = w[3];
+                let mem_old = w[4];
+                let rs2_copy = w[5];
+                let llf = w[6];
+                let ctrl_pc = w[7];
+                let rs1 = w[8];
+                let rs2 = w[9];
+                let rd = w[10];
+                let ram_old = w[11];
+                let shift_out = w[12];
+                let imm = w[13];
+                let bc_meta_lo = w[14];
+                let bc_fl_ram = w[15];
+                let bc_meta_hi = w[17];
+
+                let fl = bc_fl_ram as u32;
+                let cin = ((fl >> F_CIN) & 1) as u64;
+                let adder_sum = alu_a ^ alu_b ^ ((carries << 1) | cin);
+                let w32 = llf & 0xffff_ffff;
+                let w16 = (llf >> 32) & 0xffff;
+                let w8 = (llf >> 48) & 0xff;
+                let low_addr = (llf >> 56) & 7;
+
+                let u64_vals: [u64; 29] = [
+                    alu_a,
+                    alu_b,
+                    rs1,
+                    rs2,
+                    imm,
+                    mem_old,
+                    ram_old,
+                    rs2_copy,
+                    rd,
+                    and_out,
+                    shift_out,
+                    adder_sum,
+                    adder_sum & 0xffff_ffff,
+                    low_addr ^ (adder_sum & 7),
+                    bc_fl_ram >> 32,
+                    adder_sum >> 3,
+                    (mem_old & 0xffff_ffff) ^ (mem_old >> 32),
+                    (w32 & 0xffff) ^ (w32 >> 16),
+                    (w16 & 0xff) ^ (w16 >> 8),
+                    (bc_meta_lo >> 32) ^ (bc_meta_hi & 0xffff_ffff),
+                    (adder_sum >> 1) ^ ((ctrl_pc >> 32) & 0x7f_ffff),
+                    w32,
+                    w16,
+                    w8,
+                    (ctrl_pc >> 55) & 0x3f,
+                    bc_meta_hi & 0x3f,
+                    (ctrl_pc >> 61) & 0x7,
+                    bc_meta_hi & 0x7,
+                    ba,
+                ];
+
+                let mut nz_len = 0usize;
+                for (fi, &uv) in u64_vals.iter().enumerate() {
+                    if uv != 0 {
+                        let fv = ew.mul_u64(uv);
+                        tot_f[fi] += fv;
+                        nz[nz_len] = (fi as u8, fv);
+                        nz_len += 1;
+                    }
+                }
+
+                // Pack all 23 `{0, 1}` features into a single `u32` bitmask (ZERO `mul_u64`s!)
+                let mut bmask: u32 = 1u32; // bit 0 -> feat 29 (const_1)
+                bmask |= (((llf >> 62) & 1) as u32) << 1; // 30: rd_sign_bit
+                bmask |= (((adder_sum >> 31) & 1) as u32) << 2; // 31
+                bmask |= (((w32 >> 31) & 1) as u32) << 3; // 32
+                bmask |= (((w16 >> 15) & 1) as u32) << 4; // 33
+                bmask |= (((w8 >> 7) & 1) as u32) << 5; // 34
+                bmask |= (((alu_a >> 63) & 1) as u32) << 6; // 35
+                bmask |= (((carries >> 63) & 1) as u32) << 7; // 36: cout
+                bmask |= (((llf >> 60) & 1) as u32) << 8; // 37: branch_taken
+                bmask |= ((fl >> F_BR_NOT_CARRY) & 1) << 9; // 38
+                bmask |= (((llf >> 59) & 1) as u32) << 10; // 39: lt_signed
+                bmask |= ((fl >> F_BR_GES) & 1) << 11; // 40
+                bmask |= ((fl >> F_IS_JAL) & 1) << 12; // 41
+                bmask |= (((llf >> 61) & 1) as u32) << 13; // 42: cond_shift_bit
+                bmask |= ((rs2 & 0x3f) as u32) << 14; // 43..49: rs2[0..6]
+                bmask |= (low_addr as u32) << 20; // 49..52: low_addr[0..3]
+
+                let mut bm = bmask;
+                while bm != 0 {
+                    let b = bm.trailing_zeros() as usize;
+                    bm &= bm - 1;
+                    let fi = 29 + b;
+                    tot_f[fi] += ew;
+                    nz[nz_len] = (fi as u8, ew);
+                    nz_len += 1;
+                }
+
+                let mut am = a_mask & !CONST_A2_MASK;
+                while am != 0 {
+                    let u = am.trailing_zeros() as usize;
+                    am &= am - 1;
+                    let row_dst = &mut g_acc[u];
+                    for k in 0..nz_len {
+                        let (fi, fv) = nz[k];
+                        row_dst[fi as usize] += fv;
+                    }
+                }
+            }
+            (g_acc, tot_f, c_acc)
+        })
+        .reduce(
+            || {
+                (
+                    vec![[Gf128::ZERO; NUM_S2_FEATS]; S2_LIVE_ROWS],
+                    [Gf128::ZERO; NUM_S2_FEATS],
+                    [Gf128::ZERO; 6],
+                )
+            },
+            |(mut ga, mut ta, mut ca), (gb, tb, cb)| {
+                for u in 0..S2_LIVE_ROWS {
+                    for fi in 0..NUM_S2_FEATS {
+                        ga[u][fi] += gb[u][fi];
+                    }
+                }
+                for fi in 0..NUM_S2_FEATS {
+                    ta[fi] += tb[fi];
+                }
+                for i in 0..6 {
+                    ca[i] += cb[i];
+                }
+                (ga, ta, ca)
+            },
+        );
+
+    g2[8] = tot_feats;
+    g2[9] = tot_feats;
+    g2[10] = tot_feats;
+
+    // Expand `G2[58][52]` into full `64 x 64` Gram matrix `M2[u][v]` (`64 KiB`) + `c2_folded[64]`!
+    let mut m2 = [[Gf128::ZERO; S2_NUM_ROWS]; S2_NUM_ROWS];
+    for u in 0..S2_LIVE_ROWS {
+        m2[u] = expand_s2_feat_row(&g2[u], rom_base, ram_base);
+    }
+    drop(g2);
 
     let mut c2_folded = vec![Gf128::ZERO; S2_NUM_ROWS];
-    let mut rounds = Vec::with_capacity(S2_LOG_ROWS);
-    let mut r_row = Vec::with_capacity(S2_LOG_ROWS);
-    let mut claim = Gf128::ZERO;
+    for (i, &row_idx) in S2_C_ROWS.iter().enumerate() {
+        c2_folded[row_idx] = c2_six[i];
+    }
+
+    // --- Round 0: Quotient Univariate Skip (`k_2 = 3`, `K_2 = 8`) directly on `m2`! ---
+    let eq_hi_init = eq_table(tau_hi_2);
+    let mut coset_evals = Vec::with_capacity(k2_size - 1);
+    for ell in 0..(k2_size - 1) {
+        let x = Gf128((k2_size + ell) as u128);
+        let lag = univariate_skip_lagrange_evals(S2_SKIP_K, x);
+        let mut q_val = Gf128::ZERO;
+        for v in 0..num_blks {
+            let base = v * k2_size;
+            let mut quad_v = Gf128::ZERO;
+            let mut lin_v = Gf128::ZERO;
+            for u in 0..k2_size {
+                let row_sum = Gf128::dot(&m2[base + u][base..base + k2_size], &lag);
+                quad_v += lag[u] * row_sum;
+                lin_v += lag[u] * c2_folded[base + u];
+            }
+            q_val += eq_hi_init[v] * (quad_v + lin_v);
+        }
+        coset_evals.push(q_val);
+    }
+
+    let h_coeffs = univariate_skip_quotient_from_coset_evals(S2_SKIP_K, &coset_evals);
+    let mut rounds = Vec::with_capacity(1 + S2_REM_LOG_ROWS);
+    let (r_uni, mut claim, mut masker) = if let Some(z) = zk.as_deref_mut() {
+        let (sent_h, r_u, q0_zv) =
+            z.blind_univariate_skip_quotient(S2_SKIP_K, &h_coeffs, transcript);
+        rounds.push(sent_h);
+        let m_sk = z.begin_sumcheck(S2_REM_LOG_ROWS, 3, q0_zv.val, &q0_zv.lin, transcript);
+        (r_u, q0_zv.val, Some(m_sk))
+    } else {
+        transcript.absorb_gf128_slice(b"uskip-h", &h_coeffs);
+        let r_u = transcript.challenge_gf128();
+        let q0 =
+            univariate_skip_vanishing_eval(S2_SKIP_K, r_u) * eval_poly_monomial(&h_coeffs, r_u);
+        rounds.push(RoundPoly { coeffs: h_coeffs });
+        (r_u, q0, None)
+    };
+
+    // Contract `m2` (`64 x 64`) along `lag_r_uni` (`len = 8`) into `m_hi` (`8 x 8` = `1 KiB`!)
+    // and `c2_folded` (`64`) into `c2_hi` (`8`)!
+    let lag_r_uni = univariate_skip_lagrange_evals(S2_SKIP_K, r_uni);
+    let mut m_hi = vec![vec![Gf128::ZERO; num_blks]; num_blks];
+    for p in 0..num_blks {
+        for q in 0..num_blks {
+            let mut acc = Gf128::ZERO;
+            for u in 0..k2_size {
+                let row_sum =
+                    Gf128::dot(&m2[p * k2_size + u][q * k2_size..(q + 1) * k2_size], &lag_r_uni);
+                acc += lag_r_uni[u] * row_sum;
+            }
+            m_hi[p][q] = acc;
+        }
+    }
+    let mut c2_hi: Vec<Gf128> = (0..num_blks)
+        .map(|v| Gf128::dot(&c2_folded[v * k2_size..(v + 1) * k2_size], &lag_r_uni))
+        .collect();
+
+    // --- Rounds 1..=3 (`S2_REM_LOG_ROWS = 3` Gruen rounds on `m_hi`: `8x8 -> 4x4 -> 2x2 -> 1x1`) ---
+    let mut r_hi = Vec::with_capacity(S2_REM_LOG_ROWS);
     let mut eq_prefix = Gf128::ONE;
-
-    for round in 0..S2_LOG_ROWS {
-        let tau_i = tau_row_2[round];
+    for rem_round in 0..S2_REM_LOG_ROWS {
+        let tau_i = tau_hi_2[rem_round];
         let need_q1 = tau_i.is_zero();
-        let eq_hi = eq_table(&tau_row_2[round + 1..]);
+        let eq_hi = eq_table(&tau_hi_2[rem_round + 1..]);
         let num_pairs = eq_hi.len();
-        let grp_size = 1usize << round;
-        let eq_r = eq_table(&r_row);
 
-        let (ab_q0, ab_q1, ab_q2) = if round == 0 {
-            // Fused Round 0 + `c2_six` accumulation in ONE single pass over `T`!
-            let nc_t = t.div_ceil(1024);
-            let (s0, s1, s2, c2_six) = (0..nc_t)
-                .into_par_iter()
-                .map(|ci| {
-                    let start = ci * 1024;
-                    let end = (start + 1024).min(t);
-                    let mut s0 = Gf128::ZERO;
-                    let mut s1 = Gf128::ZERO;
-                    let mut s2 = Gf128::ZERO;
-                    let mut c_acc = [Gf128::ZERO; 6];
-                    for cyc in start..end {
-                        let w = load_cycle_words(rom, trace, direct_segs, cyc);
-                        let ba = bus_aux.map_or(0, |v| v[cyc]);
-                        let (a_mask, b, c_vals) = eval_s2_cycle_u64(&w, ba, rom_base, ram_base);
-                        let ew = eq_cyc[cyc];
-                        for i in 0..6 {
-                            if c_vals[i] != 0 {
-                                c_acc[i] += ew.mul_u64(c_vals[i]);
-                            }
-                        }
-                        const S2_PAIR_MASK: u64 =
-                            0x5555_5555_5555_5555u64 & ((1u64 << S2_LIVE_ROWS) - 1);
-                        let active_pairs = (a_mask | (a_mask >> 1)) & S2_PAIR_MASK;
-                        let mut rem = active_pairs;
-                        let mut t0 = Gf128::ZERO;
-                        let mut t1 = Gf128::ZERO;
-                        let mut t2 = Gf128::ZERO;
-                        while rem != 0 {
-                            let bit = rem.trailing_zeros() as usize;
-                            rem &= rem - 1;
-                            let p = bit >> 1;
-                            let a0 = (a_mask >> bit) & 1;
-                            let a1 = (a_mask >> (bit + 1)) & 1;
-                            let b0 = b[bit];
-                            let b1 = b[bit + 1];
-                            let wp = eq_hi[p];
-                            if a0 != 0 && b0 != 0 {
-                                t0 += wp.mul_u64(b0);
-                            }
-                            if (a0 ^ a1) != 0 {
-                                let db = b0 ^ b1;
-                                if db != 0 {
-                                    t2 += wp.mul_u64(db);
-                                }
-                            }
-                            if need_q1 {
-                                let mut term = 0u64;
-                                if a0 != 0 {
-                                    term ^= b0 ^ b1;
-                                }
-                                if (a0 ^ a1) != 0 {
-                                    term ^= b0;
-                                }
-                                if term != 0 {
-                                    t1 += wp.mul_u64(term);
-                                }
-                            }
-                        }
-                        s0 += ew * t0;
-                        s2 += ew * t2;
-                        if need_q1 {
-                            s1 += ew * t1;
-                        }
-                    }
-                    (s0, s1, s2, c_acc)
-                })
-                .reduce(
-                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO, [Gf128::ZERO; 6]),
-                    |(a0, a1, a2, mut ca), (b0, b1, b2, cb)| {
-                        for i in 0..6 {
-                            ca[i] += cb[i];
-                        }
-                        (a0 + b0, a1 + b1, a2 + b2, ca)
-                    },
-                );
-            for (i, &row_idx) in S2_C_ROWS.iter().enumerate() {
-                c2_folded[row_idx] = c2_six[i];
-            }
-            (s0, s1, s2)
-        } else {
-            // Rounds 1..5: bake `eq_hi[p]` directly into `eq_r_w[r]` (saves 2 muls/pair!)
-            // AND use `S2B2Combiner` for `round >= 3` (`grp_size >= 8`) to collapse repeated `rd/alu_a/alu_b`!
-            let grp_mask = grp_size - 1;
-            let live_pairs = (S2_LIVE_ROWS + 2 * grp_size - 1) / (2 * grp_size);
-            let mut eq_r_w = [Gf128::ZERO; S2_LIVE_ROWS];
-            for r in 0..S2_LIVE_ROWS {
-                let p = r >> (round + 1);
-                eq_r_w[r] = eq_hi[p] * eq_r[r & grp_mask];
-            }
-
-            if round >= 4 {
-                let combiners: Vec<(S2B2Combiner, S2B2Combiner)> = (0..live_pairs)
-                    .map(|p| {
-                        let base0 = (2 * p) * grp_size;
-                        let base1 = base0 + grp_size;
-                        (
-                            S2B2Combiner::from_slice(&eq_r, base0, rom_base, ram_base),
-                            S2B2Combiner::from_slice(&eq_r, base1, rom_base, ram_base),
-                        )
-                    })
-                    .collect();
-                let nc_t = t.div_ceil(1024);
-                (0..nc_t)
-                    .into_par_iter()
-                    .map(|ci| {
-                        let start = ci * 1024;
-                        let end = (start + 1024).min(t);
-                        let mut s0 = Gf128::ZERO;
-                        let mut s1 = Gf128::ZERO;
-                        let mut s2 = Gf128::ZERO;
-                        for cyc in start..end {
-                            let w = load_cycle_words(rom, trace, direct_segs, cyc);
-                            let (a_mask, _) = eval_s2_a_mask_and_c(&w);
-                            let ew = eq_cyc[cyc];
-                            let mut a_grp = [Gf128::ZERO; 16];
-                            let mut m = a_mask;
-                            while m != 0 {
-                                let r = m.trailing_zeros() as usize;
-                                m &= m - 1;
-                                a_grp[r >> round] += eq_r_w[r];
-                            }
-                            let mut t0 = Gf128::ZERO;
-                            let mut t1 = Gf128::ZERO;
-                            let mut t2 = Gf128::ZERO;
-                            for p in 0..live_pairs {
-                                let a0 = a_grp[2 * p];
-                                let a1 = a_grp[2 * p + 1];
-                                if a0.is_zero() && a1.is_zero() {
-                                    continue;
-                                }
-                                let ba = bus_aux.map_or(0, |v| v[cyc]);
-                                let b0 = combiners[p].0.eval(&w, ba);
-                                let b1 = combiners[p].1.eval(&w, ba);
-                                let da = a0 + a1;
-                                let db = b0 + b1;
-                                t0 += a0 * b0;
-                                t2 += da * db;
-                                if need_q1 {
-                                    t1 += a0 * db + da * b0;
-                                }
-                            }
-                            s0 += ew * t0;
-                            s2 += ew * t2;
-                            if need_q1 {
-                                s1 += ew * t1;
-                            }
-                        }
-                        (s0, s1, s2)
-                    })
-                    .reduce(
-                        || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                        |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                    )
-            } else {
-                let nc_t = t.div_ceil(1024);
-                (0..nc_t)
-                    .into_par_iter()
-                    .map(|ci| {
-                        let start = ci * 1024;
-                        let end = (start + 1024).min(t);
-                        let mut s0 = Gf128::ZERO;
-                        let mut s1 = Gf128::ZERO;
-                        let mut s2 = Gf128::ZERO;
-                        for cyc in start..end {
-                            let w = load_cycle_words(rom, trace, direct_segs, cyc);
-                            let ba = bus_aux.map_or(0, |v| v[cyc]);
-                            let (a_mask, b, _) = eval_s2_cycle_u64(&w, ba, rom_base, ram_base);
-                            let ew = eq_cyc[cyc];
-                            let mut a_grp = [Gf128::ZERO; 32];
-                            let mut m = a_mask;
-                            while m != 0 {
-                                let r = m.trailing_zeros() as usize;
-                                m &= m - 1;
-                                a_grp[r >> round] += eq_r_w[r];
-                            }
-                            let mut t0 = Gf128::ZERO;
-                            let mut t1 = Gf128::ZERO;
-                            let mut t2 = Gf128::ZERO;
-                            for p in 0..live_pairs {
-                                let a0 = a_grp[2 * p];
-                                let a1 = a_grp[2 * p + 1];
-                                if a0.is_zero() && a1.is_zero() {
-                                    continue;
-                                }
-                                let base0 = (2 * p) * grp_size;
-                                let end0 = (base0 + grp_size).min(S2_LIVE_ROWS);
-                                let mut b0 = Gf128::ZERO;
-                                for r in base0..end0 {
-                                    if b[r] != 0 {
-                                        b0 += eq_r[r - base0].mul_u64(b[r]);
-                                    }
-                                }
-                                let base1 = base0 + grp_size;
-                                let end1 = (base1 + grp_size).min(S2_LIVE_ROWS);
-                                let mut b1 = Gf128::ZERO;
-                                for r in base1..end1 {
-                                    if b[r] != 0 {
-                                        b1 += eq_r[r - base1].mul_u64(b[r]);
-                                    }
-                                }
-                                let da = a0 + a1;
-                                let db = b0 + b1;
-                                t0 += a0 * b0;
-                                t2 += da * db;
-                                if need_q1 {
-                                    t1 += a0 * db + da * b0;
-                                }
-                            }
-                            s0 += ew * t0;
-                            s2 += ew * t2;
-                            if need_q1 {
-                                s1 += ew * t1;
-                            }
-                        }
-                        (s0, s1, s2)
-                    })
-                    .reduce(
-                        || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                        |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                    )
-            }
-        };
-
+        let mut ab_q0 = Gf128::ZERO;
+        let mut ab_q1 = Gf128::ZERO;
+        let mut ab_q2 = Gf128::ZERO;
         let mut c_q0 = Gf128::ZERO;
         let mut c_q1 = Gf128::ZERO;
         for p in 0..num_pairs {
-            c_q0 += eq_hi[p] * c2_folded[2 * p];
+            let wp = eq_hi[p];
+            let m00 = m_hi[2 * p][2 * p];
+            let m01 = m_hi[2 * p][2 * p + 1];
+            let m10 = m_hi[2 * p + 1][2 * p];
+            let m11 = m_hi[2 * p + 1][2 * p + 1];
+            ab_q0 += wp * m00;
+            ab_q2 += wp * (m00 + m01 + m10 + m11);
+            c_q0 += wp * c2_hi[2 * p];
             if need_q1 {
-                c_q1 += eq_hi[p] * (c2_folded[2 * p] + c2_folded[2 * p + 1]);
+                ab_q1 += wp * (m01 + m10);
+                c_q1 += wp * (c2_hi[2 * p] + c2_hi[2 * p + 1]);
             }
         }
 
         let rp = gruen_deg3_round(tau_i, claim, eq_prefix, ab_q0 + c_q0, ab_q2, ab_q1 + c_q1);
         let (sent_rp, r) =
-            ZkRoundMasker::opt_mask_round(masker.as_mut(), round, rp.clone(), transcript);
+            ZkRoundMasker::opt_mask_round(masker.as_mut(), rem_round, rp.clone(), transcript);
         claim = rp.eval_at(claim, r);
         eq_prefix *= Gf128::ONE + tau_i + r;
         rounds.push(sent_rp);
-        r_row.push(r);
-        fold_lsb_in_place(&mut c2_folded, r);
+        r_hi.push(r);
+
+        // 2D bilinear fold of `m_hi` (`2*num_pairs x 2*num_pairs -> num_pairs x num_pairs`)
+        let mut next_m = vec![vec![Gf128::ZERO; num_pairs]; num_pairs];
+        for p in 0..num_pairs {
+            for q in 0..num_pairs {
+                let m00 = m_hi[2 * p][2 * q];
+                let m01 = m_hi[2 * p][2 * q + 1];
+                let m10 = m_hi[2 * p + 1][2 * q];
+                let m11 = m_hi[2 * p + 1][2 * q + 1];
+                let row0 = m00 + r * (m00 + m01);
+                let row1 = m10 + r * (m10 + m11);
+                next_m[p][q] = row0 + r * (row0 + row1);
+            }
+        }
+        m_hi = next_m;
+        fold_lsb_in_place(&mut c2_hi, r);
     }
 
     let eq_inv = eq_prefix.inv().unwrap();
     let final_s2_claim = claim * eq_inv;
-    let claim_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &r_row, claim).scale(eq_inv));
-    (SumcheckProof { rounds }, r_row, final_s2_claim, claim_zv)
+    let claim_zv = masker.map(|m| zk.unwrap().finish_sumcheck(m, &r_hi, claim).scale(eq_inv));
+    let s2_weights = univariate_skip_row_weights(S2_SKIP_K, r_uni, &r_hi);
+    (SumcheckProof { rounds }, s2_weights, final_s2_claim, claim_zv)
 }
 
 /// Evaluate `(a1, b1, a2, b2, c_comb)` at fixed `(r_row_1, r_row_2, gamma)` for ONE cycle
@@ -1363,8 +1433,8 @@ fn prove_combined_cycle_rounds(
     trace: &CompactTrace,
     direct_segs: &[&[u64]; 8],
     bus_aux: Option<&[u64]>,
-    r_row_1: &[Gf128],
-    r_row_2: &[Gf128],
+    s1_weights: &[Gf128],
+    s2_weights: &[Gf128],
     gamma: Gf128,
     tau_cyc: &[Gf128],
     initial_claim: Gf128,
@@ -1375,15 +1445,16 @@ fn prove_combined_cycle_rounds(
     let n = tau_cyc.len();
     let t = 1usize << n;
     let half0 = t / 2;
+    debug_assert_eq!(s1_weights.len(), S1_NUM_ROWS);
+    debug_assert_eq!(s2_weights.len(), S2_NUM_ROWS);
 
     let mut masker = zk
         .as_deref_mut()
         .map(|z| z.begin_sumcheck(n, 3, initial_claim, comb_claim_lin.unwrap(), transcript));
 
-    let eq_r1 = eq_table(r_row_1);
-    let s1_lut = ByteBitLut::from_weights(&eq_r1);
-    let eq_r2 = eq_table(r_row_2);
-    let b2_comb = S2B2Combiner::from_slice(&eq_r2, 0, rom.rom_base, rom.ram_base);
+    let s1_lut = ByteBitLut::from_weights(s1_weights);
+    let eq_r2 = s2_weights;
+    let b2_comb = S2B2Combiner::from_slice(eq_r2, 0, rom.rom_base, rom.ram_base);
 
     let mut rounds = Vec::with_capacity(n);
     let mut challenges = Vec::with_capacity(n);
@@ -1585,17 +1656,32 @@ fn prove_combined_cycle_rounds(
 }
 
 /// Evaluate the combined base matrix vector `m_comb[0..2048]` and constant scalar `c_const`
-/// for the Dual SIMD R1CS at `(r_row_1, r_row_2, alpha[0..5], gamma)` (~15 us!).
+/// for multilinear row points `r_row_1[0..7]` and `r_row_2[0..6]`.
 pub fn eval_combined_base_matrices(
     r1cs: &DualCpuR1cs,
     r_row_1: &[Gf128],
     r_row_2: &[Gf128],
     alpha: &[Gf128; 5],
     gamma: Gf128,
-    _with_bus_aux: bool,
+    with_bus_aux: bool,
 ) -> (Vec<Gf128>, Gf128) {
     let eq_r1 = eq_table(r_row_1);
     let eq_r2 = eq_table(r_row_2);
+    eval_combined_base_matrices_with_weights(r1cs, &eq_r1, &eq_r2, alpha, gamma, with_bus_aux)
+}
+
+/// Evaluate the combined base matrix vector `m_comb[0..2048]` and constant scalar `c_const`
+/// for the Dual SIMD R1CS given `s1_weights[0..128]` and `s2_weights[0..64]` (~15 us!).
+pub fn eval_combined_base_matrices_with_weights(
+    r1cs: &DualCpuR1cs,
+    eq_r1: &[Gf128],
+    eq_r2: &[Gf128],
+    alpha: &[Gf128; 5],
+    gamma: Gf128,
+    _with_bus_aux: bool,
+) -> (Vec<Gf128>, Gf128) {
+    debug_assert_eq!(eq_r1.len(), S1_NUM_ROWS);
+    debug_assert_eq!(eq_r2.len(), S2_NUM_ROWS);
     let out_len = 2048usize;
     let mut m_comb = vec![Gf128::ZERO; out_len];
     let mut c_const = Gf128::ZERO;
@@ -2369,31 +2455,31 @@ fn prove_virtual_spartan_with_boundaries_inner(
     let with_bus_aux = bus_aux.is_some();
     let n = trace.log_cycles;
     let tau_cyc = transcript.challenge_vec(n);
-    let tau_row_1 = transcript.challenge_vec(S1_LOG_ROWS);
-    let tau_row_2 = transcript.challenge_vec(S2_LOG_ROWS);
+    let tau_hi_1 = transcript.challenge_vec(S1_REM_LOG_ROWS);
+    let tau_hi_2 = transcript.challenge_vec(S2_REM_LOG_ROWS);
 
     let prof = std::env::var_os("MAGNETAR_PROFILE_VS").is_some();
     // Phase 1A & 1B share `eq_cyc` (dropped right after Phase 1B!).
     let t0 = std::time::Instant::now();
     let eq_cyc = eq_table(&tau_cyc);
     let t1 = std::time::Instant::now();
-    let (s1_row_proof, r_row_1, claim_1, claim_1_zv) = prove_s1_row_rounds(
+    let (s1_row_proof, s1_weights, claim_1, claim_1_zv) = prove_s1_row_rounds(
         rom,
         trace,
         direct_segs,
         &eq_cyc,
-        &tau_row_1,
+        &tau_hi_1,
         zk.as_deref_mut(),
         transcript,
     );
     let t2 = std::time::Instant::now();
-    let (s2_row_proof, r_row_2, claim_2, claim_2_zv) = prove_s2_row_rounds(
+    let (s2_row_proof, s2_weights, claim_2, claim_2_zv) = prove_s2_row_rounds(
         rom,
         trace,
         direct_segs,
         bus_aux,
         &eq_cyc,
-        &tau_row_2,
+        &tau_hi_2,
         zk.as_deref_mut(),
         transcript,
     );
@@ -2419,8 +2505,8 @@ fn prove_virtual_spartan_with_boundaries_inner(
         trace,
         direct_segs,
         bus_aux,
-        &r_row_1,
-        &r_row_2,
+        &s1_weights,
+        &s2_weights,
         gamma,
         &tau_cyc,
         comb_claim,
@@ -2448,8 +2534,14 @@ fn prove_virtual_spartan_with_boundaries_inner(
     // Phase 3: Inner witness fold + 6-round bit sum-check
     let alpha_v = transcript.challenge_vec(5);
     let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
-    let (mut m_comb, c_const) =
-        eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma, with_bus_aux);
+    let (mut m_comb, c_const) = eval_combined_base_matrices_with_weights(
+        r1cs,
+        &s1_weights,
+        &s2_weights,
+        &alpha,
+        gamma,
+        with_bus_aux,
+    );
     let mut w_eval = fold_witness_at_r_cyc(rom, trace, direct_segs, bus_aux, &r_cyc);
     let seg15_bits = w_eval[960..1024].to_vec();
 
@@ -2824,56 +2916,70 @@ fn verify_virtual_spartan_with_boundaries_inner(
         }
     }
     let tau_cyc = transcript.challenge_vec(n);
-    let tau_row_1 = transcript.challenge_vec(S1_LOG_ROWS);
-    let tau_row_2 = transcript.challenge_vec(S2_LOG_ROWS);
+    let tau_hi_1 = transcript.challenge_vec(S1_REM_LOG_ROWS);
+    let tau_hi_2 = transcript.challenge_vec(S2_REM_LOG_ROWS);
 
-    // Phase 1A & 1B: s1 (7) and s2 (6) row sumchecks
-    let (r_row_1, s1_final, claim_1_lin) = if let Some(z) = zk.as_deref_mut() {
-        let (r1, flin) = z
-            .verify_sumcheck(
+    // Phase 1A & 1B: Quotient Univariate-Skip row sumchecks (`s1`: k_1=4 + 3 rounds; `s2`: k_2=3 + 3 rounds)
+    let (s1_weights, s1_final, claim_1_lin) = if let Some(z) = zk.as_deref_mut() {
+        let (r_uni_1, r_hi_1, flin) = z
+            .verify_univariate_skip_sumcheck(
                 &proof.s1_row_proof,
-                &ZkLinear::zero(),
-                S1_LOG_ROWS,
+                S1_SKIP_K,
+                S1_REM_LOG_ROWS,
                 3,
                 transcript,
             )
             .map_err(VirtualSpartanError::Verify)?;
-        let eq1_inv = eq_eval(&tau_row_1, &r1)
+        let eq1_inv = eq_eval(&tau_hi_1, &r_hi_1)
             .inv()
-            .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_1, r_row_1)"))?;
-        (r1, Gf128::ZERO, Some(flin.scale(eq1_inv)))
+            .ok_or(VirtualSpartanError::Verify("zero eq(tau_hi_1, r_hi_1)"))?;
+        let w1 = univariate_skip_row_weights(S1_SKIP_K, r_uni_1, &r_hi_1);
+        (w1, Gf128::ZERO, Some(flin.scale(eq1_inv)))
     } else {
-        let (r1, s1_f) =
-            verify_sumcheck(&proof.s1_row_proof, Gf128::ZERO, S1_LOG_ROWS, 3, transcript)
-                .ok_or(VirtualSpartanError::Verify("s1 row sumcheck failed"))?;
-        let eq1_inv = eq_eval(&tau_row_1, &r1)
+        let (r_uni_1, r_hi_1, s1_f) = verify_univariate_skip_sumcheck(
+            &proof.s1_row_proof,
+            S1_SKIP_K,
+            S1_REM_LOG_ROWS,
+            3,
+            transcript,
+        )
+        .ok_or(VirtualSpartanError::Verify("s1 row univariate-skip sumcheck failed"))?;
+        let eq1_inv = eq_eval(&tau_hi_1, &r_hi_1)
             .inv()
-            .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_1, r_row_1)"))?;
-        (r1, s1_f * eq1_inv, None)
+            .ok_or(VirtualSpartanError::Verify("zero eq(tau_hi_1, r_hi_1)"))?;
+        let w1 = univariate_skip_row_weights(S1_SKIP_K, r_uni_1, &r_hi_1);
+        (w1, s1_f * eq1_inv, None)
     };
 
-    let (r_row_2, s2_final, claim_2_lin) = if let Some(z) = zk.as_deref_mut() {
-        let (r2, flin) = z
-            .verify_sumcheck(
+    let (s2_weights, s2_final, claim_2_lin) = if let Some(z) = zk.as_deref_mut() {
+        let (r_uni_2, r_hi_2, flin) = z
+            .verify_univariate_skip_sumcheck(
                 &proof.s2_row_proof,
-                &ZkLinear::zero(),
-                S2_LOG_ROWS,
+                S2_SKIP_K,
+                S2_REM_LOG_ROWS,
                 3,
                 transcript,
             )
             .map_err(VirtualSpartanError::Verify)?;
-        let eq2_inv = eq_eval(&tau_row_2, &r2)
+        let eq2_inv = eq_eval(&tau_hi_2, &r_hi_2)
             .inv()
-            .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_2, r_row_2)"))?;
-        (r2, Gf128::ZERO, Some(flin.scale(eq2_inv)))
+            .ok_or(VirtualSpartanError::Verify("zero eq(tau_hi_2, r_hi_2)"))?;
+        let w2 = univariate_skip_row_weights(S2_SKIP_K, r_uni_2, &r_hi_2);
+        (w2, Gf128::ZERO, Some(flin.scale(eq2_inv)))
     } else {
-        let (r2, s2_f) =
-            verify_sumcheck(&proof.s2_row_proof, Gf128::ZERO, S2_LOG_ROWS, 3, transcript)
-                .ok_or(VirtualSpartanError::Verify("s2 row sumcheck failed"))?;
-        let eq2_inv = eq_eval(&tau_row_2, &r2)
+        let (r_uni_2, r_hi_2, s2_f) = verify_univariate_skip_sumcheck(
+            &proof.s2_row_proof,
+            S2_SKIP_K,
+            S2_REM_LOG_ROWS,
+            3,
+            transcript,
+        )
+        .ok_or(VirtualSpartanError::Verify("s2 row univariate-skip sumcheck failed"))?;
+        let eq2_inv = eq_eval(&tau_hi_2, &r_hi_2)
             .inv()
-            .ok_or(VirtualSpartanError::Verify("zero eq(tau_row_2, r_row_2)"))?;
-        (r2, s2_f * eq2_inv, None)
+            .ok_or(VirtualSpartanError::Verify("zero eq(tau_hi_2, r_hi_2)"))?;
+        let w2 = univariate_skip_row_weights(S2_SKIP_K, r_uni_2, &r_hi_2);
+        (w2, s2_f * eq2_inv, None)
     };
 
     // Phase 2: Combined n-round cycle sum-check
@@ -2914,8 +3020,14 @@ fn verify_virtual_spartan_with_boundaries_inner(
     // Phase 3: 6-round bit inner sum-check
     let alpha_v = transcript.challenge_vec(5);
     let alpha: [Gf128; 5] = alpha_v.try_into().unwrap();
-    let (mut m_comb, c_const) =
-        eval_combined_base_matrices(r1cs, &r_row_1, &r_row_2, &alpha, gamma, expect_bus_aux);
+    let (mut m_comb, c_const) = eval_combined_base_matrices_with_weights(
+        r1cs,
+        &s1_weights,
+        &s2_weights,
+        &alpha,
+        gamma,
+        expect_bus_aux,
+    );
 
     let (r_bit, seg_lins, bf_lin, ra_lin, ba_lin, mh_lin) = if let Some(z) = zk.as_deref_mut() {
         let clins = cyc_lins.unwrap();

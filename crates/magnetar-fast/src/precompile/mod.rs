@@ -19,7 +19,10 @@ use crate::bus::{
     prove_bus_leaf_inner, prove_grand_product_inner, verify_bus_leaf, verify_bus_leaf_inner,
     verify_grand_product, verify_grand_product_inner, BusError, BusLeafProof, GrandProductProof,
 };
-use crate::field::{eq_eval, eq_table, fold_lsb_in_place, mle_eval, ByteBitLut, Gf128};
+use crate::field::{
+    clmul_u128_unreduced, eq_eval, eq_table, fold_lsb_in_place, mle_eval, reduce_gf128_256,
+    ByteBitLut, Gf128,
+};
 use crate::mosaic::{BitClaim, ZkBitClaim, ZkVerifyBitClaim};
 use crate::rv64i::SparseRow;
 use crate::sumcheck::{gruen_deg3_round, verify_sumcheck, SumcheckProof};
@@ -1046,7 +1049,8 @@ fn fold_bits_weighted(flat_rows: &[u64], row_words: usize, weights: &[Gf128]) ->
 }
 
 /// Evaluate `s1` A/B bit matrices using 64-call bit-slicing over `FlatF2Csr`.
-/// Returns `s1_masks[j] = (a_bytes, b_bytes)` for `j in 0..t_m`.
+/// Returns flat contiguous `(a_masks_flat, b_masks_flat)` of length `t_m * s1_bytes`
+/// (eliminating `2 * t_m` individual heap `Vec` allocations!).
 fn build_s1_masks_bitsliced(
     s1: &FlatF2Csr,
     s1_bytes: usize,
@@ -1054,16 +1058,15 @@ fn build_s1_masks_bitsliced(
     row_words: usize,
     c1: usize,
     t_m: usize,
-) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut s1_masks: Vec<(Vec<u8>, Vec<u8>)> = (0..t_m)
-        .map(|_| (vec![0u8; s1_bytes], vec![0u8; s1_bytes]))
-        .collect();
+) -> (Vec<u8>, Vec<u8>) {
+    let mut a_masks_flat = vec![0u8; t_m * s1_bytes];
+    let mut b_masks_flat = vec![0u8; t_m * s1_bytes];
     let row_bits = row_words * 64;
     let num_s1 = s1.num_rows;
     let active_bytes = (num_s1 + 7) / 8;
 
-    let fill_chunk = |j_base: usize, dst: &mut [(Vec<u8>, Vec<u8>)], par_inner: bool| {
-        let chunk_len = dst.len();
+    let fill_chunk = |j_base: usize, a_dst: &mut [u8], b_dst: &mut [u8], par_inner: bool| {
+        let chunk_len = a_dst.len() / s1_bytes;
         let full_mask = if chunk_len == 64 {
             u64::MAX
         } else {
@@ -1112,7 +1115,7 @@ fn build_s1_masks_bitsliced(
             }
         }
 
-        // 2. Evaluate & transpose 8 rows x chunk_len calls into `dst`.
+        // 2. Evaluate & transpose 8 rows x chunk_len calls into `a_dst` / `b_dst`.
         if par_inner {
             let ab_bytes: Vec<[u64; 8]> = (0..active_bytes)
                 .into_par_iter()
@@ -1146,7 +1149,9 @@ fn build_s1_masks_bitsliced(
                     masks
                 })
                 .collect();
-            dst.par_iter_mut()
+            a_dst
+                .par_chunks_mut(s1_bytes)
+                .zip(b_dst.par_chunks_mut(s1_bytes))
                 .enumerate()
                 .for_each(|(local_j, (ab, bb))| {
                     let shift = local_j;
@@ -1182,7 +1187,7 @@ fn build_s1_masks_bitsliced(
                     }
                     bm[r - r_base] = b_acc;
                 }
-                for (local_j, (ab, bb)) in dst.iter_mut().enumerate() {
+                for local_j in 0..chunk_len {
                     let a_byte = ((am[0] >> local_j) & 1) as u8
                         | ((((am[1] >> local_j) & 1) as u8) << 1)
                         | ((((am[2] >> local_j) & 1) as u8) << 2)
@@ -1199,25 +1204,30 @@ fn build_s1_masks_bitsliced(
                         | ((((bm[5] >> local_j) & 1) as u8) << 5)
                         | ((((bm[6] >> local_j) & 1) as u8) << 6)
                         | ((((bm[7] >> local_j) & 1) as u8) << 7);
-                    ab[bi] = a_byte;
-                    bb[bi] = b_byte;
+                    a_dst[local_j * s1_bytes + bi] = a_byte;
+                    b_dst[local_j * s1_bytes + bi] = b_byte;
                 }
             }
         }
     };
 
     if t_m >= 128 {
-        s1_masks
-            .par_chunks_mut(64)
+        a_masks_flat
+            .par_chunks_mut(64 * s1_bytes)
+            .zip(b_masks_flat.par_chunks_mut(64 * s1_bytes))
             .enumerate()
-            .for_each(|(c_idx, dst)| fill_chunk(c_idx * 64, dst, false));
+            .for_each(|(c_idx, (ad, bd))| fill_chunk(c_idx * 64, ad, bd, false));
     } else {
-        for (c_idx, dst) in s1_masks.chunks_mut(64).enumerate() {
-            fill_chunk(c_idx * 64, dst, true);
+        for (c_idx, (ad, bd)) in a_masks_flat
+            .chunks_mut(64 * s1_bytes)
+            .zip(b_masks_flat.chunks_mut(64 * s1_bytes))
+            .enumerate()
+        {
+            fill_chunk(c_idx * 64, ad, bd, true);
         }
     }
 
-    s1_masks
+    (a_masks_flat, b_masks_flat)
 }
 
 #[inline(always)]
@@ -1269,7 +1279,7 @@ pub(crate) fn prove_coproc_r1cs_inner(
     // Pre-fold `flat_rows` along `eq_cyc` ONCE for O(nnz(C)) `c1_folded` & `c2_folded`!
     let w_folded = fold_bits_weighted(flat_rows, row_words, &eq_cyc);
 
-    let mut va1_vb1_per_cyc: Option<Vec<(Vec<Gf128>, Vec<Gf128>)>> = None;
+    let mut va1_vb1_flat: Option<(Vec<Gf128>, Vec<Gf128>)> = None;
     let (s1_row_proof, r_row_1, claim_1_cyc, claim_1_lin) = if has_s1 {
         let s1 = spec.flat_s1();
         let tau_row_1 = transcript.challenge_vec(spec.s1_log_rows);
@@ -1277,8 +1287,9 @@ pub(crate) fn prove_coproc_r1cs_inner(
         let s1_bytes = s1_rows_padded / 8;
         assert!(spec.s1_log_rows >= 3);
 
-        // 1. 64-call bit-sliced evaluation of `s1` A/B matrices via FlatF2Csr.
-        let mut s1_masks = build_s1_masks_bitsliced(s1, s1_bytes, flat_rows, row_words, c1, t_m);
+        // 1. 64-call bit-sliced evaluation of `s1` A/B matrices into flat contiguous buffers.
+        let (mut a_masks_flat, mut b_masks_flat) =
+            build_s1_masks_bitsliced(s1, s1_bytes, flat_rows, row_words, c1, t_m);
 
         // 2. O(nnz(C1)) `c1_folded` via linearity of `w_folded`.
         let mut c1_folded = vec![Gf128::ZERO; s1_rows_padded];
@@ -1293,9 +1304,10 @@ pub(crate) fn prove_coproc_r1cs_inner(
                 *dst = acc;
             });
 
-        // Pick smallest `fold_round >= 3` such that materialized `s1_folded` fits in <= 64 MiB.
+        // Deeper `GF(2)` deferred materialization: defer materializing `Gf128` vectors until at least
+        // `fold_round >= 4` (when `s1_log_rows >= 5`, otherwise `3`) AND `<= 64 MiB` total!
         const S1_FOLD_MEM_CAP: usize = 64 * 1024 * 1024;
-        let mut fold_round = 3usize;
+        let mut fold_round = if spec.s1_log_rows >= 5 { 4usize } else { 3usize };
         while fold_round < spec.s1_log_rows {
             let elems = s1_rows_padded >> fold_round;
             let bytes = t_m.saturating_mul(elems).saturating_mul(32);
@@ -1304,7 +1316,8 @@ pub(crate) fn prove_coproc_r1cs_inner(
             }
             fold_round += 1;
         }
-        let mut s1_folded: Option<Vec<(Vec<Gf128>, Vec<Gf128>)>> = None;
+        // Flat contiguous `(a_fold_flat, b_fold_flat, cur_stride)` (zero per-call `Vec` overhead!).
+        let mut s1_folded: Option<(Vec<Gf128>, Vec<Gf128>, usize)> = None;
 
         let mut s1_masker = zk.as_deref_mut().map(|z| {
             z.begin_sumcheck(
@@ -1325,48 +1338,68 @@ pub(crate) fn prove_coproc_r1cs_inner(
             let eq_hi = eq_table(&tau_row_1[round + 1..]);
             let num_pairs = eq_hi.len();
 
-            let (ab_q0, ab_q1, ab_q2) = if let Some(ref folded) = s1_folded {
-                // O(N) path: folded `Gf128` vectors shrink in half every round!
+            let (ab_q0, ab_q1, ab_q2) = if let Some((ref a_flat, ref b_flat, cur_stride)) = s1_folded
+            {
+                debug_assert_eq!(cur_stride, num_pairs * 2);
                 if t_m < 16 && num_pairs >= 256 {
                     let mut t0 = Gf128::ZERO;
                     let mut t1 = Gf128::ZERO;
                     let mut t2 = Gf128::ZERO;
                     for j in 0..t_m {
                         let w_cyc = eq_cyc[j];
-                        let (ref aa, ref bb) = folded[j];
+                        let aa = &a_flat[j * cur_stride..(j + 1) * cur_stride];
+                        let bb = &b_flat[j * cur_stride..(j + 1) * cur_stride];
                         let (lt0, lt1, lt2) = (0..num_pairs)
                             .into_par_iter()
                             .with_min_len(256)
                             .fold(
-                                || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                                || ([0u128; 2], [0u128; 2], [0u128; 2]),
                                 |(mut s0, mut s1, mut s2), p| {
                                     let a0 = aa[2 * p];
                                     let a1 = aa[2 * p + 1];
-                                    let b0 = bb[2 * p];
-                                    let b1 = bb[2 * p + 1];
-                                    if (a0.is_zero() && a1.is_zero())
-                                        || (b0.is_zero() && b1.is_zero())
-                                    {
+                                    if a0.is_zero() && a1.is_zero() {
                                         return (s0, s1, s2);
                                     }
-                                    let wp = eq_hi[p];
+                                    let b0 = bb[2 * p];
+                                    let b1 = bb[2 * p + 1];
+                                    if b0.is_zero() && b1.is_zero() {
+                                        return (s0, s1, s2);
+                                    }
+                                    let wp = eq_hi[p].0;
                                     let da = a0 + a1;
                                     let db = b0 + b1;
-                                    s0 += wp * (a0 * b0);
-                                    s2 += wp * (da * db);
+                                    let p0 = (a0 * b0).0;
+                                    let p2 = (da * db).0;
+                                    let (l0, h0) = clmul_u128_unreduced(wp, p0);
+                                    let (l2, h2) = clmul_u128_unreduced(wp, p2);
+                                    s0[0] ^= l0;
+                                    s0[1] ^= h0;
+                                    s2[0] ^= l2;
+                                    s2[1] ^= h2;
                                     if need_q1 {
-                                        s1 += wp * (a0 * db + da * b0);
+                                        let p1 = (a0 * db + da * b0).0;
+                                        let (l1, h1) = clmul_u128_unreduced(wp, p1);
+                                        s1[0] ^= l1;
+                                        s1[1] ^= h1;
                                     }
                                     (s0, s1, s2)
                                 },
                             )
                             .reduce(
-                                || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                                |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                                || ([0u128; 2], [0u128; 2], [0u128; 2]),
+                                |(a0, a1, a2), (b0, b1, b2)| {
+                                    (
+                                        [a0[0] ^ b0[0], a0[1] ^ b0[1]],
+                                        [a1[0] ^ b1[0], a1[1] ^ b1[1]],
+                                        [a2[0] ^ b2[0], a2[1] ^ b2[1]],
+                                    )
+                                },
                             );
-                        t0 += w_cyc * lt0;
-                        t1 += w_cyc * lt1;
-                        t2 += w_cyc * lt2;
+                        t0 += w_cyc * Gf128(reduce_gf128_256(lt0[0], lt0[1]));
+                        t2 += w_cyc * Gf128(reduce_gf128_256(lt2[0], lt2[1]));
+                        if need_q1 {
+                            t1 += w_cyc * Gf128(reduce_gf128_256(lt1[0], lt1[1]));
+                        }
                     }
                     (t0, t1, t2)
                 } else {
@@ -1374,28 +1407,45 @@ pub(crate) fn prove_coproc_r1cs_inner(
                         .into_par_iter()
                         .map(|j| {
                             let w_cyc = eq_cyc[j];
-                            let (ref aa, ref bb) = folded[j];
-                            let mut t0 = Gf128::ZERO;
-                            let mut t1 = Gf128::ZERO;
-                            let mut t2 = Gf128::ZERO;
+                            let aa = &a_flat[j * cur_stride..(j + 1) * cur_stride];
+                            let bb = &b_flat[j * cur_stride..(j + 1) * cur_stride];
+                            let mut s0 = [0u128; 2];
+                            let mut s1 = [0u128; 2];
+                            let mut s2 = [0u128; 2];
                             for p in 0..num_pairs {
                                 let a0 = aa[2 * p];
                                 let a1 = aa[2 * p + 1];
-                                let b0 = bb[2 * p];
-                                let b1 = bb[2 * p + 1];
-                                if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero())
-                                {
+                                if a0.is_zero() && a1.is_zero() {
                                     continue;
                                 }
-                                let wp = eq_hi[p];
+                                let b0 = bb[2 * p];
+                                let b1 = bb[2 * p + 1];
+                                if b0.is_zero() && b1.is_zero() {
+                                    continue;
+                                }
+                                let wp = eq_hi[p].0;
                                 let da = a0 + a1;
                                 let db = b0 + b1;
-                                t0 += wp * (a0 * b0);
-                                t2 += wp * (da * db);
+                                let (l0, h0) = clmul_u128_unreduced(wp, (a0 * b0).0);
+                                let (l2, h2) = clmul_u128_unreduced(wp, (da * db).0);
+                                s0[0] ^= l0;
+                                s0[1] ^= h0;
+                                s2[0] ^= l2;
+                                s2[1] ^= h2;
                                 if need_q1 {
-                                    t1 += wp * (a0 * db + da * b0);
+                                    let (l1, h1) =
+                                        clmul_u128_unreduced(wp, (a0 * db + da * b0).0);
+                                    s1[0] ^= l1;
+                                    s1[1] ^= h1;
                                 }
                             }
+                            let t0 = Gf128(reduce_gf128_256(s0[0], s0[1]));
+                            let t2 = Gf128(reduce_gf128_256(s2[0], s2[1]));
+                            let t1 = if need_q1 {
+                                Gf128(reduce_gf128_256(s1[0], s1[1]))
+                            } else {
+                                Gf128::ZERO
+                            };
                             (w_cyc * t0, w_cyc * t1, w_cyc * t2)
                         })
                         .reduce(
@@ -1403,64 +1453,84 @@ pub(crate) fn prove_coproc_r1cs_inner(
                             |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
                         )
                 }
-            } else if round < 3 {
-                let eq_r = eq_table(&r_row);
-                let grp_size = 1usize << round;
-                let pairs_per_byte = 4 >> round;
-                let mask = (1u8 << grp_size) - 1;
-                let mut val_lut = vec![Gf128::ZERO; 1 << grp_size];
-                for bits in 0..(1usize << grp_size) {
-                    let mut acc = Gf128::ZERO;
-                    for b in 0..grp_size {
-                        if ((bits >> b) & 1) != 0 {
-                            acc += eq_r[b];
+            } else if round == 0 {
+                // Round 0: Pure `GF(2)` boolean bit-AND + XOR accumulation (ZERO `pmull`s per byte!)
+                let eval_byte_range = |ab: &[u8], bb: &[u8], range: std::ops::Range<usize>| {
+                    let mut t0 = Gf128::ZERO;
+                    let mut t1 = Gf128::ZERO;
+                    let mut t2 = Gf128::ZERO;
+                    for bi in range {
+                        let a_byte = ab[bi];
+                        let b_byte = bb[bi];
+                        if a_byte == 0 || b_byte == 0 {
+                            continue;
+                        }
+                        let ea = a_byte & 0x55;
+                        let oa = (a_byte >> 1) & 0x55;
+                        let eb = b_byte & 0x55;
+                        let ob = (b_byte >> 1) & 0x55;
+                        let da = ea ^ oa;
+                        let db = eb ^ ob;
+                        let p0_bits = ea & eb;
+                        let p2_bits = da & db;
+                        let p1_bits = if need_q1 { (ea & db) ^ (da & eb) } else { 0 };
+                        if (p0_bits | p2_bits | p1_bits) == 0 {
+                            continue;
+                        }
+                        let base = bi * 4;
+                        if (p0_bits & 0x01) != 0 {
+                            t0 += eq_hi[base];
+                        }
+                        if (p0_bits & 0x04) != 0 {
+                            t0 += eq_hi[base + 1];
+                        }
+                        if (p0_bits & 0x10) != 0 {
+                            t0 += eq_hi[base + 2];
+                        }
+                        if (p0_bits & 0x40) != 0 {
+                            t0 += eq_hi[base + 3];
+                        }
+                        if (p2_bits & 0x01) != 0 {
+                            t2 += eq_hi[base];
+                        }
+                        if (p2_bits & 0x04) != 0 {
+                            t2 += eq_hi[base + 1];
+                        }
+                        if (p2_bits & 0x10) != 0 {
+                            t2 += eq_hi[base + 2];
+                        }
+                        if (p2_bits & 0x40) != 0 {
+                            t2 += eq_hi[base + 3];
+                        }
+                        if need_q1 && p1_bits != 0 {
+                            if (p1_bits & 0x01) != 0 {
+                                t1 += eq_hi[base];
+                            }
+                            if (p1_bits & 0x04) != 0 {
+                                t1 += eq_hi[base + 1];
+                            }
+                            if (p1_bits & 0x10) != 0 {
+                                t1 += eq_hi[base + 2];
+                            }
+                            if (p1_bits & 0x40) != 0 {
+                                t1 += eq_hi[base + 3];
+                            }
                         }
                     }
-                    val_lut[bits] = acc;
-                }
+                    (t0, t1, t2)
+                };
                 if t_m < 16 && s1_bytes >= 256 {
                     let mut s0_tot = Gf128::ZERO;
                     let mut s1_tot = Gf128::ZERO;
                     let mut s2_tot = Gf128::ZERO;
+                    let nc = s1_bytes.div_ceil(256);
                     for j in 0..t_m {
                         let w_cyc = eq_cyc[j];
-                        let (ref ab, ref bb) = s1_masks[j];
-                        let (t0, t1, t2) = (0..s1_bytes)
+                        let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let (t0, t1, t2) = (0..nc)
                             .into_par_iter()
-                            .with_min_len(256)
-                            .fold(
-                                || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                                |(mut lt0, mut lt1, mut lt2), bi| {
-                                    let a_byte = ab[bi];
-                                    let b_byte = bb[bi];
-                                    if a_byte == 0 || b_byte == 0 {
-                                        return (lt0, lt1, lt2);
-                                    }
-                                    for lp in 0..pairs_per_byte {
-                                        let p = bi * pairs_per_byte + lp;
-                                        let sh0 = (lp * 2) * grp_size;
-                                        let sh1 = sh0 + grp_size;
-                                        let a0 = val_lut[((a_byte >> sh0) & mask) as usize];
-                                        let a1 = val_lut[((a_byte >> sh1) & mask) as usize];
-                                        let b0 = val_lut[((b_byte >> sh0) & mask) as usize];
-                                        let b1 = val_lut[((b_byte >> sh1) & mask) as usize];
-                                        if (a0.is_zero() && a1.is_zero())
-                                            || (b0.is_zero() && b1.is_zero())
-                                        {
-                                            continue;
-                                        }
-                                        let wp = eq_hi[p];
-                                        let da = a0 + a1;
-                                        let db = b0 + b1;
-                                        lt0 += wp * (a0 * b0);
-                                        lt2 += wp * (da * db);
-                                        if need_q1 {
-                                            lt1 += wp * (a0 * db + da * b0);
-                                        }
-                                    }
-                                    (lt0, lt1, lt2)
-                                },
-                            )
+                            .map(|ci| eval_byte_range(ab, bb, ci * 256..((ci + 1) * 256).min(s1_bytes)))
                             .reduce(
                                 || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
                                 |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
@@ -1475,39 +1545,212 @@ pub(crate) fn prove_coproc_r1cs_inner(
                         .into_par_iter()
                         .map(|j| {
                             let w_cyc = eq_cyc[j];
-                            let (ref ab, ref bb) = s1_masks[j];
-                            let mut t0 = Gf128::ZERO;
-                            let mut t1 = Gf128::ZERO;
-                            let mut t2 = Gf128::ZERO;
-                            for bi in 0..s1_bytes {
-                                let a_byte = ab[bi];
-                                let b_byte = bb[bi];
-                                if a_byte == 0 || b_byte == 0 {
-                                    continue;
-                                }
-                                for lp in 0..pairs_per_byte {
-                                    let p = bi * pairs_per_byte + lp;
-                                    let sh0 = (lp * 2) * grp_size;
-                                    let sh1 = sh0 + grp_size;
-                                    let a0 = val_lut[((a_byte >> sh0) & mask) as usize];
-                                    let a1 = val_lut[((a_byte >> sh1) & mask) as usize];
-                                    let b0 = val_lut[((b_byte >> sh0) & mask) as usize];
-                                    let b1 = val_lut[((b_byte >> sh1) & mask) as usize];
-                                    if (a0.is_zero() && a1.is_zero())
-                                        || (b0.is_zero() && b1.is_zero())
-                                    {
-                                        continue;
-                                    }
-                                    let wp = eq_hi[p];
-                                    let da = a0 + a1;
-                                    let db = b0 + b1;
-                                    t0 += wp * (a0 * b0);
-                                    t2 += wp * (da * db);
-                                    if need_q1 {
-                                        t1 += wp * (a0 * db + da * b0);
-                                    }
-                                }
+                            let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                            let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                            let (t0, t1, t2) = eval_byte_range(ab, bb, 0..s1_bytes);
+                            (w_cyc * t0, w_cyc * t1, w_cyc * t2)
+                        })
+                        .reduce(
+                            || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                            |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                        )
+                }
+            } else if round == 1 {
+                // Round 1: Precomputed L1 256-entry nibble-pair product LUT (`8 KiB`, zero `a0*b0` muls!)
+                let eq_r = eq_table(&r_row);
+                let mut val2 = [Gf128::ZERO; 4];
+                val2[1] = eq_r[0];
+                val2[2] = eq_r[1];
+                val2[3] = eq_r[0] + eq_r[1];
+                let mut lut1_p0 = [Gf128::ZERO; 256];
+                let mut lut1_p1 = [Gf128::ZERO; 256];
+                let mut lut1_p2 = [Gf128::ZERO; 256];
+                for an in 1..16usize {
+                    let a0 = val2[an & 3];
+                    let da = a0 + val2[an >> 2];
+                    for bn in 1..16usize {
+                        let b0 = val2[bn & 3];
+                        let db = b0 + val2[bn >> 2];
+                        let idx = (an << 4) | bn;
+                        lut1_p0[idx] = a0 * b0;
+                        lut1_p2[idx] = da * db;
+                        if need_q1 {
+                            lut1_p1[idx] = a0 * db + da * b0;
+                        }
+                    }
+                }
+                let eval_r1_bytes = |ab: &[u8], bb: &[u8], range: std::ops::Range<usize>| {
+                    let mut s0 = [0u128; 2];
+                    let mut s1 = [0u128; 2];
+                    let mut s2 = [0u128; 2];
+                    for bi in range {
+                        let a_byte = ab[bi];
+                        let b_byte = bb[bi];
+                        if a_byte == 0 || b_byte == 0 {
+                            continue;
+                        }
+                        let an0 = (a_byte & 0x0f) as usize;
+                        let bn0 = (b_byte & 0x0f) as usize;
+                        if an0 != 0 && bn0 != 0 {
+                            let idx = (an0 << 4) | bn0;
+                            let wp = eq_hi[2 * bi].0;
+                            let (l0, h0) = clmul_u128_unreduced(wp, lut1_p0[idx].0);
+                            let (l2, h2) = clmul_u128_unreduced(wp, lut1_p2[idx].0);
+                            s0[0] ^= l0;
+                            s0[1] ^= h0;
+                            s2[0] ^= l2;
+                            s2[1] ^= h2;
+                            if need_q1 {
+                                let (l1, h1) = clmul_u128_unreduced(wp, lut1_p1[idx].0);
+                                s1[0] ^= l1;
+                                s1[1] ^= h1;
                             }
+                        }
+                        let an1 = (a_byte >> 4) as usize;
+                        let bn1 = (b_byte >> 4) as usize;
+                        if an1 != 0 && bn1 != 0 {
+                            let idx = (an1 << 4) | bn1;
+                            let wp = eq_hi[2 * bi + 1].0;
+                            let (l0, h0) = clmul_u128_unreduced(wp, lut1_p0[idx].0);
+                            let (l2, h2) = clmul_u128_unreduced(wp, lut1_p2[idx].0);
+                            s0[0] ^= l0;
+                            s0[1] ^= h0;
+                            s2[0] ^= l2;
+                            s2[1] ^= h2;
+                            if need_q1 {
+                                let (l1, h1) = clmul_u128_unreduced(wp, lut1_p1[idx].0);
+                                s1[0] ^= l1;
+                                s1[1] ^= h1;
+                            }
+                        }
+                    }
+                    (
+                        Gf128(reduce_gf128_256(s0[0], s0[1])),
+                        if need_q1 {
+                            Gf128(reduce_gf128_256(s1[0], s1[1]))
+                        } else {
+                            Gf128::ZERO
+                        },
+                        Gf128(reduce_gf128_256(s2[0], s2[1])),
+                    )
+                };
+                if t_m < 16 && s1_bytes >= 256 {
+                    let mut s0_tot = Gf128::ZERO;
+                    let mut s1_tot = Gf128::ZERO;
+                    let mut s2_tot = Gf128::ZERO;
+                    let nc = s1_bytes.div_ceil(256);
+                    for j in 0..t_m {
+                        let w_cyc = eq_cyc[j];
+                        let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let (t0, t1, t2) = (0..nc)
+                            .into_par_iter()
+                            .map(|ci| eval_r1_bytes(ab, bb, ci * 256..((ci + 1) * 256).min(s1_bytes)))
+                            .reduce(
+                                || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                                |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                            );
+                        s0_tot += w_cyc * t0;
+                        s1_tot += w_cyc * t1;
+                        s2_tot += w_cyc * t2;
+                    }
+                    (s0_tot, s1_tot, s2_tot)
+                } else {
+                    (0..t_m)
+                        .into_par_iter()
+                        .map(|j| {
+                            let w_cyc = eq_cyc[j];
+                            let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                            let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                            let (t0, t1, t2) = eval_r1_bytes(ab, bb, 0..s1_bytes);
+                            (w_cyc * t0, w_cyc * t1, w_cyc * t2)
+                        })
+                        .reduce(
+                            || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                            |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                        )
+                }
+            } else if round == 2 {
+                // Round 2: 16-entry nibble LUT + unreduced 256-bit accumulation (`pairs_per_byte == 1`)
+                let eq_r = eq_table(&r_row);
+                let mut val_lut = [Gf128::ZERO; 16];
+                for bits in 1..16usize {
+                    let mut acc = Gf128::ZERO;
+                    for b in 0..4 {
+                        if ((bits >> b) & 1) != 0 {
+                            acc += eq_r[b];
+                        }
+                    }
+                    val_lut[bits] = acc;
+                }
+                let eval_r2_bytes = |ab: &[u8], bb: &[u8], range: std::ops::Range<usize>| {
+                    let mut s0 = [0u128; 2];
+                    let mut s1 = [0u128; 2];
+                    let mut s2 = [0u128; 2];
+                    for bi in range {
+                        let a_byte = ab[bi];
+                        let b_byte = bb[bi];
+                        if a_byte == 0 || b_byte == 0 {
+                            continue;
+                        }
+                        let a0 = val_lut[(a_byte & 0x0f) as usize];
+                        let a1 = val_lut[(a_byte >> 4) as usize];
+                        let b0 = val_lut[(b_byte & 0x0f) as usize];
+                        let b1 = val_lut[(b_byte >> 4) as usize];
+                        let wp = eq_hi[bi].0;
+                        let da = a0 + a1;
+                        let db = b0 + b1;
+                        let (l0, h0) = clmul_u128_unreduced(wp, (a0 * b0).0);
+                        let (l2, h2) = clmul_u128_unreduced(wp, (da * db).0);
+                        s0[0] ^= l0;
+                        s0[1] ^= h0;
+                        s2[0] ^= l2;
+                        s2[1] ^= h2;
+                        if need_q1 {
+                            let (l1, h1) = clmul_u128_unreduced(wp, (a0 * db + da * b0).0);
+                            s1[0] ^= l1;
+                            s1[1] ^= h1;
+                        }
+                    }
+                    (
+                        Gf128(reduce_gf128_256(s0[0], s0[1])),
+                        if need_q1 {
+                            Gf128(reduce_gf128_256(s1[0], s1[1]))
+                        } else {
+                            Gf128::ZERO
+                        },
+                        Gf128(reduce_gf128_256(s2[0], s2[1])),
+                    )
+                };
+                if t_m < 16 && s1_bytes >= 256 {
+                    let mut s0_tot = Gf128::ZERO;
+                    let mut s1_tot = Gf128::ZERO;
+                    let mut s2_tot = Gf128::ZERO;
+                    let nc = s1_bytes.div_ceil(256);
+                    for j in 0..t_m {
+                        let w_cyc = eq_cyc[j];
+                        let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let (t0, t1, t2) = (0..nc)
+                            .into_par_iter()
+                            .map(|ci| eval_r2_bytes(ab, bb, ci * 256..((ci + 1) * 256).min(s1_bytes)))
+                            .reduce(
+                                || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                                |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                            );
+                        s0_tot += w_cyc * t0;
+                        s1_tot += w_cyc * t1;
+                        s2_tot += w_cyc * t2;
+                    }
+                    (s0_tot, s1_tot, s2_tot)
+                } else {
+                    (0..t_m)
+                        .into_par_iter()
+                        .map(|j| {
+                            let w_cyc = eq_cyc[j];
+                            let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                            let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                            let (t0, t1, t2) = eval_r2_bytes(ab, bb, 0..s1_bytes);
                             (w_cyc * t0, w_cyc * t1, w_cyc * t2)
                         })
                         .reduce(
@@ -1516,6 +1759,7 @@ pub(crate) fn prove_coproc_r1cs_inner(
                         )
                 }
             } else {
+                // Rounds `3 .. fold_round`: fast raw-byte zero skip BEFORE LUT evaluation + unreduced 256-bit accumulation!
                 let eq_r = eq_table(&r_row);
                 let b_shift = round - 3;
                 let stride = 1usize << b_shift;
@@ -1525,17 +1769,18 @@ pub(crate) fn prove_coproc_r1cs_inner(
                     for b in 0..8usize {
                         let w = eq_r[(s_off << 3) + b];
                         let bit = 1usize << b;
-                        for byte in 0..256usize {
-                            if (byte & bit) != 0 {
-                                lut[byte] += w;
-                            }
+                        for prev in 0..bit {
+                            lut[prev | bit] = lut[prev] + w;
                         }
                     }
                 }
                 let eval_slice = |bytes: &[u8], off: usize| -> Gf128 {
                     let mut acc = Gf128::ZERO;
                     for s_off in 0..stride {
-                        acc += byte_luts[(s_off << 8) + bytes[off + s_off] as usize];
+                        let byte = bytes[off + s_off];
+                        if byte != 0 {
+                            acc += byte_luts[(s_off << 8) + byte as usize];
+                        }
                     }
                     acc
                 };
@@ -1543,29 +1788,46 @@ pub(crate) fn prove_coproc_r1cs_inner(
                     .into_par_iter()
                     .map(|j| {
                         let w_cyc = eq_cyc[j];
-                        let (ref ab, ref bb) = s1_masks[j];
-                        let mut t0 = Gf128::ZERO;
-                        let mut t1 = Gf128::ZERO;
-                        let mut t2 = Gf128::ZERO;
+                        let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let mut s0 = [0u128; 2];
+                        let mut s1 = [0u128; 2];
+                        let mut s2 = [0u128; 2];
                         for p in 0..num_pairs {
                             let off0 = (2 * p) * stride;
-                            let off1 = (2 * p + 1) * stride;
+                            let off1 = off0 + stride;
                             let a0 = eval_slice(ab, off0);
                             let a1 = eval_slice(ab, off1);
-                            let b0 = eval_slice(bb, off0);
-                            let b1 = eval_slice(bb, off1);
-                            if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero()) {
+                            if a0.is_zero() && a1.is_zero() {
                                 continue;
                             }
-                            let wp = eq_hi[p];
+                            let b0 = eval_slice(bb, off0);
+                            let b1 = eval_slice(bb, off1);
+                            if b0.is_zero() && b1.is_zero() {
+                                continue;
+                            }
+                            let wp = eq_hi[p].0;
                             let da = a0 + a1;
                             let db = b0 + b1;
-                            t0 += wp * (a0 * b0);
-                            t2 += wp * (da * db);
+                            let (l0, h0) = clmul_u128_unreduced(wp, (a0 * b0).0);
+                            let (l2, h2) = clmul_u128_unreduced(wp, (da * db).0);
+                            s0[0] ^= l0;
+                            s0[1] ^= h0;
+                            s2[0] ^= l2;
+                            s2[1] ^= h2;
                             if need_q1 {
-                                t1 += wp * (a0 * db + da * b0);
+                                let (l1, h1) = clmul_u128_unreduced(wp, (a0 * db + da * b0).0);
+                                s1[0] ^= l1;
+                                s1[1] ^= h1;
                             }
                         }
+                        let t0 = Gf128(reduce_gf128_256(s0[0], s0[1]));
+                        let t2 = Gf128(reduce_gf128_256(s2[0], s2[1]));
+                        let t1 = if need_q1 {
+                            Gf128(reduce_gf128_256(s1[0], s1[1]))
+                        } else {
+                            Gf128::ZERO
+                        };
                         (w_cyc * t0, w_cyc * t1, w_cyc * t2)
                     })
                     .reduce(
@@ -1590,85 +1852,109 @@ pub(crate) fn prove_coproc_r1cs_inner(
             r_row.push(r);
             fold_lsb_in_place(&mut c1_folded, r);
 
-            if let Some(ref mut folded) = s1_folded {
-                if t_m >= 32 {
-                    folded.par_iter_mut().for_each(|(aa, bb)| {
-                        fold_lsb_in_place(aa, r);
-                        fold_lsb_in_place(bb, r);
-                    });
-                } else {
-                    for (aa, bb) in folded.iter_mut() {
-                        fold_lsb_in_place(aa, r);
-                        fold_lsb_in_place(bb, r);
-                    }
-                }
+            if let Some((ref mut a_flat, ref mut b_flat, ref mut cur_stride)) = s1_folded {
+                fold_lsb_in_place(a_flat, r);
+                fold_lsb_in_place(b_flat, r);
+                *cur_stride /= 2;
             } else if round + 1 == fold_round {
-                // Materialize `s1_folded` in ONE pass and immediately drop `s1_masks`!
+                // Materialize flat contiguous `(a_fold_flat, b_fold_flat)` in ONE pass and drop `a_masks_flat`/`b_masks_flat`!
                 let eq_r = eq_table(&r_row);
                 let out_len = s1_rows_padded >> fold_round;
                 let stride = 1usize << (fold_round - 3);
-                let folded: Vec<(Vec<Gf128>, Vec<Gf128>)> = if stride == 1 {
-                    let mut val_lut = [Gf128::ZERO; 256];
-                    for byte in 0..256usize {
-                        let mut acc = Gf128::ZERO;
-                        for b in 0..8usize {
-                            if ((byte >> b) & 1) != 0 {
-                                acc += eq_r[b];
-                            }
+                let mut a_flat = vec![Gf128::ZERO; t_m * out_len];
+                let mut b_flat = vec![Gf128::ZERO; t_m * out_len];
+                let mut byte_luts = vec![Gf128::ZERO; stride * 256];
+                for s_off in 0..stride {
+                    let lut = &mut byte_luts[s_off * 256..(s_off + 1) * 256];
+                    for b in 0..8usize {
+                        let w = eq_r[(s_off << 3) + b];
+                        let bit = 1usize << b;
+                        for prev in 0..bit {
+                            lut[prev | bit] = lut[prev] + w;
                         }
-                        val_lut[byte] = acc;
                     }
-                    s1_masks
-                        .par_iter()
-                        .map(|(ab, bb)| {
-                            let mut aa = vec![Gf128::ZERO; out_len];
-                            let mut b_out = vec![Gf128::ZERO; out_len];
+                }
+                a_flat
+                    .par_chunks_mut(out_len)
+                    .zip(b_flat.par_chunks_mut(out_len))
+                    .enumerate()
+                    .for_each(|(j, (aa, b_out))| {
+                        let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                        if stride == 1 {
                             for i in 0..out_len {
-                                aa[i] = val_lut[ab[i] as usize];
-                                b_out[i] = val_lut[bb[i] as usize];
+                                aa[i] = byte_luts[ab[i] as usize];
+                                b_out[i] = byte_luts[bb[i] as usize];
                             }
-                            (aa, b_out)
-                        })
-                        .collect()
-                } else {
-                    let mut byte_luts = vec![vec![Gf128::ZERO; 256]; stride];
-                    for s_off in 0..stride {
-                        for b in 0..8usize {
-                            let w = eq_r[(s_off << 3) + b];
-                            let bit = 1usize << b;
-                            for byte in 0..256usize {
-                                if (byte & bit) != 0 {
-                                    byte_luts[s_off][byte] += w;
-                                }
-                            }
-                        }
-                    }
-                    s1_masks
-                        .par_iter()
-                        .map(|(ab, bb)| {
-                            let mut aa = vec![Gf128::ZERO; out_len];
-                            let mut b_out = vec![Gf128::ZERO; out_len];
+                        } else {
                             for i in 0..out_len {
                                 let off = i * stride;
                                 let mut a_acc = Gf128::ZERO;
                                 let mut b_acc = Gf128::ZERO;
                                 for s_off in 0..stride {
-                                    a_acc += byte_luts[s_off][ab[off + s_off] as usize];
-                                    b_acc += byte_luts[s_off][bb[off + s_off] as usize];
+                                    let abyte = ab[off + s_off];
+                                    if abyte != 0 {
+                                        a_acc += byte_luts[(s_off << 8) + abyte as usize];
+                                    }
+                                    let bbyte = bb[off + s_off];
+                                    if bbyte != 0 {
+                                        b_acc += byte_luts[(s_off << 8) + bbyte as usize];
+                                    }
                                 }
                                 aa[i] = a_acc;
                                 b_out[i] = b_acc;
                             }
-                            (aa, b_out)
-                        })
-                        .collect()
-                };
-                s1_masks.clear();
-                s1_masks.shrink_to_fit();
-                s1_folded = Some(folded);
+                        }
+                    });
+                a_masks_flat.clear();
+                a_masks_flat.shrink_to_fit();
+                b_masks_flat.clear();
+                b_masks_flat.shrink_to_fit();
+                s1_folded = Some((a_flat, b_flat, out_len));
             }
         }
-        va1_vb1_per_cyc = s1_folded;
+        if let Some((af, bf, st)) = s1_folded {
+            debug_assert_eq!(st, 1);
+            va1_vb1_flat = Some((af, bf));
+        } else {
+            // `fold_round == spec.s1_log_rows`: evaluate terminal `1`-element projection per call!
+            let eq_r = eq_table(&r_row);
+            let mut byte_luts = vec![Gf128::ZERO; s1_bytes * 256];
+            for s_off in 0..s1_bytes {
+                let lut = &mut byte_luts[s_off * 256..(s_off + 1) * 256];
+                for b in 0..8usize {
+                    let w = eq_r[(s_off << 3) + b];
+                    let bit = 1usize << b;
+                    for prev in 0..bit {
+                        lut[prev | bit] = lut[prev] + w;
+                    }
+                }
+            }
+            let mut af = vec![Gf128::ZERO; t_m];
+            let mut bf = vec![Gf128::ZERO; t_m];
+            af.par_iter_mut()
+                .zip(bf.par_iter_mut())
+                .enumerate()
+                .for_each(|(j, (da, db))| {
+                    let ab = &a_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                    let bb = &b_masks_flat[j * s1_bytes..(j + 1) * s1_bytes];
+                    let mut a_acc = Gf128::ZERO;
+                    let mut b_acc = Gf128::ZERO;
+                    for s_off in 0..s1_bytes {
+                        let abyte = ab[s_off];
+                        if abyte != 0 {
+                            a_acc += byte_luts[(s_off << 8) + abyte as usize];
+                        }
+                        let bbyte = bb[s_off];
+                        if bbyte != 0 {
+                            b_acc += byte_luts[(s_off << 8) + bbyte as usize];
+                        }
+                    }
+                    *da = a_acc;
+                    *db = b_acc;
+                });
+            va1_vb1_flat = Some((af, bf));
+        }
         let eq1_inv = eq_prefix.inv().unwrap();
         let claim_cyc = claim * eq1_inv;
         let final_zv = s1_masker.map(|m_sk| {
@@ -1691,25 +1977,25 @@ pub(crate) fn prove_coproc_r1cs_inner(
         )
     };
 
-    let mut va2_vb2_per_cyc: Option<Vec<(Vec<Gf128>, Vec<Gf128>)>> = None;
+    let mut va2_vb2_flat: Option<(Vec<Gf128>, Vec<Gf128>)> = None;
     let (s2_row_proof, r_row_2, claim_2_cyc, claim_2_lin) = if has_s2 {
         let s2 = spec.flat_s2();
         let tau_row_2 = transcript.challenge_vec(spec.s2_log_rows);
         let s2_rows_padded = 1usize << spec.s2_log_rows;
-        let mut s2_per_cyc: Vec<(Vec<Gf128>, Vec<Gf128>)> = (0..t_m)
-            .into_par_iter()
-            .map(|j| {
+        let mut a2_flat = vec![Gf128::ZERO; t_m * s2_rows_padded];
+        let mut b2_flat = vec![Gf128::ZERO; t_m * s2_rows_padded];
+        a2_flat
+            .par_chunks_mut(s2_rows_padded)
+            .zip(b2_flat.par_chunks_mut(s2_rows_padded))
+            .enumerate()
+            .for_each(|(j, (aa, bb))| {
                 let w = &flat_rows[j * row_words..(j + 1) * row_words];
-                let mut aa = vec![Gf128::ZERO; s2_rows_padded];
-                let mut bb = vec![Gf128::ZERO; s2_rows_padded];
                 for r in 0..s2.num_rows {
                     let (sa, sb) = eval_flat_s2_ab(s2, r, w, c1);
                     aa[r] = sa;
                     bb[r] = sb;
                 }
-                (aa, bb)
-            })
-            .collect();
+            });
         // O(nnz(C2)) `c2_folded` via linearity of `w_folded`!
         let mut c2_folded = vec![Gf128::ZERO; s2_rows_padded];
         c2_folded[..s2.num_rows]
@@ -1736,36 +2022,55 @@ pub(crate) fn prove_coproc_r1cs_inner(
         let mut r_row = Vec::with_capacity(spec.s2_log_rows);
         let mut claim = Gf128::ZERO;
         let mut eq_prefix = Gf128::ONE;
+        let mut cur_s2_stride = s2_rows_padded;
         for round in 0..spec.s2_log_rows {
             let tau_i = tau_row_2[round];
             let need_q1 = tau_i.is_zero();
             let eq_hi = eq_table(&tau_row_2[round + 1..]);
             let num_pairs = eq_hi.len();
+            debug_assert_eq!(cur_s2_stride, num_pairs * 2);
             let (ab_q0, ab_q1, ab_q2) = (0..t_m)
                 .into_par_iter()
                 .map(|j| {
                     let w_cyc = eq_cyc[j];
-                    let (ref aa, ref bb) = s2_per_cyc[j];
-                    let mut t0 = Gf128::ZERO;
-                    let mut t1 = Gf128::ZERO;
-                    let mut t2 = Gf128::ZERO;
+                    let aa = &a2_flat[j * cur_s2_stride..(j + 1) * cur_s2_stride];
+                    let bb = &b2_flat[j * cur_s2_stride..(j + 1) * cur_s2_stride];
+                    let mut s0 = [0u128; 2];
+                    let mut s1 = [0u128; 2];
+                    let mut s2_acc = [0u128; 2];
                     for p in 0..num_pairs {
                         let a0 = aa[2 * p];
                         let a1 = aa[2 * p + 1];
-                        let b0 = bb[2 * p];
-                        let b1 = bb[2 * p + 1];
-                        if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero()) {
+                        if a0.is_zero() && a1.is_zero() {
                             continue;
                         }
-                        let wp = eq_hi[p];
+                        let b0 = bb[2 * p];
+                        let b1 = bb[2 * p + 1];
+                        if b0.is_zero() && b1.is_zero() {
+                            continue;
+                        }
+                        let wp = eq_hi[p].0;
                         let da = a0 + a1;
                         let db = b0 + b1;
-                        t0 += wp * (a0 * b0);
-                        t2 += wp * (da * db);
+                        let (l0, h0) = clmul_u128_unreduced(wp, (a0 * b0).0);
+                        let (l2, h2) = clmul_u128_unreduced(wp, (da * db).0);
+                        s0[0] ^= l0;
+                        s0[1] ^= h0;
+                        s2_acc[0] ^= l2;
+                        s2_acc[1] ^= h2;
                         if need_q1 {
-                            t1 += wp * (a0 * db + da * b0);
+                            let (l1, h1) = clmul_u128_unreduced(wp, (a0 * db + da * b0).0);
+                            s1[0] ^= l1;
+                            s1[1] ^= h1;
                         }
                     }
+                    let t0 = Gf128(reduce_gf128_256(s0[0], s0[1]));
+                    let t2 = Gf128(reduce_gf128_256(s2_acc[0], s2_acc[1]));
+                    let t1 = if need_q1 {
+                        Gf128(reduce_gf128_256(s1[0], s1[1]))
+                    } else {
+                        Gf128::ZERO
+                    };
                     (w_cyc * t0, w_cyc * t1, w_cyc * t2)
                 })
                 .reduce(
@@ -1787,20 +2092,13 @@ pub(crate) fn prove_coproc_r1cs_inner(
             eq_prefix *= Gf128::ONE + tau_i + r;
             rounds.push(sent_rp);
             r_row.push(r);
-            if t_m >= 32 {
-                s2_per_cyc.par_iter_mut().for_each(|(aa, bb)| {
-                    fold_lsb_in_place(aa, r);
-                    fold_lsb_in_place(bb, r);
-                });
-            } else {
-                for (aa, bb) in &mut s2_per_cyc {
-                    fold_lsb_in_place(aa, r);
-                    fold_lsb_in_place(bb, r);
-                }
-            }
+            fold_lsb_in_place(&mut a2_flat, r);
+            fold_lsb_in_place(&mut b2_flat, r);
+            cur_s2_stride /= 2;
             fold_lsb_in_place(&mut c2_folded, r);
         }
-        va2_vb2_per_cyc = Some(s2_per_cyc);
+        debug_assert_eq!(cur_s2_stride, 1);
+        va2_vb2_flat = Some((a2_flat, b2_flat));
         let eq2_inv = eq_prefix.inv().unwrap();
         let claim_cyc = claim * eq2_inv;
         let final_zv = s2_masker.map(|m_sk| {
@@ -1836,9 +2134,7 @@ pub(crate) fn prove_coproc_r1cs_inner(
     };
 
     // Eliminate the 3rd full matrix pass!
-    // `va1/vb1` come directly from folded `s1_folded[j].0[0] / .1[0]`;
-    // `va2/vb2` come directly from folded `s2_per_cyc[j].0[0] / .1[0]`;
-    // `vc_comb[j]` uses ONE O(nnz(C1) + nnz(C2)) column-weight build + O(row_words) dot product!
+    // `va1/vb1` and `va2/vb2` are ALREADY flat `Vec<Gf128>` buffers of length `t_m` (zero copy!)!
     let eq_r1 = if has_s1 {
         eq_table(&r_row_1)
     } else {
@@ -1869,28 +2165,10 @@ pub(crate) fn prove_coproc_r1cs_inner(
         }
     }
     let c_const_comb = col_w_c[c1];
-    let mut ca1 = Vec::with_capacity(t_m);
-    let mut cb1 = Vec::with_capacity(t_m);
-    let mut ca2 = Vec::with_capacity(t_m);
-    let mut cb2 = Vec::with_capacity(t_m);
-    if let Some(s1f) = va1_vb1_per_cyc {
-        for (a, b) in s1f {
-            ca1.push(a[0]);
-            cb1.push(b[0]);
-        }
-    } else {
-        ca1.resize(t_m, Gf128::ZERO);
-        cb1.resize(t_m, Gf128::ZERO);
-    }
-    if let Some(s2f) = va2_vb2_per_cyc {
-        for (a, b) in s2f {
-            ca2.push(a[0]);
-            cb2.push(b[0]);
-        }
-    } else {
-        ca2.resize(t_m, Gf128::ZERO);
-        cb2.resize(t_m, Gf128::ZERO);
-    }
+    let (mut ca1, mut cb1) =
+        va1_vb1_flat.unwrap_or_else(|| (vec![Gf128::ZERO; t_m], vec![Gf128::ZERO; t_m]));
+    let (mut ca2, mut cb2) =
+        va2_vb2_flat.unwrap_or_else(|| (vec![Gf128::ZERO; t_m], vec![Gf128::ZERO; t_m]));
     let mut cc_comb: Vec<Gf128> = (0..t_m)
         .into_par_iter()
         .map(|j| {

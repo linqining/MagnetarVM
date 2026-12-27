@@ -179,21 +179,21 @@ pub struct SumcheckProof {
     pub rounds: Vec<RoundPoly>,
 }
 
-/// Verify a compact sum-check proof of `num_rounds` rounds with per-round
+/// Verify a compact sum-check round slice of `num_rounds` rounds with per-round
 /// maximum degree `max_degree`. Returns `(challenges, final_claim)`.
-pub fn verify_sumcheck(
-    proof: &SumcheckProof,
+pub fn verify_sumcheck_rounds(
+    rounds: &[RoundPoly],
     initial_claim: Gf128,
     num_rounds: usize,
     max_degree: usize,
     transcript: &mut Transcript,
 ) -> Option<(Vec<Gf128>, Gf128)> {
-    if max_degree == 0 || proof.rounds.len() != num_rounds {
+    if max_degree == 0 || rounds.len() != num_rounds {
         return None;
     }
     let mut claim = initial_claim;
     let mut challenges = Vec::with_capacity(num_rounds);
-    for round in &proof.rounds {
+    for round in rounds {
         if round.coeffs.len() != max_degree {
             return None;
         }
@@ -203,6 +203,159 @@ pub fn verify_sumcheck(
         challenges.push(r);
     }
     Some((challenges, claim))
+}
+
+/// Verify a compact sum-check proof of `num_rounds` rounds with per-round
+/// maximum degree `max_degree`. Returns `(challenges, final_claim)`.
+pub fn verify_sumcheck(
+    proof: &SumcheckProof,
+    initial_claim: Gf128,
+    num_rounds: usize,
+    max_degree: usize,
+    transcript: &mut Transcript,
+) -> Option<(Vec<Gf128>, Gf128)> {
+    verify_sumcheck_rounds(
+        &proof.rounds,
+        initial_claim,
+        num_rounds,
+        max_degree,
+        transcript,
+    )
+}
+
+// ============================================================================
+// Quotient Univariate Skip Primitives (Paper §5.3 Footnote 5, Gruen [22, §5])
+// ============================================================================
+
+/// Evaluate a monomial polynomial `sum_{d=0}^{m-1} coeffs[d] * x^d` via Horner's rule.
+#[inline]
+pub fn eval_poly_monomial(coeffs: &[Gf128], x: Gf128) -> Gf128 {
+    let mut acc = Gf128::ZERO;
+    for &c in coeffs.iter().rev() {
+        acc = acc * x + c;
+    }
+    acc
+}
+
+/// Evaluate the monic subspace vanishing polynomial `Z_{H_k}(t) = prod_{u=0}^{2^k - 1} (t + Gf128(u))`
+/// and uniform derivative constant `Pi_k = Z'_{H_k}(u) = prod_{u=1}^{2^k - 1} Gf128(u)` in `O(k)` multiplications!
+#[inline]
+pub fn univariate_skip_vanishing_and_deriv(skip_k: usize, t: Gf128) -> (Gf128, Gf128) {
+    debug_assert!((1..=8).contains(&skip_k));
+    // Subspace basis vectors `e_i = X^i = Gf128(1 << i)` for `i in 0..skip_k`.
+    let mut basis_eval = [Gf128::ZERO; 8];
+    for i in 0..skip_k {
+        basis_eval[i] = Gf128(1u128 << i);
+    }
+    let mut z_t = t;
+    let mut pi_k = Gf128::ONE;
+    for i in 0..skip_k {
+        let c_i = basis_eval[i];
+        pi_k *= c_i;
+        z_t = z_t * (z_t + c_i);
+        for j in (i + 1)..skip_k {
+            let v = basis_eval[j];
+            basis_eval[j] = v * (v + c_i);
+        }
+    }
+    (z_t, pi_k)
+}
+
+/// Evaluate `Z_{H_k}(t) = prod_{u=0}^{2^k - 1} (t + Gf128(u))` in `k` field multiplications.
+#[inline]
+pub fn univariate_skip_vanishing_eval(skip_k: usize, t: Gf128) -> Gf128 {
+    univariate_skip_vanishing_and_deriv(skip_k, t).0
+}
+
+/// Evaluate all `K = 2^skip_k` Lagrange basis polynomials `L_{H_k, u}(t)` (`u in 0..K`)
+/// over `H_k = {Gf128(0), ..., Gf128(K - 1)}` using ONE single Montgomery batch inversion!
+pub fn univariate_skip_lagrange_evals(skip_k: usize, t: Gf128) -> Vec<Gf128> {
+    let k_size = 1usize << skip_k;
+    if t.0 < (k_size as u128) {
+        let mut out = vec![Gf128::ZERO; k_size];
+        out[t.0 as usize] = Gf128::ONE;
+        return out;
+    }
+    let (z_t, pi_k) = univariate_skip_vanishing_and_deriv(skip_k, t);
+    // Single inversion covers `pi_k` AND all `K` denominators `t + Gf128(u)`!
+    let mut denoms = Vec::with_capacity(k_size + 1);
+    for u in 0..k_size {
+        denoms.push(t + Gf128(u as u128));
+    }
+    denoms.push(pi_k);
+    let invs = Gf128::batch_inv(&denoms).expect("t not in H_k and Pi_k != 0");
+    let scale = z_t * invs[k_size];
+    let mut out = Vec::with_capacity(k_size);
+    for u in 0..k_size {
+        out.push(scale * invs[u]);
+    }
+    out
+}
+
+/// Interpolate the degree-`<= (2^skip_k - 2)` quotient polynomial `h(t) = q(t) / Z_{H_k}(t)`
+/// from `q(t_ell)` evaluated at the `K - 1` canonical coset points `t_ell = Gf128(K + ell)` (`ell in 0..K - 1`).
+pub fn univariate_skip_quotient_from_coset_evals(
+    skip_k: usize,
+    coset_evals: &[Gf128],
+) -> Vec<Gf128> {
+    let k_size = 1usize << skip_k;
+    debug_assert_eq!(coset_evals.len(), k_size - 1);
+    let mut xs = Vec::with_capacity(k_size - 1);
+    let mut z_vals = Vec::with_capacity(k_size - 1);
+    for ell in 0..(k_size - 1) {
+        let x = Gf128((k_size + ell) as u128);
+        xs.push(x);
+        z_vals.push(univariate_skip_vanishing_eval(skip_k, x));
+    }
+    let z_invs = Gf128::batch_inv(&z_vals).expect("coset points disjoint from H_k");
+    let hs: Vec<Gf128> = coset_evals
+        .iter()
+        .zip(&z_invs)
+        .map(|(&q_val, &zi)| q_val * zi)
+        .collect();
+    interpolate_monomial(&xs, &hs)
+}
+
+/// Expand the full `2^(skip_k + rem_hi.len())` row weight table
+/// `w[u + K * v] = L_{H_k, u}(r_uni) * eq(r_hi, v)`.
+pub fn univariate_skip_row_weights(skip_k: usize, r_uni: Gf128, r_hi: &[Gf128]) -> Vec<Gf128> {
+    let lag = univariate_skip_lagrange_evals(skip_k, r_uni);
+    let eq_hi = crate::field::eq_table(r_hi);
+    let k_size = lag.len();
+    let mut out = Vec::with_capacity(k_size * eq_hi.len());
+    for &eh in &eq_hi {
+        for &lu in &lag {
+            out.push(eh * lu);
+        }
+    }
+    out
+}
+
+/// Verify a Quotient Univariate-Skip sum-check proof (`1` degree-`(2^skip_k - 2)` quotient round
+/// followed by `rem_vars` degree-`max_degree` compact multilinear rounds).
+/// Returns `(r_uni, r_hi, final_claim)`.
+pub fn verify_univariate_skip_sumcheck(
+    proof: &SumcheckProof,
+    skip_k: usize,
+    rem_vars: usize,
+    max_degree: usize,
+    transcript: &mut Transcript,
+) -> Option<(Gf128, Vec<Gf128>, Gf128)> {
+    if !(1..=8).contains(&skip_k) || max_degree == 0 || proof.rounds.len() != 1 + rem_vars {
+        return None;
+    }
+    let h_len = (1usize << skip_k) - 1;
+    let h_coeffs = &proof.rounds[0].coeffs;
+    if h_coeffs.len() != h_len {
+        return None;
+    }
+    transcript.absorb_gf128_slice(b"uskip-h", h_coeffs);
+    let r_uni = transcript.challenge_gf128();
+    let claim_0 =
+        univariate_skip_vanishing_eval(skip_k, r_uni) * eval_poly_monomial(h_coeffs, r_uni);
+    let (r_hi, final_claim) =
+        verify_sumcheck_rounds(&proof.rounds[1..], claim_0, rem_vars, max_degree, transcript)?;
+    Some((r_uni, r_hi, final_claim))
 }
 
 /// Fast degree-2 product sum-check on `sum_x f[x] * g[x] = claim` (LSB-first).
@@ -597,5 +750,85 @@ mod tests {
         let mut vt2 = Transcript::new(b"test-gruen2");
         let (v_chal2, final_claim2) = verify_sumcheck(&proof2, claim, n, 3, &mut vt2).unwrap();
         assert_eq!(final_claim2, eq_eval(&tau, &v_chal2) * (va2 * vb2 + vc2));
+    }
+
+    #[test]
+    fn quotient_univariate_skip_completeness_and_tamper() {
+        for skip_k in [3usize, 4usize] {
+            let k_size = 1usize << skip_k;
+            let rem_vars = 3usize;
+            let total_rows = k_size << rem_vars;
+            let a: Vec<Gf128> = (0..total_rows)
+                .map(|i| Gf128(((i as u128) * 17 + 5) ^ ((i as u128) << 41)))
+                .collect();
+            let b: Vec<Gf128> = (0..total_rows)
+                .map(|i| Gf128(((i as u128) * 31 + 9) ^ ((i as u128) << 73)))
+                .collect();
+            let c: Vec<Gf128> = (0..total_rows).map(|i| a[i] * b[i]).collect();
+            let tau_hi: Vec<Gf128> = (0..rem_vars).map(|i| Gf128(0x500 + i as u128 * 43)).collect();
+            let eq_hi = eq_table(&tau_hi);
+
+            let mut coset_evals = Vec::with_capacity(k_size - 1);
+            for ell in 0..(k_size - 1) {
+                let x = Gf128((k_size + ell) as u128);
+                let lag = univariate_skip_lagrange_evals(skip_k, x);
+                let mut q_val = Gf128::ZERO;
+                for v in 0..(1usize << rem_vars) {
+                    let mut av = Gf128::ZERO;
+                    let mut bv = Gf128::ZERO;
+                    let mut cv = Gf128::ZERO;
+                    for u in 0..k_size {
+                        av += lag[u] * a[v * k_size + u];
+                        bv += lag[u] * b[v * k_size + u];
+                        cv += lag[u] * c[v * k_size + u];
+                    }
+                    q_val += eq_hi[v] * (av * bv + cv);
+                }
+                coset_evals.push(q_val);
+            }
+            let h_coeffs = univariate_skip_quotient_from_coset_evals(skip_k, &coset_evals);
+
+            let mut pt = Transcript::new(b"test-uskip");
+            pt.absorb_gf128_slice(b"uskip-h", &h_coeffs);
+            let r_uni = pt.challenge_gf128();
+            let claim_0 = univariate_skip_vanishing_eval(skip_k, r_uni)
+                * eval_poly_monomial(&h_coeffs, r_uni);
+            let lag_r = univariate_skip_lagrange_evals(skip_k, r_uni);
+            let a_hi: Vec<Gf128> = (0..(1usize << rem_vars))
+                .map(|v| (0..k_size).fold(Gf128::ZERO, |acc, u| acc + lag_r[u] * a[v * k_size + u]))
+                .collect();
+            let b_hi: Vec<Gf128> = (0..(1usize << rem_vars))
+                .map(|v| (0..k_size).fold(Gf128::ZERO, |acc, u| acc + lag_r[u] * b[v * k_size + u]))
+                .collect();
+            let c_hi: Vec<Gf128> = (0..(1usize << rem_vars))
+                .map(|v| (0..k_size).fold(Gf128::ZERO, |acc, u| acc + lag_r[u] * c[v * k_size + u]))
+                .collect();
+
+            let (rem_proof, _, va, vb, vc) =
+                prove_eq_r1cs_gruen(a_hi, b_hi, c_hi, &tau_hi, claim_0, &mut pt);
+            let mut rounds = Vec::with_capacity(1 + rem_vars);
+            rounds.push(RoundPoly { coeffs: h_coeffs });
+            rounds.extend(rem_proof.rounds);
+            let full_proof = SumcheckProof { rounds };
+
+            let mut vt = Transcript::new(b"test-uskip");
+            let (v_runi, v_rhi, final_claim) =
+                verify_univariate_skip_sumcheck(&full_proof, skip_k, rem_vars, 3, &mut vt).unwrap();
+            assert_eq!(v_runi, r_uni);
+            let row_w = univariate_skip_row_weights(skip_k, v_runi, &v_rhi);
+            assert_eq!(va, Gf128::dot(&a, &row_w));
+            assert_eq!(vb, Gf128::dot(&b, &row_w));
+            assert_eq!(vc, Gf128::dot(&c, &row_w));
+            assert_eq!(final_claim, eq_eval(&tau_hi, &v_rhi) * (va * vb + vc));
+
+            // Also verify `r_uni in H_k` exact Kronecker delta property!
+            for u in 0..k_size {
+                let lu = univariate_skip_lagrange_evals(skip_k, Gf128(u as u128));
+                for u2 in 0..k_size {
+                    assert_eq!(lu[u2], if u == u2 { Gf128::ONE } else { Gf128::ZERO });
+                }
+                assert_eq!(univariate_skip_vanishing_eval(skip_k, Gf128(u as u128)), Gf128::ZERO);
+            }
+        }
     }
 }

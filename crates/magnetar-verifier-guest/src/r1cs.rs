@@ -143,24 +143,14 @@ fn gf128_mul_x(v: GuestGf128) -> GuestGf128 {
 }
 
 impl R1csCombAccum {
-    pub(crate) fn new(
+    pub(crate) fn new_with_weights(
         out_len: usize,
         col_const_one: usize,
-        r_row_1: &[GuestGf128],
-        r_row_2: &[GuestGf128],
+        eq_r1: Vec<GuestGf128>,
+        eq_r2: Vec<GuestGf128>,
         alpha: [GuestGf128; 5],
         gamma: GuestGf128,
     ) -> Self {
-        let eq_r1 = if r_row_1.is_empty() {
-            Vec::new()
-        } else {
-            eq_table(r_row_1)
-        };
-        let eq_r2 = if r_row_2.is_empty() {
-            Vec::new()
-        } else {
-            eq_table(r_row_2)
-        };
         let (a1_acc, b1_acc, c1_acc) = if eq_r1.is_empty() {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -188,6 +178,27 @@ impl R1csCombAccum {
             b1_const: GuestGf128::ZERO,
             c1_const: GuestGf128::ZERO,
         }
+    }
+
+    pub(crate) fn new(
+        out_len: usize,
+        col_const_one: usize,
+        r_row_1: &[GuestGf128],
+        r_row_2: &[GuestGf128],
+        alpha: [GuestGf128; 5],
+        gamma: GuestGf128,
+    ) -> Self {
+        let eq_r1 = if r_row_1.is_empty() {
+            Vec::new()
+        } else {
+            eq_table(r_row_1)
+        };
+        let eq_r2 = if r_row_2.is_empty() {
+            Vec::new()
+        } else {
+            eq_table(r_row_2)
+        };
+        Self::new_with_weights(out_len, col_const_one, eq_r1, eq_r2, alpha, gamma)
     }
 
     #[inline(never)]
@@ -509,10 +520,33 @@ pub fn eval_dual_cpu_matrices(
     r_row_2: &[GuestGf128],
     alpha: &[GuestGf128; 5],
     gamma: GuestGf128,
+    with_bus_aux: bool,
+) -> (Vec<GuestGf128>, GuestGf128) {
+    let acc = R1csCombAccum::new(2048, COL_CONST_ONE, r_row_1, r_row_2, *alpha, gamma);
+    eval_dual_cpu_matrices_acc(rom_base, ram_base, acc, with_bus_aux)
+}
+
+#[inline(never)]
+pub fn eval_dual_cpu_matrices_with_weights(
+    rom_base: u64,
+    ram_base: u64,
+    eq_r1: Vec<GuestGf128>,
+    eq_r2: Vec<GuestGf128>,
+    alpha: &[GuestGf128; 5],
+    gamma: GuestGf128,
+    with_bus_aux: bool,
+) -> (Vec<GuestGf128>, GuestGf128) {
+    let acc = R1csCombAccum::new_with_weights(2048, COL_CONST_ONE, eq_r1, eq_r2, *alpha, gamma);
+    eval_dual_cpu_matrices_acc(rom_base, ram_base, acc, with_bus_aux)
+}
+
+#[inline(never)]
+fn eval_dual_cpu_matrices_acc(
+    rom_base: u64,
+    ram_base: u64,
+    mut acc: R1csCombAccum,
     _with_bus_aux: bool,
 ) -> (Vec<GuestGf128>, GuestGf128) {
-    let out_len = 2048usize;
-    let mut acc = R1csCombAccum::new(out_len, COL_CONST_ONE, r_row_1, r_row_2, *alpha, gamma);
 
     // s1 (128 rows)
     for i in 0..64 {

@@ -16,10 +16,15 @@ Formalizes and proves:
 2. **Merkle Commitment Domain Separation & Path Binding (`merkle.rs`)**:
    - `SHA256_LEAF_IV ≠ SHA256_NODE_IV` domain separation,
    - Completeness and collision-resistant binding of Merkle path openings (`merklePath_binding`).
-3. **Characteristic-2 Compact `RoundPoly` Sumcheck & Constructive Root Bounds (`sumcheck.rs`)**:
+3. **Characteristic-2 Compact `RoundPoly` Sumcheck, Quotient Univariate Skip, & Arbitrary-Degree Schwartz–Zippel Bounds (`sumcheck.rs`, `virtual_spartan.rs`)**:
    - Exact identity `p(0) ⊕ p(1) = claim` for omitted-`c_1` compact `RoundPoly`,
    - Constructive Schwartz–Zippel root bounds over `Gf128` for degree 1 (`≤ 1` root),
-     degree 2 (`≤ 2` roots), and degree 3 (`≤ 3` roots) using `FieldIrred`.
+     degree 2 (`≤ 2` roots), degree 3 (`≤ 3` roots), AND arbitrary degree `d` (`evalUnivar_allZero_of_nodup_roots`,
+     covering Frobenius degree 4, `AddrVirt` degree `≤ 9`, and Univariate-Skip degrees `14` and `30`) using `FieldIrred`,
+   - Quotient Univariate Skip (`s1` `k_1 = 4`, `s2` `k_2 = 3`): exact equivalence between the `O(k)` linearized
+     `F_2`-subspace recursion `univariateSkipVanish k t` and the domain product `∏_{u < 2^k} (t ⊕ u)`, exact
+     zero-on-domain guarantee (`q(u) = Z_{H_k}(u) * h(u) = 0` for all `u < 2^k`), and ZK quotient blinding
+     completeness & two-sided `Gf128^(2^k - 1)` HVZK bijection (`zkUnivariateSkip_hvzk_bijection`).
 4. **Ligerito Query + 22-Bit PoW Classical & Grover Post-Quantum Soundness (`ligerito.rs`)**:
    - `(9/16)^145 * 2^(-22) < 2^(-142)` (`> 142`-bit classical query+PoW soundness),
    - `(9/16)^145 * 2^(-11) < 2^(-131) ≤ 2^(-128)` (`> 131`-bit strict Grover PQ soundness).
@@ -847,5 +852,324 @@ theorem two_openings_expose_secret {secret u_m z1 z2 : Gf128} (hne : z1 ≠ z2) 
   rw [hrec]
   dsimp only [m1]
   rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+
+/-! ## 6. Arbitrary-Degree Constructive Schwartz–Zippel & Quotient Univariate Skip (`sumcheck.rs`, `virtual_spartan.rs`) -/
+
+/-- Exact synthetic division of `evalUnivar coeffs t` by `(t ⊕ r)` over `Gf128`. -/
+def polyQuot (r : Gf128) : List Gf128 → List Gf128
+  | [] => []
+  | [_] => []
+  | _ :: c1 :: cs => evalUnivar (c1 :: cs) r :: polyQuot r (c1 :: cs)
+
+theorem polyQuot_length (r : Gf128) : ∀ (c : Gf128) (cs : List Gf128),
+    (polyQuot r (c :: cs)).length = cs.length
+  | _, [] => rfl
+  | _, c1 :: cs => by
+    change (evalUnivar (c1 :: cs) r :: polyQuot r (c1 :: cs)).length = (c1 :: cs).length
+    simp only [List.length_cons]
+    rw [polyQuot_length r c1 cs]
+
+/-- **Polynomial Remainder / Factor Identity over `Gf128`**:
+    For ANY polynomial `coeffs` and ANY `t, r : Gf128`,
+    `evalUnivar coeffs t ⊕ evalUnivar coeffs r = (t ⊕ r) * evalUnivar (polyQuot r coeffs) t`! -/
+theorem evalUnivar_xor_eq_mul_polyQuot (r : Gf128) :
+    ∀ (coeffs : List Gf128) (t : Gf128),
+      evalUnivar coeffs t ^^^ evalUnivar coeffs r =
+        gfMul (t ^^^ r) (evalUnivar (polyQuot r coeffs) t)
+  | [], t => by
+    dsimp only [evalUnivar, polyQuot]
+    rw [BitVec.xor_self, gfMul_zero_right]
+  | [c0], t => by
+    dsimp only [evalUnivar, polyQuot]
+    rw [gfMul_zero_right, gfMul_zero_right, BitVec.xor_zero, BitVec.xor_self, gfMul_zero_right]
+  | c :: c1 :: cs, t => by
+    let tail := c1 :: cs
+    have hq_def : polyQuot r (c :: tail) = evalUnivar tail r :: polyQuot r tail := rfl
+    rw [hq_def]
+    change (c ^^^ gfMul t (evalUnivar tail t)) ^^^ (c ^^^ gfMul r (evalUnivar tail r)) =
+      gfMul (t ^^^ r) (evalUnivar tail r ^^^ gfMul t (evalUnivar (polyQuot r tail) t))
+    have ih := evalUnivar_xor_eq_mul_polyQuot r tail t
+    have hcancel_c :
+        (c ^^^ gfMul t (evalUnivar tail t)) ^^^ (c ^^^ gfMul r (evalUnivar tail r)) =
+        gfMul t (evalUnivar tail t) ^^^ gfMul r (evalUnivar tail r) := by
+      apply BitVec.eq_of_getLsbD_eq; intro i _; simp only [BitVec.getLsbD_xor]
+      cases c.getLsbD i <;> cases (gfMul t (evalUnivar tail t)).getLsbD i <;>
+        cases (gfMul r (evalUnivar tail r)).getLsbD i <;> rfl
+    rw [hcancel_c]
+    rw [gfMul_xor_right, ← gfMul_assoc (t ^^^ r) t (evalUnivar (polyQuot r tail) t),
+        gfMul_comm (t ^^^ r) t, gfMul_assoc t (t ^^^ r) (evalUnivar (polyQuot r tail) t),
+        ← ih, gfMul_xor_left, gfMul_xor_right]
+    apply BitVec.eq_of_getLsbD_eq; intro i _; simp only [BitVec.getLsbD_xor]
+    cases (gfMul t (evalUnivar tail t)).getLsbD i <;>
+      cases (gfMul t (evalUnivar tail r)).getLsbD i <;>
+      cases (gfMul r (evalUnivar tail r)).getLsbD i <;> rfl
+
+/-- **Arbitrary-Degree Constructive Schwartz–Zippel Theorem over `Gf128`**:
+    Any polynomial `coeffs` (`deg < coeffs.length`) vanishing on `roots.length = coeffs.length`
+    pairwise-distinct points in `Gf128` has ALL coefficients identically `0#128`!
+    Covers Univariate-Skip degree `30` (`k_1 = 4`) & degree `14` (`k_2 = 3`), Frobenius degree `4`,
+    and `AddrVirt` degree `d + 1 ≤ 9`. -/
+theorem evalUnivar_allZero_of_nodup_roots :
+    ∀ (coeffs roots : List Gf128),
+      roots.Nodup →
+      roots.length = coeffs.length →
+      (∀ r ∈ roots, evalUnivar coeffs r = 0#128) →
+      ∀ c ∈ coeffs, c = 0#128
+  | [], [], _, _, _, _, hc => nomatch hc
+  | [], _ :: _, _, hlen, _, _, _ => by simp at hlen
+  | _ :: _, [], _, hlen, _, _, _ => by simp at hlen
+  | c0 :: cs, r0 :: rs, hnodup, hlen, hroots, c, hc => by
+    rcases List.nodup_cons.mp hnodup with ⟨hr0_not_mem, hrs_nodup⟩
+    have hr0_zero : evalUnivar (c0 :: cs) r0 = 0#128 := hroots r0 List.mem_cons_self
+    have hq_roots : ∀ r ∈ rs, evalUnivar (polyQuot r0 (c0 :: cs)) r = 0#128 := by
+      intro r hr_mem
+      have hr_ne : r ≠ r0 := fun heq => hr0_not_mem (heq ▸ hr_mem)
+      have hfac := evalUnivar_xor_eq_mul_polyQuot r0 (c0 :: cs) r
+      rw [hroots r (List.mem_cons_of_mem _ hr_mem), hr0_zero, BitVec.xor_self] at hfac
+      have hdiff_ne : r ^^^ r0 ≠ 0#128 := fun hz => hr_ne ((xor_eq_zero_iff_eq r r0).mp hz)
+      cases (gfMul_eq_zero_iff _ _).mp hfac.symm with
+      | inl h => exact absurd h hdiff_ne
+      | inr h => exact h
+    have hq_len : rs.length = (polyQuot r0 (c0 :: cs)).length := by
+      rw [polyQuot_length]; exact Nat.succ.inj hlen
+    have hq_allZero := evalUnivar_allZero_of_nodup_roots
+      (polyQuot r0 (c0 :: cs)) rs hrs_nodup hq_len hq_roots
+    -- Recover `∀ x ∈ cs, x = 0#128` from `polyQuot r0 (c0 :: cs)` being all-zero!
+    have hcs_zero : ∀ (sub : List Gf128) (a : Gf128),
+        (∀ q ∈ polyQuot r0 (a :: sub), q = 0#128) → ∀ x ∈ sub, x = 0#128 := by
+      intro sub
+      induction sub with
+      | nil => intro _ _ _ hx; nomatch hx
+      | cons b rest ih =>
+        intro a hqa x hx
+        have hq_cons : polyQuot r0 (a :: b :: rest) = evalUnivar (b :: rest) r0 :: polyQuot r0 (b :: rest) := rfl
+        rw [hq_cons] at hqa
+        have hev_b : evalUnivar (b :: rest) r0 = 0#128 := hqa _ List.mem_cons_self
+        have hrest_zero : ∀ y ∈ rest, y = 0#128 :=
+          ih b (fun q hq => hqa q (List.mem_cons_of_mem _ hq))
+        have hev_rest_zero : ∀ l : List Gf128, (∀ y ∈ l, y = 0#128) → evalUnivar l r0 = 0#128 := by
+          intro l hl; induction l with
+          | nil => rfl
+          | cons u us ihu =>
+            dsimp only [evalUnivar]
+            rw [hl u List.mem_cons_self, ihu (fun y hy => hl y (List.mem_cons_of_mem _ hy)),
+                gfMul_zero_right, BitVec.xor_zero]
+        dsimp only [evalUnivar] at hev_b
+        rw [hev_rest_zero rest hrest_zero, gfMul_zero_right, BitVec.xor_zero] at hev_b
+        rcases List.mem_cons.mp hx with rfl | hmem
+        · exact hev_b
+        · exact hrest_zero x hmem
+    have hcs_all : ∀ x ∈ cs, x = 0#128 := hcs_zero cs c0 hq_allZero
+    have hev_cs_zero : evalUnivar cs r0 = 0#128 := by
+      clear hr0_zero hq_allZero hcs_zero hq_roots hroots hlen hnodup hr0_not_mem hrs_nodup hq_len hc
+      induction cs with
+      | nil => rfl
+      | cons u us ihu =>
+        dsimp only [evalUnivar]
+        rw [hcs_all u List.mem_cons_self,
+            ihu (fun y hy => hcs_all y (List.mem_cons_of_mem _ hy)),
+            gfMul_zero_right, BitVec.xor_zero]
+    have hc0_zero : c0 = 0#128 := by
+      dsimp only [evalUnivar] at hr0_zero
+      rw [hev_cs_zero, gfMul_zero_right, BitVec.xor_zero] at hr0_zero
+      exact hr0_zero
+    rcases List.mem_cons.mp hc with rfl | hmem
+    · exact hc0_zero
+    · exact hcs_all c hmem
+
+/-- Exact `O(k)` linearized `F_2`-subspace polynomial evaluator (`sumcheck.rs`:
+    `univariate_skip_vanishing_and_deriv` and `magnetar-verifier-guest/src/transcript.rs`). -/
+def subspaceStep (W : Gf128 → Gf128) (b : Gf128) (t : Gf128) : Gf128 :=
+  gfSquare (W t) ^^^ gfMul (W b) (W t)
+
+def univariateSkipVanish : Nat → Gf128 → Gf128
+  | 0, t => t
+  | k + 1, t => subspaceStep (univariateSkipVanish k) (BitVec.ofNat 128 (2 ^ k)) t
+
+/-- Explicit domain vanishing product `∏_{u = 0}^{2^k - 1} (t ⊕ BitVec.ofNat 128 u)`. -/
+def domainVanishProd : Nat → Gf128 → Gf128
+  | 0, t => t
+  | k + 1, t =>
+    gfMul (domainVanishProd k t) (domainVanishProd k (t ^^^ BitVec.ofNat 128 (2 ^ k)))
+
+theorem univariateSkipVanish_linear :
+    ∀ (k : Nat) (x y : Gf128),
+      univariateSkipVanish k (x ^^^ y) =
+        univariateSkipVanish k x ^^^ univariateSkipVanish k y
+  | 0, _, _ => rfl
+  | k + 1, x, y => by
+    dsimp only [univariateSkipVanish, subspaceStep]
+    rw [univariateSkipVanish_linear k x y,
+        gfSquare_xor,
+        gfMul_xor_right]
+    apply BitVec.eq_of_getLsbD_eq; intro i _; simp only [BitVec.getLsbD_xor]
+    cases (gfSquare (univariateSkipVanish k x)).getLsbD i <;>
+      cases (gfSquare (univariateSkipVanish k y)).getLsbD i <;>
+      cases (gfMul (univariateSkipVanish k (BitVec.ofNat 128 (2 ^ k))) (univariateSkipVanish k x)).getLsbD i <;>
+      cases (gfMul (univariateSkipVanish k (BitVec.ofNat 128 (2 ^ k))) (univariateSkipVanish k y)).getLsbD i <;> rfl
+
+/-- **Theorem (`O(k)` Subspace Vanishing Equivalence for ALL `k ∈ ℕ`)**:
+    The `O(k)` linearized recursion `univariateSkipVanish k t` implemented in Rust (`sumcheck.rs`
+    and `#![no_std]` `magnetar-verifier-guest`) equals `domainVanishProd k t` identically! -/
+theorem univariateSkipVanish_eq_domainVanishProd :
+    ∀ (k : Nat) (t : Gf128),
+      univariateSkipVanish k t = domainVanishProd k t
+  | 0, _ => rfl
+  | k + 1, t => by
+    dsimp only [univariateSkipVanish, domainVanishProd, subspaceStep]
+    let b := BitVec.ofNat 128 (2 ^ k)
+    change gfSquare (univariateSkipVanish k t) ^^^
+        gfMul (univariateSkipVanish k b) (univariateSkipVanish k t) =
+      gfMul (domainVanishProd k t) (domainVanishProd k (t ^^^ b))
+    rw [← univariateSkipVanish_eq_domainVanishProd k t,
+        ← univariateSkipVanish_eq_domainVanishProd k (t ^^^ b),
+        univariateSkipVanish_linear k t b,
+        gfMul_xor_right,
+        gfMul_comm (univariateSkipVanish k t) (univariateSkipVanish k b)]
+    rfl
+
+private theorem ofNat_xor_pow2_of_lt {k u : Nat} (_hk : k < 128) (hu : u < 2 ^ k) :
+    (BitVec.ofNat 128 (u + 2 ^ k)) ^^^ (BitVec.ofNat 128 (2 ^ k)) = BitVec.ofNat 128 u := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_ofNat, hi, decide_true, Bool.true_and]
+  have h1 : (2 ^ k).testBit i = decide (k = i) := @Nat.testBit_two_pow k i
+  by_cases hik : i < k
+  · have hne : ¬(k = i) := Ne.symm (Nat.ne_of_lt hik)
+    simp only [h1, hne, decide_false, Bool.xor_false]
+    rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
+    have hdiv : (u + 2 ^ k) / 2 ^ i % 2 = u / 2 ^ i % 2 := by
+      have hdvd : 2 ^ i * 2 ∣ 2 ^ k := by
+        rw [← Nat.pow_succ]; exact Nat.pow_dvd_pow 2 hik
+      rcases hdvd with ⟨m, hm⟩
+      rw [hm, Nat.mul_assoc, Nat.add_mul_div_left _ _ (Nat.two_pow_pos i),
+          Nat.add_mul_mod_self_left]
+    rw [hdiv]
+  · have hge : k ≤ i := Nat.le_of_not_lt hik
+    have hu_bit : u.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hu (Nat.pow_le_pow_right (by omega) hge))
+    rw [hu_bit]
+    by_cases heq : k = i
+    · subst heq
+      simp only [h1, decide_true, Bool.xor_true]
+      have hdiv : (u + 2 ^ k) / 2 ^ k = 1 := by
+        rw [Nat.add_div_right u (Nat.two_pow_pos k),
+            Nat.div_eq_of_lt hu]
+      rw [Nat.testBit_eq_decide_div_mod_eq, hdiv]; rfl
+    · have hgt : k < i := Nat.lt_of_le_of_ne hge heq
+      simp only [h1, heq, decide_false, Bool.xor_false]
+      have hlt2 : u + 2 ^ k < 2 ^ i := by
+        have : 2 ^ (k + 1) ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hgt
+        rw [Nat.pow_succ] at this
+        omega
+      exact Nat.testBit_lt_two_pow hlt2
+
+/-- **Theorem (`univariateSkipVanish` Exact Domain Roots for ALL `k < 128`)**:
+    `univariateSkipVanish k t = 0#128` if and only if `t` lies in the `F_2`-subspace domain
+    `H_k = {BitVec.ofNat 128 u | u < 2^k}`! -/
+theorem univariateSkipVanish_eq_zero_iff :
+    ∀ (k : Nat), k < 128 → ∀ (t : Gf128),
+      univariateSkipVanish k t = 0#128 ↔ ∃ u < 2 ^ k, t = BitVec.ofNat 128 u
+  | 0, _, t => by
+    dsimp only [univariateSkipVanish]
+    constructor
+    · intro ht; exact ⟨0, by decide, ht⟩
+    · rintro ⟨u, hu, ht⟩
+      have h0 : u = 0 := Nat.lt_one_iff.mp hu
+      rw [ht, h0]
+  | k + 1, hk, t => by
+    rw [univariateSkipVanish_eq_domainVanishProd (k + 1) t]
+    dsimp only [domainVanishProd]
+    rw [← univariateSkipVanish_eq_domainVanishProd k t,
+        ← univariateSkipVanish_eq_domainVanishProd k (t ^^^ BitVec.ofNat 128 (2 ^ k)),
+        gfMul_eq_zero_iff,
+        univariateSkipVanish_eq_zero_iff k (by omega) t,
+        univariateSkipVanish_eq_zero_iff k (by omega) (t ^^^ BitVec.ofNat 128 (2 ^ k))]
+    constructor
+    · rintro (⟨u, hu, rfl⟩ | ⟨u, hu, htx⟩)
+      · exact ⟨u, by have := Nat.pow_le_pow_right (n := 2) (by omega) (Nat.le_succ k); omega, rfl⟩
+      · refine ⟨u + 2 ^ k, by rw [Nat.pow_succ]; omega, ?_⟩
+        have h1 := ofNat_xor_pow2_of_lt (by omega : k < 128) hu
+        calc t = (t ^^^ BitVec.ofNat 128 (2 ^ k)) ^^^ BitVec.ofNat 128 (2 ^ k) := by
+              rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+          _ = BitVec.ofNat 128 u ^^^ BitVec.ofNat 128 (2 ^ k) := by rw [htx]
+          _ = BitVec.ofNat 128 (u + 2 ^ k) := by
+              rw [← h1, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+    · rintro ⟨u, hu, rfl⟩
+      by_cases hlt : u < 2 ^ k
+      · exact Or.inl ⟨u, hlt, rfl⟩
+      · right
+        have hge : 2 ^ k ≤ u := Nat.le_of_not_lt hlt
+        let u0 := u - 2 ^ k
+        have hu0 : u0 < 2 ^ k := by rw [Nat.pow_succ] at hu; omega
+        have hsum : u0 + 2 ^ k = u := Nat.sub_add_cancel hge
+        refine ⟨u0, hu0, ?_⟩
+        rw [← hsum]
+        exact ofNat_xor_pow2_of_lt (by omega) hu0
+
+/-- **Theorem (Quotient Univariate-Skip Zero-Check Soundness & Completeness)**:
+    For ANY quotient polynomial `h : List Gf128` (`q(t) := Z_{H_k}(t) * h(t)`),
+    `q(u) = 0#128` holds identically at EVERY point `u ∈ H_k` (`u < 2^k`)! -/
+theorem univariateSkipQuotient_zero_on_domain (k u : Nat) (hk : k < 128) (hu : u < 2 ^ k)
+    (h : List Gf128) :
+    let omega_u := BitVec.ofNat 128 u
+    gfMul (univariateSkipVanish k omega_u) (evalUnivar h omega_u) = 0#128 := by
+  intro omega_u
+  have hz : univariateSkipVanish k omega_u = 0#128 :=
+    (univariateSkipVanish_eq_zero_iff k hk omega_u).mpr ⟨u, hu, rfl⟩
+  rw [hz, gfMul_zero_left]
+
+/-- Pointwise XOR blinding of a quotient coefficient vector `h` by mask `mu`. -/
+def xorPoly : List Gf128 → List Gf128 → List Gf128
+  | [], _ => []
+  | _, [] => []
+  | a :: as, b :: bs => (a ^^^ b) :: xorPoly as bs
+
+theorem evalUnivar_xorPoly :
+    ∀ (h mu : List Gf128) (t : Gf128),
+      h.length = mu.length →
+      evalUnivar (xorPoly h mu) t = evalUnivar h t ^^^ evalUnivar mu t
+  | [], [], _, _ => by simp [xorPoly, evalUnivar]
+  | [], _ :: _, _, hlen => by simp at hlen
+  | _ :: _, [], _, hlen => by simp at hlen
+  | a :: as, b :: bs, t, hlen => by
+    dsimp only [xorPoly, evalUnivar]
+    rw [evalUnivar_xorPoly as bs t (Nat.succ.inj hlen), gfMul_xor_right]
+    apply BitVec.eq_of_getLsbD_eq; intro i _; simp only [BitVec.getLsbD_xor]
+    cases a.getLsbD i <;> cases b.getLsbD i <;>
+      cases (gfMul t (evalUnivar as t)).getLsbD i <;>
+      cases (gfMul t (evalUnivar bs t)).getLsbD i <;> rfl
+
+/-- **Theorem (ZK Quotient Univariate-Skip Completeness & Perfect HVZK Bijection,
+    `zk_sumcheck.rs:blind_univariate_skip_quotient`)**:
+    1. **Two-Sided HVZK Bijection**: For every secret quotient `h`, `mu ↦ xorPoly h mu` is a
+       strict involution (`xorPoly h (xorPoly h v) = v`) on length-`|h|` vectors over `Gf128`,
+       so `sent_h` is uniformly random on `Gf128^(2^k - 1)` and independent of `h`!
+    2. **Linear Claim Completeness**: At any challenge `r_uni`, combining the public offset
+       `Z_{H_k}(r_uni) * sent_h(r_uni)` with the committed mask linear combination
+       `Z_{H_k}(r_uni) * mu(r_uni)` reconstructs the exact unblinded claim
+       `Z_{H_k}(r_uni) * h(r_uni)`! -/
+theorem zkUnivariateSkip_hvzk_and_completeness :
+    ∀ (k : Nat) (h v : List Gf128) (r_uni : Gf128),
+      h.length = v.length →
+      xorPoly h (xorPoly h v) = v ∧
+      (gfMul (univariateSkipVanish k r_uni) (evalUnivar (xorPoly h v) r_uni) ^^^
+       gfMul (univariateSkipVanish k r_uni) (evalUnivar v r_uni) =
+       gfMul (univariateSkipVanish k r_uni) (evalUnivar h r_uni)) := by
+  intro k h v r_uni hlen
+  have hinv : ∀ (l1 l2 : List Gf128), l1.length = l2.length → xorPoly l1 (xorPoly l1 l2) = l2 := by
+    intro l1; induction l1 with
+    | nil =>
+      intro l2 hl; cases l2 with
+      | nil => rfl
+      | cons _ _ => simp at hl
+    | cons a as ih =>
+      intro l2 hl; cases l2 with
+      | nil => simp at hl
+      | cons b bs =>
+        dsimp only [xorPoly]
+        rw [← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor, ih bs (Nat.succ.inj hl)]
+  refine ⟨hinv h v hlen, ?_⟩
+  rw [evalUnivar_xorPoly h v r_uni hlen, gfMul_xor_right,
+      BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
 
 end MagnetarFormal.PcsZk

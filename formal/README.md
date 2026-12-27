@@ -1,0 +1,83 @@
+# `formal/` — Pure Lean 4 Formal Verification Suite (`MagnetarFormal`)
+
+This directory contains a self-contained **Lean 4 (`v4.32.0`)** formal verification package (`MagnetarFormal`) for `MagnetarVM`'s production prover (`crates/magnetar-fast`) and `#![no_std]` bare-metal RISC-V recursion verifier (`crates/magnetar-verifier-guest`).
+
+## Trust & Hygiene Guarantees
+
+- **Zero External Dependencies**: Pure Lean 4 standard library (`leanprover/lean4:v4.32.0`), no Mathlib or third-party packages required.
+- **Zero `sorry` / Zero Custom `axiom`s / Zero `native_decide`**: Enforced at compile time by [`AxiomCheck.lean`](./MagnetarFormal/AxiomCheck.lean) (`#print axioms` on every flagship theorem confirms dependence exclusively on Lean's standard kernel axioms `propext`, `Classical.choice`, and `Quot.sound`, with zero `sorryAx` and zero `Lean.ofReduceBool`).
+- **Rust ↔ Lean Differential Parity**: [`Main.lean`](./Main.lean) compiles to `./.lake/build/bin/magnetar_check`, whose exact outputs (`GF(2^128)` Karatsuba/Fixed NEON multiplication, squaring, Itoh–Tsujii inversion, Frobenius `BinaryShout` challenges, additive NTT subspace twiddles, `ZkSmallVectorPcs` matrix dimensions, and RV64M signed division overflow/div-by-zero edge cases) are cross-checked bit-for-bit by [`crates/magnetar-fast/tests/lean_formal_parity.rs`](../crates/magnetar-fast/tests/lean_formal_parity.rs).
+
+---
+
+## Quick Start
+
+```bash
+cd formal
+lake build MagnetarFormal magnetar_check
+./.lake/build/bin/magnetar_check
+
+# Run the Rust <-> Lean 4 differential parity & security regression suite:
+cd ..
+cargo test --release -p magnetar-fast --test lean_formal_parity
+```
+
+---
+
+## Coverage Matrix: Completeness, Knowledge Soundness, and Perfect HVZK
+
+Unlike high-level paper idealizations, `MagnetarFormal` directly models the concrete bit-level optimizations, compact polynomial encodings, and zero-knowledge blinding relations implemented in Rust across all three cryptographic properties:
+
+### 1. Completeness (Honest Prover Acceptance & Exact Algebraic Equivalence)
+
+| Protocol / Optimization | Theorem(s) | File | What Is Proven |
+| :--- | :--- | :--- | :--- |
+| **Hardware SIMD `GF(2^128)` Kernels** | `mulKaratsubaNeon_eq_gfMul`, `mulFixedNeon_eq_gfMul`, `squareFast_eq_gfSquare`, `gfMul_gfInv` | [`Field.lean`](./MagnetarFormal/Field.lean), [`FieldIrred.lean`](./MagnetarFormal/FieldIrred.lean) | ARM64 NEON / x86 `PCLMULQDQ` 2-`pmull` reduction, 10-instruction `FixedGf128`, byte-table squaring, and 12-mul Itoh–Tsujii inversion match mathematical $\mathbb{F}_2[X]/(X^{128}+X^7+X^2+X+1)$ arithmetic bit-for-bit. |
+| **128-Bit Subcube Packing & Additive NTT** | `unpack_packBits128`, `pack_unpackBits128`, `nttButterfly_left_inv` | [`Ntt.lean`](./MagnetarFormal/Ntt.lean) | Exact invertibility of `MosaicPCS` 128-bit word packing and in-place additive Reed–Solomon NTT butterflies. |
+| **Diamond–Posen Ring Switching** | `ringSwitch_hypercube_sum_identity`, `recompose128_partials_eq_vg` | [`RingSwitch.lean`](./MagnetarFormal/RingSwitch.lean) | Honest partial bit-plane evaluations `rs_partials[0..128]` recompose to $v_G$ and satisfy the transposed packed-field sum-check target. |
+| **Compact `RoundPoly` & `Char2MaskPoly`** | `roundPoly_eval0_xor_eval1_eq_claim`, `char2MaskPoly_total_sum` | [`PcsZk.lean`](./MagnetarFormal/PcsZk.lean) | Omitting $c_1$ via $c_1 = \text{claim} \oplus \sum_{k \ge 2} c_k$ satisfies $p(0) \oplus p(1) = \text{claim}$ unconditionally; `Char2MaskPoly::total_sum()` equals the exact $2^n$-point hypercube sum. |
+| **Quotient Univariate Skip (`s1` $k_1=4$, `s2` $k_2=3$)** | `univariateSkipVanish_eq_domainVanishProd`, `univariateSkipQuotient_zero_on_domain`, `zkUnivariateSkip_hvzk_and_completeness` | [`PcsZk.lean`](./MagnetarFormal/PcsZk.lean) | The $O(k)$ linearized $\mathbb{F}_2$-subspace recursion $W_{i+1}(t) = W_i(t)^2 \oplus W_i(\delta_i) W_i(t)$ in `sumcheck.rs` and `#![no_std]` `magnetar-verifier-guest` equals $\prod_{u < 2^k}(t \oplus \omega_u)$ for all $k \in \mathbb{N}$; $q(\omega_u) = Z_{H_k}(\omega_u) h(\omega_u) = 0$ on all $u \in H_k$; ZK quotient blinding $\tilde{h} = h \oplus \mu$ reconstructs the exact unblinded claim $Z_{H_k}(r_{\text{uni}}) h(r_{\text{uni}})$. |
+| **ZK Beaver Product & Delta-Link** | `blindedProduct_completeness`, `committedZk_deltaLink_privacy_and_binding` | [`PcsZk.lean`](./MagnetarFormal/PcsZk.lean), [`Continuation.lean`](./MagnetarFormal/Continuation.lean) | Honest witnesses `a * b + c = target` and adjacent continuation register commitments satisfy all `ZkSmallVectorPcs` linear claims for every verifier challenge. |
+| **Dual SIMD R1CS, Twist, Shout & Continuations** | `s1Row_iff_gf128_r1cs` (`.mp`), `sha256_csa32_mod_exact`, `binaryShout_cubic_one_hot_iff` (`.mpr`), `binaryTwist_unroll_and_raw`, `memCont_causal_chain_exact` | [`Coprocessor.lean`](./MagnetarFormal/Coprocessor.lean), [`CpuMemBus.lean`](./MagnetarFormal/CpuMemBus.lean), [`Continuation.lean`](./MagnetarFormal/Continuation.lean) | Honest $\mathbb{F}_2$ witness rows, 32-bit carry-save adders, one-hot lookup digits, incremental read/write memory traces, and multi-segment memory histories satisfy all algebraic constraints. |
+
+> **Scope Note on Witness Generation**: Algebraic protocol completeness (`honest witness => constraints & verifier equations hold`) is machine-checked in Lean 4 above; deterministic Imperative Rust trace execution (`execute_compact_sparse` -> `prove_magnetar[_zk]` -> `verify_magnetar[_zk]`) is verified end-to-end across all RV64IMAC + 11 coprocessor + recursion test suites (`cargo test --workspace`).
+
+---
+
+### 2. Knowledge Soundness (Classical `> 142`-Bit & Strict Grover Post-Quantum `≥ 128`-Bit)
+
+| Layer | Theorem(s) | File | Soundness Guarantee |
+| :--- | :--- | :--- | :--- |
+| **Layer 1 (`GF(2^128)` Field)** | `polyP_isIrred`, `gfMul_eq_zero_iff` | [`FieldIrred.lean`](./MagnetarFormal/FieldIrred.lean) | $P(X) = X^{128} + X^7 + X^2 + X + 1$ is irreducible over $\mathbb{F}_2$ (`gcd(X^{2^{64}} + X, P) = 1`, $X^{2^{128}} \equiv X \pmod P$); zero-divisor freedom guarantees exact Schwartz–Zippel root bounds. |
+| **Layer 2 (Coprocessor & RV64M)** | `s1Row_iff_gf128_r1cs`, `col_const_one_split_sound`, `kronecker8x16_s2_sound`, `m31_canonical_lt_prime`, `muldiv_b_is_zero_unique`, `muldiv_div_by_zero_scratch_independent` | [`Coprocessor.lean`](./MagnetarFormal/Coprocessor.lean) | $\mathbb{F}_2$ bit-constraints lift without false roots into $\mathbb{F}_{2^{128}}$; Mersenne-31 outputs exclude $2^{31}-1$ (`all_ones == 0`); RV64M division by zero & `-2^{63} / -1` overflow cannot be forged via unconstrained quotient/remainder scratch wires. |
+| **Layer 3 (Transcript, Merkle, Sum-Check, Univariate Skip & Ligerito)** | `encodeTranscript_injective`, `merklePath_binding`, `evalUnivar_allZero_of_nodup_roots`, `univariateSkipVanish_eq_zero_iff`, `ligerito_classical_142bit_soundness`, `ligerito_grover_pq_128bit_soundness`, `blindedProduct_soundness_at_most_one_challenge` | [`PcsZk.lean`](./MagnetarFormal/PcsZk.lean) | Prefix-free Fiat–Shamir transcript framing prevents collision/boundary-shift attacks; constructive arbitrary-degree Schwartz–Zippel root bound covers every sum-check & Univariate-Skip polynomial (up to degree 30); $(9/16)^{145} \cdot 2^{-22} < 2^{-142}$ classical and $(9/16)^{145} \cdot 2^{-11} < 2^{-131} \le 2^{-128}$ Grover PQ soundness; dishonest Beaver product passes for at most $1 / (2^{128}-1)$ challenges. |
+| **Layer 4 (`BinaryShout`, `BinaryTwist`, CPU & GKR Bus)** | `binaryShout_cubic_one_hot_iff`, `x0_zero_invariant_under_valid_rom`, `gkrTreeProd_nonzero_forces_all_leaves_nonzero` | [`CpuMemBus.lean`](./MagnetarFormal/CpuMemBus.lean) | Cubic Frobenius check $b^3 = b$ + row-sum $1$ over $\{0,1\}^W$ forces exact Hamming-weight-1 one-hotness whenever $2 \nmid (W - 1)$ or per-bit Booleanity holds via `MosaicPCS`; `x0` remains `0`; non-zero char-2 GKR bus root forbids zero leaves. |
+| **Layer 5 (Segmented Continuations)** | `segmented_fixed_end_to_end_soundness` | [`Continuation.lean`](./MagnetarFormal/Continuation.lean) | Enforcing terminal `final_mpc == halt_mpc` + contiguous `next_after_end` PC/register/memory boundary links guarantees full multi-segment execution soundness. |
+
+---
+
+### 3. 120-Bit Perfect Statistical Honest-Verifier Zero-Knowledge (HVZK)
+
+| Mechanism | Theorem(s) | File | Zero-Knowledge Guarantee |
+| :--- | :--- | :--- | :--- |
+| **Masked Sum-Check Rounds (`Char2MaskPoly`)** | `maskScalar_bijection` | [`PcsZk.lean`](./MagnetarFormal/PcsZk.lean) | Every masked round coefficient $w_c \oplus \rho \cdot m_c$ (`ρ ≠ 0`) is an exact two-sided bijection on $\mathbb{F}_{2^{128}}$. |
+| **Blinded Quotient Univariate Skip** | `zkUnivariateSkip_hvzk_and_completeness` | [`PcsZk.lean`](./MagnetarFormal/PcsZk.lean) | Pointwise blinding $\tilde{h}_d = h_d \oplus \mu_d$ (`d = 0..2^k-2`) is an exact involution on $\mathbb{F}_{2^{128}}^{2^k - 1}$, making `sent_h` uniformly random and independent of the witness quotient $h$. |
+| **Non-Linear Wire Products (`BlindedProductProof`)** | `blindedProduct_hvzk_bijection` | [`PcsZk.lean`](./MagnetarFormal/PcsZk.lean) | Two-sided $\mathbb{F}_{2^{128}}^4 \leftrightarrow \mathbb{F}_{2^{128}}^4$ bijection between masks $(m_a, m_b, s_a, m_c)$ and transcript view $(a_{\text{blind}}, b_{\text{blind}}, c_{\text{blind}}, z)$. |
+| **`ZkSmallVectorPcs` & One-Time Mask Guard** | `zkSmallDims_sound`, `two_openings_expose_secret` | [`PcsZk.lean`](./MagnetarFormal/PcsZk.lean) | `ZK_SMALL_BLIND_LEN = 256 > Q = 145` leaves `111` unqueried random elements per column across all `log_m ∈ 9..=22`; proves formally why `assert!(!self.opened)` is mandatory. |
+| **Continuation Boundary Privacy (`CommittedZkProof`)** | `committedZk_deltaLink_privacy_and_binding` | [`Continuation.lean`](./MagnetarFormal/Continuation.lean) | Salted register boundary commitments hide intermediate architectural register states across segment boundaries with an exact one-time-pad bijection. |
+
+---
+
+## Module Layout
+
+- [`MagnetarFormal.lean`](./MagnetarFormal.lean) — Umbrella import for Layers 1–5 and `AxiomCheck`.
+- [`MagnetarFormal/Field.lean`](./MagnetarFormal/Field.lean) — `Gf128` polynomial ring, hardware Karatsuba/Fixed NEON 2-`pmull` kernels, squaring, and Rabin's $X^{2^{64}} + X$ GCD witness.
+- [`MagnetarFormal/FieldIrred.lean`](./MagnetarFormal/FieldIrred.lean) — Irreducibility of $X^{128} + X^7 + X^2 + X + 1$, Itoh–Tsujii field inverse, and `gfMul_eq_zero_iff`.
+- [`MagnetarFormal/Ntt.lean`](./MagnetarFormal/Ntt.lean) — 128-bit subcube packing bijection and additive Reed–Solomon NTT butterfly invertibility.
+- [`MagnetarFormal/RingSwitch.lean`](./MagnetarFormal/RingSwitch.lean) — `[DP24]` Ring-Switching bit-plane recomposition and hypercube sum identity.
+- [`MagnetarFormal/Coprocessor.lean`](./MagnetarFormal/Coprocessor.lean) — Dual-R1CS `s1`/`s2` lifting, `COL_CONST_ONE`, SHA-256 32-bit CSA, M31 canonical guard, and RV64M `MulDiv`.
+- [`MagnetarFormal/PcsZk.lean`](./MagnetarFormal/PcsZk.lean) — Prefix-free Fiat–Shamir `Transcript`, Merkle binding, `RoundPoly`, arbitrary-degree Schwartz–Zippel, **Quotient Univariate Skip**, Ligerito classical & Grover PQ bounds, and 120-bit HVZK primitives.
+- [`MagnetarFormal/CpuMemBus.lean`](./MagnetarFormal/CpuMemBus.lean) — `BinaryShout`, `BinaryTwist`, RV64I `x0 = 0` & ROM validation invariants, `SYS_HINT_LEN` bound, and char-2 GKR Grand-Product bus.
+- [`MagnetarFormal/Continuation.lean`](./MagnetarFormal/Continuation.lean) — `MemCont` causal chain, `CommittedZkProof` register privacy, and multi-segment continuation soundness.
+- [`MagnetarFormal/AxiomCheck.lean`](./MagnetarFormal/AxiomCheck.lean) — `#print axioms` audit over all flagship theorems.
+- [`Main.lean`](./Main.lean) — Executable `magnetar_check` test-vector emitter for Rust differential parity testing.

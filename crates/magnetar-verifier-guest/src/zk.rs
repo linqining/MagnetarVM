@@ -23,10 +23,9 @@ use crate::mosaic::{verify_mosaic, GuestBitClaim};
 use crate::mosaic::GuestMosaicLayout;
 use crate::ntt::GuestBinaryRsCode;
 use crate::r1cs::{
-    eval_dual_cpu_matrices, eval_muldiv_matrices_comb,
-    eval_sha256_at, eval_shift_table_at, eval_store_table_at, CoprocMatrixEval, GuestCoprocKind,
-    MULDIV_BIT_EN, MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS, MULDIV_S2_LOG_ROWS, REG_ADDR_BITS,
-    S1_LOG_ROWS, S2_LOG_ROWS, W_COPROC_CID,
+    eval_dual_cpu_matrices_with_weights, eval_muldiv_matrices_comb, eval_sha256_at,
+    eval_shift_table_at, eval_store_table_at, CoprocMatrixEval, GuestCoprocKind, MULDIV_BIT_EN,
+    MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS, MULDIV_S2_LOG_ROWS, REG_ADDR_BITS, W_COPROC_CID,
 };
 #[cfg(not(feature = "verifier_core_only"))]
 use crate::r1cs::{eval_blake3_at, eval_uint256_at};
@@ -38,7 +37,11 @@ use crate::proof_types::{
     GuestShiftRouterProof, GuestSparseInitialRam, GuestStoreRouterProof,
     GuestVirtualSpartanProof,
 };
-use crate::transcript::{verify_sumcheck, GuestSumcheckProof};
+use crate::transcript::{
+    eval_poly_monomial, univariate_skip_row_weights, univariate_skip_vanishing_and_deriv,
+    verify_sumcheck, verify_sumcheck_rounds_into_slice, GuestSumcheckProof, GuestSumcheckRound,
+    S1_REM_LOG_ROWS, S1_SKIP_K, S2_REM_LOG_ROWS, S2_SKIP_K,
+};
 use crate::vm_verify::{
     committed_rom_digest, compute_coproc_comp_ids,
     eval_sparse_initial_ram_mle, init_magnetar_transcript,
@@ -965,9 +968,9 @@ impl<'a> GuestZkVerifierCtx<'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn verify_sumcheck_slice(
+    pub(crate) fn verify_sumcheck_rounds_slice(
         &mut self,
-        proof: &GuestSumcheckProof,
+        rounds: &[GuestSumcheckRound],
         init_lin: ZkLin,
         degree: usize,
         r_out: &mut [GuestGf128],
@@ -995,10 +998,8 @@ impl<'a> GuestZkVerifierCtx<'a> {
             self.arena_slots.extend_from_within(lstart..lend);
             self.arena_weights.extend_from_within(lstart..lend);
         }
-        if num_vars > 0 {
-            for j in 1..=degree {
-                self.push_term((mask_slot + j) as u32, rho);
-            }
+        for j in 1..=degree {
+            self.push_term((mask_slot + j) as u32, rho);
         }
         let slen = simplify_arena_tail(&mut self.arena_slots, &mut self.arena_weights, start);
         self.claims.push(ZkLin {
@@ -1007,8 +1008,8 @@ impl<'a> GuestZkVerifierCtx<'a> {
             len: slen,
         });
 
-        let masked_final = crate::transcript::verify_sumcheck_into_slice(
-            proof,
+        let masked_final = verify_sumcheck_rounds_into_slice(
+            rounds,
             masked_init,
             degree,
             r_out,
@@ -1030,6 +1031,69 @@ impl<'a> GuestZkVerifierCtx<'a> {
             start: rstart as u32,
             len: rlen,
         })
+    }
+
+    #[inline(never)]
+    pub(crate) fn verify_sumcheck_slice(
+        &mut self,
+        proof: &GuestSumcheckProof,
+        init_lin: ZkLin,
+        degree: usize,
+        r_out: &mut [GuestGf128],
+        transcript: &mut GuestTranscript,
+    ) -> Result<ZkLin, &'static str> {
+        self.verify_sumcheck_rounds_slice(&proof.rounds, init_lin, degree, r_out, transcript)
+    }
+
+    /// Verify a Quotient Univariate-Skip zero-sumcheck in ZK mode (`1` blinded quotient round
+    /// of degree `2^skip_k - 2` followed by `rem_rounds` standard masked multilinear rounds).
+    #[inline(never)]
+    pub(crate) fn verify_univariate_skip_sumcheck(
+        &mut self,
+        proof: &GuestSumcheckProof,
+        skip_k: usize,
+        rem_rounds: usize,
+        degree: usize,
+        r_hi_out: &mut Vec<GuestGf128>,
+        transcript: &mut GuestTranscript,
+    ) -> Result<(GuestGf128, ZkLin), &'static str> {
+        let h_len = (1usize << skip_k) - 1;
+        if proof.rounds.len() != 1 + rem_rounds || proof.rounds[0].coeffs.len() != h_len {
+            return Err("invalid univariate-skip proof shape");
+        }
+        let h_slot = self.alloc_rand(h_len)?;
+        let h_sent = &proof.rounds[0].coeffs;
+        transcript.absorb_gf128_slice(b"uskip-h", h_sent);
+        let r_uni = transcript.challenge_gf128();
+        let (z_eval, _) = univariate_skip_vanishing_and_deriv(skip_k, r_uni);
+        let h_sent_eval = eval_poly_monomial(h_sent, r_uni);
+        let pub_offset = z_eval * h_sent_eval;
+
+        let q0_start = self.arena_slots.len();
+        let mut r_pow = GuestGf128::ONE;
+        for d in 0..h_len {
+            let w = z_eval * r_pow;
+            if !w.is_zero() {
+                self.push_term((h_slot + d) as u32, w);
+            }
+            crate::sys_gf128_mul(&mut r_pow.0, &r_uni.0);
+        }
+        let q0_len = (self.arena_slots.len() - q0_start) as u32;
+        let q0_lin = ZkLin {
+            pub_offset,
+            start: q0_start as u32,
+            len: q0_len,
+        };
+
+        r_hi_out.resize(rem_rounds, GuestGf128::ZERO);
+        let final_lin = self.verify_sumcheck_rounds_slice(
+            &proof.rounds[1..],
+            q0_lin,
+            degree,
+            r_hi_out,
+            transcript,
+        )?;
+        Ok((r_uni, final_lin))
     }
 
     #[inline(never)]
@@ -1804,27 +1868,72 @@ fn verify_virtual_spartan_with_boundaries_zk(
             return Err("invalid active_pad boundary parameters");
         }
     }
-    let mut outer = SpartanOuterZkResult::default();
-    verify_spartan_outer_zk(
-        n,
-        Some((&proof.s1_row_proof, S1_LOG_ROWS)),
-        Some((&proof.s2_row_proof, S2_LOG_ROWS)),
-        true,
-        &proof.cyc_proof,
-        &proof.cyc_evals,
-        b"vs-cyc-evals",
-        zk,
-        transcript,
-        &mut outer,
-    )?;
+    // Virtual Spartan outer reduction with Quotient Univariate Skip (`s1`: `k=4, m=3`, `s2`: `k=3, m=3`)!
+    let tau_cyc = transcript.challenge_vec(n);
+    let tau_hi_1 = transcript.challenge_vec(S1_REM_LOG_ROWS);
+    let tau_hi_2 = transcript.challenge_vec(S2_REM_LOG_ROWS);
 
-    let (mut m_comb, c_const) = eval_dual_cpu_matrices(
+    let mut r_hi_1 = Vec::new();
+    let (r_uni_1, s1_flin) = zk.verify_univariate_skip_sumcheck(
+        &proof.s1_row_proof,
+        S1_SKIP_K,
+        S1_REM_LOG_ROWS,
+        3,
+        &mut r_hi_1,
+        transcript,
+    )?;
+    let eq1_inv = eq_eval(&tau_hi_1, &r_hi_1)
+        .inv()
+        .ok_or("zero eq(tau_hi_1, r_hi_1)")?;
+    let c1_lin = zk.lin_scale(s1_flin, eq1_inv);
+
+    let mut r_hi_2 = Vec::new();
+    let (r_uni_2, s2_flin) = zk.verify_univariate_skip_sumcheck(
+        &proof.s2_row_proof,
+        S2_SKIP_K,
+        S2_REM_LOG_ROWS,
+        3,
+        &mut r_hi_2,
+        transcript,
+    )?;
+    let eq2_inv = eq_eval(&tau_hi_2, &r_hi_2)
+        .inv()
+        .ok_or("zero eq(tau_hi_2, r_hi_2)")?;
+    let c2_lin = zk.lin_scale(s2_flin, eq2_inv);
+
+    let gamma_sc = transcript.challenge_gf128();
+    let comb_lin = zk.lin_comb(
+        GuestGf128::ZERO,
+        &[(c1_lin, GuestGf128::ONE), (c2_lin, gamma_sc)],
+    );
+    let mut r_cyc_vec = Vec::new();
+    let cyc_flin =
+        zk.verify_sumcheck_into(&proof.cyc_proof, comb_lin, n, 3, &mut r_cyc_vec, transcript)?;
+    let cyc_lins: [ZkLin; 5] = zk.unblind_array(&proof.cyc_evals, b"vs-cyc-evals", transcript)?;
+    let p1 = zk.verify_product(cyc_lins[0], cyc_lins[1], transcript)?;
+    let p2 = zk.verify_product(cyc_lins[2], cyc_lins[3], transcript)?;
+    let sum_cyc = zk.lin_comb(
+        GuestGf128::ZERO,
+        &[
+            (p1, GuestGf128::ONE),
+            (p2, gamma_sc),
+            (cyc_lins[4], GuestGf128::ONE),
+        ],
+    );
+    zk.assert_eq_scaled(cyc_flin, sum_cyc, eq_eval(&tau_cyc, &r_cyc_vec));
+
+    let mut alpha = [GuestGf128::ZERO; 5];
+    transcript.challenge_fill(&mut alpha);
+
+    let s1_weights = univariate_skip_row_weights(S1_SKIP_K, r_uni_1, &r_hi_1);
+    let s2_weights = univariate_skip_row_weights(S2_SKIP_K, r_uni_2, &r_hi_2);
+    let (mut m_comb, c_const) = eval_dual_cpu_matrices_with_weights(
         rom_base,
         ram_base,
-        &outer.r_row_1,
-        &outer.r_row_2,
-        &outer.alpha,
-        outer.gamma_sc,
+        s1_weights,
+        s2_weights,
+        &alpha,
+        gamma_sc,
         expect_bus_aux,
     );
 
@@ -1832,8 +1941,8 @@ fn verify_virtual_spartan_with_boundaries_zk(
         &proof.inner_bit_proof,
         6,
         c_const,
-        &outer.cyc_lins,
-        &outer.alpha,
+        &cyc_lins,
+        &alpha,
         zk,
         transcript,
     )?;
@@ -1873,7 +1982,7 @@ fn verify_virtual_spartan_with_boundaries_zk(
     verify_vs_pc_zk(n, t, boundaries, c32_inv, proof, zk, transcript, out)?;
 
     transcript.challenge_fill(&mut out.r_boundary_bit);
-    out.r_cyc = outer.r_cyc;
+    out.r_cyc = r_cyc_vec;
     out.direct_seg_lins = core::array::from_fn(|i| seg_lins[i]);
     out.reg_rs1 = seg_lins[8];
     out.reg_rs2 = seg_lins[9];

@@ -35,14 +35,20 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.Coprocessor.muldiv_b_is_zero_unique
 #print axioms MagnetarFormal.Coprocessor.muldiv_div_by_zero_scratch_independent
 
--- Layer 3: Fiat–Shamir Transcript, Merkle Binding, Sumcheck, Ligerito PQ Soundness, & 120-Bit HVZK
+-- Layer 3: Fiat–Shamir Transcript, Merkle Binding, Sumcheck, Univariate Skip, Ligerito PQ Soundness, & 120-Bit HVZK
 #print axioms MagnetarFormal.PcsZk.encodeTranscript_injective
 #print axioms MagnetarFormal.PcsZk.merklePath_binding
 #print axioms MagnetarFormal.PcsZk.roundPoly_eval0_xor_eval1_eq_claim
 #print axioms MagnetarFormal.PcsZk.deg3_at_most_three_roots
+#print axioms MagnetarFormal.PcsZk.evalUnivar_allZero_of_nodup_roots
+#print axioms MagnetarFormal.PcsZk.univariateSkipVanish_eq_domainVanishProd
+#print axioms MagnetarFormal.PcsZk.univariateSkipVanish_eq_zero_iff
+#print axioms MagnetarFormal.PcsZk.univariateSkipQuotient_zero_on_domain
+#print axioms MagnetarFormal.PcsZk.zkUnivariateSkip_hvzk_and_completeness
 #print axioms MagnetarFormal.PcsZk.ligerito_classical_142bit_soundness
 #print axioms MagnetarFormal.PcsZk.ligerito_grover_pq_128bit_soundness
 #print axioms MagnetarFormal.PcsZk.char2MaskPoly_total_sum
+#print axioms MagnetarFormal.PcsZk.blindedProduct_completeness
 #print axioms MagnetarFormal.PcsZk.blindedProduct_soundness_at_most_one_challenge
 #print axioms MagnetarFormal.PcsZk.blindedProduct_hvzk_bijection
 #print axioms MagnetarFormal.PcsZk.zkSmallDims_sound

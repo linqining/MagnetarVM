@@ -2,13 +2,18 @@
 //! 1-level standalone ZK linear-opening PCS (`ZkSmallVectorPcs`),
 //! and blinded scalar product proof (`BlindedProductProof`).
 
-use crate::field::{eq_table, fold_lsb_in_place, Gf128};
+use crate::field::{
+    dual_r1cs_gruen_range, eq_table, fold_lsb_in_place, fold_lsb_many_in_place, Gf128,
+};
 use crate::merkle::{
     hash_leaf_batch, hash_leaf_bytes, verify_pruned, Hash, MerkleTree, PrunedMerkleProof,
 };
 use crate::ntt::BinaryRsCode;
 use crate::rng::ZkRng;
-use crate::sumcheck::{verify_sumcheck, RoundPoly, SumcheckProof};
+use crate::sumcheck::{
+    eval_poly_monomial, univariate_skip_vanishing_eval, verify_sumcheck, verify_sumcheck_rounds,
+    RoundPoly, SumcheckProof,
+};
 use crate::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -602,48 +607,35 @@ pub fn prove_dual_r1cs_gruen_with_opt_masker(
         let lo_bits = rem.len() / 2;
         let eq_lo = eq_table(&rem[..lo_bits]);
         let eq_hi = eq_table(&rem[lo_bits..]);
-        let lo_mask = (1usize << lo_bits) - 1;
-
-        let eval_range = |start: usize, end: usize| {
-            let mut s0 = Gf128::ZERO;
-            let mut s1 = Gf128::ZERO;
-            let mut s2 = Gf128::ZERO;
-            for i in start..end {
-                let w = eq_lo[i & lo_mask] * eq_hi[i >> lo_bits];
-                let u0 = a1[2 * i];
-                let u1 = a1[2 * i + 1];
-                let v0 = b1[2 * i];
-                let v1 = b1[2 * i + 1];
-                let x0 = a2[2 * i];
-                let x1 = a2[2 * i + 1];
-                let y0 = b2[2 * i];
-                let y1 = b2[2 * i + 1];
-                let z0 = cc[2 * i];
-                let du = u0 + u1;
-                let dv = v0 + v1;
-                let dx = x0 + x1;
-                let dy = y0 + y1;
-                s0 += w * (u0 * v0 + fx_gamma.mul(x0 * y0) + z0);
-                s2 += w * (du * dv + fx_gamma.mul(dx * dy));
-                if need_q1 {
-                    let z1 = cc[2 * i + 1];
-                    s1 += w * ((u0 * dv + du * v0) + fx_gamma.mul(x0 * dy + dx * y0) + (z0 + z1));
-                }
-            }
-            (s0, s1, s2)
-        };
 
         let (q0, q1, q2) = if half >= 4096 {
             let nc = half.div_ceil(1024);
             (0..nc)
                 .into_par_iter()
-                .map(|ci| eval_range(ci * 1024, ((ci + 1) * 1024).min(half)))
+                .map(|ci| {
+                    dual_r1cs_gruen_range(
+                        a1,
+                        b1,
+                        a2,
+                        b2,
+                        cc,
+                        &eq_lo,
+                        &eq_hi,
+                        lo_bits,
+                        fx_gamma,
+                        need_q1,
+                        ci * 1024,
+                        ((ci + 1) * 1024).min(half),
+                    )
+                })
                 .reduce(
                     || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
                     |(p0, p1, p2), (r0, r1, r2)| (p0 + r0, p1 + r1, p2 + r2),
                 )
         } else {
-            eval_range(0, half)
+            dual_r1cs_gruen_range(
+                a1, b1, a2, b2, cc, &eq_lo, &eq_hi, lo_bits, fx_gamma, need_q1, 0, half,
+            )
         };
 
         let rp = crate::sumcheck::gruen_deg3_round(tau_i, *claim, *eq_prefix, q0, q2, q1);
@@ -654,11 +646,7 @@ pub fn prove_dual_r1cs_gruen_with_opt_masker(
         rounds_out.push(sent_rp);
         challenges_out.push(r);
 
-        fold_lsb_in_place(a1, r);
-        fold_lsb_in_place(b1, r);
-        fold_lsb_in_place(a2, r);
-        fold_lsb_in_place(b2, r);
-        fold_lsb_in_place(cc, r);
+        fold_lsb_many_in_place(&mut [a1, b1, a2, b2, cc], r);
     }
 }
 
@@ -2028,6 +2016,52 @@ impl ZkProverCtx {
         (blinded, zvs)
     }
 
+    /// Blind a Quotient Univariate-Skip round polynomial `h(t)` (`len = 2^skip_k - 1`),
+    /// absorb `(b"uskip-h", &h_tilde)` into `transcript`, sample `r_uni`, and return
+    /// `(RoundPoly { coeffs: h_tilde }, r_uni, q0_zv)` where `q0_zv = Z_{H_k}(r_uni) * h(r_uni)`.
+    pub fn blind_univariate_skip_quotient(
+        &mut self,
+        skip_k: usize,
+        h_coeffs: &[Gf128],
+        transcript: &mut Transcript,
+    ) -> (RoundPoly, Gf128, ZkVal) {
+        let h_len = (1usize << skip_k) - 1;
+        debug_assert_eq!(h_coeffs.len(), h_len);
+        let base = self.alloc_rand(h_len);
+        let mut h_tilde = Vec::with_capacity(h_len);
+        for (i, &c) in h_coeffs.iter().enumerate() {
+            h_tilde.push(c + self.aux[base + i]);
+        }
+        transcript.absorb_gf128_slice(b"uskip-h", &h_tilde);
+        let r_uni = transcript.challenge_gf128();
+        let z_r = univariate_skip_vanishing_eval(skip_k, r_uni);
+        let q0_plain = z_r * eval_poly_monomial(h_coeffs, r_uni);
+        let q0_pub = z_r * eval_poly_monomial(&h_tilde, r_uni);
+        let mut terms = Vec::with_capacity(h_len);
+        if !z_r.is_zero() {
+            let mut pow = z_r;
+            for i in 0..h_len {
+                if !pow.is_zero() {
+                    terms.push((base + i, pow));
+                }
+                pow *= r_uni;
+            }
+        }
+        let q0_lin = ZkLinear {
+            pub_offset: q0_pub,
+            terms,
+        };
+        debug_assert_eq!(self.eval_lin(&q0_lin), q0_plain);
+        (
+            RoundPoly { coeffs: h_tilde },
+            r_uni,
+            ZkVal {
+                val: q0_plain,
+                lin: q0_lin,
+            },
+        )
+    }
+
     pub fn assert_eq(&mut self, lhs: &ZkLinear, rhs: &ZkLinear) {
         debug_assert_eq!(
             self.eval_lin(lhs),
@@ -2261,6 +2295,82 @@ impl<'a> ZkVerifierCtx<'a> {
         }
         Ok((
             challenges,
+            ZkLinear {
+                pub_offset: masked_final,
+                terms,
+            },
+        ))
+    }
+
+    /// Verify a 120-bit ZK Quotient Univariate-Skip sum-check proof (`1` blinded degree-`(2^skip_k - 2)`
+    /// quotient round followed by `rem_vars` masked degree-`degree` multilinear rounds).
+    pub fn verify_univariate_skip_sumcheck(
+        &mut self,
+        proof: &SumcheckProof,
+        skip_k: usize,
+        rem_vars: usize,
+        degree: usize,
+        transcript: &mut Transcript,
+    ) -> Result<(Gf128, Vec<Gf128>, ZkLinear), &'static str> {
+        if !(1..=8).contains(&skip_k) || rem_vars == 0 || proof.rounds.len() != 1 + rem_vars {
+            return Err("invalid ZK univariate-skip sumcheck parameters");
+        }
+        let h_len = (1usize << skip_k) - 1;
+        let h_tilde = &proof.rounds[0].coeffs;
+        if h_tilde.len() != h_len {
+            return Err("ZK univariate-skip quotient degree mismatch");
+        }
+        let base = self.alloc_rand(h_len)?;
+        transcript.absorb_gf128_slice(b"uskip-h", h_tilde);
+        let r_uni = transcript.challenge_gf128();
+        let z_r = univariate_skip_vanishing_eval(skip_k, r_uni);
+        let q0_pub = z_r * eval_poly_monomial(h_tilde, r_uni);
+        let mut q0_terms = Vec::with_capacity(h_len);
+        if !z_r.is_zero() {
+            let mut pow = z_r;
+            for i in 0..h_len {
+                if !pow.is_zero() {
+                    q0_terms.push((base + i, pow));
+                }
+                pow *= r_uni;
+            }
+        }
+        let q0_lin = ZkLinear {
+            pub_offset: q0_pub,
+            terms: q0_terms,
+        };
+
+        if self.next_sc >= self.sc_masked_inits.len() {
+            return Err("missing sc_masked_init entry");
+        }
+        let masked_init = self.sc_masked_inits[self.next_sc];
+        self.next_sc += 1;
+
+        let mask_len = rem_vars * (degree + 1);
+        let mask_slot = self.alloc_rand(mask_len)?;
+        let rho = transcript.challenge_nonzero();
+        transcript.absorb_gf128(b"zk-sc-init", masked_init);
+
+        let mut sum_lin = q0_lin;
+        for j in 1..=degree {
+            sum_lin.terms.push((mask_slot + j, rho));
+        }
+        self.assert_eq(&sum_lin, &ZkLinear::public(masked_init));
+
+        let (r_hi, masked_final) =
+            verify_sumcheck_rounds(&proof.rounds[1..], masked_init, rem_vars, degree, transcript)
+                .ok_or("masked univariate-skip tail sumcheck failed")?;
+
+        let eval_w = Char2MaskPoly::linear_weights_for_eval(&r_hi, degree);
+        let mut terms = Vec::with_capacity(eval_w.len());
+        for (i, &w) in eval_w.iter().enumerate() {
+            if !w.is_zero() {
+                terms.push((mask_slot + i, rho * w));
+            }
+        }
+        Ok((
+            r_uni,
+            r_hi,
             ZkLinear {
                 pub_offset: masked_final,
                 terms,

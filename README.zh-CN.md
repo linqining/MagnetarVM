@@ -6,12 +6,12 @@
 
 ## 目录结构
 
-- `formal/`：**7,000+ 行纯 Lean 4（`v4.32.0`）形式化密码学证明库**（`0` 外部依赖、`0 sorry`、`0` 自定义公理、`0 native_decide`），在构建期由 [`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) 通过 `#print axioms` 机械审计公理闭包，并由 [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) 调用编译产物 `magnetar_check` 与 Rust 核心算子逐位差分对标。
+- `formal/`：**7,443 行纯 Lean 4（`v4.32.0`）形式化密码学证明库**（`0` 外部依赖、`0 sorry`、`0` 自定义公理、`0 native_decide`，详见 [`formal/README.md`](formal/README.md)），同时覆盖**完备性（Completeness）、知识可靠性（Knowledge Soundness）与 120-bit 完美统计零知识（HVZK）**，在构建期由 [`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) 通过 `#print axioms` 机械审计公理闭包，并由 [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) 调用编译产物 `magnetar_check` 与 Rust 核心算子逐位差分对标。
 - `crates/magnetar-fast`：Magnetar Construction 1–3 核心证明器、纯声明验证器、多段续传、树状递归编排、可选 CUDA GPU 后端与 120-bit 零知识层：
-  - **PCS 与密码学原语**：`field.rs`（ARMv8 NEON `vmull_p64` / x86_64 `PCLMULQDQ` $\mathbb{F}_{2^{128}}$ 算术、延迟归约点积与 `product2_sum`、原地零分配折叠 `fold_lsb_in_place`）、`merkle.rs`（ARMv8 `vsha256*` 硬件加速 Merkle 树 ~8.5 GB/s、4 路硬件 SHA-256 PoW 碰撞搜索与剪枝证明）、`ntt.rs` & `ligerito.rs`（缓存分块加法 NTT + DP 最优维度 Ligerito / ZK-Ligerito：Rate `1/8`、`Q = 145` 次查询 + `22-bit` Fiat–Shamir PoW，提供 `> 128-bit` Grover 后量子查询可靠性与 `≤ 300 KiB` M2 证明体积；512 MiB 以上自动启用流式码字承诺）、`mosaic.rs`（MosaicPCS + Diamond–Posen 环切换，全局单承诺 `cm_G` 与单次打开）。
+  - **PCS 与密码学原语**：`field.rs`（ARMv8 NEON `vmull_p64` / x86_64 `PCLMULQDQ` $\mathbb{F}_{2^{128}}$ 算术、未约简 256-bit 延迟归约点积 / `product2_sum` / `dual_r1cs_gruen_range`、单次调度多数组原地折叠 `fold_lsb_many_in_place`）、`sumcheck.rs`（Gruen `eq` 因子分解 Sum-check 与 $\mathbb{F}_2$ 线性子空间 $H_k$ 上的商多项式 Univariate Skip $q(t)=Z_{H_k}(t)\cdot h(t)$）、`merkle.rs`（ARMv8 `vsha256*` 硬件加速 Merkle 树 ~8.5 GB/s、4 路硬件 SHA-256 PoW 碰撞搜索与剪枝证明）、`ntt.rs` & `ligerito.rs`（缓存分块加法 NTT + DP 最优维度 Ligerito / ZK-Ligerito：Rate `1/8`、`Q = 145` 次查询 + `22-bit` Fiat–Shamir PoW，提供 `> 128-bit` Grover 后量子查询可靠性与 `≤ 300 KiB` M2 证明体积；512 MiB 以上自动启用流式码字承诺）、`mosaic.rs`（MosaicPCS + 组件主序 `1/4` 融合 Phase 1b + `1/4` 规模 $\mathbb{F}_2$-线性复合 `ByteBitLut` Diamond–Posen 环切换，全局单承诺 `cm_G` 与单次打开）。
   - **CUDA GPU 加速后端（`--features cuda`）**：`gpu.rs` & `cuda/magnetar_kernels.cu`（零外部依赖动态加载 `libcuda` / `nvcuda`，四步 `256×8` 共享内存 SoA-LUT 加法 NTT、融合寄存器驻留 Davies–Meyer SHA-256 叶节点哈希、GPU 22-bit SHA-256 中间态 PoW 搜索、显存驻留 `GpuCommit` 复用池，以及零寄存器溢出的 5 数组 Dual-R1CS 与 ZK 掩码 Gruen Sum-check）。
-  - **RV64IMAC CPU、内存与分析工具**：`rv64i.rs` & `virtual_spartan.rs`（完整 RV64I + RV64M + 22 条 RV64A 原子指令 + RV64C 压缩指令展开、严格对齐与不可证 `trap_mpc` 陷阱隔离、电路内 `REG_HINT_REM` 私密输入剩余长度约束、全面硬化的 `PreprocessedRom::validate()`、Dual SIMD R1CS 与 Construction 2 Virtual Spartan）、`twist_shout.rs` & `router.rs`（线性时间稀疏-转-稠密 `BinaryTwist`、批处理 `BinaryShout`、特征 2 Frobenius 三次独热校验、Shift/Store `BinaryRouter`）、`sparse_ram.rs`（4 KiB 分页稀疏 RAM，最高支持 28-bit / 2 GiB）、`elf.rs`（硬化零依赖 RISC-V ELF64 加载器）、`profiler.rs`（周期/指令/RAM/符号热点分析器）。
-  - **GKR 总线与 11 个预编译协处理器**：`bus.rs`（带根乘积非零强制校验的特征 2 $\mathbb{F}_{2^{128}}$ GKR 累乘总线）、`muldiv.rs`（原生 13 指令 RV64M 协处理器），以及 `precompile/` 下的 11 个比特级/位切片 Dual-R1CS 协处理器：`SYS_SHA256_COMPRESS`、`SYS_KECCAK_PERMUTE`、`SYS_BLAKE3_COMPRESS`、`SYS_UINT256_MODMUL`（Carry-Save + $8\times 16$ Kronecker 256-bit 模乘）、`SYS_GF128_MUL`、`SYS_GF128_DOT16`、`SYS_GF128_MUL16`、`SYS_MUL32_8`、`SYS_NTT_BFLY8`、`SYS_M31_MUL8` 与 `SYS_GFB254_MUL`（零 $s_1$ $\mathbb{F}_{2^{254}}$ 二元塔域乘法）。
+  - **RV64IMAC CPU、内存与分析工具**：`rv64i.rs` & `virtual_spartan.rs`（完整 RV64I + RV64M + 22 条 RV64A 原子指令 + RV64C 压缩指令展开、严格对齐与不可证 `trap_mpc` 陷阱隔离、电路内 `REG_HINT_REM` 私密输入剩余长度约束、全面硬化的 `PreprocessedRom::validate()`、搭载 Quotient Univariate Skip $k_1=4, k_2=3$ + 两趟 `GF(2)` 半字节分桶张量与单趟 `58×52` `GF(2)×u64` Feature-Gram 延迟物化的 Dual SIMD R1CS 与 Construction 2 Virtual Spartan，将 $2^{22}$ Virtual Spartan 提速 `2.2×–2.3×`）、`twist_shout.rs` & `router.rs`（支持 2 轮 `u8` 小域数字 `T/4` 延迟物化的线性时间稀疏-转-稠密 `BinaryTwist` 与批处理 `BinaryShout`、特征 2 Frobenius 三次独热校验、Shift/Store `BinaryRouter`）、`sparse_ram.rs`（4 KiB 分页稀疏 RAM，最高支持 28-bit / 2 GiB）、`elf.rs`（硬化零依赖 RISC-V ELF64 加载器）、`profiler.rs`（周期/指令/RAM/符号热点分析器）。
+  - **GKR 总线与 11 个预编译协处理器**：`bus.rs`（带根乘积非零强制校验的特征 2 $\mathbb{F}_{2^{128}}$ GKR 累乘总线）、`muldiv.rs`（原生 13 指令 RV64M 协处理器），以及 `precompile/` 下支持 4 轮扁平 `GF(2)` 位掩码延迟物化与零 `pmull` Round 0/1 查表折叠的 11 个 Dual-R1CS 协处理器：`SYS_SHA256_COMPRESS`、`SYS_KECCAK_PERMUTE`、`SYS_BLAKE3_COMPRESS`、`SYS_UINT256_MODMUL`（Carry-Save + $8\times 16$ Kronecker 256-bit 模乘）、`SYS_GF128_MUL`、`SYS_GF128_DOT16`、`SYS_GF128_MUL16`、`SYS_MUL32_8`、`SYS_NTT_BFLY8`、`SYS_M31_MUL8` 与 `SYS_GFB254_MUL`（零 $s_1$ $\mathbb{F}_{2^{254}}$ 二元塔域乘法）。
   - **多段续传与自指树状递归**：`mem_cont.rs`（跨段 $O(1)$ 边界离线内存校验 `TAG_MEM_CONT`，含 ZK `m_init_eval` 盲化）、`continuation.rs`（并行固定窗口 `prove_segmented` / `prove_segmented_zk`，全段强制 `DeltaLinkProof` 与 ZK 伸缩闭合盐环边界隐私保护）、`guest_wire.rs`、`tree_recursion.rs`（`CommittedProof`、`CommittedZkProof`、`RecursiveProver` 与带应用 VK 绑定的 `ContinuationRecursiveProver`）。
   - **120-bit 零知识层**：`rng.rs`（`ZkMode`、脱敏 SHA-256 CTR DRBG `ZkRng`）、`zk_sumcheck.rs`（单 Merkle 树合并的 `ZkSmallVectorPcs`、Libra 风格 `Char2MaskPoly` 掩码 Sum-check、Beaver `BlindedProductProof` 与零线宽开销 `prove_nonzero`、共享 `ZkProverCtx` / `ZkVerifierCtx`）及 `tests/zk_e2e.rs`。
 - `crates/magnetar-guest`：面向应用开发者的 `#![no_std]` Guest 运行时、系统调用封装、`io::commit_digest` / `HintTape` 读取器、基于 LLL 短向量分解 + 可验证仿射斜率提示的 `secp256k1` / `P-256` ECDSA（`ec.rs`），以及稀疏/延迟归约 `BN254 Fr` Poseidon 与 Poseidon2（`poseidon.rs`）。
@@ -25,25 +25,25 @@
 
 | 里程碑 | 范围 | 状态 | 核心成果 |
 |---|---|---:|---|
-| **核心协议与 PCS** | Construction 1–3 + Grover PQ `128-bit` M2 PCS | 已完成 | MosaicPCS + 环切换 + DP 最优 Ligerito（Rate `1/8`, `Q = 145`, `pow_bits = 22`：单层经典 `142.4-bit` / Grover PQ `131.4-bit`）；512 MiB 流式阈值将 $2^{22}$ 峰值内存从 `4.46 GiB` 压降至 **`2.43 GiB`**。 |
+| **核心协议与 PCS** | Construction 1–3 + Grover PQ `128-bit` M2 PCS | 已完成 | MosaicPCS + `1/4` 规模 $\mathbb{F}_2$-线性 `ByteBitLut` 环切换 + DP 最优 Ligerito（Rate `1/8`, `Q = 145`, `pow_bits = 22`：单层经典 `142.4-bit` / Grover PQ `131.4-bit`）；Quotient Univariate Skip（$k_1=4, k_2=3$）+ `GF(2)` Feature-Gram 延迟物化使 $2^{22}$ Virtual Spartan 提速 `2.2×–2.3×`、全流程证明压至 `2.25–2.47 s`、ZK 峰值内存仅 **`2.48 GiB`**。 |
 | **RV64IMAC 与加载器** | 完整指令集、2 GiB 稀疏 RAM 与分析器 | 已完成 | RV64I + RV64M + 22 条 RV64A 原子指令 + RV64C 压缩指令、28-bit（2 GiB）分页 `SparseInitialRam`、硬化 ELF64 加载器与 `PreprocessedRom::validate()`。 |
-| **11 个预编译协处理器** | GKR 总线与 64 路位切片 Dual-R1CS | 已完成 | 扁平 CSR + 64 路位切片证明器覆盖 `SHA-256`、`Keccak`、`BLAKE3`、Carry-Save/Kronecker `UINT256`（Witness 与 $s_1$ 减半）、`GF(2^128)`（`mul`/`dot16`/`mul16`）、`MUL32×8`、`NTT_BFLY8`、`M31×8` 与零 $s_1$ `GF(2^254)`。 |
-| **多段续传与树递归** | $O(1)$ 跨段内存连接与 6-ELF 自指递归 | 已完成 | 并行 `prove_segmented` / `prove_segmented_zk`、`TAG_MEM_CONT` + `MemScrub`、`CommittedRom`、6 个裸机纯 RV64I Lift/Join/IVC 验证固件，以及 SDK/WASM/Solidity 验证器。 |
-| **120-bit 零知识层** | 单树 `ZkSmallVectorPcs` 与零泄漏递归 | 已完成 | `ZkSmallVectorPcs` 单 Merkle 树合并（`-20 KiB`）、共享上下文掩码 Sum-check 与 Beaver 乘法三元组、盲化 `MemCont`、闭合盐环 ZK 递归续传，$2^{20}$–$2^{22}$ 周期实现零耗时/零内存额外开销。 |
+| **11 个预编译协处理器** | GKR 总线与 64 路位切片 Dual-R1CS | 已完成 | 扁平 CSR + 64 路位切片证明器（含 4 轮 `GF(2)` 位掩码延迟物化）覆盖 `SHA-256`、`Keccak`、`BLAKE3`、Carry-Save/Kronecker `UINT256`（Witness 与 $s_1$ 减半）、`GF(2^128)`（`mul`/`dot16`/`mul16`）、`MUL32×8`、`NTT_BFLY8`、`M31×8` 与零 $s_1$ `GF(2^254)`。 |
+| **多段续传与树递归** | $O(1)$ 跨段内存连接与 6-ELF 自指递归 | 已完成 | 并行 `prove_segmented` / `prove_segmented_zk`、`TAG_MEM_CONT` + `MemScrub`、`CommittedRom`、同步支持 Univariate Skip 的 6 个裸机纯 RV64I Lift/Join/IVC 验证固件，以及 SDK/WASM/Solidity 验证器。 |
+| **120-bit 零知识层** | 单树 `ZkSmallVectorPcs` 与零泄漏递归 | 已完成 | `ZkSmallVectorPcs` 单 Merkle 树合并（`-20 KiB`）、共享上下文掩码 Sum-check、盲化商多项式 Univariate Skip 与 Beaver 乘法三元组、盲化 `MemCont`、闭合盐环 ZK 递归续传，$2^{18}$–$2^{22}$ 周期实现零耗时/零内存额外开销。 |
 | **CUDA GPU 后端** | 四步 SoA-LUT NTT、GPU PoW 与 ZK Sum-check | 已完成 | $2^{22}$ Ligerito GPU 承诺仅 `70.6 ms`，GPU PoW + Ligerito 打开提速 `5.0×–8.6×`（$2^{22}$ 仅 `31.3 ms`），零寄存器溢出 5 数组 Dual-R1CS 与 ZK 掩码 Gruen Sum-check。 |
-| **Lean 4 证明与安全审计** | 五层形式化安全证明 + 12 项审计加固 | 已完成 | `7,059` 行纯 Lean 4 零 `sorry` 证明库 + 全量修复 12 项安全审计发现（`CRITICAL-1`、`HIGH-1..4`、`MEDIUM-1..5`、`LOW-1..2`），覆盖 Host、裸机递归 ELF、WASM、SDK 与 Solidity。 |
+| **Lean 4 证明与安全审计** | 五层形式化安全证明 + 12 项审计加固 | 已完成 | `7,443` 行纯 Lean 4 零 `sorry` 证明库（同时覆盖**完备性、可靠性与完美 HVZK**）+ 全量修复 12 项安全审计发现（`CRITICAL-1`、`HIGH-1..4`、`MEDIUM-1..5`、`LOW-1..2`），覆盖 Host、裸机递归 ELF、WASM、SDK 与 Solidity。 |
 
 ---
 
 ## Lean 4 形式化密码学验证（`formal/`）
 
-MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（不依赖 Mathlib）的五层 **纯 Lean 4（`v4.32.0`）** 密码学形式化规范与可靠性（Soundness）/ 零知识（HVZK）证明套件：**`0 sorry`、`0` 自定义 `axiom`、`0 native_decide`（`Lean.ofReduceBool`）**。每次执行 `lake build` 时，[`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) 均通过 `#print axioms` 机械验证全部核心定理仅依赖 Lean 4 标准内核公理（`[propext, Classical.choice, Quot.sound]`）；同时 Rust 集成测试 [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) 直接调用编译生成的 `magnetar_check` 二进制，对域参数、NTT 旋转因子、协处理器约束规范与安全回归用例进行逐位交叉校验。
+MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（不依赖 Mathlib）的五层 **纯 Lean 4（`v4.32.0`）** 密码学形式化规范，对**完备性（Completeness）、知识可靠性（Knowledge Soundness）与 120-bit 完美统计零知识（HVZK）** 给出端到端机器检查证明（分定理覆盖矩阵详见 [`formal/README.md`](formal/README.md)）：**`0 sorry`、`0` 自定义 `axiom`、`0 native_decide`（`Lean.ofReduceBool`）**。每次执行 `lake build` 时，[`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) 均通过 `#print axioms` 机械验证全部核心定理仅依赖 Lean 4 标准内核公理（`[propext, Classical.choice, Quot.sound]`）；同时 Rust 集成测试 [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) 直接调用编译生成的 `magnetar_check` 二进制，对域参数、NTT 旋转因子、协处理器约束规范与安全回归用例进行逐位交叉校验。
 
 | 验证层级 | Lean 4 模块 | 对应验证的 Rust 模块 | 核心机器验证定理 |
 |---|---|---|---|
-| **Layer 1：二元域代数、NTT 与环切换** | [`Field.lean`](formal/MagnetarFormal/Field.lean), [`FieldIrred.lean`](formal/MagnetarFormal/FieldIrred.lean), [`Ntt.lean`](formal/MagnetarFormal/Ntt.lean), [`RingSwitch.lean`](formal/MagnetarFormal/RingSwitch.lean) | `field.rs`, `ntt.rs`, `mosaic.rs` | 构造性多项式 Bézout 引理与 Rabin 不可约判别定理 `polyP_isIrred`（证毕 $X^{128}+X^7+X^2+X+1$ 在 $\mathbb{F}_2$ 上不可约，从而无零因子 `gfMul_eq_zero_iff` 且 `gfMul_gfInv` 逆元完备）、硬件算子等价性 `mulKaratsubaNeon_eq_gfMul` / `mulFixedNeon_eq_gfMul` / `reduceNeon_eq`、加法 NTT 可逆性 `nttButterfly_left_inv` 以及 Diamond–Posen 环切换恒等式 `ringSwitch_hypercube_sum_identity`。 |
+| **Layer 1：二元域代数、NTT 与环切换** | [`Field.lean`](formal/MagnetarFormal/Field.lean), [`FieldIrred.lean`](formal/MagnetarFormal/FieldIrred.lean), [`Ntt.lean`](formal/MagnetarFormal/Ntt.lean), [`RingSwitch.lean`](formal/MagnetarFormal/RingSwitch.lean) | `field.rs`, `ntt.rs`, `mosaic.rs` | 构造性多项式 Bézout 引理与 Rabin 不可约判别定理 `polyP_isIrred`（证毕 $X^{128}+X^7+X^2+X+1$ 在 $\mathbb{F}_2$ 上不可约，从而无零因子 `gfMul_eq_zero_iff` 且 `gfMul_gfInv` 逆元完备）、硬件算子等价性 `mulKaratsubaNeon_eq_gfMul` / `mulFixedNeon_eq_gfMul` / `reduceNeon_eq`、加法 NTT 可逆性 `nttButterfly_left_inv` 以及 Diamond–Posen 环切换恒等式 `ringSwitch_hypercube_sum_identity` / `recompose128_partials_eq_vg`。 |
 | **Layer 2：协处理器 Dual-R1CS 与 MulDiv** | [`Coprocessor.lean`](formal/MagnetarFormal/Coprocessor.lean) | `precompile/*.rs`, `muldiv.rs` | 位切片等价定理 `s1Row_iff_gf128_r1cs`、常数 1 列拆分 `col_const_one_split_sound`、$8\times 16$ Kronecker 无模回绕定理 `kronecker8x16_s2_sound`（次数 $\le 127 < 128$）、`uint256_modmul_active_row_unique`、`gfb254_canonical_127bit_out`、`sha256_csa32_mod_exact`、`keccak_chi_iota_sound`、`m31_canonical_lt_prime` 以及 RV64M 除零/有符号溢出唯一解定理 `muldiv_b_is_zero_unique` / `muldiv_div_by_zero_scratch_independent`。 |
-| **Layer 3：Transcript、Ligerito PQ 与 120-bit HVZK** | [`PcsZk.lean`](formal/MagnetarFormal/PcsZk.lean) | `transcript.rs`, `merkle.rs`, `ligerito.rs`, `zk_sumcheck.rs` | 无前缀碰撞单射编码 `encodeTranscript_injective`、`merklePath_binding`、省略 $c_1$ 项和校验 `roundPoly_eval0_xor_eval1_eq_claim`、构造性三次多项式根上界 `deg3_at_most_three_roots`、`ligerito_classical_142bit_soundness`、`ligerito_grover_pq_128bit_soundness`（$>131 \ge 128$ bit 后量子）、`char2MaskPoly_total_sum`、Beaver 盲化乘积可靠性 `blindedProduct_soundness_at_most_one_challenge`（误差 $\le \frac{1}{2^{128}-1}$）、完美 HVZK 双射 `blindedProduct_hvzk_bijection` 与 `zkSmallDims_sound`。 |
+| **Layer 3：Transcript、Univariate Skip、Ligerito PQ 与 120-bit HVZK** | [`PcsZk.lean`](formal/MagnetarFormal/PcsZk.lean) | `transcript.rs`, `sumcheck.rs`, `merkle.rs`, `ligerito.rs`, `zk_sumcheck.rs` | 无前缀碰撞单射编码 `encodeTranscript_injective`、`merklePath_binding`、省略 $c_1$ 项和校验 `roundPoly_eval0_xor_eval1_eq_claim`、任意次数构造性 Schwartz–Zippel 根上界 `evalUnivar_allZero_of_nodup_roots`、商多项式 Univariate Skip 定理组 `univariateSkipVanish_eq_domainVanishProd` / `univariateSkipVanish_eq_zero_iff` / `univariateSkipQuotient_zero_on_domain` / `zkUnivariateSkip_hvzk_and_completeness`、`ligerito_classical_142bit_soundness`、`ligerito_grover_pq_128bit_soundness`（$>131 \ge 128$ bit 后量子）、`char2MaskPoly_total_sum`、Beaver 乘积完备性/可靠性/完美 HVZK `blindedProduct_completeness` / `blindedProduct_soundness_at_most_one_challenge` / `blindedProduct_hvzk_bijection` 与 `zkSmallDims_sound`。 |
 | **Layer 4：Shout、Twist、CPU R1CS 与 GKR 总线** | [`CpuMemBus.lean`](formal/MagnetarFormal/CpuMemBus.lean) | `twist_shout.rs`, `rv64i.rs`, `router.rs`, `bus.rs` | 特征 2 Frobenius 三次独热充要主定理 **`binaryShout_cubic_one_hot_iff`**（彻底排除一切 $\|S\| \ge 2$ 偶数抵消作弊支撑集）、`binaryTwist_unroll_and_raw`、`x0_zero_invariant_under_valid_rom`、`binaryRouter_shift64_sound` 以及非零根乘积定理 `gkrTreeProd_nonzero_forces_all_leaves_nonzero`。 |
 | **Layer 5：ZK 输出子立方体过滤与跨段续传** | [`Continuation.lean`](formal/MagnetarFormal/Continuation.lean) | `continuation.rs`, `mem_cont.rs`, `tree_recursion.rs` | 单段 ZK 输出寄存器投影零泄漏与绑定定理 `committedZk_deltaLink_privacy_and_binding`（仅绑定 `x36..x39`，其余 60 个私有寄存器权重恒为 0）、跨段离线内存因果链主定理 **`memCont_causal_chain_exact`**，以及全段 `DeltaLinkProof` 端到端续传可靠性定理 **`segmented_fixed_end_to_end_soundness`**。 |
 
@@ -59,16 +59,16 @@ MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（�
 
 | 赛道 | 变体 / 输入规模 | ZK 证明耗时 (8T) | ZK 验证耗时 | ZK 证明体积 | 客户机周期（填充后） | 预编译调用数 | Guest ELF |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **`sha256`** | `128 / 256 / 512 B` | **49.8 / 56.3 / 65.2 ms** | **3.7–4.2 ms** | **274.0 / 274.0 / 297.8 KiB** *(≤ 300 KiB M2)* | `1,165–3,005` ($2^{11}$–$2^{12}$) | `3 / 5 / 9` | 16.6 KiB |
-| **`sha256`** | `1024 / 2048 B` | **92.1 / 81.8 ms** | **4.0–4.2 ms** | **326.0 / 348.6 KiB** | `5,450–10,335` ($2^{13}$–$2^{14}$) | `17 / 33` | 16.6 KiB |
-| **`keccak`** | `128 / 256 / 512 B` | **36.7 / 44.2 / 82.6 ms** | **4.4–4.5 ms** | **277.4 / 301.4 / 327.7 KiB** | `1,598–4,924` ($2^{11}$–$2^{13}$) | `1 / 2 / 4` | 16.4 KiB |
-| **`keccak`** | `1024 / 2048 B` | **127.8 / 81.8 ms** | **4.6–4.7 ms** | **332.3 / 350.9 KiB** | `9,349–18,223` ($2^{14}$–$2^{15}$) | `8 / 16` | 16.4 KiB |
-| **`blake3`** | `128 / 256 / 512 B` | **37.5 / 65.8 / 40.8 ms** | **2.9 ms** | **274.4 / 272.0 / 294.2 KiB** *(≤ 300 KiB M2)* | `2,704–5,798` ($2^{12}$–$2^{13}$) | `2 / 4 / 8` | 19.8 KiB |
-| **`blake3`** | `1024 / 2048 B` | **72.5 / 78.1 ms** | **3.1 ms** | **318.1 / 339.1 KiB** | `9,916–18,568` ($2^{14}$–$2^{15}$) | `16 / 33` | 19.8 KiB |
-| **`ecdsa`** | `secp256k1`（`32 B`，斜率提示） | **566.5 ms** | **19.8 ms** | **492.5 KiB** | `181,302` ($2^{18}$) | `509` (`uint256`) | 63.3 KiB |
-| **`ecdsa`** | `secp256r1 / P-256`（`32 B`，斜率提示） | **585.7 ms** | **20.2 ms** | **493.4 KiB** | `222,246` ($2^{18}$) | `811` (`uint256`) | 51.3 KiB |
-| **`poseidon`** | `BN254 Fr`（`2 / 4 / 8 / 12 / 16` 元素） | **384.8 / 625.5 / 1,186.3 / 1,487.0 / 2,213.1 ms** | **6.0–6.5 ms** | **437.9 – 592.1 KiB** | `32,889–260,484` ($2^{16}$–$2^{18}$) | `599–4,792` (`uint256`) | 42.0 KiB |
-| **`poseidon2`** | `BN254 Fr`（`2 / 4 / 8 / 12 / 16` 元素） | **165.9 / 257.3 / 482.7 / 683.2 / 850.9 ms** | **5.6–6.4 ms** | **378.2 – 483.2 KiB** | `20,868–163,529` ($2^{15}$–$2^{18}$) | `240–1,920` (`uint256`) | 23.8 KiB |
+| **`sha256`** | `128 / 256 / 512 B` | **51.5 / 52.7 / 63.2 ms** | **4.0–4.5 ms** | **275.2 / 272.6 / 299.1 KiB** *(≤ 300 KiB M2)* | `1,165–3,005` ($2^{11}$–$2^{12}$) | `3 / 5 / 9` | 16.6 KiB |
+| **`sha256`** | `1024 / 2048 B` | **74.0 / 83.1 ms** | **4.3–4.4 ms** | **327.7 / 348.2 KiB** | `5,450–10,335` ($2^{13}$–$2^{14}$) | `17 / 33` | 16.6 KiB |
+| **`keccak`** | `128 / 256 / 512 B` | **48.4 / 58.4 / 69.4 ms** | **4.6–4.8 ms** | **276.3 / 302.6 / 326.4 KiB** | `1,598–4,924` ($2^{11}$–$2^{13}$) | `1 / 2 / 4` | 16.4 KiB |
+| **`keccak`** | `1024 / 2048 B` | **79.9 / 96.7 ms** | **4.8 ms** | **331.4 / 350.7 KiB** | `9,349–18,223` ($2^{14}$–$2^{15}$) | `8 / 16` | 16.4 KiB |
+| **`blake3`** | `128 / 256 / 512 B` | **47.6 / 45.5 / 42.3 ms** | **3.0–3.2 ms** | **273.8 / 271.9 / 296.2 KiB** *(≤ 300 KiB M2)* | `2,704–5,798` ($2^{12}$–$2^{13}$) | `2 / 4 / 8` | 19.8 KiB |
+| **`blake3`** | `1024 / 2048 B` | **77.4 / 95.4 ms** | **3.3 ms** | **319.7 / 341.1 KiB** | `9,916–18,568` ($2^{14}$–$2^{15}$) | `16 / 33` | 19.8 KiB |
+| **`ecdsa`** | `secp256k1`（`32 B`，斜率提示） | **524.4 ms** | **20.5 ms** | **491.0 KiB** | `181,302` ($2^{18}$) | `509` (`uint256`) | 63.3 KiB |
+| **`ecdsa`** | `secp256r1 / P-256`（`32 B`，斜率提示） | **547.7 ms** | **20.5 ms** | **493.2 KiB** | `222,246` ($2^{18}$) | `811` (`uint256`) | 51.3 KiB |
+| **`poseidon`** | `BN254 Fr`（`2 / 4 / 8 / 12 / 16` 元素） | **368.9 / 578.4 / 1,141.7 / 1,384.0 / 2,094.5 ms** | **6.0–6.8 ms** | **440.2 – 595.7 KiB** | `32,889–260,484` ($2^{16}$–$2^{18}$) | `599–4,792` (`uint256`) | 42.0 KiB |
+| **`poseidon2`** | `BN254 Fr`（`2 / 4 / 8 / 12 / 16` 元素） | **161.9 / 261.7 / 457.4 / 665.2 / 764.1 ms** | **5.8–6.2 ms** | **378.6 – 485.0 KiB** | `20,868–163,529` ($2^{15}$–$2^{18}$) | `240–1,920` (`uint256`) | 23.8 KiB |
 
 - **客户端峰值内存（`sha256` 128–2048 B，10 轮独立 `/usr/bin/time` 均值）**：**`69.5 – 132.5 MiB`**（含 ECDSA 与 Poseidon 在内的全套负载峰值内存均 `< 2.5 GiB`，远低于 16 GiB 客户端门槛）。
 
@@ -79,26 +79,26 @@ MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（�
 | 规模 | 模式 / 参考基线 | Prove 时间 | 吞吐 (Mcyc/s) | Verify 时间 | 证明大小 | 峰值内存 (`RSS` / `phys_footprint`) |
 |---|---|---:|---:|---:|---:|---:|
 | $2^{16}$ | 论文（M4 Max 12P, Non-ZK） | 35 ms | 1.87 | 8.0 ms | 380 KiB | 0.20 GiB |
-| $2^{16}$ | **`magnetar-fast` (M3 Pro 6T, Non-ZK / 120-bit ZK)** | **165.2 / 116.3 ms** *(其余 ZK 负载 88.3–156.5 ms)* | **0.40 / 0.56** *(最高 0.74)* | **1.07 / 1.38 ms** | **241.6 / 319.0 KiB** | **0.15 / 0.17 GiB** |
+| $2^{16}$ | **`magnetar-fast` (M3 Pro 6T, Non-ZK / 120-bit ZK)** | **176.8 / 106.5 ms** *(其余 ZK 负载 79.8–137.4 ms)* | **0.37 / 0.62** *(最高 0.82)* | **1.02 / 1.32 ms** | **240.9 / 319.5 KiB** | **0.16 / 0.18 GiB** |
 | $2^{18}$ | 论文（M4 Max 12P, Non-ZK） | 59 ms | 4.44 | 9.0 ms | 462 KiB | 0.40 GiB |
-| $2^{18}$ | **`magnetar-fast` (M3 Pro 8T, Non-ZK / 120-bit ZK)** | **283.7 / 258.4 ms** | **0.92 / 1.01** | **1.23 / 1.54 ms** | **289.1 / 377.1 KiB** | **0.59 / 0.68 GiB** |
+| $2^{18}$ | **`magnetar-fast` (M3 Pro 8T, Non-ZK / 120-bit ZK)** | **254.2 / 205.9 ms** | **1.03 / 1.27** | **1.31 / 1.51 ms** | **289.5 / 378.3 KiB** | **0.58 / 0.67 GiB** |
 | $2^{20}$ | 论文（M4 Max 12P, Non-ZK） | 157 ms | 6.68 | 10.0 ms | 529 KiB | 1.60 GiB |
-| $2^{20}$ | **`magnetar-fast` (M3 Pro 8T, Non-ZK / 120-bit ZK)** | **885.1 / 862.5 ms** | **1.18 / 1.22** | **1.33 / 1.60 ms** | **345.5 / 436.5 KiB** | **0.92 / 1.01 GiB** |
+| $2^{20}$ | **`magnetar-fast` (M3 Pro 8T, Non-ZK / 120-bit ZK)** | **746.1 / 730.5 ms** | **1.41 / 1.44** | **1.34 / 1.61 ms** | **343.2 / 439.2 KiB** | **0.92 / 1.00 GiB** |
 | $2^{22}$ | 论文（M4 Max 12P, Non-ZK） | 547 ms | 7.2–8.7 | 11–13 ms | ~600 KiB | 6.0–6.8 GiB *(优化 4.0 GiB)* |
-| $2^{22}$ | **`magnetar-fast` (M3 Pro 12T, Non-ZK / 120-bit ZK)** | **3,048.5 / 2,983.8 ms** | **1.38 / 1.41** | **1.61 / 2.06 ms** | **442.6 / 559.8 KiB** | **2.43 / 2.43 GiB** |
+| $2^{22}$ | **`magnetar-fast` (M3 Pro 12T, Non-ZK / 120-bit ZK)** | **2,435.6 / 2,404.8 ms** | **1.72 / 1.74** | **1.57 / 2.10 ms** | **444.4 / 557.1 KiB** | **2.47 / 2.48 GiB** |
 
-> *说明*：$2^{16}$ 小规模下 22-bit 确定性 Fiat–Shamir PoW 搜索根据哈希抽样带有约 ~20–60 ms 的随机尾延迟；在 $2^{20}$–$2^{22}$ 主力规模下，共享上下文 `ZkProverCtx` + 单树 `ZkSmallVectorPcs` 实现了**近乎零耗时开销与零额外内存开销的 120-bit 零知识证明**，同时相比 v1 将 $2^{22}$ 峰值内存降低了 **45.5%**（`4.46 GiB -> 2.43 GiB`），ZK 证明体积缩减了 **26%–33%**。
+> *说明*：$2^{16}$ 小规模下 22-bit 确定性 Fiat–Shamir PoW 搜索根据哈希抽样带有约 ~20–60 ms 的随机尾延迟；在 $2^{20}$–$2^{22}$ 主力规模下，Quotient Univariate Skip（$k_1=4, k_2=3$）+ `GF(2)` Feature-Gram 与 `1/4` 规模小域延迟物化将 Virtual Spartan（`vs`）阶段提速 **`2.2×–2.3×`**（`~670–700 ms -> ~267–310 ms`），配合共享上下文 `ZkProverCtx` + 单树 `ZkSmallVectorPcs` 实现了**近乎零耗时开销与零额外内存开销的 120-bit 零知识证明**（单进程 `/usr/bin/time -l` 峰值 RSS 仅 `2.48 GiB`，对比 v1 的 `4.46 GiB`）。
 
 #### $2^{22}$ 周期（4,194,304 周期）全 5 类工作负载表现（Apple M3 Pro，12 线程）
 
 | 负载（$2^{22}$ 周期） | 模式 | Prove (M3 Pro) | 吞吐 | Verify (纯声明) | 证明大小 | 峰值 RSS | 阶段耗时拆解 (ms) |
 |---|---|---:|---:|---:|---:|---:|---|
-| `hot-cell-inc` | `NONE` | **2,880.9 ms** | **1.46 Mcyc/s** | **1.27 ms** | **443.2 KiB** | **2.79 GiB** | `pack=16 commit=731 vs=646 reg=234 ram=156 routers=74 shout=70 open=955` |
-| `fibonacci` | `NONE` | **2,912.7 ms** | **1.44 Mcyc/s** | **1.22 ms** | **443.6 KiB** | **2.79 GiB** | `pack=15 commit=745 vs=677 reg=254 ram=146 routers=42 shout=70 open=964` |
-| `sha256-mix` | `NONE` | **2,938.9 ms** | **1.43 Mcyc/s** | **1.31 ms** | **445.2 KiB** | **2.94 GiB** | `pack=20 commit=731 vs=708 reg=270 ram=151 routers=56 shout=85 open=917` |
-| `stream-copy` | `NONE` | **3,014.8 ms** | **1.39 Mcyc/s** | **2.01 ms** | **444.2 KiB** | **2.94 GiB** | `pack=16 commit=735 vs=654 reg=258 ram=213 routers=67 shout=82 open=991` |
-| `erc20-mixed-block` | `NONE` | **3,048.5 ms** | **1.38 Mcyc/s** | **1.61 ms** | **442.6 KiB** | **2.43 GiB** | `pack=37 commit=748 vs=681 reg=280 ram=176 routers=83 shout=84 open=960` |
-| `erc20-mixed-block` | **`120-bit ZK`** | **2,983.8 ms** | **1.41 Mcyc/s** | **2.06 ms** | **559.8 KiB** | **2.43 GiB** | `pack=39 commit=763 vs=668 reg=258 ram=169 routers=76 shout=79 open=931` |
+| `fibonacci` | `NONE` | **2,249.4 ms** | **1.86 Mcyc/s** | **1.48 ms** | **444.6 KiB** | **2.84 GiB** | `pack=15 commit=682 vs=292 reg=212 ram=121 routers=44 shout=63 open=822` |
+| `hot-cell-inc` | `NONE` | **2,268.6 ms** | **1.85 Mcyc/s** | **1.27 ms** | **444.4 KiB** | **2.84 GiB** | `pack=16 commit=715 vs=267 reg=190 ram=126 routers=74 shout=67 open=814` |
+| `stream-copy` | `NONE` | **2,360.8 ms** | **1.78 Mcyc/s** | **1.94 ms** | **444.2 KiB** | **2.99 GiB** | `pack=16 commit=682 vs=284 reg=223 ram=178 routers=68 shout=75 open=836` |
+| `erc20-mixed-block` | `NONE` | **2,435.6 ms** | **1.72 Mcyc/s** | **1.57 ms** | **444.4 KiB** | **2.47 GiB** | `pack=35 commit=706 vs=310 reg=235 ram=149 routers=80 shout=71 open=850` |
+| `sha256-mix` | `NONE` | **2,471.3 ms** | **1.70 Mcyc/s** | **1.32 ms** | **444.9 KiB** | **2.99 GiB** | `pack=15 commit=717 vs=303 reg=238 ram=126 routers=58 shout=78 open=936` |
+| `erc20-mixed-block` | **`120-bit ZK`** | **2,404.8 ms** | **1.74 Mcyc/s** | **2.10 ms** | **557.1 KiB** | **2.48 GiB** | `pack=15 commit=691 vs=304 reg=230 ram=148 routers=79 shout=71 open=865` |
 
 ### 3. CUDA GPU 证明加速（`--features cuda`）
 
