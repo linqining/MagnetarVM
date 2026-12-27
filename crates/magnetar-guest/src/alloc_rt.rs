@@ -140,3 +140,32 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
         }
     }
 }
+
+// ============================================================================
+// Strong C Memory Intrinsics Overriding Weak `compiler_builtins` Byte Loops
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    crate::memops::fast_memcpy(dst, src, n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    crate::memops::fast_memmove(dst, src, n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+    crate::memops::fast_memset(dst, c, n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
+    crate::memops::fast_memcmp(s1, s2, n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
+    crate::memops::fast_memcmp(s1, s2, n)
+}

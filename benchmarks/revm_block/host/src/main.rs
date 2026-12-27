@@ -2,11 +2,27 @@ extern crate alloc;
 
 #[path = "../../guest/src/block_exec.rs"]
 mod block_exec;
+#[path = "../../guest/src/sparse_mpt.rs"]
+mod sparse_mpt;
+#[path = "../../guest/src/stateless_l1.rs"]
+mod stateless_l1;
+
+mod ere_adapter;
+mod l1_fixture;
+
+use ere_adapter::{
+    zkVMProver, zkVMVerifier, Input as EreInput, MagnetarEreProver, MagnetarEreVerifier,
+    MagnetarProofMode, ProverResourceType,
+};
+use l1_fixture::build_stateless_mainnet_l1_fixture;
+use stateless_l1::{
+    encode_stateless_l1_input, validate_stateless_l1_block_streaming, L1BlockHeader,
+};
 
 use alloy_primitives::{keccak256, U256 as AlloyU256};
 use block_exec::{
-    encode_block_witness, execute_block_witness, magnetar_secp256k1_ecrecover, BlockWitness,
-    TxSignatureWitness, WitnessAccount, WitnessTx,
+    encode_block_witness, execute_block_witness_streaming, magnetar_secp256k1_ecrecover,
+    BlockWitness, TxSignatureWitness, WitnessAccount, WitnessTx, ECRECOVER_HINT_TAG_VALID,
 };
 use magnetar_fast::{
     continuation::{
@@ -191,7 +207,11 @@ impl DeterministicSigner {
         }
     }
 
-    fn sign_digest(&self, msg_hash: &[u8; 32], nonce_tag: u64) -> (TxSignatureWitness, u8) {
+    fn sign_digest(
+        &self,
+        msg_hash: &[u8; 32],
+        nonce_tag: u64,
+    ) -> (TxSignatureWitness, Vec<U256>, u8) {
         let k_hash: [u8; 32] = keccak256(
             [
                 b"magnetar-revm-bench-k-v1".as_slice(),
@@ -232,11 +252,22 @@ impl DeterministicSigner {
                 s: s_be,
                 pubkey_x: to_be_bytes(self.pubkey.x),
                 pubkey_y: to_be_bytes(self.pubkey.y),
-                slope_hints,
             },
+            slope_hints,
             recid,
         )
     }
+}
+
+struct PreparedWorkload {
+    label: &'static str,
+    witness: BlockWitness,
+    host_tx_slopes: Vec<U256>,
+    guest_hint_words: Vec<u64>,
+}
+
+fn push_u256_words(dst: &mut Vec<u64>, val: U256) {
+    dst.extend_from_slice(&val);
 }
 
 /// Workload 1: 5 native EIP-1559 ETH transfers (`105,000` EVM gas).
@@ -360,7 +391,7 @@ fn build_erc20_pure_8tx_block() -> BlockWitness {
 /// Workload 2B: 8 mixed DeFi/Contract transactions (6 ERC-20 `transfer`s with `KECCAK256` mapping
 /// slots, `SLOAD`/`SSTORE`, `LOG3`, + 1 EVM `0x02 SHA256` & `0x01 ECRECOVER` precompile contract call
 /// + 1 native ETH transfer).
-fn build_erc20_and_precompiles_block() -> BlockWitness {
+fn build_erc20_and_precompiles_block() -> (BlockWitness, Vec<u64>) {
     let signers: Vec<DeterministicSigner> = (0..6).map(DeterministicSigner::from_index).collect();
     let ten_eth = 10_000_000_000_000_000_000u128;
     let one_gwei = 1_000_000_000u128;
@@ -428,7 +459,15 @@ fn build_erc20_and_precompiles_block() -> BlockWitness {
 
     // 1 EVM precompile verifier tx (`0x02 SHA-256` + `0x01 ECRECOVER` inside EVM `STATICCALL`!)
     let msg_hash: [u8; 32] = keccak256(b"magnetar-evm-precompile-0x01-0x02-test").into();
-    let (sig_wit, recid) = signers[0].sign_digest(&msg_hash, 999);
+    let (sig_wit, slope_hints, recid) = signers[0].sign_digest(&msg_hash, 999);
+    let mut guest_hint_words = Vec::with_capacity(1 + 8 + slope_hints.len() * 4);
+    guest_hint_words.push(ECRECOVER_HINT_TAG_VALID);
+    push_u256_words(&mut guest_hint_words, signers[0].pubkey.x);
+    push_u256_words(&mut guest_hint_words, signers[0].pubkey.y);
+    for sh in &slope_hints {
+        push_u256_words(&mut guest_hint_words, *sh);
+    }
+
     let mut precompile_calldata = vec![0u8; 128];
     precompile_calldata[0..32].copy_from_slice(&msg_hash);
     precompile_calldata[63] = 27 + recid;
@@ -460,22 +499,25 @@ fn build_erc20_and_precompiles_block() -> BlockWitness {
         signature: None,
     });
 
-    BlockWitness {
-        chain_id: 1,
-        block_number: 21_500_002,
-        timestamp: 1_735_300_012,
-        gas_limit: 36_000_000,
-        basefee: 10 * one_gwei as u64,
-        beneficiary: BENEFICIARY_ADDRESS,
-        accounts,
-        txs,
-    }
+    (
+        BlockWitness {
+            chain_id: 1,
+            block_number: 21_500_002,
+            timestamp: 1_735_300_012,
+            gas_limit: 36_000_000,
+            basefee: 10 * one_gwei as u64,
+            beneficiary: BENEFICIARY_ADDRESS,
+            accounts,
+            txs,
+        },
+        guest_hint_words,
+    )
 }
 
 /// Workload 3: Full L1 Signed Block (4 transactions: 2 ERC-20 `transfer`s + 2 ETH transfers)
 /// where EVERY transaction's `secp256k1` ECDSA signature + EIP-2 low-`s` + `keccak256(pubkey)[12..32] == caller`
 /// is verified inside the RISC-V guest before `revm` execution!
-fn build_l1_signed_erc20_block() -> BlockWitness {
+fn build_l1_signed_erc20_block() -> (BlockWitness, Vec<U256>, Vec<u64>) {
     let signers: Vec<DeterministicSigner> = (0..4).map(DeterministicSigner::from_index).collect();
     let ten_eth = 10_000_000_000_000_000_000u128;
     let one_gwei = 1_000_000_000u128;
@@ -510,6 +552,8 @@ fn build_l1_signed_erc20_block() -> BlockWitness {
     });
 
     let mut txs = Vec::new();
+    let mut host_tx_slopes = Vec::new();
+    let mut guest_hint_words = Vec::new();
     for i in 0..4 {
         let is_erc20 = i < 2;
         let to = if is_erc20 {
@@ -538,7 +582,11 @@ fn build_l1_signed_erc20_block() -> BlockWitness {
         tx_preimage.extend_from_slice(&value_be);
         tx_preimage.extend_from_slice(&data);
         let sig_hash: [u8; 32] = keccak256(&tx_preimage).into();
-        let (sig_wit, _) = signers[i].sign_digest(&sig_hash, i as u64);
+        let (sig_wit, slope_hints, _) = signers[i].sign_digest(&sig_hash, i as u64);
+        for sh in &slope_hints {
+            host_tx_slopes.push(*sh);
+            push_u256_words(&mut guest_hint_words, *sh);
+        }
 
         txs.push(WitnessTx {
             caller: signers[i].address,
@@ -553,16 +601,20 @@ fn build_l1_signed_erc20_block() -> BlockWitness {
         });
     }
 
-    BlockWitness {
-        chain_id: 1,
-        block_number: 21_500_003,
-        timestamp: 1_735_300_024,
-        gas_limit: 36_000_000,
-        basefee: 10 * one_gwei as u64,
-        beneficiary: BENEFICIARY_ADDRESS,
-        accounts,
-        txs,
-    }
+    (
+        BlockWitness {
+            chain_id: 1,
+            block_number: 21_500_003,
+            timestamp: 1_735_300_024,
+            gas_limit: 36_000_000,
+            basefee: 10 * one_gwei as u64,
+            beneficiary: BENEFICIARY_ADDRESS,
+            accounts,
+            txs,
+        },
+        host_tx_slopes,
+        guest_hint_words,
+    )
 }
 
 fn build_mpc_to_pc(rom: &PreprocessedRom) -> Vec<u64> {
@@ -652,8 +704,278 @@ fn single_zk_wire_bytes(bundle: &ProofBundle) -> usize {
     }
 }
 
+fn run_stateless_l1_tamper_soundness_checks(fixture: &l1_fixture::PreparedStatelessL1Fixture) {
+    use std::cell::Cell;
+
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+
+    // 1. Corrupt `header.state_root` -> must deterministically trap!
+    let mut bad_state = fixture.input.clone();
+    let mut hdr = L1BlockHeader::rlp_decode(&bad_state.header_rlp).unwrap();
+    hdr.state_root[0] ^= 0x01;
+    bad_state.header_rlp = hdr.rlp_encode();
+    let res_state = std::panic::catch_unwind(|| {
+        let idx = Cell::new(0usize);
+        let words = &fixture.guest_hint_words;
+        validate_stateless_l1_block_streaming(
+            &bad_state,
+            &mut || (words.len() - idx.get()) as u64,
+            &mut || {
+                let i = idx.get();
+                idx.set(i + 1);
+                words[i]
+            },
+        );
+    });
+    assert!(
+        res_state.is_err(),
+        "forged post-execution state_root MUST trap"
+    );
+
+    // 2. Corrupt `header.receipts_root` -> must deterministically trap!
+    let mut bad_rcpt = fixture.input.clone();
+    let mut hdr2 = L1BlockHeader::rlp_decode(&bad_rcpt.header_rlp).unwrap();
+    hdr2.receipts_root[31] ^= 0x80;
+    bad_rcpt.header_rlp = hdr2.rlp_encode();
+    let res_rcpt = std::panic::catch_unwind(|| {
+        let idx = Cell::new(0usize);
+        let words = &fixture.guest_hint_words;
+        validate_stateless_l1_block_streaming(
+            &bad_rcpt,
+            &mut || (words.len() - idx.get()) as u64,
+            &mut || {
+                let i = idx.get();
+                idx.set(i + 1);
+                words[i]
+            },
+        );
+    });
+    assert!(res_rcpt.is_err(), "forged receipts_root MUST trap");
+
+    // 3. Omit an accessed ERC-20 storage slot proof from `ExecutionWitness` -> `VerifiedWitnessExtDb`
+    //    must immediately trap (preventing `EmptyDB` silent-zero witness-omission attacks)!
+    let mut omitted_slot = fixture.input.clone();
+    let erc20_entry = omitted_slot
+        .accessed_accounts
+        .iter_mut()
+        .find(|a| !a.storage_slots.is_empty())
+        .expect("ERC-20 storage entry");
+    erc20_entry.storage_slots.pop();
+    let res_omit = std::panic::catch_unwind(|| {
+        let idx = Cell::new(0usize);
+        let words = &fixture.guest_hint_words;
+        validate_stateless_l1_block_streaming(
+            &omitted_slot,
+            &mut || (words.len() - idx.get()) as u64,
+            &mut || {
+                let i = idx.get();
+                idx.set(i + 1);
+                words[i]
+            },
+        );
+    });
+    assert!(
+        res_omit.is_err(),
+        "omitted storage slot in ExecutionWitness MUST trap"
+    );
+
+    std::panic::set_hook(prev_hook);
+}
+
+fn run_stateless_l1_ere_benchmarks(elf_bytes: &[u8]) {
+    println!("================================================================================");
+    println!(" Phase 2: Ethereum L1 Stateless Mainnet Block (`ExecutionWitness`) × `eth-act/ere`");
+    println!("================================================================================");
+
+    // Use `ram_addr_bits = 24` (`2^24` 64-bit words = `128 MiB` sparse virtual RAM) to match
+    // production L1 stateless block provers (`reth-stateless` / `eth-act/ere`).
+    let ram_addr_bits = 24usize;
+    let max_cycles = 1usize << 24;
+    let ere_prover = MagnetarEreProver::new(
+        elf_bytes,
+        ram_addr_bits,
+        max_cycles,
+        MagnetarProofMode::EthproofsOnChainPqEvm,
+        ProverResourceType::Cpu,
+    )
+    .expect("initialize MagnetarEreProver (128 MiB sparse RAM)");
+    let ere_verifier = MagnetarEreVerifier::new(ere_prover.program_vk());
+
+    let l1_fixtures = [
+        build_stateless_mainnet_l1_fixture(
+            "5. stateless_l1_erc20_withdrawals_6tx (RLP Header + 6x Signed EIP-1559 + Sparse MPT + SSTORE->0 + 2x EIP-4895 Withdrawals)",
+            build_erc20_transfer_bytecode(),
+            build_precompile_verifier_bytecode(),
+            false,
+            5,
+        ),
+        build_stateless_mainnet_l1_fixture(
+            "6. stateless_l1_mixed_defi_precompiles_8tx (RLP Header + 8x Signed EIP-1559 + Sparse MPT + 0x01/0x02 Precompiles + Withdrawals)",
+            build_erc20_transfer_bytecode(),
+            build_precompile_verifier_bytecode(),
+            true,
+            6,
+        ),
+    ];
+
+    run_stateless_l1_tamper_soundness_checks(&l1_fixtures[0]);
+    println!(
+        "Soundness Self-Check: tampered state_root, receipts_root, & omitted MPT slot all REJECTED OK!\n"
+    );
+
+    for fix in &l1_fixtures {
+        println!("--------------------------------------------------------------------------------");
+        println!("Workload {}", fix.label);
+        println!("--------------------------------------------------------------------------------");
+
+        // 1. Host native full stateless L1 validation cross-check
+        let t_host = Instant::now();
+        let h_idx = std::cell::Cell::new(0usize);
+        let host_out = validate_stateless_l1_block_streaming(
+            &fix.input,
+            &mut || (fix.guest_hint_words.len() - h_idx.get()) as u64,
+            &mut || {
+                let i = h_idx.get();
+                h_idx.set(i + 1);
+                fix.guest_hint_words[i]
+            },
+        );
+        let host_ms = t_host.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(
+            h_idx.get(),
+            fix.host_tx_hint_words_len,
+            "all host L1 tx signature streaming hint words consumed cleanly"
+        );
+
+        let wire_witness = encode_stateless_l1_input(&fix.input);
+        let mut ere_input = EreInput::new();
+        ere_input.write_bytes(&wire_witness);
+        ere_input.write_u64_slice(&fix.guest_hint_words);
+
+        // 2. `eth-act/ere` `zkVMProver::execute` -> `ProgramExecutionReport`
+        let (exec_pub, exec_rep) = ere_prover.execute(&ere_input).expect("ere_prover.execute");
+        assert_eq!(
+            exec_pub.as_slice(),
+            &host_out.public_digest,
+            "guest stateless L1 commitment matches native stateless validator bit-for-bit"
+        );
+
+        let cyc = exec_rep.total_num_cycles;
+        let gas = host_out.gas_used;
+        let txs = host_out.tx_count;
+        let total_mpt_node_bytes: usize = fix.input.state_nodes.iter().map(|n| n.len()).sum();
+
+        println!(
+            "  L1 Block #{}:     Txs: {} | Withdrawals: {} | EVM Gas Used: {}",
+            host_out.block_number,
+            txs,
+            fix.input.raw_withdrawals.len(),
+            gas
+        );
+        println!(
+            "  Sparse MPT Bag:   {} RLP nodes ({:.2} KiB) out of {} accounts + {} storage slots | Wire Input: {:.2} KiB",
+            fix.input.state_nodes.len(),
+            total_mpt_node_bytes as f64 / 1024.0,
+            fix.total_background_accounts + fix.input.accessed_accounts.len(),
+            fix.total_background_storage_slots + 8,
+            wire_witness.len() as f64 / 1024.0
+        );
+        println!(
+            "  Host Validator:   {:.2} ms | ere.execute(): {:.2} ms (128 MiB Sparse RAM `2^{}`, active {:.2} KiB)",
+            host_ms,
+            exec_rep.execution_duration.as_secs_f64() * 1e3,
+            exec_rep.ram_addr_bits,
+            (exec_rep.active_ram_words * 8) as f64 / 1024.0
+        );
+        println!(
+            "  RV64IMAC Cycles:  {} active (padded {}) | {:.0} cyc/tx | {:.2} cyc/EVM-gas",
+            cyc,
+            exec_rep.padded_num_cycles,
+            cyc as f64 / txs as f64,
+            cyc as f64 / gas as f64
+        );
+        println!(
+            "  Coprocessors:     KECCAK={:<4} SHA256={:<4} UINT256_MODMUL={:<5} MULDIV={}",
+            exec_rep.keccak_permutations,
+            exec_rep.sha256_compressions,
+            exec_rep.uint256_modmuls,
+            exec_rep.muldiv_ops
+        );
+        println!("  L1 Consensus Phase Cycle Breakdown (`ProgramExecutionReport.region_cycles`):");
+        for (region, rcyc) in &exec_rep.region_cycles {
+            println!(
+                "    {:>9} cyc ({:>5.1}%)  {}",
+                rcyc,
+                (*rcyc as f64 / cyc as f64) * 100.0,
+                region
+            );
+        }
+
+        // 3. `SingleShotZk` via `ere` adapter
+        let single_view = ere_prover.with_mode(MagnetarProofMode::SingleShotZk);
+        let (pub1, proof1, rep1) = single_view.prove(&ere_input).expect("ere SingleShotZk");
+        let t_v1 = Instant::now();
+        let ver_pub1 = ere_verifier.verify(&proof1).expect("ere verify SingleShotZk");
+        let v1_ms = t_v1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(pub1, ver_pub1);
+        println!(
+            "  ere SingleShotZk: prove = {:>7.1} ms ({:>6.1} ms/tx) | verify = {:>5.2} ms | size = {:.2} KiB",
+            rep1.proving_time.as_secs_f64() * 1e3,
+            (rep1.proving_time.as_secs_f64() * 1e3) / txs as f64,
+            v1_ms,
+            rep1.proof_size_bytes as f64 / 1024.0
+        );
+
+        // 4. `SegmentedContinuationsZk` (multi-segment continuations on `128 MiB` sparse RAM!)
+        let log_padded = exec_rep.padded_num_cycles.trailing_zeros() as usize;
+        let window_log = (log_padded.saturating_sub(1)).max(18);
+        let seg_view = ere_prover.with_mode(MagnetarProofMode::SegmentedContinuationsZk {
+            window_log_cycles: window_log,
+        });
+        let (pub2, proof2, rep2) = seg_view
+            .prove(&ere_input)
+            .expect("ere SegmentedContinuationsZk");
+        let t_v2 = Instant::now();
+        let ver_pub2 = ere_verifier
+            .verify(&proof2)
+            .expect("ere verify SegmentedContinuationsZk");
+        let v2_ms = t_v2.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(pub2, ver_pub2);
+        println!(
+            "  ere Continuations: {} segments (2^{}) | prove = {:>7.1} ms | verify = {:>5.2} ms",
+            rep2.num_segments,
+            window_log,
+            rep2.proving_time.as_secs_f64() * 1e3,
+            v2_ms
+        );
+
+        // 5. `EthproofsOnChainPqEvm` (`< 120 KiB <= 300 KiB` Ethproofs M2 Post-Quantum Binary-Field EVM Proof!)
+        let (pub3, proof3, rep3) = ere_prover
+            .prove(&ere_input)
+            .expect("ere EthproofsOnChainPqEvm");
+        let t_v3 = Instant::now();
+        let ver_pub3 = ere_verifier
+            .verify(&proof3)
+            .expect("ere verify EthproofsOnChainPqEvm");
+        let v3_ms = t_v3.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(pub3, ver_pub3);
+        assert!(
+            rep3.proof_size_bytes <= 300 * 1024,
+            "Ethproofs M2 requires proof calldata <= 300 KiB"
+        );
+        println!(
+            "  ere PQ EVM Proof: e2e prove+compress = {:>7.1} ms | verify = {:>5.2} ms | calldata = {:.2} KiB (<= 300 KiB M2, 0 BN254)\n",
+            rep3.proving_time.as_secs_f64() * 1e3,
+            v3_ms,
+            rep3.proof_size_bytes as f64 / 1024.0
+        );
+    }
+}
+
 fn main() {
     let run_recursion = !std::env::args().any(|a| a == "--skip-recursion");
+    let l1_only = std::env::args().any(|a| a == "--l1-only");
 
     let elf_candidates = [
         "benchmarks/revm_block/guest/target/riscv64imac-unknown-none-elf/release/revm-block-guest",
@@ -700,37 +1022,66 @@ fn main() {
         setup_ms, crom_ms
     );
 
-    let workloads: [(&str, BlockWitness); 4] = [
-        ("1. eth_transfers_5tx (5x EIP-1559 ETH transfers)", build_eth_transfers_block()),
-        (
-            "2. erc20_pure_8tx (8x ERC-20 SLOAD/SSTORE/KECCAK256/LOG3)",
-            build_erc20_pure_8tx_block(),
-        ),
-        (
-            "3. erc20_precompiles_8tx (6x ERC-20 + EVM 0x01 ECRECOVER / 0x02 SHA256 + ETH)",
-            build_erc20_and_precompiles_block(),
-        ),
-        (
-            "4. l1_signed_block_4tx (4x hinted secp256k1 tx sig verify + ERC-20 + ETH)",
-            build_l1_signed_erc20_block(),
-        ),
+    if l1_only {
+        run_stateless_l1_ere_benchmarks(&elf_bytes);
+        println!("ALL STATELESS L1 ETHEREUM BLOCK & ERE PROOFS VERIFIED OK!");
+        return;
+    }
+
+    let (w3_witness, w3_hints) = build_erc20_and_precompiles_block();
+    let (w4_witness, w4_host_slopes, w4_hints) = build_l1_signed_erc20_block();
+    let workloads: [PreparedWorkload; 4] = [
+        PreparedWorkload {
+            label: "1. eth_transfers_5tx (5x EIP-1559 ETH transfers)",
+            witness: build_eth_transfers_block(),
+            host_tx_slopes: Vec::new(),
+            guest_hint_words: Vec::new(),
+        },
+        PreparedWorkload {
+            label: "2. erc20_pure_8tx (8x ERC-20 SLOAD/SSTORE/KECCAK256/LOG3)",
+            witness: build_erc20_pure_8tx_block(),
+            host_tx_slopes: Vec::new(),
+            guest_hint_words: Vec::new(),
+        },
+        PreparedWorkload {
+            label: "3. erc20_precompiles_8tx (6x ERC-20 + hinted EVM 0x01 ECRECOVER / 0x02 SHA256 + ETH)",
+            witness: w3_witness,
+            host_tx_slopes: Vec::new(),
+            guest_hint_words: w3_hints,
+        },
+        PreparedWorkload {
+            label: "4. l1_signed_block_4tx (4x streamed secp256k1 tx sig verify + ERC-20 + ETH)",
+            witness: w4_witness,
+            host_tx_slopes: w4_host_slopes,
+            guest_hint_words: w4_hints,
+        },
     ];
 
     let max_cycles = 1usize << 24; // up to 16.7M cycles
 
-    for (idx, (label, witness)) in workloads.iter().enumerate() {
+    for (idx, wl) in workloads.iter().enumerate() {
+        let label = wl.label;
+        let witness = &wl.witness;
         println!("--------------------------------------------------------------------------------");
         println!("Workload {label}");
         println!("--------------------------------------------------------------------------------");
 
         // 1. Native host REVM execution cross-check
+        let mut host_slope_iter = wl.host_tx_slopes.iter().copied();
         let t_native = Instant::now();
-        let host_outcome = execute_block_witness(witness);
+        let host_outcome = execute_block_witness_streaming(witness, &mut || {
+            host_slope_iter
+                .next()
+                .expect("sufficient host tx slope hints")
+        });
         let native_us = t_native.elapsed().as_secs_f64() * 1e6;
 
         let encoded_witness = encode_block_witness(witness);
         let mut stdin = StdinBuilder::new();
         stdin.write_bytes(&encoded_witness);
+        for &w in &wl.guest_hint_words {
+            stdin.write_u64(w);
+        }
 
         // 2. MagnetarVM RV64IMAC execution + trace/coprocessor event inspection
         let t_exec = Instant::now();
@@ -1018,5 +1369,7 @@ fn main() {
         println!();
     }
 
-    println!("ALL REVM STATELESS BLOCK PROOFS (SINGLE-SHOT, CONTINUATIONS, TREE RECURSION, PQ EVM) VERIFIED OK!");
+    run_stateless_l1_ere_benchmarks(&elf_bytes);
+
+    println!("ALL REVM STATELESS BLOCK PROOFS (SINGLE-SHOT, CONTINUATIONS, ERE L1 MPT/RLP, PQ EVM) VERIFIED OK!");
 }

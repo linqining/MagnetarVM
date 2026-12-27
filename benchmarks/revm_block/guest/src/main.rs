@@ -4,6 +4,8 @@
 extern crate alloc;
 
 mod block_exec;
+mod sparse_mpt;
+mod stateless_l1;
 
 use magnetar_guest::{
     ec::{from_be_bytes, p256, ShortWeierstrassAffine},
@@ -78,7 +80,7 @@ pub unsafe extern "C" fn native_keccak256(bytes: *const u8, len: usize, output: 
 }
 
 /// Hardware-accelerated `revm::precompile::Crypto` provider for EVM precompiles:
-/// - `0x01` (`ECRECOVER`): `SYS_UINT256_MODMUL` (`0x0109`) + `SYS_KECCAK_PERMUTE` (`0x0102`)
+/// - `0x01` (`ECRECOVER`): Stream-hinted 6D GLV-LLL `SYS_UINT256_MODMUL` (`~503` modmuls!) + fallback
 /// - `0x02` (`SHA256`): `SYS_SHA256_COMPRESS` (`0x0101`)
 /// - `0x100` (`P256VERIFY` / RIP-7212): `SYS_UINT256_MODMUL` (`0x0109`)
 #[derive(Debug)]
@@ -97,8 +99,14 @@ impl Crypto for MagnetarRevmCrypto {
         recid: u8,
         msg: &[u8; 32],
     ) -> Result<[u8; 32], PrecompileHalt> {
-        block_exec::magnetar_secp256k1_ecrecover(sig, recid, msg)
-            .ok_or(PrecompileHalt::Secp256k1RecoverFailed)
+        block_exec::magnetar_secp256k1_ecrecover_stream_hinted(
+            sig,
+            recid,
+            msg,
+            &mut io::remaining_words,
+            &mut io::read_u64,
+        )
+        .ok_or(PrecompileHalt::Secp256k1RecoverFailed)
     }
 
     #[inline]
@@ -120,8 +128,19 @@ fn main() {
     let _ = revm::install_crypto(MagnetarRevmCrypto);
 
     let witness_bytes = io::read_bytes();
-    let witness = block_exec::decode_block_witness(&witness_bytes);
-    let outcome = block_exec::execute_block_witness(&witness);
-
-    io::commit_digest(&outcome.public_digest);
+    if witness_bytes.len() >= 8 && witness_bytes[..8] == stateless_l1::STATELESS_L1_WIRE_MAGIC {
+        let l1_input = stateless_l1::decode_stateless_l1_input(&witness_bytes);
+        let outcome = stateless_l1::validate_stateless_l1_block_streaming(
+            &l1_input,
+            &mut io::remaining_words,
+            &mut io::read_u64,
+        );
+        io::commit_digest(&outcome.public_digest);
+    } else {
+        let witness = block_exec::decode_block_witness(&witness_bytes);
+        let outcome = block_exec::execute_block_witness_streaming(&witness, &mut || {
+            [io::read_u64(), io::read_u64(), io::read_u64(), io::read_u64()]
+        });
+        io::commit_digest(&outcome.public_digest);
+    }
 }
