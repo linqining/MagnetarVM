@@ -2,6 +2,8 @@
 
 High-speed, post-quantum **RV64IMAC** zkVM implementing **Magnetar** ([papers/magnetar-2026-2423.pdf](papers/magnetar-2026-2423.pdf)) over $\mathbb{F}_{2^{128}}$ and standard SHA-256, with 11 dedicated Dual-R1CS cryptographic/algebraic precompiles, $O(1)$-boundary continuations, self-referential tree recursion / IVC, optional CUDA GPU acceleration, **120-bit zero-knowledge** (`ZkMode::Standard`), and a **5-layer zero-`sorry` Lean 4 formal cryptographic proof suite** ([`formal/`](formal/)).
 
+> 中文版请见 [README.zh-CN.md](README.zh-CN.md) · Security Policy: [SECURITY.md](SECURITY.md) · Documentation: [docs/README.md](docs/README.md)
+
 ## Workspace Layout
 
 - `formal/`: **7,000+ line pure Lean 4 (`v4.32.0`) formal cryptographic verification suite** (`0` external dependencies, `0 sorry`, `0` custom axioms, `0 native_decide`), mechanically audited via `#print axioms` ([`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean)) and differentially cross-checked against live Rust kernels via [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs).
