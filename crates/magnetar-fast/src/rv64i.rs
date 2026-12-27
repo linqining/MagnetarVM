@@ -48,9 +48,11 @@
 //!     `lt_signed`, `branch_taken`, `next_mpc`, `jalr`, `rd_val`, `cshift`, and load/store alignment!
 
 use crate::bus::{
-    TAG_BLAKE3, TAG_GF128, TAG_GF128_DOT, TAG_GF128_MUL16, TAG_GFB254_MUL, TAG_HINT, TAG_KECCAK,
-    TAG_M31_MUL8, TAG_MUL32_8, TAG_NTT_BFLY8, TAG_SHA256, TAG_UINT256,
+    MAX_CUSTOM_CCS_SLOTS, TAG_BLAKE3, TAG_CUSTOM_CCS_BASE, TAG_GF128, TAG_GF128_DOT,
+    TAG_GF128_MUL16, TAG_GFB254_MUL, TAG_HINT, TAG_KECCAK, TAG_M31_MUL8, TAG_MUL32_8,
+    TAG_NTT_BFLY8, TAG_SHA256, TAG_UINT256,
 };
+use crate::ccs::{CcsPluginRegistry, DualCcsSpec};
 use crate::field::Gf128;
 use crate::muldiv::{MulDivEvent, MulDivOp};
 use crate::precompile::blake3::Blake3Event;
@@ -65,10 +67,10 @@ use crate::precompile::uint256::Uint256Event;
 use crate::precompile::PrecompileConfig;
 use crate::sparse_ram::{PagedRam, SparseInitialRam};
 use magnetar_spec::syscall::{
-    SYS_BLAKE3_COMPRESS, SYS_CLOCK, SYS_COMMIT, SYS_EXIT, SYS_GF128_DOT16, SYS_GF128_MUL,
-    SYS_GF128_MUL16, SYS_GFB254_MUL, SYS_HINT, SYS_HINT_LEN, SYS_HINT_READ16, SYS_KECCAK_PERMUTE,
-    SYS_M31_MUL8, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_READ, SYS_SHA256_COMPRESS, SYS_UINT256_MODMUL,
-    SYS_VERIFY_DEFERRED, SYS_WRITE,
+    SYS_BLAKE3_COMPRESS, SYS_CLOCK, SYS_COMMIT, SYS_CUSTOM_CCS_BASE, SYS_EXIT, SYS_GF128_DOT16,
+    SYS_GF128_MUL, SYS_GF128_MUL16, SYS_GFB254_MUL, SYS_HINT, SYS_HINT_LEN, SYS_HINT_READ16,
+    SYS_KECCAK_PERMUTE, SYS_M31_MUL8, SYS_MUL32_8, SYS_NTT_BFLY8, SYS_READ, SYS_SHA256_COMPRESS,
+    SYS_UINT256_MODMUL, SYS_VERIFY_DEFERRED, SYS_WRITE,
 };
 use magnetar_spec::{MachineConfig, Op, ProgramImage};
 use serde::{Deserialize, Serialize};
@@ -489,6 +491,12 @@ pub struct PreprocessedRom {
     /// Optional per-`micro_pc` GKR-Bus DMA code (`0` = none, else `encode_dma_op`).
     #[serde(default)]
     pub dma_ops: Vec<u16>,
+    /// Active custom Structured CCS coprocessor specs sorted by ascending slot ID (empty if unused).
+    #[serde(default)]
+    pub custom_ccs_specs: Vec<DualCcsSpec>,
+    /// Canonical VK digest binding `(custom_ccs_mask, custom_ccs_specs)` (`[0u8; 32]` if unused).
+    #[serde(default)]
+    pub ccs_specs_digest: [u8; 32],
 }
 
 impl PreprocessedRom {
@@ -662,7 +670,7 @@ impl PreprocessedRom {
         if !self.precompile_cfg.any() {
             return false;
         }
-        let stub_len = stub_uop_count(self.precompile_cfg) as u32;
+        let stub_len = stub_uop_count(self.precompile_cfg, &self.custom_ccs_specs) as u32;
         let start = self.halt_mpc.saturating_sub(stub_len);
         mpc >= start && mpc < self.halt_mpc
     }
@@ -734,7 +742,7 @@ pub fn preprocess_rv64i(
 }
 
 #[inline]
-fn stub_uop_count(cfg: PrecompileConfig) -> usize {
+fn stub_uop_count(cfg: PrecompileConfig, ccs_specs: &[DualCcsSpec]) -> usize {
     if !cfg.any() {
         return 0;
     }
@@ -749,7 +757,8 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
             + cfg.blake3 as usize
             + cfg.uint256 as usize
             + cfg.m31_mul8 as usize
-            + cfg.gfb254_mul as usize)
+            + cfg.gfb254_mul as usize
+            + ccs_specs.len())
         + if cfg.hint { 16 } else { 0 };
     let sha = if cfg.sha256 { 22 } else { 0 };
     let kec = if cfg.keccak { 77 } else { 0 };
@@ -762,6 +771,10 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
     let uint256 = if cfg.uint256 { 22 } else { 0 };
     let m31_mul8 = if cfg.m31_mul8 { 18 } else { 0 };
     let gfb254_mul = if cfg.gfb254_mul { 18 } else { 0 };
+    let ccs_uops: usize = ccs_specs
+        .iter()
+        .map(|s| 2 + s.num_in_words() + 2 * s.num_out_words())
+        .sum();
     let hint = if cfg.hint { 61 } else { 0 };
     dispatch
         + sha
@@ -775,6 +788,7 @@ fn stub_uop_count(cfg: PrecompileConfig) -> usize {
         + uint256
         + m31_mul8
         + gfb254_mul
+        + ccs_uops
         + hint
 }
 
@@ -785,6 +799,29 @@ pub fn preprocess_rv64i_with_precompiles(
     ram_addr_bits: usize,
     precompile_cfg: PrecompileConfig,
 ) -> Result<PreprocessedRom, Rv64Error> {
+    preprocess_rv64i_with_ccs(program, config, ram_addr_bits, precompile_cfg, None)
+}
+
+/// Deterministically preprocess an RV64IM `ProgramImage` with optional pluggable custom CCS registry.
+pub fn preprocess_rv64i_with_ccs(
+    program: &ProgramImage,
+    config: &MachineConfig,
+    ram_addr_bits: usize,
+    precompile_cfg: PrecompileConfig,
+    ccs_registry: Option<&CcsPluginRegistry>,
+) -> Result<PreprocessedRom, Rv64Error> {
+    let custom_ccs_specs: Vec<DualCcsSpec> = if precompile_cfg.custom_ccs_mask != 0 {
+        let reg = ccs_registry.ok_or(Rv64Error::Decode(
+            0,
+            "program uses custom CCS ecalls (0x0200..=0x020F) but no CcsPluginRegistry was provided".into(),
+        ))?;
+        reg.specs_for_mask(precompile_cfg.custom_ccs_mask)
+            .map_err(|e| Rv64Error::Decode(0, e.to_string()))?
+    } else {
+        Vec::new()
+    };
+    let ccs_specs_digest =
+        CcsPluginRegistry::digest_for_specs(precompile_cfg.custom_ccs_mask, &custom_ccs_specs);
     if ram_addr_bits == 0 || ram_addr_bits > 28 || ram_addr_bits % 4 != 0 {
         return Err(Rv64Error::InvalidRamAddrBits(ram_addr_bits));
     }
@@ -843,7 +880,7 @@ pub fn preprocess_rv64i_with_precompiles(
         mpc_cursor += count;
     }
     let dispatch_mpc = mpc_cursor as u32;
-    let stub_len = stub_uop_count(precompile_cfg);
+    let stub_len = stub_uop_count(precompile_cfg, &custom_ccs_specs);
     mpc_cursor += stub_len;
     let halt_mpc = mpc_cursor as u32;
     let trap_mpc = (mpc_cursor + 1) as u32;
@@ -2135,7 +2172,8 @@ pub fn preprocess_rv64i_with_precompiles(
                 + precompile_cfg.blake3 as usize
                 + precompile_cfg.uint256 as usize
                 + precompile_cfg.m31_mul8 as usize
-                + precompile_cfg.gfb254_mul as usize)
+                + precompile_cfg.gfb254_mul as usize
+                + custom_ccs_specs.len())
             + if precompile_cfg.hint { 16 } else { 0 };
         let sha_stub_mpc = dispatch_mpc + dispatch_uops as u32;
         let kec_stub_mpc = sha_stub_mpc + if precompile_cfg.sha256 { 22 } else { 0 };
@@ -2150,8 +2188,14 @@ pub fn preprocess_rv64i_with_precompiles(
         let m31_mul8_stub_mpc = uint256_stub_mpc + if precompile_cfg.uint256 { 22 } else { 0 };
         let gfb254_mul_stub_mpc =
             m31_mul8_stub_mpc + if precompile_cfg.m31_mul8 { 18 } else { 0 };
-        let hint_read16_stub_mpc =
+        let mut ccs_cur_stub_mpc =
             gfb254_mul_stub_mpc + if precompile_cfg.gfb254_mul { 18 } else { 0 };
+        let mut ccs_stub_mpcs: Vec<u32> = Vec::with_capacity(custom_ccs_specs.len());
+        for sp in &custom_ccs_specs {
+            ccs_stub_mpcs.push(ccs_cur_stub_mpc);
+            ccs_cur_stub_mpc += (2 + sp.num_in_words() + 2 * sp.num_out_words()) as u32;
+        }
+        let hint_read16_stub_mpc = ccs_cur_stub_mpc;
         let hint_read_stub_mpc = hint_read16_stub_mpc + 37;
         let hint_len_stub_mpc = hint_read_stub_mpc + 6;
         let commit_stub_mpc = hint_len_stub_mpc + 5;
@@ -2304,6 +2348,38 @@ pub fn preprocess_rv64i_with_precompiles(
             );
             push_stub(
                 stub_row(m + 1, m + 2, gfb254_mul_stub_mpc, 17, REG_DMA_TMP, 0, 0, flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY), StoreKind::None),
+                0,
+            );
+            m += 2;
+        }
+        for (idx, sp) in custom_ccs_specs.iter().enumerate() {
+            let slot = sp.tag.saturating_sub(TAG_CUSTOM_CCS_BASE);
+            push_stub(
+                stub_row(
+                    m,
+                    m + 1,
+                    0,
+                    0,
+                    0,
+                    REG_DMA_TMP,
+                    SYS_CUSTOM_CCS_BASE + slot,
+                    flag_bit(F_RD_IMM),
+                    StoreKind::None,
+                ),
+                0,
+            );
+            push_stub(
+                stub_row(
+                    m + 1,
+                    m + 2,
+                    ccs_stub_mpcs[idx],
+                    17,
+                    REG_DMA_TMP,
+                    0,
+                    0,
+                    flag_bit(F_A_EQ) | flag_bit(F_CIN) | flag_bit(F_BR_CARRY),
+                    StoreKind::None,
+                ),
                 0,
             );
             m += 2;
@@ -2552,6 +2628,15 @@ pub fn preprocess_rv64i_with_precompiles(
                 TAG_GFB254_MUL,
                 &[(10, 4), (11, 4)],
                 4,
+            );
+        }
+        for (idx, sp) in custom_ccs_specs.iter().enumerate() {
+            emit_dma_block(
+                &mut push_stub,
+                ccs_stub_mpcs[idx],
+                sp.tag,
+                &[(11, sp.num_in_words())],
+                sp.num_out_words(),
             );
         }
         if precompile_cfg.hint {
@@ -3074,6 +3159,8 @@ pub fn preprocess_rv64i_with_precompiles(
         arch_to_mpc,
         precompile_cfg,
         dma_ops,
+        custom_ccs_specs,
+        ccs_specs_digest,
     })
 }
 
@@ -3130,6 +3217,8 @@ pub struct CompactTrace {
     pub m31_mul8_events: Vec<M31Mul8Event>,
     /// Ordered active `SYS_GFB254_MUL` coprocessor events.
     pub gfb254_mul_events: Vec<Gfb254MulEvent>,
+    /// Accumulated witness rows per active custom CCS slot (`(slot_id, flat_rows)`).
+    pub custom_ccs_rows: Vec<(u8, Vec<u64>)>,
     /// Captured guest stdout bytes written via `SYS_WRITE(fd=1, buf, len)`.
     pub stdout: Vec<u8>,
     /// Captured guest stderr bytes written via `SYS_WRITE(fd=2, buf, len)`.
@@ -3247,6 +3336,17 @@ pub fn execute_to_halt_auto_pad(
     hint_tape: &mut HintTape,
     max_cycles: usize,
 ) -> Result<SegmentExecution, Rv64Error> {
+    execute_to_halt_auto_pad_with_ccs(rom, initial_ram, hint_tape, max_cycles, None)
+}
+
+/// Execute until clean halt with optional pluggable custom CCS coprocessor registry.
+pub fn execute_to_halt_auto_pad_with_ccs(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    max_cycles: usize,
+    ccs_registry: Option<&CcsPluginRegistry>,
+) -> Result<SegmentExecution, Rv64Error> {
     let mut ram = PagedRam::from_initial(initial_ram);
     execute_window_core(
         rom,
@@ -3259,6 +3359,7 @@ pub fn execute_to_halt_auto_pad(
         max_cycles,
         true,
         false,
+        ccs_registry,
     )
 }
 
@@ -3273,6 +3374,31 @@ pub fn execute_segment_in_place_with_hints(
     target_cycles: usize,
     require_halt: bool,
 ) -> Result<SegmentExecution, Rv64Error> {
+    execute_segment_in_place_with_hints_and_ccs(
+        rom,
+        ram,
+        initial_ram_snapshot,
+        hint_tape,
+        start_mpc,
+        start_regs,
+        target_cycles,
+        require_halt,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_segment_in_place_with_hints_and_ccs(
+    rom: &PreprocessedRom,
+    ram: &mut PagedRam,
+    initial_ram_snapshot: SparseInitialRam,
+    hint_tape: &mut HintTape,
+    start_mpc: u32,
+    start_regs: [u64; NUM_VIRTUAL_REGS],
+    target_cycles: usize,
+    require_halt: bool,
+    ccs_registry: Option<&CcsPluginRegistry>,
+) -> Result<SegmentExecution, Rv64Error> {
     assert!(target_cycles.is_power_of_two() && target_cycles >= 2);
     execute_window_core(
         rom,
@@ -3285,6 +3411,7 @@ pub fn execute_segment_in_place_with_hints(
         target_cycles,
         require_halt,
         false,
+        ccs_registry,
     )
 }
 
@@ -3302,6 +3429,29 @@ pub fn execute_segment_auto_align_with_hints(
     start_regs: [u64; NUM_VIRTUAL_REGS],
     target_cycles: usize,
 ) -> Result<SegmentExecution, Rv64Error> {
+    execute_segment_auto_align_with_hints_and_ccs(
+        rom,
+        ram,
+        initial_ram_snapshot,
+        hint_tape,
+        start_mpc,
+        start_regs,
+        target_cycles,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_segment_auto_align_with_hints_and_ccs(
+    rom: &PreprocessedRom,
+    ram: &mut PagedRam,
+    initial_ram_snapshot: SparseInitialRam,
+    hint_tape: &mut HintTape,
+    start_mpc: u32,
+    start_regs: [u64; NUM_VIRTUAL_REGS],
+    target_cycles: usize,
+    ccs_registry: Option<&CcsPluginRegistry>,
+) -> Result<SegmentExecution, Rv64Error> {
     assert!(target_cycles.is_power_of_two() && target_cycles >= 16);
     execute_window_core(
         rom,
@@ -3314,6 +3464,7 @@ pub fn execute_segment_auto_align_with_hints(
         target_cycles,
         false,
         true,
+        ccs_registry,
     )
 }
 
@@ -3329,6 +3480,7 @@ fn execute_window_core(
     max_cycles: usize,
     require_halt: bool,
     auto_align_stubs: bool,
+    ccs_registry: Option<&CcsPluginRegistry>,
 ) -> Result<SegmentExecution, Rv64Error> {
     let ram_words = 1usize << rom.ram_addr_bits;
     let mut ram_word0 = ram.read_word(0);
@@ -3362,6 +3514,11 @@ fn execute_window_core(
     let mut uint256_events = Vec::new();
     let mut m31_mul8_events = Vec::new();
     let mut gfb254_mul_events = Vec::new();
+    let mut custom_ccs_rows: Vec<(u8, Vec<u64>)> = rom
+        .custom_ccs_specs
+        .iter()
+        .map(|s| ((s.tag - TAG_CUSTOM_CCS_BASE) as u8, Vec::new()))
+        .collect();
     let mut stdout: Vec<u8> = Vec::new();
     let mut stderr: Vec<u8> = Vec::new();
     let mut deferred_claims: Vec<([u8; 32], [u8; 32])> = Vec::new();
@@ -3382,7 +3539,7 @@ fn execute_window_core(
     } else {
         usize::MAX
     };
-    let mut stub_ckpt: Option<(usize, u32, [u64; NUM_VIRTUAL_REGS], usize, [usize; 15])> = None;
+    let mut stub_ckpt: Option<(usize, u32, [u64; NUM_VIRTUAL_REGS], usize, [usize; 15], [usize; MAX_CUSTOM_CCS_SLOTS])> = None;
 
     loop {
         let cyc = mpc.len();
@@ -3398,6 +3555,10 @@ fn execute_window_core(
         }
         // Snapshot clean architectural state right before entering a precompile stub near window end.
         let ckpt_before = if cyc >= align_guard_start && !rom.is_in_precompile_stub(cur_mpc) {
+            let mut ccs_lens = [0usize; MAX_CUSTOM_CCS_SLOTS];
+            for (i, (_, buf)) in custom_ccs_rows.iter().enumerate() {
+                ccs_lens[i] = buf.len();
+            }
             Some((
                 cyc,
                 cur_mpc,
@@ -3420,6 +3581,7 @@ fn execute_window_core(
                     stderr.len(),
                     deferred_claims.len(),
                 ],
+                ccs_lens,
             ))
         } else {
             None
@@ -3673,6 +3835,28 @@ fn execute_window_core(
                         dma_out_buf[0..4].copy_from_slice(&ev.c);
                         gfb254_mul_events.push(ev);
                     }
+                    (t_ccs, b_idx) if t_ccs >= TAG_CUSTOM_CCS_BASE && t_ccs < TAG_CUSTOM_CCS_BASE + MAX_CUSTOM_CCS_SLOTS as u64 => {
+                        let slot = (t_ccs - TAG_CUSTOM_CCS_BASE) as u8;
+                        if let Some(reg) = ccs_registry {
+                            if let Some(plugin) = reg.get(slot) {
+                                let n_in = plugin.spec().num_in_words();
+                                if (b_idx as usize) + 1 == n_in {
+                                    let (outs, rows) = plugin.execute_call(r2, &dma_in_buf[..n_in]);
+                                    debug_assert_eq!(outs.len(), plugin.spec().num_out_words());
+                                    debug_assert_eq!(
+                                        rows.len(),
+                                        plugin.spec().rows_per_call() * plugin.spec().row_u64_words()
+                                    );
+                                    dma_out_buf[..outs.len()].copy_from_slice(&outs);
+                                    if let Some((_, dst)) =
+                                        custom_ccs_rows.iter_mut().find(|(s, _)| *s == slot)
+                                    {
+                                        dst.extend_from_slice(&rows);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 None
@@ -3819,7 +4003,7 @@ fn execute_window_core(
     let mut active_cycles = target_cycles;
     let mut halted = halted_recorded || cur_mpc == rom.halt_mpc;
     if auto_align_stubs && !halted && rom.is_in_precompile_stub(cur_mpc) {
-        if let Some((cut, cut_mpc, cut_regs, cut_hint, cut_ev)) = stub_ckpt {
+        if let Some((cut, cut_mpc, cut_regs, cut_hint, cut_ev, cut_ccs)) = stub_ckpt {
             if cut >= 1 {
                 // Roll back ONLY the incomplete precompile stub (`cut..target_cycles`) and pad with `halt_mpc`.
                 for j in (cut..target_cycles).rev() {
@@ -3848,6 +4032,9 @@ fn execute_window_core(
                 uint256_events.truncate(cut_ev[9]);
                 m31_mul8_events.truncate(cut_ev[10]);
                 gfb254_mul_events.truncate(cut_ev[11]);
+                for (i, (_, buf)) in custom_ccs_rows.iter_mut().enumerate() {
+                    buf.truncate(cut_ccs[i]);
+                }
                 stdout.truncate(cut_ev[12]);
                 stderr.truncate(cut_ev[13]);
                 deferred_claims.truncate(cut_ev[14]);
@@ -3915,6 +4102,7 @@ fn execute_window_core(
             uint256_events,
             m31_mul8_events,
             gfb254_mul_events,
+            custom_ccs_rows,
             stdout,
             stderr,
             deferred_claims,

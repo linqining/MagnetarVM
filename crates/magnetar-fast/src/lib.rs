@@ -1,6 +1,7 @@
 //! High-speed, paper-faithful Magnetar RV64I zkVM engine (ePrint 2026/2423).
 
 pub mod bus;
+pub mod ccs;
 pub mod continuation;
 pub mod elf;
 pub mod evm_compress;

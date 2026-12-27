@@ -14,6 +14,7 @@
 extern crate alloc;
 
 pub mod bus;
+pub mod ccs;
 pub mod field;
 pub mod ligerito;
 #[cfg(any(feature = "cont_lift", feature = "cont_join"))]

@@ -1427,6 +1427,7 @@ fn guest_zk_aux_budget(
     ram_addr_bits: usize,
     bc_addr_bits: usize,
     coproc: GuestCoprocLayout,
+    ccs_specs: &[crate::ccs::GuestDualCcsSpec],
     layout: &GuestMosaicLayout,
 ) -> (usize, usize) {
     let n = log_cycles;
@@ -1464,6 +1465,17 @@ fn guest_zk_aux_budget(
             let (ro, po) = gp_cost(pl + out_b);
             rand += ri + ro + 4 * pl + 192;
             prods += pi + po + 6;
+        }
+    }
+    for (slot, entry) in coproc.custom_ccs.iter().enumerate() {
+        if let Some((pl, _)) = entry {
+            any_coproc = true;
+            let tag = crate::ccs::TAG_CUSTOM_CCS_BASE + slot as u64;
+            if let Some(sp) = ccs_specs.iter().find(|s| s.tag == tag) {
+                let (r, p) = crate::ccs::ccs_coproc_zk_budget(sp, *pl);
+                rand += r;
+                prods += p + 2;
+            }
         }
     }
     if any_coproc {
@@ -1601,6 +1613,9 @@ pub fn magnetar_mosaic_layout_zk(
         if let Some(l) = opt {
             log_bits.push(l + row_bits);
         }
+    }
+    for entry in coproc.custom_ccs.iter().flatten() {
+        log_bits.push(entry.0 + entry.1);
     }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
@@ -3514,6 +3529,7 @@ fn verify_step_muldiv_zk(
 #[inline(never)]
 fn verify_step_precompiles_zk(
     log_cycles: usize,
+    ccs_specs: &[crate::ccs::GuestDualCcsSpec],
     ids: &crate::vm_verify::CompIds,
     pre: &crate::proof_types::GuestMagnetarPrecompilesProof,
     zk: &mut GuestZkVerifierCtx<'_>,
@@ -3575,8 +3591,8 @@ fn verify_step_precompiles_zk(
         &mut cpu_out,
     )?;
 
-    let mut in_roots = [ZkLin::ZERO; 11];
-    let mut out_roots = [ZkLin::ZERO; 11];
+    let mut in_roots = [ZkLin::ZERO; 11 + crate::ccs::MAX_CUSTOM_CCS_SLOTS];
+    let mut out_roots = [ZkLin::ZERO; 11 + crate::ccs::MAX_CUSTOM_CCS_SLOTS];
     let mut nc = 0usize;
     for (opt_cp, opt_cid, kind) in [
         (&pre.sha256_proof, ids.sha256, GuestCoprocKind::Sha256),
@@ -3623,6 +3639,32 @@ fn verify_step_precompiles_zk(
             out_roots[nc] = or;
             nc += 1;
         }
+    }
+    for (slot, cp) in &pre.custom_ccs_proofs {
+        let tag = crate::ccs::TAG_CUSTOM_CCS_BASE + *slot as u64;
+        let sp = ccs_specs
+            .iter()
+            .find(|s| s.tag == tag)
+            .ok_or("missing custom CCS spec")?;
+        let cid = ids.custom_ccs[*slot as usize].ok_or("missing custom CCS comp_id")?;
+        let (ir, or) = crate::ccs::verify_ccs_coproc_bus_zk_guest(
+            sp,
+            cid,
+            cp.ccs_proof.log_rows,
+            &r_in_bit,
+            &beta_in,
+            gamma_in,
+            &r_out_bit,
+            &beta_out,
+            gamma_out,
+            cp,
+            zk,
+            mosaic_claims,
+            transcript,
+        )?;
+        in_roots[nc] = ir;
+        out_roots[nc] = or;
+        nc += 1;
     }
     if nc == 0 {
         return Err("missing active precompile proof");
@@ -3696,6 +3738,28 @@ fn check_zk_proof_config(
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
+        let mut proof_mask = 0u16;
+        let mut prev_slot: Option<u8> = None;
+        for (slot, _) in &pre.custom_ccs_proofs {
+            if (*slot as usize) >= crate::ccs::MAX_CUSTOM_CCS_SLOTS {
+                return Err("custom CCS slot out of bounds");
+            }
+            if prev_slot.is_some_and(|p| *slot <= p) {
+                return Err("custom CCS proofs must be strictly ascending by slot");
+            }
+            prev_slot = Some(*slot);
+            proof_mask |= 1u16 << *slot;
+        }
+        if proof_mask != p_cfg.custom_ccs_mask {
+            return Err("custom CCS proof slots mismatch with ROM mask");
+        }
+        if crate::ccs::ccs_registry_digest(p_cfg.custom_ccs_mask, rom.ccs_specs())
+            != rom.ccs_specs_digest()
+        {
+            return Err("custom CCS specs digest mismatch with ROM");
+        }
+    } else if p_cfg.custom_ccs_mask != 0 {
+        return Err("missing precompiles bundle for custom CCS mask");
     }
 
     Ok(GuestCoprocLayout {
@@ -3745,6 +3809,21 @@ fn check_zk_proof_config(
             .precompiles
             .as_ref()
             .and_then(|p| p.gfb254_mul_proof.as_ref().map(|c| c.log_rows)),
+        custom_ccs: {
+            let mut arr = [None; crate::ccs::MAX_CUSTOM_CCS_SLOTS];
+            if let Some(ref pre) = proof.precompiles {
+                for (slot, cp) in &pre.custom_ccs_proofs {
+                    let tag = crate::ccs::TAG_CUSTOM_CCS_BASE + *slot as u64;
+                    let sp = rom
+                        .ccs_specs()
+                        .iter()
+                        .find(|s| s.tag == tag)
+                        .ok_or("missing custom CCS spec")?;
+                    arr[*slot as usize] = Some((cp.ccs_proof.log_rows, sp.row_log_bits));
+                }
+            }
+            arr
+        },
         mem_cont_log_rows,
     })
 }
@@ -3792,8 +3871,14 @@ pub(crate) fn verify_magnetar_zk_with_hook(
     if proof.commitment.log_size != layout.packed_log_len {
         return Err("commitment log_size does not match ZK layout");
     }
-    let (exp_rand, exp_prods) =
-        guest_zk_aux_budget(n, ram_addr_bits, bc_addr_bits, coproc_layout, &layout);
+    let (exp_rand, exp_prods) = guest_zk_aux_budget(
+        n,
+        ram_addr_bits,
+        bc_addr_bits,
+        coproc_layout,
+        rom.ccs_specs(),
+        &layout,
+    );
     if proof.zk_num_rand_slots != exp_rand || proof.zk_num_prods != exp_prods {
         return Err("zk_aux budget does not match public shape");
     }
@@ -4158,6 +4243,7 @@ fn verify_routers_coprocs_shout_zk(
     let has_pre = if let Some(ref pre) = proof.precompiles {
         verify_step_precompiles_zk(
             n,
+            rom.ccs_specs(),
             ids,
             pre,
             zk,

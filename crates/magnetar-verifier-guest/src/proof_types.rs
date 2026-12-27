@@ -29,6 +29,7 @@ pub struct GuestPrecompileConfig {
     pub m31_mul8: bool,
     pub gfb254_mul: bool,
     pub hint: bool,
+    pub custom_ccs_mask: u16,
 }
 
 impl GuestPrecompileConfig {
@@ -46,6 +47,7 @@ impl GuestPrecompileConfig {
             || self.m31_mul8
             || self.gfb254_mul
             || self.hint
+            || self.custom_ccs_mask != 0
     }
 
     #[inline]
@@ -61,6 +63,7 @@ impl GuestPrecompileConfig {
             || self.uint256
             || self.m31_mul8
             || self.gfb254_mul
+            || self.custom_ccs_mask != 0
     }
 }
 
@@ -111,6 +114,8 @@ pub struct GuestPreprocessedRom {
     pub precompile_cfg: GuestPrecompileConfig,
     pub has_dma_ops: bool,
     pub dma_ops: Vec<(u32, u16)>,
+    pub custom_ccs_specs: Vec<crate::ccs::GuestDualCcsSpec>,
+    pub ccs_specs_digest: [u8; 32],
 }
 
 impl GuestPreprocessedRom {
@@ -497,6 +502,7 @@ pub struct GuestMagnetarPrecompilesProof {
     pub uint256_proof: Option<GuestCoprocProof>,
     pub m31_mul8_proof: Option<GuestCoprocProof>,
     pub gfb254_mul_proof: Option<GuestCoprocProof>,
+    pub custom_ccs_proofs: Vec<(u8, crate::ccs::GuestCcsCoprocProof)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -511,6 +517,8 @@ pub struct GuestCommittedRomHeader {
     pub precompile_cfg: GuestPrecompileConfig,
     pub uses_muldiv: bool,
     pub rom_commitment: GuestLigeritoCommitment,
+    pub ccs_specs_digest: [u8; 32],
+    pub custom_ccs_specs: Vec<crate::ccs::GuestDualCcsSpec>,
 }
 
 impl GuestCommittedRomHeader {
@@ -1440,6 +1448,18 @@ pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
         m31_mul8: r.read_bool(),
         gfb254_mul: r.read_bool(),
         hint: r.read_bool(),
+        custom_ccs_mask: r.read_u16(),
+    };
+    let (ccs_specs_digest, custom_ccs_specs) = if precompile_cfg.custom_ccs_mask != 0 {
+        let dig = r.read_hash();
+        let n_specs = r.read_usize();
+        let mut specs = Vec::with_capacity(n_specs);
+        for _ in 0..n_specs {
+            specs.push(crate::ccs::read_dual_ccs_spec(r));
+        }
+        (dig, specs)
+    } else {
+        ([0u8; 32], Vec::new())
     };
     let has_dma_ops = r.read_bool();
     let dma_ops = if has_dma_ops {
@@ -1469,6 +1489,8 @@ pub(crate) fn read_rom_from(r: &mut WireReader<'_>) -> GuestPreprocessedRom {
         precompile_cfg,
         has_dma_ops,
         dma_ops,
+        custom_ccs_specs,
+        ccs_specs_digest,
     }
 }
 
@@ -1548,6 +1570,16 @@ fn read_magnetar_precompiles(r: &mut WireReader<'_>) -> GuestMagnetarPrecompiles
         uint256_proof: r.read_opt_coproc(),
         m31_mul8_proof: r.read_opt_coproc(),
         gfb254_mul_proof: r.read_opt_coproc(),
+        custom_ccs_proofs: {
+            let n = r.read_usize();
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let slot = r.read_u8();
+                let cp = crate::ccs::read_ccs_coproc_proof(r);
+                out.push((slot, cp));
+            }
+            out
+        },
     }
 }
 
@@ -1574,33 +1606,57 @@ fn read_rom_opening(r: &mut WireReader<'_>) -> GuestRomOpeningProof {
 
 #[inline(never)]
 pub(crate) fn read_committed_rom_header_from(r: &mut WireReader<'_>) -> GuestCommittedRomHeader {
+    let rom_base = r.read_u64();
+    let ram_base = r.read_u64();
+    let ram_addr_bits = r.read_usize();
+    let entry_mpc = r.read_u32();
+    let halt_mpc = r.read_u32();
+    let trap_mpc = r.read_u32();
+    let rom_addr_bits = r.read_usize();
+    let precompile_cfg = GuestPrecompileConfig {
+        sha256: r.read_bool(),
+        keccak: r.read_bool(),
+        gf128: r.read_bool(),
+        gf128_dot: r.read_bool(),
+        gf128_mul16: r.read_bool(),
+        mul32_8: r.read_bool(),
+        ntt_bfly8: r.read_bool(),
+        blake3: r.read_bool(),
+        uint256: r.read_bool(),
+        m31_mul8: r.read_bool(),
+        gfb254_mul: r.read_bool(),
+        hint: r.read_bool(),
+        custom_ccs_mask: r.read_u16(),
+    };
+    let uses_muldiv = r.read_bool();
+    let rom_commitment = GuestLigeritoCommitment {
+        root: r.read_hash(),
+        log_size: r.read_usize(),
+    };
+    let (ccs_specs_digest, custom_ccs_specs) = if precompile_cfg.custom_ccs_mask != 0 {
+        let dig = r.read_hash();
+        let n_specs = r.read_usize();
+        let mut specs = Vec::with_capacity(n_specs);
+        for _ in 0..n_specs {
+            specs.push(crate::ccs::read_dual_ccs_spec(r));
+        }
+        (dig, specs)
+    } else {
+        ([0u8; 32], Vec::new())
+    };
     GuestCommittedRomHeader {
-        rom_base: r.read_u64(),
-        ram_base: r.read_u64(),
-        ram_addr_bits: r.read_usize(),
-        entry_mpc: r.read_u32(),
-        halt_mpc: r.read_u32(),
-        trap_mpc: r.read_u32(),
-        rom_addr_bits: r.read_usize(),
-        precompile_cfg: GuestPrecompileConfig {
-            sha256: r.read_bool(),
-            keccak: r.read_bool(),
-            gf128: r.read_bool(),
-            gf128_dot: r.read_bool(),
-            gf128_mul16: r.read_bool(),
-            mul32_8: r.read_bool(),
-            ntt_bfly8: r.read_bool(),
-            blake3: r.read_bool(),
-            uint256: r.read_bool(),
-            m31_mul8: r.read_bool(),
-            gfb254_mul: r.read_bool(),
-            hint: r.read_bool(),
-        },
-        uses_muldiv: r.read_bool(),
-        rom_commitment: GuestLigeritoCommitment {
-            root: r.read_hash(),
-            log_size: r.read_usize(),
-        },
+        rom_base,
+        ram_base,
+        ram_addr_bits,
+        entry_mpc,
+        halt_mpc,
+        trap_mpc,
+        rom_addr_bits,
+        precompile_cfg,
+        uses_muldiv,
+        rom_commitment,
+        ccs_specs_digest,
+        custom_ccs_specs,
     }
 }
 

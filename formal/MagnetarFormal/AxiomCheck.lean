@@ -7,6 +7,7 @@ import MagnetarFormal.PcsZk
 import MagnetarFormal.CpuMemBus
 import MagnetarFormal.Continuation
 import MagnetarFormal.EvmVerifier
+import MagnetarFormal.Ccs
 
 /-!
 # Soundness & Axiom Hygiene Audit (`#print axioms`)
@@ -86,3 +87,13 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.EvmVerifier.basefold_profileA_grover_pq_128bit_soundness
 #print axioms MagnetarFormal.EvmVerifier.deterministicOuter_preserves_hvzk
 #print axioms MagnetarFormal.EvmVerifier.dataProcessing_fiber_contraction
+
+-- Layer 7: Unified Structured CCS (R1CS + Plonkish + AIR + Frobenius + Shift + Batching)
+#print axioms MagnetarFormal.Ccs.isTrans_eq_one_xor_isLast
+#print axioms MagnetarFormal.Ccs.r1cs_iff_ccs
+#print axioms MagnetarFormal.Ccs.air_iff_structured_ccs
+#print axioms MagnetarFormal.Ccs.frobenius_pow2k_linear
+#print axioms MagnetarFormal.Ccs.frobenius_x7_deg3_exact
+#print axioms MagnetarFormal.Ccs.inc_shift_exact
+#print axioms MagnetarFormal.Ccs.ccs_deg_d_schwartz_zippel
+#print axioms MagnetarFormal.Ccs.alpha_batch_at_most_one_root

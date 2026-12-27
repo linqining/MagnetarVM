@@ -22,3 +22,7 @@ pub const SYS_UINT256_MODMUL: u64 = 0x0109;
 pub const SYS_VERIFY_DEFERRED: u64 = 0x010A;
 pub const SYS_M31_MUL8: u64 = 0x010B;
 pub const SYS_GFB254_MUL: u64 = 0x010C;
+
+// Pluggable user-defined Structured CCS coprocessor syscalls (`0x0200..=0x020F`)
+pub const SYS_CUSTOM_CCS_BASE: u64 = 0x0200;
+pub const MAX_CUSTOM_CCS_SLOTS: usize = 16;

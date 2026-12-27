@@ -1,6 +1,7 @@
 //! Full Self-Referential 2-to-1 Tree Recursion & IVC Orchestrator over the
 //! bare-metal `riscv64imac-unknown-none-elf` Magnetar verifier ELF (Phase 7C).
 
+use crate::ccs::{CcsPluginRegistry, DualCcsSpec};
 use crate::continuation::{
     derive_mem_cont_challenges_tree, eval_reg_array_mle, fold_continuation_cm_tree,
     hash_mem_cont_challenges, leaf_continuation_cm, node_continuation_cm, prove_delta_link,
@@ -23,16 +24,17 @@ use crate::magnetar::{
     commit_magnetar_segment, commit_magnetar_segment_zk, committed_rom_digest,
     finish_magnetar_open, finish_magnetar_open_zk, prove_magnetar_committed_with_rom_commitment,
     prove_magnetar_committed_zk_with_rom_commitment, rom_digest, verify_magnetar_before_open,
-    verify_magnetar_before_open_committed_rom, verify_magnetar_zk_before_open,
-    verify_magnetar_zk_before_open_committed_rom, CommittedRom, CommittedRomHeader, MagnetarError,
-    MagnetarProof, MagnetarTimings, MagnetarZkProof,
+    verify_magnetar_before_open_committed_rom_with_ccs, verify_magnetar_zk_before_open,
+    verify_magnetar_zk_before_open_committed_rom_with_ccs, CommittedRom, CommittedRomHeader,
+    MagnetarError, MagnetarProof, MagnetarTimings, MagnetarZkProof,
 };
 use crate::mem_cont::{MemContChallenges, MemScrubProof, MemScrubZkProof};
 use crate::mosaic::{verify_mosaic, verify_mosaic_zk_with_ctx};
 use crate::rng::ZkRng;
 use crate::rv64i::{
-    build_dual_cpu_r1cs, execute_to_halt_auto_pad, DualCpuR1cs, HintTape, PreprocessedRom,
-    Rv64Error, SegmentExecution, NUM_VIRTUAL_REGS, REG_ADDR_BITS, REG_PUB_IO_0,
+    build_dual_cpu_r1cs, execute_to_halt_auto_pad, execute_to_halt_auto_pad_with_ccs,
+    DualCpuR1cs, HintTape, PreprocessedRom, Rv64Error, SegmentExecution, NUM_VIRTUAL_REGS,
+    REG_ADDR_BITS, REG_PUB_IO_0,
 };
 use crate::sparse_ram::SparseInitialRam;
 use crate::virtual_spartan::VirtualSpartanBoundaries;
@@ -181,6 +183,22 @@ pub fn prove_single_segment_with_hints_zk(
     rng: &mut ZkRng,
 ) -> Result<(CommittedZkProof, MagnetarTimings), RecursionError> {
     let seg_exec = execute_to_halt_auto_pad(rom, initial_ram, hints, max_cycles)?;
+    let res = prove_committed_magnetar_zk(rom, seg_exec, r1cs, rng)?;
+    Ok(res)
+}
+
+/// Same as [`prove_single_segment_with_hints_zk`], enabling registered custom CCS plugins.
+pub fn prove_single_segment_with_hints_zk_with_ccs(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hints: &mut HintTape,
+    max_cycles: usize,
+    ccs_registry: Option<&CcsPluginRegistry>,
+    r1cs: Option<&DualCpuR1cs>,
+    rng: &mut ZkRng,
+) -> Result<(CommittedZkProof, MagnetarTimings), RecursionError> {
+    let seg_exec =
+        execute_to_halt_auto_pad_with_ccs(rom, initial_ram, hints, max_cycles, ccs_registry)?;
     let res = prove_committed_magnetar_zk(rom, seg_exec, r1cs, rng)?;
     Ok(res)
 }
@@ -369,6 +387,23 @@ pub fn verify_committed_magnetar_zk_with_rom_header(
     committed: &CommittedZkProof,
     r1cs: Option<&DualCpuR1cs>,
 ) -> Result<(), RecursionError> {
+    verify_committed_magnetar_zk_with_rom_header_and_ccs(
+        rom_hdr,
+        &[],
+        initial_ram,
+        committed,
+        r1cs,
+    )
+}
+
+/// Verify a [`CommittedZkProof`] against a succinct [`CommittedRomHeader`] and custom CCS specs.
+pub fn verify_committed_magnetar_zk_with_rom_header_and_ccs(
+    rom_hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
+    initial_ram: &SparseInitialRam,
+    committed: &CommittedZkProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
     rom_hdr.validate().map_err(MagnetarError::InvalidParams)?;
     initial_ram
         .validate(rom_hdr.ram_addr_bits)
@@ -382,8 +417,9 @@ pub fn verify_committed_magnetar_zk_with_rom_header(
         active_pad: None,
     };
     let pub_out_hash = hash_pub_out_words(&committed.pub_out_words);
-    let mut prep = verify_magnetar_zk_before_open_committed_rom(
+    let mut prep = verify_magnetar_zk_before_open_committed_rom_with_ccs(
         rom_hdr,
+        ccs_specs,
         &init_ram_digest,
         Some(initial_ram),
         None,
@@ -598,6 +634,23 @@ pub fn verify_committed_magnetar_with_rom_header(
     committed: &CommittedProof,
     r1cs: Option<&DualCpuR1cs>,
 ) -> Result<(), RecursionError> {
+    verify_committed_magnetar_with_rom_header_and_ccs(
+        rom_hdr,
+        &[],
+        initial_ram,
+        committed,
+        r1cs,
+    )
+}
+
+/// Verify a [`CommittedProof`] against a succinct [`CommittedRomHeader`] and custom CCS specs.
+pub fn verify_committed_magnetar_with_rom_header_and_ccs(
+    rom_hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
+    initial_ram: &SparseInitialRam,
+    committed: &CommittedProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), RecursionError> {
     if committed.end_regs[0] != 0 {
         return Err(RecursionError::Verify("x0 must be zero"));
     }
@@ -614,8 +667,9 @@ pub fn verify_committed_magnetar_with_rom_header(
         active_pad: None,
     };
     let end_regs_hash = hash_end_regs(&committed.end_regs);
-    let mut prep = verify_magnetar_before_open_committed_rom(
+    let mut prep = verify_magnetar_before_open_committed_rom_with_ccs(
         rom_hdr,
+        ccs_specs,
         &init_ram_digest,
         Some(initial_ram),
         None,

@@ -1,6 +1,7 @@
 //! Canonical little-endian binary wire encoders for `magnetar-verifier-guest`.
 
 use crate::bus::{BusLeafProof, GrandProductProof};
+use crate::ccs::{CcsCoprocProof, DualCcsSpec};
 use crate::continuation::{DeltaLinkProof, SegmentBoundary, SegmentProof, SegmentZkProof};
 use crate::field::Gf128;
 use crate::ligerito::{LevelProof, LigeritoConfig, LigeritoProof, LigeritoZkProof};
@@ -214,6 +215,100 @@ fn write_coproc(w: &mut WireWriter, cp: &CoprocProof) {
     write_coproc_half(w, &cp.out_bus);
 }
 
+fn write_dual_ccs_spec(w: &mut WireWriter, sp: &DualCcsSpec) {
+    let nb = sp.name.as_bytes();
+    w.write_usize(nb.len());
+    for &b in nb {
+        w.write_u8(b);
+    }
+    w.write_u64(sp.tag);
+    w.write_usize(sp.row_log_bits);
+    w.write_usize(sp.bus_col_log_bits);
+    w.write_usize(sp.log_rows_per_call);
+
+    w.write_usize(sp.s1_log_rows);
+    w.write_usize(sp.s1_matrices.len());
+    for m in &sp.s1_matrices {
+        w.write_u8(m.access as u8);
+        w.write_usize(m.rows.len());
+        for row in &m.rows {
+            w.write_usize(row.len());
+            for &c in row {
+                w.write_u32(c);
+            }
+        }
+    }
+    w.write_usize(sp.s1_terms.len());
+    for term in &sp.s1_terms {
+        w.write_usize(term.len());
+        for &mid in term {
+            w.write_usize(mid);
+        }
+    }
+
+    w.write_usize(sp.s2_log_rows);
+    w.write_usize(sp.s2_matrices.len());
+    for m in &sp.s2_matrices {
+        w.write_u8(m.access as u8);
+        w.write_usize(m.rows.len());
+        for row in &m.rows {
+            w.write_usize(row.len());
+            for &(c, v) in row {
+                w.write_u32(c);
+                w.write_gf128(v);
+            }
+        }
+    }
+    w.write_usize(sp.s2_terms.len());
+    for term in &sp.s2_terms {
+        w.write_gf128(term.coeff);
+        w.write_usize(term.matrices.len());
+        for &mid in &term.matrices {
+            w.write_usize(mid);
+        }
+    }
+
+    w.write_usize(sp.in_log_beats);
+    w.write_usize(sp.in_beat_valid.len());
+    for &b in &sp.in_beat_valid {
+        w.write_u8(b);
+    }
+    w.write_usize(sp.in_beat_word_cols.len());
+    for wopt in &sp.in_beat_word_cols {
+        w.write_option(wopt, |w, v| w.write_usize(*v));
+    }
+
+    w.write_usize(sp.out_log_beats);
+    w.write_usize(sp.out_beat_valid.len());
+    for &b in &sp.out_beat_valid {
+        w.write_u8(b);
+    }
+    w.write_usize(sp.out_beat_word_cols.len());
+    for wopt in &sp.out_beat_word_cols {
+        w.write_option(wopt, |w, v| w.write_usize(*v));
+    }
+}
+
+fn write_ccs_coproc_proof(w: &mut WireWriter, cp: &CcsCoprocProof) {
+    let rel = &cp.ccs_proof;
+    w.write_usize(rel.log_rows);
+    w.write_option(&rel.s1_row_proof, write_sumcheck);
+    w.write_option(&rel.s2_row_proof, write_sumcheck);
+    write_sumcheck(w, &rel.inst_proof);
+    w.write_gf128_slice(&rel.s1_matrix_evals);
+    w.write_gf128_slice(&rel.s2_matrix_evals);
+    write_sumcheck(w, &rel.cur_col_proof);
+    w.write_gf128(rel.cur_w_eval);
+    w.write_option(&rel.next_shift_proof, |w, nsp| {
+        write_sumcheck(w, &nsp.inc_sc);
+        w.write_gf128(nsp.next_comb_eval);
+        write_sumcheck(w, &nsp.next_col_proof);
+        w.write_gf128(nsp.next_w_eval);
+    });
+    write_coproc_half(w, &cp.in_bus);
+    write_coproc_half(w, &cp.out_bus);
+}
+
 fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
     w.write_u64(rom.rom_base);
     w.write_u64(rom.ram_base);
@@ -291,6 +386,14 @@ fn write_rom(w: &mut WireWriter, rom: &PreprocessedRom) {
     w.write_bool(rom.precompile_cfg.m31_mul8);
     w.write_bool(rom.precompile_cfg.gfb254_mul);
     w.write_bool(rom.precompile_cfg.hint);
+    w.write_u16(rom.precompile_cfg.custom_ccs_mask);
+    if rom.precompile_cfg.custom_ccs_mask != 0 {
+        w.write_hash(&rom.ccs_specs_digest);
+        w.write_usize(rom.custom_ccs_specs.len());
+        for sp in &rom.custom_ccs_specs {
+            write_dual_ccs_spec(w, sp);
+        }
+    }
     let has_dma_ops = rom.dma_ops.iter().any(|&op| op != 0);
     w.write_bool(has_dma_ops);
     if has_dma_ops {
@@ -418,6 +521,11 @@ fn write_magnetar_core(
         w.write_option(&pre.uint256_proof, write_coproc);
         w.write_option(&pre.m31_mul8_proof, write_coproc);
         w.write_option(&pre.gfb254_mul_proof, write_coproc);
+        w.write_usize(pre.custom_ccs_proofs.len());
+        for (slot, cp) in &pre.custom_ccs_proofs {
+            w.write_u8(*slot);
+            write_ccs_coproc_proof(w, cp);
+        }
     });
 
     write_sumcheck(w, &bytecode_shout.read_proof);
@@ -465,6 +573,14 @@ fn write_rom_opening(w: &mut WireWriter, ro: &RomOpeningProof) {
 }
 
 fn write_committed_rom_header(w: &mut WireWriter, hdr: &CommittedRomHeader) {
+    write_committed_rom_header_with_ccs(w, hdr, &[]);
+}
+
+fn write_committed_rom_header_with_ccs(
+    w: &mut WireWriter,
+    hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
+) {
     w.write_u64(hdr.rom_base);
     w.write_u64(hdr.ram_base);
     w.write_usize(hdr.ram_addr_bits);
@@ -484,9 +600,17 @@ fn write_committed_rom_header(w: &mut WireWriter, hdr: &CommittedRomHeader) {
     w.write_bool(hdr.precompile_cfg.m31_mul8);
     w.write_bool(hdr.precompile_cfg.gfb254_mul);
     w.write_bool(hdr.precompile_cfg.hint);
+    w.write_u16(hdr.precompile_cfg.custom_ccs_mask);
     w.write_bool(hdr.uses_muldiv);
     w.write_hash(&hdr.rom_commitment.root);
     w.write_usize(hdr.rom_commitment.log_size);
+    if hdr.precompile_cfg.custom_ccs_mask != 0 {
+        w.write_hash(&hdr.ccs_specs_digest);
+        w.write_usize(ccs_specs.len());
+        for sp in ccs_specs {
+            write_dual_ccs_spec(w, sp);
+        }
+    }
 }
 
 pub fn encode_committed_rom_header(hdr: &CommittedRomHeader) -> Vec<u8> {
@@ -815,11 +939,30 @@ pub fn encode_wrap_leaf_committed_rom_hint(
     app_init_ram: &SparseInitialRam,
     leaf_proof: &CommittedProof,
 ) -> HintTape {
+    encode_wrap_leaf_committed_rom_with_ccs_hint(
+        verifier_rom_digest,
+        verifier_init_ram_digest,
+        app_rom_hdr,
+        &[],
+        app_init_ram,
+        leaf_proof,
+    )
+}
+
+/// Hint encoder for bare-metal `WrapLeafCommittedRom` (`tag = 6`) with custom CCS specs.
+pub fn encode_wrap_leaf_committed_rom_with_ccs_hint(
+    verifier_rom_digest: &[u8; 32],
+    verifier_init_ram_digest: &[u8; 32],
+    app_rom_hdr: &CommittedRomHeader,
+    app_ccs_specs: &[DualCcsSpec],
+    app_init_ram: &SparseInitialRam,
+    leaf_proof: &CommittedProof,
+) -> HintTape {
     let mut w = WireWriter::new(128 * 1024);
     w.write_u8(6);
     w.write_hash(verifier_rom_digest);
     w.write_hash(verifier_init_ram_digest);
-    write_committed_rom_header(&mut w, app_rom_hdr);
+    write_committed_rom_header_with_ccs(&mut w, app_rom_hdr, app_ccs_specs);
     write_sparse_ram(&mut w, app_init_ram);
     write_committed_proof(&mut w, leaf_proof);
     payload_to_hint_tape(&w.buf)
@@ -855,11 +998,30 @@ pub fn encode_wrap_leaf_zk_committed_rom_hint(
     app_init_ram: &SparseInitialRam,
     leaf_proof: &CommittedZkProof,
 ) -> HintTape {
+    encode_wrap_leaf_zk_committed_rom_with_ccs_hint(
+        verifier_rom_digest,
+        verifier_init_ram_digest,
+        app_rom_hdr,
+        &[],
+        app_init_ram,
+        leaf_proof,
+    )
+}
+
+/// Hint encoder for bare-metal `WrapLeafZkCommittedRom` (`tag = 8`) with custom CCS specs.
+pub fn encode_wrap_leaf_zk_committed_rom_with_ccs_hint(
+    verifier_rom_digest: &[u8; 32],
+    verifier_init_ram_digest: &[u8; 32],
+    app_rom_hdr: &CommittedRomHeader,
+    app_ccs_specs: &[DualCcsSpec],
+    app_init_ram: &SparseInitialRam,
+    leaf_proof: &CommittedZkProof,
+) -> HintTape {
     let mut w = WireWriter::new(256 * 1024);
     w.write_u8(8);
     w.write_hash(verifier_rom_digest);
     w.write_hash(verifier_init_ram_digest);
-    write_committed_rom_header(&mut w, app_rom_hdr);
+    write_committed_rom_header_with_ccs(&mut w, app_rom_hdr, app_ccs_specs);
     write_sparse_ram(&mut w, app_init_ram);
     write_committed_zk_proof(&mut w, leaf_proof);
     payload_to_hint_tape(&w.buf)

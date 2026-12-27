@@ -27,6 +27,9 @@ pub const TAG_BLAKE3: u64 = 11;
 pub const TAG_UINT256: u64 = 12;
 pub const TAG_M31_MUL8: u64 = 13;
 pub const TAG_GFB254_MUL: u64 = 14;
+/// Pluggable custom Structured CCS coprocessor DMA tags (`16..=31`, fits in 5-bit ROM encoding).
+pub const TAG_CUSTOM_CCS_BASE: u64 = 16;
+pub const MAX_CUSTOM_CCS_SLOTS: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum BusError {

@@ -7,6 +7,7 @@ import MagnetarFormal.PcsZk
 import MagnetarFormal.CpuMemBus
 import MagnetarFormal.Continuation
 import MagnetarFormal.EvmVerifier
+import MagnetarFormal.Ccs
 import MagnetarFormal.AxiomCheck
 
 /-!

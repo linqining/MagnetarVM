@@ -17,7 +17,12 @@
 use crate::bus::{
     prove_bus_leaf, prove_bus_leaf_inner, prove_grand_product, prove_grand_product_inner,
     verify_bus_leaf, verify_bus_leaf_inner, verify_grand_product, verify_grand_product_inner,
-    BusError, BusLeafProof, GrandProductProof, TAG_HINT, TAG_MULDIV,
+    BusError, BusLeafProof, GrandProductProof, MAX_CUSTOM_CCS_SLOTS, TAG_CUSTOM_CCS_BASE,
+    TAG_HINT, TAG_MULDIV,
+};
+use crate::ccs::{
+    ccs_coproc_zk_budget, pack_ccs_component, prove_ccs_coproc_bus_inner,
+    verify_ccs_coproc_bus_inner, CcsCoprocProof, CcsError, CcsPluginRegistry, DualCcsSpec,
 };
 use crate::field::{eq_table, mle_eval, mle_u32_bits, pack32_point_and_scale, ByteBitLut, Gf128};
 use crate::ligerito::LigeritoCommitment;
@@ -131,6 +136,8 @@ pub enum MagnetarError {
     Precompile(#[from] PrecompileError),
     #[error(transparent)]
     MemCont(#[from] MemContError),
+    #[error("CCS error: {0}")]
+    Ccs(#[from] CcsError),
 }
 
 /// Optional GKR Grand-Product Bus + RV64M `MulDiv` coprocessor proof bundle.
@@ -180,6 +187,9 @@ pub struct MagnetarPrecompilesProof {
     pub m31_mul8_proof: Option<CoprocProof>,
     #[serde(default)]
     pub gfb254_mul_proof: Option<CoprocProof>,
+    /// Mode A pluggable custom Structured CCS coprocessor proofs, sorted by ascending `slot` (`0..16`).
+    #[serde(default)]
+    pub custom_ccs_proofs: Vec<(u8, CcsCoprocProof)>,
 }
 
 /// Optional coprocessor log-row counts for [`magnetar_mosaic_layout`].
@@ -198,12 +208,19 @@ pub struct MagnetarCoprocLayout {
     pub uint256_log_rows: Option<usize>,
     pub m31_mul8_log_rows: Option<usize>,
     pub gfb254_mul_log_rows: Option<usize>,
+    /// Optional custom CCS slot layouts: `Some((log_rows, row_log_bits))`.
+    pub custom_ccs: [Option<(usize, usize)>; MAX_CUSTOM_CCS_SLOTS],
     pub mem_cont_log_rows: Option<usize>,
 }
 
 impl MagnetarCoprocLayout {
     #[inline]
-    pub const fn any(self) -> bool {
+    pub fn has_custom_ccs(self) -> bool {
+        self.custom_ccs.iter().any(|x| x.is_some())
+    }
+
+    #[inline]
+    pub fn any(self) -> bool {
         self.has_bus_aux
             || self.muldiv_log_rows.is_some()
             || self.sha256_log_rows.is_some()
@@ -217,6 +234,7 @@ impl MagnetarCoprocLayout {
             || self.uint256_log_rows.is_some()
             || self.m31_mul8_log_rows.is_some()
             || self.gfb254_mul_log_rows.is_some()
+            || self.has_custom_ccs()
             || self.mem_cont_log_rows.is_some()
     }
 }
@@ -491,6 +509,9 @@ fn magnetar_mosaic_layout_inner(
     if let Some(l) = coproc.gfb254_mul_log_rows {
         log_bits.push(l + GFB254_MUL_ROW_LOG_BITS);
     }
+    for entry in coproc.custom_ccs.iter().flatten() {
+        log_bits.push(entry.0 + entry.1);
+    }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
         for _ in 0..ram_d {
@@ -511,6 +532,19 @@ pub fn zk_aux_budget(
     ram_addr_bits: usize,
     bc_addr_bits: usize,
     coproc: MagnetarCoprocLayout,
+    layout: &MosaicLayout,
+) -> (usize, usize) {
+    zk_aux_budget_with_ccs(log_cycles, ram_addr_bits, bc_addr_bits, coproc, &[], layout)
+}
+
+/// Deterministic upper-bound `(num_rand_slots, num_prods)` budget including optional custom CCS slots.
+/// When `ccs_specs` is empty and `!coproc.has_custom_ccs()`, this is bit-for-bit identical to [`zk_aux_budget`].
+pub fn zk_aux_budget_with_ccs(
+    log_cycles: usize,
+    ram_addr_bits: usize,
+    bc_addr_bits: usize,
+    coproc: MagnetarCoprocLayout,
+    ccs_specs: &[DualCcsSpec],
     layout: &MosaicLayout,
 ) -> (usize, usize) {
     let n = log_cycles;
@@ -561,6 +595,16 @@ pub fn zk_aux_budget(
             prods += 6;
         }
     }
+    for (slot, entry) in coproc.custom_ccs.iter().enumerate() {
+        if let Some((pl, _)) = entry {
+            let tag = TAG_CUSTOM_CCS_BASE + slot as u64;
+            if let Some(sp) = ccs_specs.iter().find(|s| s.tag == tag) {
+                let (r, p) = ccs_coproc_zk_budget(sp, *pl);
+                rand += r;
+                prods += p + 2;
+            }
+        }
+    }
     if coproc.sha256_log_rows.is_some()
         || coproc.keccak_log_rows.is_some()
         || coproc.gf128_log_rows.is_some()
@@ -572,6 +616,7 @@ pub fn zk_aux_budget(
         || coproc.uint256_log_rows.is_some()
         || coproc.m31_mul8_log_rows.is_some()
         || coproc.gfb254_mul_log_rows.is_some()
+        || coproc.has_custom_ccs()
     {
         // CPU IN & OUT GPs + root combining products (up to 2 * (11 - 1) = 20 products)
         let (r, p) = gp_cost(n);
@@ -604,6 +649,9 @@ pub struct CommittedRomHeader {
     pub precompile_cfg: PrecompileConfig,
     pub uses_muldiv: bool,
     pub rom_commitment: LigeritoCommitment,
+    /// Canonical digest over `(custom_ccs_mask, custom_ccs_specs)` (`[0u8; 32]` when unused).
+    #[serde(default)]
+    pub ccs_specs_digest: [u8; 32],
 }
 
 impl CommittedRomHeader {
@@ -726,6 +774,7 @@ impl CommittedRom {
             precompile_cfg: rom.precompile_cfg,
             uses_muldiv: rom.uses_muldiv(),
             rom_commitment,
+            ccs_specs_digest: rom.ccs_specs_digest,
         };
         Ok(Self { header, committed })
     }
@@ -769,6 +818,11 @@ pub fn committed_rom_digest(hdr: &CommittedRomHeader) -> [u8; 32] {
     }
     if hdr.precompile_cfg.gfb254_mul {
         h.update(b"ext-gfb254-mul");
+    }
+    if hdr.precompile_cfg.custom_ccs_mask != 0 {
+        h.update(b"ext-custom-ccs");
+        h.update(hdr.precompile_cfg.custom_ccs_mask.to_le_bytes());
+        h.update(hdr.ccs_specs_digest);
     }
     h.update([hdr.uses_muldiv as u8]);
     h.update((hdr.rom_commitment.log_size as u64).to_le_bytes());
@@ -827,6 +881,11 @@ pub fn rom_digest(rom: &PreprocessedRom) -> [u8; 32] {
     if rom.precompile_cfg.gfb254_mul {
         h.update(b"ext-gfb254-mul");
     }
+    if rom.precompile_cfg.custom_ccs_mask != 0 {
+        h.update(b"ext-custom-ccs");
+        h.update(rom.precompile_cfg.custom_ccs_mask.to_le_bytes());
+        h.update(rom.ccs_specs_digest);
+    }
     h.finalize().into()
 }
 
@@ -884,6 +943,13 @@ fn init_magnetar_transcript(
     }
     if let Some(gbl) = coproc.gfb254_mul_log_rows {
         t.absorb_u64(b"gfb254-mul-log-rows", gbl as u64);
+    }
+    for (slot, entry) in coproc.custom_ccs.iter().enumerate() {
+        if let Some((log_rows, row_log_bits)) = entry {
+            t.absorb_u64(b"ccs-slot", slot as u64);
+            t.absorb_u64(b"ccs-log-rows", *log_rows as u64);
+            t.absorb_u64(b"ccs-row-log-bits", *row_log_bits as u64);
+        }
     }
     t.absorb_u64(
         b"mem-cont-log-rows",
@@ -1497,6 +1563,7 @@ struct MagnetarCompIds {
     uint256: Option<usize>,
     m31_mul8: Option<usize>,
     gfb254_mul: Option<usize>,
+    custom_ccs: [Option<usize>; MAX_CUSTOM_CCS_SLOTS],
     mem_words: Option<usize>,
     mem_oh_base: Option<usize>,
 }
@@ -1568,6 +1635,13 @@ fn compute_coproc_comp_ids(
         next_comp += 1;
         id
     });
+    let mut custom_ccs = [None; MAX_CUSTOM_CCS_SLOTS];
+    for (slot, entry) in coproc.custom_ccs.iter().enumerate() {
+        if entry.is_some() {
+            custom_ccs[slot] = Some(next_comp);
+            next_comp += 1;
+        }
+    }
     let mem_words = coproc.mem_cont_log_rows.map(|_| {
         let id = next_comp;
         next_comp += 1;
@@ -1592,6 +1666,7 @@ fn compute_coproc_comp_ids(
         uint256,
         m31_mul8,
         gfb254_mul,
+        custom_ccs,
         mem_words,
         mem_oh_base,
     }
@@ -1615,6 +1690,7 @@ pub(crate) struct MagnetarCommittedSegment {
     pub comp_uint256: Option<usize>,
     pub comp_m31_mul8: Option<usize>,
     pub comp_gfb254_mul: Option<usize>,
+    pub comp_custom_ccs: [Option<usize>; MAX_CUSTOM_CCS_SLOTS],
     pub comp_mem_words: Option<usize>,
     pub comp_mem_oh_base: Option<usize>,
     pub t_start: Instant,
@@ -1646,6 +1722,7 @@ pub(crate) struct MagnetarCommittedSegment {
     pub m31_mul8_flat: Option<Vec<u64>>,
     pub gfb254_mul_spec: Option<&'static crate::precompile::CoprocSpec>,
     pub gfb254_mul_flat: Option<Vec<u64>>,
+    pub custom_ccs_flats: Vec<(u8, Vec<u64>)>,
 }
 
 pub(crate) struct MagnetarSegmentPrepared {
@@ -2136,6 +2213,25 @@ fn commit_magnetar_segment_inner(
         } else {
             None
         },
+        custom_ccs: {
+            let mut arr = [None; MAX_CUSTOM_CCS_SLOTS];
+            for sp in &rom.custom_ccs_specs {
+                let slot = sp.tag.saturating_sub(TAG_CUSTOM_CCS_BASE) as usize;
+                if slot < MAX_CUSTOM_CCS_SLOTS && p_cfg.has_custom_ccs(slot as u8) {
+                    let row_words = sp.row_u64_words();
+                    let raw_len = trace
+                        .custom_ccs_rows
+                        .iter()
+                        .find(|(s, _)| *s as usize == slot)
+                        .map(|(_, b)| b.len() / row_words)
+                        .unwrap_or(0);
+                    let min_rows = sp.rows_per_call().max(16);
+                    let log_rows = raw_len.max(min_rows).next_power_of_two().trailing_zeros() as usize;
+                    arr[slot] = Some((log_rows, sp.row_log_bits));
+                }
+            }
+            arr
+        },
         mem_cont_log_rows: mem_cont.map(|m| m.log_rows),
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -2152,6 +2248,7 @@ fn commit_magnetar_segment_inner(
     let comp_uint256 = ids.uint256;
     let comp_m31_mul8 = ids.m31_mul8;
     let comp_gfb254_mul = ids.gfb254_mul;
+    let comp_custom_ccs = ids.custom_ccs;
     let comp_mem_words = ids.mem_words;
     let comp_mem_oh_base = ids.mem_oh_base;
 
@@ -2540,6 +2637,36 @@ fn commit_magnetar_segment_inner(
     } else {
         None
     };
+    let mut custom_ccs_flats: Vec<(u8, Vec<u64>)> = Vec::new();
+    for sp in &rom.custom_ccs_specs {
+        let slot = sp.tag.saturating_sub(TAG_CUSTOM_CCS_BASE) as usize;
+        if slot >= MAX_CUSTOM_CCS_SLOTS {
+            continue;
+        }
+        if let (Some((log_rows, _)), Some(cid)) =
+            (coproc_layout.custom_ccs[slot], comp_custom_ccs[slot])
+        {
+            let row_words = sp.row_u64_words();
+            let target_len = (1usize << log_rows) * row_words;
+            let mut flat = trace
+                .custom_ccs_rows
+                .iter()
+                .find(|(s, _)| *s as usize == slot)
+                .map(|(_, b)| b.clone())
+                .unwrap_or_default();
+            if flat.len() > target_len || !flat.len().is_multiple_of(row_words) {
+                return Err(MagnetarError::InvalidParams(
+                    "custom CCS witness rows size mismatch",
+                ));
+            }
+            flat.resize(target_len, 0u64);
+            let packed_ccs = pack_ccs_component(&flat);
+            let lspec = &layout.components[cid];
+            packed_g[lspec.word_offset..lspec.word_offset + packed_ccs.len()]
+                .copy_from_slice(&packed_ccs);
+            custom_ccs_flats.push((slot as u8, flat));
+        }
+    }
     if let (Some(mw), Some(cw), Some(coh)) = (mem_cont, comp_mem_words, comp_mem_oh_base) {
         mw.pack_into_components(cw, coh, &layout, &mut packed_g);
     }
@@ -2573,6 +2700,7 @@ fn commit_magnetar_segment_inner(
         comp_uint256,
         comp_m31_mul8,
         comp_gfb254_mul,
+        comp_custom_ccs,
         comp_mem_words,
         comp_mem_oh_base,
         t_start: t_total,
@@ -2604,6 +2732,7 @@ fn commit_magnetar_segment_inner(
         m31_mul8_flat,
         gfb254_mul_spec,
         gfb254_mul_flat,
+        custom_ccs_flats,
     })
 }
 
@@ -2672,6 +2801,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
         comp_uint256,
         comp_m31_mul8,
         comp_gfb254_mul,
+        comp_custom_ccs,
         comp_mem_words,
         comp_mem_oh_base,
         t_start: t_total,
@@ -2703,6 +2833,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
         m31_mul8_flat,
         gfb254_mul_spec,
         gfb254_mul_flat,
+        custom_ccs_flats,
     } = seg;
     let t = trace.num_cycles;
     let ram_d = ram_addr_bits / 4;
@@ -2723,6 +2854,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
                 || crom.header.trap_mpc != rom.trap_mpc
                 || crom.header.uses_muldiv != has_muldiv
                 || crom.header.precompile_cfg != _p_cfg
+                || crom.header.ccs_specs_digest != rom.ccs_specs_digest
             {
                 return Err(MagnetarError::InvalidParams(
                     "CommittedRom header mismatch with PreprocessedRom",
@@ -3692,6 +3824,40 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             None
         };
 
+        let mut custom_ccs_proofs: Vec<(u8, CcsCoprocProof)> =
+            Vec::with_capacity(custom_ccs_flats.len());
+        for (slot, ref flat) in &custom_ccs_flats {
+            let slot_usize = *slot as usize;
+            let tag = TAG_CUSTOM_CCS_BASE + *slot as u64;
+            let sp = rom
+                .custom_ccs_specs
+                .iter()
+                .find(|s| s.tag == tag)
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS spec"))?;
+            let (log_rows, _) = coproc_layout.custom_ccs[slot_usize]
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS layout"))?;
+            let cid = comp_custom_ccs[slot_usize]
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS comp_id"))?;
+            let (cp, cls, _) = prove_ccs_coproc_bus_inner(
+                sp,
+                cid,
+                flat,
+                log_rows,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                None,
+                &mut transcript,
+            );
+            expected_in_root *= cp.in_bus.gp_proof.root_prod;
+            expected_out_root *= cp.out_bus.gp_proof.root_prod;
+            mosaic_claims.extend(cls);
+            custom_ccs_proofs.push((*slot, cp));
+        }
+
         assert_eq!(cpu_in_gp.root_prod, expected_in_root);
         assert_eq!(cpu_out_gp.root_prod, expected_out_root);
 
@@ -3727,6 +3893,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
             uint256_proof,
             m31_mul8_proof,
             gfb254_mul_proof,
+            custom_ccs_proofs,
         })
     } else {
         None
@@ -3743,6 +3910,7 @@ pub(crate) fn prove_magnetar_committed_with_rom_commitment(
     drop(uint256_flat);
     drop(m31_mul8_flat);
     drop(gfb254_mul_flat);
+    drop(custom_ccs_flats);
 
     // =========================================================================
     // Step 6: Batched Bytecode BinaryShout (8 groups + optional bus views!)
@@ -3939,6 +4107,17 @@ pub fn verify_magnetar_committed_rom(
     proof: &MagnetarProof,
     r1cs: Option<&DualCpuR1cs>,
 ) -> Result<(), MagnetarError> {
+    verify_magnetar_committed_rom_with_ccs(rom_hdr, &[], initial_ram, proof, r1cs)
+}
+
+/// Statement-Only Magnetar verifier against a succinct [`CommittedRomHeader`] with custom CCS specs.
+pub fn verify_magnetar_committed_rom_with_ccs(
+    rom_hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
+    initial_ram: &SparseInitialRam,
+    proof: &MagnetarProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), MagnetarError> {
     initial_ram
         .validate(rom_hdr.ram_addr_bits)
         .map_err(MagnetarError::InvalidParams)?;
@@ -3950,8 +4129,9 @@ pub fn verify_magnetar_committed_rom(
         next_after_end: None,
         active_pad: None,
     };
-    let mut prep = verify_magnetar_before_open_committed_rom(
+    let mut prep = verify_magnetar_before_open_committed_rom_with_ccs(
         rom_hdr,
+        ccs_specs,
         &init_ram_digest,
         Some(initial_ram),
         None,
@@ -4003,6 +4183,35 @@ pub(crate) fn verify_magnetar_before_open(
 ) -> Result<MagnetarVerifyPrepared, MagnetarError> {
     verify_magnetar_before_open_inner(
         RomOracle::Inline(rom),
+        &rom.custom_ccs_specs,
+        initial_ram_digest,
+        initial_ram,
+        m0_resolver,
+        initial_regs_sparse,
+        vs_boundaries,
+        segment_ctx_digest,
+        mem_cont_log_rows,
+        proof,
+        r1cs,
+    )
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn verify_magnetar_before_open_committed_rom(
+    rom_hdr: &CommittedRomHeader,
+    initial_ram_digest: &[u8; 32],
+    initial_ram: Option<&SparseInitialRam>,
+    m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
+    initial_regs_sparse: &SparseInitialRam,
+    vs_boundaries: VirtualSpartanBoundaries,
+    segment_ctx_digest: Option<&[u8; 32]>,
+    mem_cont_log_rows: Option<usize>,
+    proof: &MagnetarProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<MagnetarVerifyPrepared, MagnetarError> {
+    verify_magnetar_before_open_committed_rom_with_ccs(
+        rom_hdr,
+        &[],
         initial_ram_digest,
         initial_ram,
         m0_resolver,
@@ -4016,8 +4225,9 @@ pub(crate) fn verify_magnetar_before_open(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_magnetar_before_open_committed_rom(
+pub(crate) fn verify_magnetar_before_open_committed_rom_with_ccs(
     rom_hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
     initial_ram_digest: &[u8; 32],
     initial_ram: Option<&SparseInitialRam>,
     m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
@@ -4030,6 +4240,7 @@ pub(crate) fn verify_magnetar_before_open_committed_rom(
 ) -> Result<MagnetarVerifyPrepared, MagnetarError> {
     verify_magnetar_before_open_inner(
         RomOracle::Committed(rom_hdr),
+        ccs_specs,
         initial_ram_digest,
         initial_ram,
         m0_resolver,
@@ -4045,6 +4256,7 @@ pub(crate) fn verify_magnetar_before_open_committed_rom(
 #[allow(clippy::too_many_arguments)]
 fn verify_magnetar_before_open_inner(
     rom_oracle: RomOracle<'_>,
+    ccs_specs: &[DualCcsSpec],
     initial_ram_digest: &[u8; 32],
     initial_ram: Option<&SparseInitialRam>,
     m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
@@ -4138,6 +4350,41 @@ fn verify_magnetar_before_open_inner(
                 "precompile subproof presence mismatch with public ROM",
             ));
         }
+        // Validate custom CCS mask & digest match supplied specs and proofs 1-to-1 ascending.
+        let mut proof_mask = 0u16;
+        let mut prev_slot: Option<u8> = None;
+        for (slot, _) in &pre.custom_ccs_proofs {
+            if (*slot as usize) >= MAX_CUSTOM_CCS_SLOTS {
+                return Err(MagnetarError::InvalidParams("custom CCS slot out of bounds"));
+            }
+            if prev_slot.is_some_and(|p| *slot <= p) {
+                return Err(MagnetarError::InvalidParams(
+                    "custom CCS proofs must be sorted strictly ascending by slot",
+                ));
+            }
+            prev_slot = Some(*slot);
+            proof_mask |= 1u16 << *slot;
+        }
+        if proof_mask != p_cfg.custom_ccs_mask {
+            return Err(MagnetarError::InvalidParams(
+                "custom CCS proof slots mismatch with public ROM mask",
+            ));
+        }
+        let expected_ccs_digest = match rom_oracle {
+            RomOracle::Inline(rom) => rom.ccs_specs_digest,
+            RomOracle::Committed(hdr) => hdr.ccs_specs_digest,
+        };
+        if CcsPluginRegistry::digest_for_specs(p_cfg.custom_ccs_mask, ccs_specs)
+            != expected_ccs_digest
+        {
+            return Err(MagnetarError::InvalidParams(
+                "custom CCS specs digest mismatch with public ROM",
+            ));
+        }
+    } else if p_cfg.custom_ccs_mask != 0 {
+        return Err(MagnetarError::InvalidParams(
+            "missing precompiles bundle for active custom CCS mask",
+        ));
     }
     let coproc_layout = MagnetarCoprocLayout {
         has_bus_aux: meta.uses_bus_aux,
@@ -4186,6 +4433,20 @@ fn verify_magnetar_before_open_inner(
             .precompiles
             .as_ref()
             .and_then(|p| p.gfb254_mul_proof.as_ref().map(|c| c.log_rows)),
+        custom_ccs: {
+            let mut arr = [None; MAX_CUSTOM_CCS_SLOTS];
+            if let Some(ref pre) = proof.precompiles {
+                for (slot, cp) in &pre.custom_ccs_proofs {
+                    let tag = TAG_CUSTOM_CCS_BASE + *slot as u64;
+                    let sp = ccs_specs
+                        .iter()
+                        .find(|s| s.tag == tag)
+                        .ok_or(MagnetarError::InvalidParams("missing custom CCS spec"))?;
+                    arr[*slot as usize] = Some((cp.ccs_proof.log_rows, sp.row_log_bits));
+                }
+            }
+            arr
+        },
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -4202,6 +4463,7 @@ fn verify_magnetar_before_open_inner(
     let comp_uint256 = ids.uint256;
     let comp_m31_mul8 = ids.m31_mul8;
     let comp_gfb254_mul = ids.gfb254_mul;
+    let comp_custom_ccs = ids.custom_ccs;
     let comp_mem_words = ids.mem_words;
     let comp_mem_oh_base = ids.mem_oh_base;
 
@@ -4753,6 +5015,32 @@ fn verify_magnetar_before_open_inner(
             expected_out_root *= out_r;
             mosaic_claims.extend(cls);
         }
+        for (slot, cp) in &pre.custom_ccs_proofs {
+            let tag = TAG_CUSTOM_CCS_BASE + *slot as u64;
+            let sp = ccs_specs
+                .iter()
+                .find(|s| s.tag == tag)
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS spec"))?;
+            let cid = comp_custom_ccs[*slot as usize]
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS comp_id"))?;
+            let (in_r, out_r, cls, _) = verify_ccs_coproc_bus_inner(
+                sp,
+                cid,
+                cp.ccs_proof.log_rows,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                cp,
+                None,
+                &mut transcript,
+            )?;
+            expected_in_root *= in_r;
+            expected_out_root *= out_r;
+            mosaic_claims.extend(cls);
+        }
 
         if pre.cpu_in_gp.root_prod != expected_in_root {
             return Err(MagnetarError::InvalidParams(
@@ -5035,6 +5323,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         comp_uint256,
         comp_m31_mul8,
         comp_gfb254_mul,
+        comp_custom_ccs,
         comp_mem_words,
         comp_mem_oh_base,
         t_start: t_total,
@@ -5066,6 +5355,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         m31_mul8_flat,
         gfb254_mul_spec,
         gfb254_mul_flat,
+        custom_ccs_flats,
     } = seg;
     let t = trace.num_cycles;
     let ram_d = ram_addr_bits / 4;
@@ -5086,6 +5376,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
                 || crom.header.trap_mpc != rom.trap_mpc
                 || crom.header.uses_muldiv != has_muldiv
                 || crom.header.precompile_cfg != _p_cfg
+                || crom.header.ccs_specs_digest != rom.ccs_specs_digest
             {
                 return Err(MagnetarError::InvalidParams(
                     "CommittedRom header mismatch with PreprocessedRom",
@@ -5096,8 +5387,14 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
         None => rom_digest(rom),
     };
 
-    let (zk_num_rand_slots, zk_num_prods) =
-        zk_aux_budget(n, ram_addr_bits, bc_addr_bits, coproc_layout, &layout);
+    let (zk_num_rand_slots, zk_num_prods) = zk_aux_budget_with_ccs(
+        n,
+        ram_addr_bits,
+        bc_addr_bits,
+        coproc_layout,
+        &rom.custom_ccs_specs,
+        &layout,
+    );
     let mut zk_rng = rng.fork_child();
     let mut zk = ZkProverCtx::new(zk_num_rand_slots, zk_num_prods, &mut zk_rng);
     let cm_zk_aux = zk.commitment();
@@ -6181,6 +6478,41 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             None
         };
 
+        let mut custom_ccs_proofs: Vec<(u8, CcsCoprocProof)> =
+            Vec::with_capacity(custom_ccs_flats.len());
+        for (slot, ref flat) in &custom_ccs_flats {
+            let slot_usize = *slot as usize;
+            let tag = TAG_CUSTOM_CCS_BASE + *slot as u64;
+            let sp = rom
+                .custom_ccs_specs
+                .iter()
+                .find(|s| s.tag == tag)
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS spec"))?;
+            let (log_rows, _) = coproc_layout.custom_ccs[slot_usize]
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS layout"))?;
+            let cid = comp_custom_ccs[slot_usize]
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS comp_id"))?;
+            let (cp, _, cp_zk) = prove_ccs_coproc_bus_inner(
+                sp,
+                cid,
+                flat,
+                log_rows,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                Some(&mut zk),
+                &mut transcript,
+            );
+            let (ir, or, cls) = cp_zk.unwrap();
+            in_roots.push(ir);
+            out_roots.push(or);
+            mosaic_claims.extend(cls);
+            custom_ccs_proofs.push((*slot, cp));
+        }
+
         let mut acc_in = in_roots[0].clone();
         for r in &in_roots[1..] {
             acc_in = zk.prove_product(&acc_in, r, &mut transcript);
@@ -6233,6 +6565,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
             uint256_proof,
             m31_mul8_proof,
             gfb254_mul_proof,
+            custom_ccs_proofs,
         })
     } else {
         None
@@ -6249,6 +6582,7 @@ pub(crate) fn prove_magnetar_committed_zk_with_rom_commitment(
     drop(uint256_flat);
     drop(m31_mul8_flat);
     drop(gfb254_mul_flat);
+    drop(custom_ccs_flats);
 
     // Step 6: Batched Bytecode BinaryShout + optional CommittedRom (ZK)
     let t_sh = Instant::now();
@@ -6494,6 +6828,18 @@ pub fn verify_magnetar_zk_committed_rom(
     proof: &MagnetarZkProof,
     r1cs: Option<&DualCpuR1cs>,
 ) -> Result<(), MagnetarError> {
+    verify_magnetar_zk_committed_rom_with_ccs(rom_hdr, &[], initial_ram, proof, r1cs)
+}
+
+/// Statement-only 120-bit Zero-Knowledge Magnetar Verifier against a succinct [`CommittedRomHeader`]
+/// with custom CCS specs.
+pub fn verify_magnetar_zk_committed_rom_with_ccs(
+    rom_hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
+    initial_ram: &SparseInitialRam,
+    proof: &MagnetarZkProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<(), MagnetarError> {
     initial_ram
         .validate(rom_hdr.ram_addr_bits)
         .map_err(MagnetarError::InvalidParams)?;
@@ -6505,8 +6851,9 @@ pub fn verify_magnetar_zk_committed_rom(
         next_after_end: None,
         active_pad: None,
     };
-    let mut prep = verify_magnetar_zk_before_open_committed_rom(
+    let mut prep = verify_magnetar_zk_before_open_committed_rom_with_ccs(
         rom_hdr,
+        ccs_specs,
         &init_ram_digest,
         Some(initial_ram),
         None,
@@ -6546,6 +6893,35 @@ pub(crate) fn verify_magnetar_zk_before_open<'a>(
 ) -> Result<MagnetarZkVerifyPrepared<'a>, MagnetarError> {
     verify_magnetar_zk_before_open_inner(
         RomOracle::Inline(rom),
+        &rom.custom_ccs_specs,
+        initial_ram_digest,
+        initial_ram,
+        m0_resolver,
+        initial_regs_sparse,
+        vs_boundaries,
+        segment_ctx_digest,
+        mem_cont_log_rows,
+        proof,
+        r1cs,
+    )
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn verify_magnetar_zk_before_open_committed_rom<'a>(
+    rom_hdr: &CommittedRomHeader,
+    initial_ram_digest: &[u8; 32],
+    initial_ram: Option<&SparseInitialRam>,
+    m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
+    initial_regs_sparse: &SparseInitialRam,
+    vs_boundaries: VirtualSpartanBoundaries,
+    segment_ctx_digest: Option<&[u8; 32]>,
+    mem_cont_log_rows: Option<usize>,
+    proof: &'a MagnetarZkProof,
+    r1cs: Option<&DualCpuR1cs>,
+) -> Result<MagnetarZkVerifyPrepared<'a>, MagnetarError> {
+    verify_magnetar_zk_before_open_committed_rom_with_ccs(
+        rom_hdr,
+        &[],
         initial_ram_digest,
         initial_ram,
         m0_resolver,
@@ -6559,8 +6935,9 @@ pub(crate) fn verify_magnetar_zk_before_open<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_magnetar_zk_before_open_committed_rom<'a>(
+pub(crate) fn verify_magnetar_zk_before_open_committed_rom_with_ccs<'a>(
     rom_hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
     initial_ram_digest: &[u8; 32],
     initial_ram: Option<&SparseInitialRam>,
     m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
@@ -6573,6 +6950,7 @@ pub(crate) fn verify_magnetar_zk_before_open_committed_rom<'a>(
 ) -> Result<MagnetarZkVerifyPrepared<'a>, MagnetarError> {
     verify_magnetar_zk_before_open_inner(
         RomOracle::Committed(rom_hdr),
+        ccs_specs,
         initial_ram_digest,
         initial_ram,
         m0_resolver,
@@ -6588,6 +6966,7 @@ pub(crate) fn verify_magnetar_zk_before_open_committed_rom<'a>(
 #[allow(clippy::too_many_arguments)]
 fn verify_magnetar_zk_before_open_inner<'a>(
     rom_oracle: RomOracle<'_>,
+    ccs_specs: &[DualCcsSpec],
     initial_ram_digest: &[u8; 32],
     initial_ram: Option<&SparseInitialRam>,
     m0_resolver: Option<&mut dyn FnMut(&[Gf128], &[Gf128]) -> Result<Gf128, TwistShoutError>>,
@@ -6681,6 +7060,41 @@ fn verify_magnetar_zk_before_open_inner<'a>(
                 "precompile subproof presence mismatch with public ROM",
             ));
         }
+        // Validate custom CCS mask & digest match supplied specs and proofs 1-to-1 ascending.
+        let mut proof_mask = 0u16;
+        let mut prev_slot: Option<u8> = None;
+        for (slot, _) in &pre.custom_ccs_proofs {
+            if (*slot as usize) >= MAX_CUSTOM_CCS_SLOTS {
+                return Err(MagnetarError::InvalidParams("custom CCS slot out of bounds"));
+            }
+            if prev_slot.is_some_and(|p| *slot <= p) {
+                return Err(MagnetarError::InvalidParams(
+                    "custom CCS proofs must be sorted strictly ascending by slot",
+                ));
+            }
+            prev_slot = Some(*slot);
+            proof_mask |= 1u16 << *slot;
+        }
+        if proof_mask != p_cfg.custom_ccs_mask {
+            return Err(MagnetarError::InvalidParams(
+                "custom CCS proof slots mismatch with public ROM mask",
+            ));
+        }
+        let expected_ccs_digest = match rom_oracle {
+            RomOracle::Inline(rom) => rom.ccs_specs_digest,
+            RomOracle::Committed(hdr) => hdr.ccs_specs_digest,
+        };
+        if CcsPluginRegistry::digest_for_specs(p_cfg.custom_ccs_mask, ccs_specs)
+            != expected_ccs_digest
+        {
+            return Err(MagnetarError::InvalidParams(
+                "custom CCS specs digest mismatch with public ROM",
+            ));
+        }
+    } else if p_cfg.custom_ccs_mask != 0 {
+        return Err(MagnetarError::InvalidParams(
+            "missing precompiles bundle for active custom CCS mask",
+        ));
     }
     let coproc_layout = MagnetarCoprocLayout {
         has_bus_aux: meta.uses_bus_aux,
@@ -6729,6 +7143,20 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             .precompiles
             .as_ref()
             .and_then(|p| p.gfb254_mul_proof.as_ref().map(|c| c.log_rows)),
+        custom_ccs: {
+            let mut arr = [None; MAX_CUSTOM_CCS_SLOTS];
+            if let Some(ref pre) = proof.precompiles {
+                for (slot, cp) in &pre.custom_ccs_proofs {
+                    let tag = TAG_CUSTOM_CCS_BASE + *slot as u64;
+                    let sp = ccs_specs
+                        .iter()
+                        .find(|s| s.tag == tag)
+                        .ok_or(MagnetarError::InvalidParams("missing custom CCS spec"))?;
+                    arr[*slot as usize] = Some((cp.ccs_proof.log_rows, sp.row_log_bits));
+                }
+            }
+            arr
+        },
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -6745,6 +7173,7 @@ fn verify_magnetar_zk_before_open_inner<'a>(
     let comp_uint256 = ids.uint256;
     let comp_m31_mul8 = ids.m31_mul8;
     let comp_gfb254_mul = ids.gfb254_mul;
+    let comp_custom_ccs = ids.custom_ccs;
     let comp_mem_words = ids.mem_words;
     let comp_mem_oh_base = ids.mem_oh_base;
 
@@ -6755,8 +7184,14 @@ fn verify_magnetar_zk_before_open_inner<'a>(
         ));
     }
 
-    let (expected_rand, expected_prods) =
-        zk_aux_budget(n, ram_addr_bits, bc_addr_bits, coproc_layout, &layout);
+    let (expected_rand, expected_prods) = zk_aux_budget_with_ccs(
+        n,
+        ram_addr_bits,
+        bc_addr_bits,
+        coproc_layout,
+        ccs_specs,
+        &layout,
+    );
     if proof.zk_num_rand_slots != expected_rand || proof.zk_num_prods != expected_prods {
         return Err(MagnetarError::InvalidParams(
             "zk_aux budget does not match public shape",
@@ -7371,6 +7806,33 @@ fn verify_magnetar_zk_before_open_inner<'a>(
             let (_, _, _, cp_zk) = verify_coproc_bus_inner(
                 &sp,
                 cid,
+                &r_in_bit,
+                &beta_in,
+                gamma_in,
+                &r_out_bit,
+                &beta_out,
+                gamma_out,
+                cp,
+                Some(&mut zk),
+                &mut transcript,
+            )?;
+            let (ir, or, cls) = cp_zk.unwrap();
+            in_roots.push(ir);
+            out_roots.push(or);
+            mosaic_claims.extend(cls);
+        }
+        for (slot, cp) in &pre.custom_ccs_proofs {
+            let tag = TAG_CUSTOM_CCS_BASE + *slot as u64;
+            let sp = ccs_specs
+                .iter()
+                .find(|s| s.tag == tag)
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS spec"))?;
+            let cid = comp_custom_ccs[*slot as usize]
+                .ok_or(MagnetarError::InvalidParams("missing custom CCS comp_id"))?;
+            let (_, _, _, cp_zk) = verify_ccs_coproc_bus_inner(
+                sp,
+                cid,
+                cp.ccs_proof.log_rows,
                 &r_in_bit,
                 &beta_in,
                 gamma_in,

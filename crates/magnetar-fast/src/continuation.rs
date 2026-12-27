@@ -9,6 +9,7 @@
 //!   `comp 9, 16..16+ram_d` (`M_s = M_0^pub + sum_{u < s} Delta_u`), zero extra
 //!   per-cycle committed bits (`<= 1024 bits/cycle` preserved!).
 
+use crate::ccs::{CcsPluginRegistry, DualCcsSpec};
 use crate::field::{eq_table, ByteBitLut, Gf128};
 use crate::magnetar::{
     commit_magnetar_segment, commit_magnetar_segment_zk, committed_rom_digest,
@@ -16,9 +17,9 @@ use crate::magnetar::{
     prove_magnetar_committed_zk_with_rom_commitment, push_onehot_claims, push_word_claim,
     push_zk_onehot_claims, push_zk_verify_onehot_claims, push_zk_verify_word_claim,
     push_zk_word_claim, rom_digest, verify_magnetar_before_open,
-    verify_magnetar_before_open_committed_rom, verify_magnetar_zk_before_open,
-    verify_magnetar_zk_before_open_committed_rom, CommittedRom, CommittedRomHeader, MagnetarError,
-    MagnetarProof, MagnetarTimings, MagnetarZkProof,
+    verify_magnetar_before_open_committed_rom_with_ccs, verify_magnetar_zk_before_open,
+    verify_magnetar_zk_before_open_committed_rom_with_ccs, CommittedRom, CommittedRomHeader,
+    MagnetarError, MagnetarProof, MagnetarTimings, MagnetarZkProof,
 };
 use crate::mem_cont::{
     commit_mem_scrub, commit_mem_scrub_zk, prove_mem_cont_segment, prove_mem_cont_segment_inner,
@@ -32,8 +33,8 @@ use crate::mosaic::{
 };
 use crate::rng::ZkRng;
 use crate::rv64i::{
-    execute_segment_auto_align_with_hints, HintTape, PreprocessedRom, Rv64Error, NUM_VIRTUAL_REGS,
-    REG_ADDR_BITS, REG_PUB_IO_0,
+    execute_segment_auto_align_with_hints_and_ccs, HintTape, PreprocessedRom, Rv64Error,
+    NUM_VIRTUAL_REGS, REG_ADDR_BITS, REG_PUB_IO_0,
 };
 use crate::sparse_ram::{PagedRam, SparseInitialRam, SplitEqLookup};
 use crate::sumcheck::{verify_sumcheck, SumcheckProof};
@@ -750,9 +751,10 @@ fn execute_segment_aligned(
     cur_regs: [u64; NUM_VIRTUAL_REGS],
     window_log_cycles: usize,
     seg_idx: usize,
+    ccs_registry: Option<&CcsPluginRegistry>,
 ) -> Result<(crate::rv64i::SegmentExecution, usize), ContinuationError> {
     let seg_cycles = 1usize << window_log_cycles;
-    let exec = execute_segment_auto_align_with_hints(
+    let exec = execute_segment_auto_align_with_hints_and_ccs(
         rom,
         ram,
         SparseInitialRam::new(),
@@ -760,6 +762,7 @@ fn execute_segment_aligned(
         cur_mpc,
         cur_regs,
         seg_cycles,
+        ccs_registry,
     )
     .map_err(|e| ContinuationError::Exec(seg_idx, e))?;
 
@@ -797,6 +800,28 @@ pub fn prove_segmented_with_hints(
         window_log_cycles,
         max_segments,
         false,
+        None,
+    )
+}
+
+/// Same as [`prove_segmented_with_hints`], enabling registered custom CCS plugins.
+pub fn prove_segmented_with_hints_with_ccs(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+    ccs_registry: Option<&CcsPluginRegistry>,
+) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
+    prove_segmented_with_hints_mode(
+        rom,
+        None,
+        initial_ram,
+        hint_tape,
+        window_log_cycles,
+        max_segments,
+        false,
+        ccs_registry,
     )
 }
 
@@ -817,6 +842,7 @@ pub fn prove_segmented_tree(
         window_log_cycles,
         max_segments,
         true,
+        None,
     )
 }
 
@@ -836,6 +862,7 @@ pub fn prove_segmented_with_hints_tree(
         window_log_cycles,
         max_segments,
         true,
+        None,
     )
 }
 
@@ -857,9 +884,34 @@ pub fn prove_segmented_with_hints_tree_committed_rom(
         window_log_cycles,
         max_segments,
         true,
+        None,
     )
 }
 
+/// Same as [`prove_segmented_with_hints_tree_committed_rom`], enabling registered custom CCS plugins.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_segmented_with_hints_tree_committed_rom_with_ccs(
+    rom: &PreprocessedRom,
+    committed_rom: &CommittedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+    ccs_registry: Option<&CcsPluginRegistry>,
+) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
+    prove_segmented_with_hints_mode(
+        rom,
+        Some(committed_rom),
+        initial_ram,
+        hint_tape,
+        window_log_cycles,
+        max_segments,
+        true,
+        ccs_registry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prove_segmented_with_hints_mode(
     rom: &PreprocessedRom,
     committed_rom: Option<&CommittedRom>,
@@ -868,6 +920,7 @@ fn prove_segmented_with_hints_mode(
     window_log_cycles: usize,
     max_segments: usize,
     use_tree_challenges: bool,
+    ccs_registry: Option<&CcsPluginRegistry>,
 ) -> Result<(SegmentedProof, Vec<MagnetarTimings>), ContinuationError> {
     if window_log_cycles < 4 || window_log_cycles > 28 {
         return Err(ContinuationError::InvalidParams(
@@ -915,6 +968,7 @@ fn prove_segmented_with_hints_mode(
             cur_regs,
             window_log_cycles,
             seg_idx,
+            ccs_registry,
         )?;
 
         let final_mpc = exec.trace.mpc[exec.active_cycles - 1];
@@ -1221,7 +1275,7 @@ pub fn verify_segmented(
     initial_ram: &SparseInitialRam,
     proof: &SegmentedProof,
 ) -> Result<(), ContinuationError> {
-    verify_segmented_mode(ContRomOracle::Inline(rom), initial_ram, proof, false)
+    verify_segmented_mode(ContRomOracle::Inline(rom), &[], initial_ram, proof, false)
 }
 
 /// Statement-only verifier for a tree-challenged multi-segment [`SegmentedProof`].
@@ -1230,7 +1284,7 @@ pub fn verify_segmented_tree(
     initial_ram: &SparseInitialRam,
     proof: &SegmentedProof,
 ) -> Result<(), ContinuationError> {
-    verify_segmented_mode(ContRomOracle::Inline(rom), initial_ram, proof, true)
+    verify_segmented_mode(ContRomOracle::Inline(rom), &[], initial_ram, proof, true)
 }
 
 /// Statement-only O(1)-ROM verifier for a tree-challenged `CommittedRom` [`SegmentedProof`].
@@ -1239,11 +1293,34 @@ pub fn verify_segmented_tree_committed_rom(
     initial_ram: &SparseInitialRam,
     proof: &SegmentedProof,
 ) -> Result<(), ContinuationError> {
-    verify_segmented_mode(ContRomOracle::Committed(rom_hdr), initial_ram, proof, true)
+    verify_segmented_mode(
+        ContRomOracle::Committed(rom_hdr),
+        &[],
+        initial_ram,
+        proof,
+        true,
+    )
+}
+
+/// Statement-only O(1)-ROM verifier for a tree-challenged `CommittedRom` [`SegmentedProof`] with custom CCS specs.
+pub fn verify_segmented_tree_committed_rom_with_ccs(
+    rom_hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
+    initial_ram: &SparseInitialRam,
+    proof: &SegmentedProof,
+) -> Result<(), ContinuationError> {
+    verify_segmented_mode(
+        ContRomOracle::Committed(rom_hdr),
+        ccs_specs,
+        initial_ram,
+        proof,
+        true,
+    )
 }
 
 fn verify_segmented_mode(
     rom: ContRomOracle<'_>,
+    ccs_specs: &[DualCcsSpec],
     initial_ram: &SparseInitialRam,
     proof: &SegmentedProof,
     use_tree_challenges: bool,
@@ -1405,8 +1482,9 @@ fn verify_segmented_mode(
                 &seg.proof,
                 Some(&r1cs),
             )?,
-            ContRomOracle::Committed(h) => verify_magnetar_before_open_committed_rom(
+            ContRomOracle::Committed(h) => verify_magnetar_before_open_committed_rom_with_ccs(
                 h,
+                ccs_specs,
                 &public_ram_digest,
                 None,
                 Some(&mut resolver),
@@ -1532,6 +1610,31 @@ pub fn prove_segmented_with_hints_zk(
         max_segments,
         rng,
         false,
+        None,
+    )
+}
+
+/// Same as [`prove_segmented_with_hints_zk`], enabling registered custom CCS plugins.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_segmented_with_hints_zk_with_ccs(
+    rom: &PreprocessedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+    rng: &mut ZkRng,
+    ccs_registry: Option<&CcsPluginRegistry>,
+) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
+    prove_segmented_with_hints_zk_mode(
+        rom,
+        None,
+        initial_ram,
+        hint_tape,
+        window_log_cycles,
+        max_segments,
+        rng,
+        false,
+        ccs_registry,
     )
 }
 
@@ -1554,6 +1657,7 @@ pub fn prove_segmented_zk_tree(
         max_segments,
         rng,
         true,
+        None,
     )
 }
 
@@ -1575,6 +1679,7 @@ pub fn prove_segmented_with_hints_zk_tree(
         max_segments,
         rng,
         true,
+        None,
     )
 }
 
@@ -1598,9 +1703,36 @@ pub fn prove_segmented_with_hints_zk_tree_committed_rom(
         max_segments,
         rng,
         true,
+        None,
     )
 }
 
+/// Same as [`prove_segmented_with_hints_zk_tree_committed_rom`], enabling registered custom CCS plugins.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_segmented_with_hints_zk_tree_committed_rom_with_ccs(
+    rom: &PreprocessedRom,
+    committed_rom: &CommittedRom,
+    initial_ram: &SparseInitialRam,
+    hint_tape: &mut HintTape,
+    window_log_cycles: usize,
+    max_segments: usize,
+    rng: &mut ZkRng,
+    ccs_registry: Option<&CcsPluginRegistry>,
+) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
+    prove_segmented_with_hints_zk_mode(
+        rom,
+        Some(committed_rom),
+        initial_ram,
+        hint_tape,
+        window_log_cycles,
+        max_segments,
+        rng,
+        true,
+        ccs_registry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prove_segmented_with_hints_zk_mode(
     rom: &PreprocessedRom,
     committed_rom: Option<&CommittedRom>,
@@ -1610,6 +1742,7 @@ fn prove_segmented_with_hints_zk_mode(
     max_segments: usize,
     rng: &mut ZkRng,
     use_tree_challenges: bool,
+    ccs_registry: Option<&CcsPluginRegistry>,
 ) -> Result<(SegmentedZkProof, Vec<MagnetarTimings>), ContinuationError> {
     if window_log_cycles < 4 || window_log_cycles > 28 {
         return Err(ContinuationError::InvalidParams(
@@ -1659,6 +1792,7 @@ fn prove_segmented_with_hints_zk_mode(
             cur_regs,
             window_log_cycles,
             seg_idx,
+            ccs_registry,
         )?;
 
         let final_mpc = exec.trace.mpc[exec.active_cycles - 1];
@@ -1966,7 +2100,7 @@ pub fn verify_segmented_zk(
     initial_ram: &SparseInitialRam,
     proof: &SegmentedZkProof,
 ) -> Result<(), ContinuationError> {
-    verify_segmented_zk_mode(ContRomOracle::Inline(rom), initial_ram, proof, false)
+    verify_segmented_zk_mode(ContRomOracle::Inline(rom), &[], initial_ram, proof, false)
 }
 
 /// Statement-only 120-bit Zero-Knowledge verifier for a tree-challenged [`SegmentedZkProof`].
@@ -1975,7 +2109,7 @@ pub fn verify_segmented_zk_tree(
     initial_ram: &SparseInitialRam,
     proof: &SegmentedZkProof,
 ) -> Result<(), ContinuationError> {
-    verify_segmented_zk_mode(ContRomOracle::Inline(rom), initial_ram, proof, true)
+    verify_segmented_zk_mode(ContRomOracle::Inline(rom), &[], initial_ram, proof, true)
 }
 
 /// Statement-only 120-bit Zero-Knowledge O(1)-ROM verifier for a tree-challenged `CommittedRom` [`SegmentedZkProof`].
@@ -1984,11 +2118,34 @@ pub fn verify_segmented_zk_tree_committed_rom(
     initial_ram: &SparseInitialRam,
     proof: &SegmentedZkProof,
 ) -> Result<(), ContinuationError> {
-    verify_segmented_zk_mode(ContRomOracle::Committed(rom_hdr), initial_ram, proof, true)
+    verify_segmented_zk_mode(
+        ContRomOracle::Committed(rom_hdr),
+        &[],
+        initial_ram,
+        proof,
+        true,
+    )
+}
+
+/// Statement-only 120-bit Zero-Knowledge O(1)-ROM verifier for a tree-challenged `CommittedRom` [`SegmentedZkProof`] with custom CCS specs.
+pub fn verify_segmented_zk_tree_committed_rom_with_ccs(
+    rom_hdr: &CommittedRomHeader,
+    ccs_specs: &[DualCcsSpec],
+    initial_ram: &SparseInitialRam,
+    proof: &SegmentedZkProof,
+) -> Result<(), ContinuationError> {
+    verify_segmented_zk_mode(
+        ContRomOracle::Committed(rom_hdr),
+        ccs_specs,
+        initial_ram,
+        proof,
+        true,
+    )
 }
 
 fn verify_segmented_zk_mode(
     rom: ContRomOracle<'_>,
+    ccs_specs: &[DualCcsSpec],
     initial_ram: &SparseInitialRam,
     proof: &SegmentedZkProof,
     use_tree_challenges: bool,
@@ -2176,8 +2333,9 @@ fn verify_segmented_zk_mode(
                 &seg.proof,
                 Some(&r1cs),
             )?,
-            ContRomOracle::Committed(h) => verify_magnetar_zk_before_open_committed_rom(
+            ContRomOracle::Committed(h) => verify_magnetar_zk_before_open_committed_rom_with_ccs(
                 h,
+                ccs_specs,
                 &public_ram_digest,
                 None,
                 Some(&mut resolver),
@@ -2419,6 +2577,7 @@ pub fn plan_distributed_continuation(
             cur_regs,
             window_log_cycles,
             seg_idx,
+            None,
         )?;
         let hint_end = hint_tape.cursor();
         let hint_slice = hint_tape.slice(hint_start, hint_end);
@@ -2597,6 +2756,7 @@ pub fn worker_commit_segment(
         job.boundary.start_regs,
         job.window_log_cycles,
         job.seg_idx,
+        None,
     )?;
     let mw = MemTableWitness::build(
         rom.ram_addr_bits,
@@ -2709,6 +2869,7 @@ pub fn worker_prove_segment(
         job.boundary.start_regs,
         job.window_log_cycles,
         job.seg_idx,
+        None,
     )?;
     let mw = MemTableWitness::build(
         rom.ram_addr_bits,

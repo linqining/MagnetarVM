@@ -24,13 +24,20 @@
 pub mod distributed;
 pub mod evm;
 
+pub use magnetar_fast::ccs::{
+    prove_ccs_standalone, prove_ccs_standalone_zk, verify_ccs_standalone,
+    verify_ccs_standalone_zk, CcsBuilder, CcsCoprocessorPlugin, CcsError, CcsPluginRegistry,
+    CcsRowAccess, CcsStandaloneProof, CcsStandaloneZkProof, DualCcsSpec, PlonkishGate,
+};
 use magnetar_fast::continuation::{
-    prove_segmented_with_hints, prove_segmented_with_hints_tree,
-    prove_segmented_with_hints_tree_committed_rom, prove_segmented_with_hints_zk,
-    prove_segmented_with_hints_zk_tree, prove_segmented_with_hints_zk_tree_committed_rom,
-    verify_segmented, verify_segmented_tree, verify_segmented_tree_committed_rom,
-    verify_segmented_zk, verify_segmented_zk_tree, verify_segmented_zk_tree_committed_rom,
-    ContinuationError, SegmentedProof, SegmentedZkProof,
+    prove_segmented_with_hints_tree_committed_rom_with_ccs,
+    prove_segmented_with_hints_tree, prove_segmented_with_hints_with_ccs,
+    prove_segmented_with_hints_zk_tree,
+    prove_segmented_with_hints_zk_tree_committed_rom_with_ccs,
+    prove_segmented_with_hints_zk_with_ccs, verify_segmented, verify_segmented_tree,
+    verify_segmented_tree_committed_rom_with_ccs, verify_segmented_zk, verify_segmented_zk_tree,
+    verify_segmented_zk_tree_committed_rom_with_ccs, ContinuationError, SegmentedProof,
+    SegmentedZkProof,
 };
 use magnetar_fast::elf::{load_elf64_riscv, ElfDataSegment, ElfError, ElfSymbol};
 use magnetar_fast::magnetar::{committed_rom_digest, rom_digest, MagnetarError};
@@ -39,17 +46,20 @@ use magnetar_fast::profiler::{
     profile_execution_sparse, CycleProfile, DEFAULT_THROUGHPUT_MCYC_PER_SEC,
 };
 use magnetar_fast::rng::ZkRng;
+use magnetar_fast::precompile::PrecompileConfig;
 use magnetar_fast::rv64i::{
-    build_dual_cpu_r1cs, execute_to_halt_auto_pad, preprocess_rv64i, DualCpuR1cs, HintTape,
-    PreprocessedRom, Rv64Error, REG_PUB_IO_0,
+    build_dual_cpu_r1cs, execute_to_halt_auto_pad_with_ccs, preprocess_rv64i_with_ccs,
+    DualCpuR1cs, HintTape, PreprocessedRom, Rv64Error, REG_PUB_IO_0,
 };
 use magnetar_fast::sparse_ram::SparseInitialRam;
 use magnetar_fast::tree_recursion::{
     prove_committed_magnetar, prove_committed_magnetar_with_rom_commitment,
     prove_committed_magnetar_zk, prove_committed_magnetar_zk_with_rom_commitment,
     verify_committed_magnetar, verify_committed_magnetar_with_rom_header,
-    verify_committed_magnetar_zk, verify_committed_magnetar_zk_with_rom_header, CommittedProof,
-    CommittedZkProof, RecursionError,
+    verify_committed_magnetar_with_rom_header_and_ccs, verify_committed_magnetar_zk,
+    verify_committed_magnetar_zk_with_rom_header,
+    verify_committed_magnetar_zk_with_rom_header_and_ccs, CommittedProof, CommittedZkProof,
+    RecursionError,
 };
 pub use magnetar_fast::tree_recursion::{
     ContinuationRecursiveProver, ContinuationStatement, RecursionStatement, RecursiveProver,
@@ -81,6 +91,8 @@ pub enum SdkError {
     Recursion(#[from] RecursionError),
     #[error("segmented continuation error: {0}")]
     Continuation(#[from] ContinuationError),
+    #[error("CCS error: {0}")]
+    Ccs(#[from] CcsError),
     #[error("serialization error: {0}")]
     Serialization(#[from] bincode::Error),
     #[error("verification failed: {0}")]
@@ -835,13 +847,39 @@ impl ProofBundle {
 }
 
 /// High-level client for setting up, executing, profiling, proving, and verifying MagnetarVM guests.
-#[derive(Clone, Debug, Default)]
-pub struct ProverClient;
+#[derive(Clone, Default)]
+pub struct ProverClient {
+    ccs_registry: CcsPluginRegistry,
+}
+
+impl std::fmt::Debug for ProverClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProverClient")
+            .field("custom_ccs_mask", &self.ccs_registry.custom_ccs_mask())
+            .finish()
+    }
+}
 
 impl ProverClient {
     /// Create a new local CPU `ProverClient`.
     pub fn new() -> Self {
-        Self
+        Self {
+            ccs_registry: CcsPluginRegistry::new(),
+        }
+    }
+
+    /// Register a pluggable custom Structured CCS coprocessor plugin (`ecall 0x0200 + slot`).
+    pub fn with_ccs_plugin(
+        mut self,
+        plugin: std::sync::Arc<dyn CcsCoprocessorPlugin>,
+    ) -> Result<Self, SdkError> {
+        self.ccs_registry.register(plugin)?;
+        Ok(self)
+    }
+
+    /// Access the registered custom CCS plugin registry.
+    pub fn ccs_registry(&self) -> &CcsPluginRegistry {
+        &self.ccs_registry
     }
 
     /// Load a statically linked RV64IM ELF binary using [`DEFAULT_RAM_ADDR_BITS`] (20 bits = 8 MiB).
@@ -856,7 +894,18 @@ impl ProverClient {
         ram_addr_bits: usize,
     ) -> Result<(ProvingKey, VerifyingKey), SdkError> {
         let loaded = load_elf64_riscv(elf_bytes, ram_addr_bits)?;
-        let rom = loaded.preprocess()?;
+        let precompile_cfg = PrecompileConfig::auto(&loaded.program);
+        let rom = preprocess_rv64i_with_ccs(
+            &loaded.program,
+            &loaded.config,
+            loaded.ram_addr_bits,
+            precompile_cfg,
+            if self.ccs_registry.is_empty() {
+                None
+            } else {
+                Some(&self.ccs_registry)
+            },
+        )?;
         let initial_ram = loaded.to_sparse_initial_ram()?;
         let r1cs = build_dual_cpu_r1cs(rom.rom_base, rom.ram_base);
         let rom_d = rom_digest(&rom);
@@ -882,7 +931,18 @@ impl ProverClient {
         ram_addr_bits: usize,
         initial_ram: SparseInitialRam,
     ) -> Result<(ProvingKey, VerifyingKey), SdkError> {
-        let rom = preprocess_rv64i(program, config, ram_addr_bits)?;
+        let precompile_cfg = PrecompileConfig::auto(program);
+        let rom = preprocess_rv64i_with_ccs(
+            program,
+            config,
+            ram_addr_bits,
+            precompile_cfg,
+            if self.ccs_registry.is_empty() {
+                None
+            } else {
+                Some(&self.ccs_registry)
+            },
+        )?;
         initial_ram
             .validate(rom.ram_addr_bits)
             .map_err(MagnetarError::InvalidParams)?;
@@ -919,7 +979,17 @@ impl ProverClient {
         max_cycles: usize,
     ) -> Result<ExecutionSummary, SdkError> {
         let mut hints = stdin.to_hint_tape();
-        let seg = execute_to_halt_auto_pad(&pk.rom, &pk.initial_ram, &mut hints, max_cycles)?;
+        let seg = execute_to_halt_auto_pad_with_ccs(
+            &pk.rom,
+            &pk.initial_ram,
+            &mut hints,
+            max_cycles,
+            if self.ccs_registry.is_empty() {
+                None
+            } else {
+                Some(&self.ccs_registry)
+            },
+        )?;
         let pub_words: [u64; 4] = seg.end_regs[REG_PUB_IO_0 as usize..REG_PUB_IO_0 as usize + 4]
             .try_into()
             .unwrap();
@@ -1042,6 +1112,11 @@ impl ProverClient {
             max_segments: DEFAULT_MAX_SEGMENTS,
             tree_challenges: false,
             committed_rom: None,
+            ccs_registry: if self.ccs_registry.is_empty() {
+                None
+            } else {
+                Some(&self.ccs_registry)
+            },
         }
     }
 
@@ -1076,17 +1151,36 @@ impl ProverClient {
         initial_ram: &SparseInitialRam,
         bundle: &ProofBundle,
     ) -> Result<(), SdkError> {
+        self.verify_committed_rom_with_ccs(rom_hdr, &[], initial_ram, bundle)
+    }
+
+    /// Verify a single-shot or segmented proof bundle against a succinct [`CommittedRomHeader`]
+    /// and custom CCS specifications.
+    pub fn verify_committed_rom_with_ccs(
+        &self,
+        rom_hdr: &CommittedRomHeader,
+        ccs_specs: &[DualCcsSpec],
+        initial_ram: &SparseInitialRam,
+        bundle: &ProofBundle,
+    ) -> Result<(), SdkError> {
         let r1cs = build_dual_cpu_r1cs(rom_hdr.rom_base, rom_hdr.ram_base);
         match &bundle.kind {
             ProofKind::Single(proof) => {
-                verify_committed_magnetar_with_rom_header(rom_hdr, initial_ram, proof, Some(&r1cs))?;
+                verify_committed_magnetar_with_rom_header_and_ccs(
+                    rom_hdr,
+                    ccs_specs,
+                    initial_ram,
+                    proof,
+                    Some(&r1cs),
+                )?;
                 if proof.public_io_digest() != *bundle.public_outputs.as_bytes() {
                     return Err(SdkError::Verify("bundle public_outputs mismatch"));
                 }
             }
             ProofKind::SingleZk(proof) => {
-                verify_committed_magnetar_zk_with_rom_header(
+                verify_committed_magnetar_zk_with_rom_header_and_ccs(
                     rom_hdr,
+                    ccs_specs,
                     initial_ram,
                     proof,
                     Some(&r1cs),
@@ -1096,13 +1190,23 @@ impl ProverClient {
                 }
             }
             ProofKind::SegmentedTree(proof) => {
-                verify_segmented_tree_committed_rom(rom_hdr, initial_ram, proof)?;
+                verify_segmented_tree_committed_rom_with_ccs(
+                    rom_hdr,
+                    ccs_specs,
+                    initial_ram,
+                    proof,
+                )?;
                 if proof.public_io_digest != *bundle.public_outputs.as_bytes() {
                     return Err(SdkError::Verify("bundle public_outputs mismatch"));
                 }
             }
             ProofKind::SegmentedZkTree(proof) => {
-                verify_segmented_zk_tree_committed_rom(rom_hdr, initial_ram, proof)?;
+                verify_segmented_zk_tree_committed_rom_with_ccs(
+                    rom_hdr,
+                    ccs_specs,
+                    initial_ram,
+                    proof,
+                )?;
                 if proof.public_io_digest != *bundle.public_outputs.as_bytes() {
                     return Err(SdkError::Verify("bundle public_outputs mismatch"));
                 }
@@ -1813,6 +1917,70 @@ impl ContinuationRecursiveClient {
     }
 }
 
+/// Zero-CPU standalone pure-CCS client (Mode B: R1CS / Plonkish / AIR without RV64I CPU).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CcsStandaloneClient;
+
+impl CcsStandaloneClient {
+    pub fn prove(
+        spec: &DualCcsSpec,
+        flat_rows: &[u64],
+        log_rows: usize,
+        public_context: &[u8],
+    ) -> Result<CcsStandaloneProof, SdkError> {
+        Ok(prove_ccs_standalone(spec, flat_rows, log_rows, public_context)?)
+    }
+
+    pub fn verify(
+        spec: &DualCcsSpec,
+        public_context: &[u8],
+        proof: &CcsStandaloneProof,
+    ) -> Result<(), SdkError> {
+        Ok(verify_ccs_standalone(spec, public_context, proof)?)
+    }
+
+    pub fn prove_zk(
+        spec: &DualCcsSpec,
+        flat_rows: &[u64],
+        log_rows: usize,
+        public_context: &[u8],
+    ) -> Result<CcsStandaloneZkProof, SdkError> {
+        let mut rng = ZkRng::from_os();
+        Ok(prove_ccs_standalone_zk(
+            spec,
+            flat_rows,
+            log_rows,
+            public_context,
+            &mut rng,
+        )?)
+    }
+
+    pub fn prove_zk_with_seed(
+        spec: &DualCcsSpec,
+        flat_rows: &[u64],
+        log_rows: usize,
+        public_context: &[u8],
+        seed: [u8; 32],
+    ) -> Result<CcsStandaloneZkProof, SdkError> {
+        let mut rng = ZkRng::from_seed(seed);
+        Ok(prove_ccs_standalone_zk(
+            spec,
+            flat_rows,
+            log_rows,
+            public_context,
+            &mut rng,
+        )?)
+    }
+
+    pub fn verify_zk(
+        spec: &DualCcsSpec,
+        public_context: &[u8],
+        proof: &CcsStandaloneZkProof,
+    ) -> Result<(), SdkError> {
+        Ok(verify_ccs_standalone_zk(spec, public_context, proof)?)
+    }
+}
+
 /// Fluent builder for configuring and running a MagnetarVM proof.
 pub struct ProveBuilder<'a> {
     pk: &'a ProvingKey,
@@ -1824,6 +1992,7 @@ pub struct ProveBuilder<'a> {
     max_segments: usize,
     tree_challenges: bool,
     committed_rom: Option<&'a CommittedRom>,
+    ccs_registry: Option<&'a CcsPluginRegistry>,
 }
 
 impl<'a> ProveBuilder<'a> {
@@ -1877,11 +2046,12 @@ impl<'a> ProveBuilder<'a> {
         let mut hints = self.stdin.to_hint_tape();
         match (self.segment_log_cycles, self.zk) {
             (None, false) => {
-                let seg = execute_to_halt_auto_pad(
+                let seg = execute_to_halt_auto_pad_with_ccs(
                     &self.pk.rom,
                     &self.pk.initial_ram,
                     &mut hints,
                     self.max_cycles,
+                    self.ccs_registry,
                 )?;
                 let executed_cycles = seg.trace.executed_cycles;
                 let (proof, _) = if let Some(crom) = self.committed_rom {
@@ -1902,11 +2072,12 @@ impl<'a> ProveBuilder<'a> {
                 })
             }
             (None, true) => {
-                let seg = execute_to_halt_auto_pad(
+                let seg = execute_to_halt_auto_pad_with_ccs(
                     &self.pk.rom,
                     &self.pk.initial_ram,
                     &mut hints,
                     self.max_cycles,
+                    self.ccs_registry,
                 )?;
                 let executed_cycles = seg.trace.executed_cycles;
                 let mut rng = match self.seed {
@@ -1938,13 +2109,14 @@ impl<'a> ProveBuilder<'a> {
             }
             (Some(window_log), false) => {
                 if let Some(crom) = self.committed_rom {
-                    let (proof, _) = prove_segmented_with_hints_tree_committed_rom(
+                    let (proof, _) = prove_segmented_with_hints_tree_committed_rom_with_ccs(
                         &self.pk.rom,
                         crom,
                         &self.pk.initial_ram,
                         &mut hints,
                         window_log,
                         self.max_segments,
+                        self.ccs_registry,
                     )?;
                     let executed_cycles = proof.segments.len() << window_log;
                     let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
@@ -1970,12 +2142,13 @@ impl<'a> ProveBuilder<'a> {
                         executed_cycles,
                     })
                 } else {
-                    let (proof, _) = prove_segmented_with_hints(
+                    let (proof, _) = prove_segmented_with_hints_with_ccs(
                         &self.pk.rom,
                         &self.pk.initial_ram,
                         &mut hints,
                         window_log,
                         self.max_segments,
+                        self.ccs_registry,
                     )?;
                     let executed_cycles = proof.segments.len() << window_log;
                     let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
@@ -1992,7 +2165,7 @@ impl<'a> ProveBuilder<'a> {
                     None => ZkRng::from_os(),
                 };
                 if let Some(crom) = self.committed_rom {
-                    let (proof, _) = prove_segmented_with_hints_zk_tree_committed_rom(
+                    let (proof, _) = prove_segmented_with_hints_zk_tree_committed_rom_with_ccs(
                         &self.pk.rom,
                         crom,
                         &self.pk.initial_ram,
@@ -2000,6 +2173,7 @@ impl<'a> ProveBuilder<'a> {
                         window_log,
                         self.max_segments,
                         &mut rng,
+                        self.ccs_registry,
                     )?;
                     let executed_cycles = proof.segments.len() << window_log;
                     let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);
@@ -2026,13 +2200,14 @@ impl<'a> ProveBuilder<'a> {
                         executed_cycles,
                     })
                 } else {
-                    let (proof, _) = prove_segmented_with_hints_zk(
+                    let (proof, _) = prove_segmented_with_hints_zk_with_ccs(
                         &self.pk.rom,
                         &self.pk.initial_ram,
                         &mut hints,
                         window_log,
                         self.max_segments,
                         &mut rng,
+                        self.ccs_registry,
                     )?;
                     let executed_cycles = proof.segments.len() << window_log;
                     let public_outputs = PublicOutputs::from_digest(proof.public_io_digest);

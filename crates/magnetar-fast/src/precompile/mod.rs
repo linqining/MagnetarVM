@@ -62,9 +62,17 @@ pub struct PrecompileConfig {
     pub gfb254_mul: bool,
     #[serde(default)]
     pub hint: bool,
+    /// Bitmask of enabled pluggable custom Structured CCS coprocessor slots (`0..16`, `ecall 0x0200..=0x020F`).
+    #[serde(default)]
+    pub custom_ccs_mask: u16,
 }
 
 impl PrecompileConfig {
+    #[inline]
+    pub const fn has_custom_ccs(self, slot: u8) -> bool {
+        slot < 16 && (self.custom_ccs_mask & (1u16 << slot)) != 0
+    }
+
     #[inline]
     pub const fn none() -> Self {
         Self {
@@ -80,6 +88,7 @@ impl PrecompileConfig {
             m31_mul8: false,
             gfb254_mul: false,
             hint: false,
+            custom_ccs_mask: 0,
         }
     }
 
@@ -98,6 +107,7 @@ impl PrecompileConfig {
             m31_mul8: true,
             gfb254_mul: true,
             hint: true,
+            custom_ccs_mask: 0,
         }
     }
 
@@ -115,6 +125,7 @@ impl PrecompileConfig {
             || self.m31_mul8
             || self.gfb254_mul
             || self.hint
+            || self.custom_ccs_mask != 0
     }
 
     #[inline]
@@ -130,6 +141,7 @@ impl PrecompileConfig {
             || self.uint256
             || self.m31_mul8
             || self.gfb254_mul
+            || self.custom_ccs_mask != 0
     }
 
     /// Detect precompile/syscall IDs (`0x0101..0x0104`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`,
@@ -143,12 +155,12 @@ impl PrecompileConfig {
         enum RegVal {
             Unreached,
             Const(u64),
-            Ids(u16),
+            Ids(u32),
             Unknown,
         }
 
         #[inline]
-        fn id_to_bit(id: u64) -> u16 {
+        fn id_to_bit(id: u64) -> u32 {
             match id {
                 0x0101 => 1 << 0,
                 0x0102 => 1 << 1,
@@ -162,12 +174,13 @@ impl PrecompileConfig {
                 0x010B => 1 << 9,
                 63 | 64 | 1000 | 1001 | 1002 | 1003 | 1004 | 0x010A => 1 << 10,
                 0x010C => 1 << 11,
+                0x0200..=0x020F => 1u32 << (16 + (id - 0x0200) as usize),
                 _ => 0,
             }
         }
 
         #[inline]
-        fn apply_mask(cfg: &mut PrecompileConfig, mask: u16) {
+        fn apply_mask(cfg: &mut PrecompileConfig, mask: u32) {
             if (mask & (1 << 0)) != 0 {
                 cfg.sha256 = true;
             }
@@ -204,6 +217,7 @@ impl PrecompileConfig {
             if (mask & (1 << 11)) != 0 {
                 cfg.gfb254_mul = true;
             }
+            cfg.custom_ccs_mask |= (mask >> 16) as u16;
         }
 
         #[inline]
@@ -315,9 +329,9 @@ impl PrecompileConfig {
         }
         join_states[0] = [RegVal::Const(0); 32];
 
-        let mut resolved_mask = 0u16;
-        let mut seen_const_mask = 0u16;
-        let mut seen_a7_mask = 0u16;
+        let mut resolved_mask = 0u32;
+        let mut seen_const_mask = 0u32;
+        let mut seen_a7_mask = 0u32;
         let mut has_dynamic_ecall = false;
         let mut seeded_dead_joins = false;
 

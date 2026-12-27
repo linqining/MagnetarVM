@@ -75,7 +75,15 @@ pub struct GuestCoprocLayout {
     pub uint256_log_rows: Option<usize>,
     pub m31_mul8_log_rows: Option<usize>,
     pub gfb254_mul_log_rows: Option<usize>,
+    pub custom_ccs: [Option<(usize, usize)>; crate::ccs::MAX_CUSTOM_CCS_SLOTS],
     pub mem_cont_log_rows: Option<usize>,
+}
+
+impl GuestCoprocLayout {
+    #[inline]
+    pub fn has_custom_ccs(self) -> bool {
+        self.custom_ccs.iter().any(|x| x.is_some())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +169,11 @@ pub fn rom_digest(rom: &GuestPreprocessedRom) -> [u8; 32] {
     }
     if rom.precompile_cfg.gfb254_mul {
         h.update(b"ext-gfb254-mul");
+    }
+    if rom.precompile_cfg.custom_ccs_mask != 0 {
+        h.update(b"ext-custom-ccs");
+        h.update(&rom.precompile_cfg.custom_ccs_mask.to_le_bytes());
+        h.update(&rom.ccs_specs_digest);
     }
     h.finalize()
 }
@@ -282,6 +295,24 @@ impl<'a> GuestRomOracle<'a> {
             Self::Committed(hdr) => committed_rom_digest(hdr),
         }
     }
+
+    #[inline]
+    pub(crate) fn ccs_specs(self) -> &'a [crate::ccs::GuestDualCcsSpec] {
+        match self {
+            Self::Inline(rom) => &rom.custom_ccs_specs,
+            #[cfg(not(feature = "inline_rom_only"))]
+            Self::Committed(hdr) => &hdr.custom_ccs_specs,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ccs_specs_digest(self) -> [u8; 32] {
+        match self {
+            Self::Inline(rom) => rom.ccs_specs_digest,
+            #[cfg(not(feature = "inline_rom_only"))]
+            Self::Committed(hdr) => hdr.ccs_specs_digest,
+        }
+    }
 }
 
 #[cfg(not(feature = "inline_rom_only"))]
@@ -339,6 +370,11 @@ pub fn committed_rom_digest(hdr: &GuestCommittedRomHeader) -> [u8; 32] {
     }
     if hdr.precompile_cfg.gfb254_mul {
         h.update(b"ext-gfb254-mul");
+    }
+    if hdr.precompile_cfg.custom_ccs_mask != 0 {
+        h.update(b"ext-custom-ccs");
+        h.update(&hdr.precompile_cfg.custom_ccs_mask.to_le_bytes());
+        h.update(&hdr.ccs_specs_digest);
     }
     h.update(&[hdr.uses_muldiv as u8]);
     h.update(&(hdr.rom_commitment.log_size as u64).to_le_bytes());
@@ -485,6 +521,9 @@ pub fn magnetar_mosaic_layout(
     if let Some(l) = coproc.gfb254_mul_log_rows {
         log_bits.push(l + GuestCoprocKind::Gfb254Mul.row_log_bits());
     }
+    for entry in coproc.custom_ccs.iter().flatten() {
+        log_bits.push(entry.0 + entry.1);
+    }
     if let Some(l) = coproc.mem_cont_log_rows {
         log_bits.push(l + MEM_CONT_ROW_LOG_BITS);
         for _ in 0..ram_d {
@@ -513,6 +552,7 @@ pub(crate) struct CompIds {
     pub(crate) uint256: Option<usize>,
     pub(crate) m31_mul8: Option<usize>,
     pub(crate) gfb254_mul: Option<usize>,
+    pub(crate) custom_ccs: [Option<usize>; crate::ccs::MAX_CUSTOM_CCS_SLOTS],
     pub(crate) mem_words: Option<usize>,
     pub(crate) mem_oh_base: Option<usize>,
 }
@@ -538,6 +578,12 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
     let uint256 = coproc.uint256_log_rows.map(|_| alloc());
     let m31_mul8 = coproc.m31_mul8_log_rows.map(|_| alloc());
     let gfb254_mul = coproc.gfb254_mul_log_rows.map(|_| alloc());
+    let mut custom_ccs = [None; crate::ccs::MAX_CUSTOM_CCS_SLOTS];
+    for (slot, entry) in coproc.custom_ccs.iter().enumerate() {
+        if entry.is_some() {
+            custom_ccs[slot] = Some(alloc());
+        }
+    }
     let mem_words = coproc.mem_cont_log_rows.map(|_| alloc());
     let mem_oh_base = coproc.mem_cont_log_rows.map(|_| {
         let base = next;
@@ -558,6 +604,7 @@ pub(crate) fn compute_coproc_comp_ids(coproc: GuestCoprocLayout, ram_d: usize, b
         uint256,
         m31_mul8,
         gfb254_mul,
+        custom_ccs,
         mem_words,
         mem_oh_base,
     }
@@ -590,13 +637,24 @@ pub(crate) fn init_magnetar_transcript(
         (b"uint256-log-rows".as_slice(), coproc.uint256_log_rows, false),
         (b"m31-mul8-log-rows".as_slice(), coproc.m31_mul8_log_rows, false),
         (b"gfb254-mul-log-rows".as_slice(), coproc.gfb254_mul_log_rows, false),
-        (b"mem-cont-log-rows".as_slice(), coproc.mem_cont_log_rows, true),
     ] {
         if let Some(v) = opt {
             t.absorb_u64(label, v as u64);
         } else if always {
             t.absorb_u64(label, u64::MAX);
         }
+    }
+    for (slot, entry) in coproc.custom_ccs.iter().enumerate() {
+        if let Some((log_rows, row_log_bits)) = entry {
+            t.absorb_u64(b"ccs-slot", slot as u64);
+            t.absorb_u64(b"ccs-log-rows", *log_rows as u64);
+            t.absorb_u64(b"ccs-row-log-bits", *row_log_bits as u64);
+        }
+    }
+    if let Some(v) = coproc.mem_cont_log_rows {
+        t.absorb_u64(b"mem-cont-log-rows", v as u64);
+    } else {
+        t.absorb_u64(b"mem-cont-log-rows", u64::MAX);
     }
     if let Some(ctx) = segment_ctx_digest {
         t.absorb_bytes(b"seg-ctx", ctx);
@@ -2360,6 +2418,7 @@ fn verify_cpu_muldiv_step(
 #[inline(never)]
 fn verify_cpu_precompile_step(
     n: usize,
+    ccs_specs: &[crate::ccs::GuestDualCcsSpec],
     ids: &CompIds,
     pre: &GuestMagnetarPrecompilesProof,
     mosaic_claims: &mut Vec<GuestBitClaim>,
@@ -2469,6 +2528,30 @@ fn verify_cpu_precompile_step(
             expected_out_root *= out_r;
             mosaic_claims.extend(cls);
         }
+    }
+    for (slot, cp) in &pre.custom_ccs_proofs {
+        let tag = crate::ccs::TAG_CUSTOM_CCS_BASE + *slot as u64;
+        let sp = ccs_specs
+            .iter()
+            .find(|s| s.tag == tag)
+            .ok_or("missing custom CCS spec")?;
+        let cid = ids.custom_ccs[*slot as usize].ok_or("missing custom CCS comp_id")?;
+        let (in_r, out_r, cls) = crate::ccs::verify_ccs_coproc_bus_guest(
+            sp,
+            cid,
+            cp.ccs_proof.log_rows,
+            &r_in_bit,
+            &beta_in,
+            gamma_in,
+            &r_out_bit,
+            &beta_out,
+            gamma_out,
+            cp,
+            transcript,
+        )?;
+        expected_in_root *= in_r;
+        expected_out_root *= out_r;
+        mosaic_claims.extend(cls);
     }
 
     if pre.cpu_in_gp.root_prod != expected_in_root {
@@ -2580,6 +2663,28 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
         {
             return Err("precompile subproof presence mismatch with public ROM");
         }
+        let mut proof_mask = 0u16;
+        let mut prev_slot: Option<u8> = None;
+        for (slot, _) in &pre.custom_ccs_proofs {
+            if (*slot as usize) >= crate::ccs::MAX_CUSTOM_CCS_SLOTS {
+                return Err("custom CCS slot out of bounds");
+            }
+            if prev_slot.is_some_and(|p| *slot <= p) {
+                return Err("custom CCS proofs must be strictly ascending by slot");
+            }
+            prev_slot = Some(*slot);
+            proof_mask |= 1u16 << *slot;
+        }
+        if proof_mask != p_cfg.custom_ccs_mask {
+            return Err("custom CCS proof slots mismatch with ROM mask");
+        }
+        if crate::ccs::ccs_registry_digest(p_cfg.custom_ccs_mask, rom.ccs_specs())
+            != rom.ccs_specs_digest()
+        {
+            return Err("custom CCS specs digest mismatch with ROM");
+        }
+    } else if p_cfg.custom_ccs_mask != 0 {
+        return Err("missing precompiles bundle for custom CCS mask");
     }
 
     let coproc_layout = GuestCoprocLayout {
@@ -2629,6 +2734,21 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
             .precompiles
             .as_ref()
             .and_then(|p| p.gfb254_mul_proof.as_ref().map(|c| c.log_rows)),
+        custom_ccs: {
+            let mut arr = [None; crate::ccs::MAX_CUSTOM_CCS_SLOTS];
+            if let Some(ref pre) = proof.precompiles {
+                for (slot, cp) in &pre.custom_ccs_proofs {
+                    let tag = crate::ccs::TAG_CUSTOM_CCS_BASE + *slot as u64;
+                    let sp = rom
+                        .ccs_specs()
+                        .iter()
+                        .find(|s| s.tag == tag)
+                        .ok_or("missing custom CCS spec")?;
+                    arr[*slot as usize] = Some((cp.ccs_proof.log_rows, sp.row_log_bits));
+                }
+            }
+            arr
+        },
         mem_cont_log_rows,
     };
     let ids = compute_coproc_comp_ids(coproc_layout, ram_d, bc_d);
@@ -2847,6 +2967,7 @@ pub(crate) fn verify_magnetar_guest_before_open_with_rom_digest(
     let precompile_shout_owned = if let Some(ref pre) = proof.precompiles {
         Some(verify_cpu_precompile_step(
             n,
+            rom.ccs_specs(),
             &ids,
             pre,
             &mut mosaic_claims,
