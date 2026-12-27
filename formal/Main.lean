@@ -7,6 +7,7 @@ open MagnetarFormal.PcsZk
 open MagnetarFormal.CpuMemBus
 open MagnetarFormal.Continuation
 open MagnetarFormal.EvmVerifier
+open MagnetarFormal.RevmStateless
 
 /-- Fast Itoh–Tsujii inverse using proven-equivalent `mulKaratsubaNeon` and `squareFast` for CLI execution. -/
 def gfInvExec (self : Gf128) : Gf128 :=
@@ -125,3 +126,16 @@ def main : IO Unit := do
   IO.println s!"EVM_BASEFOLD_LOG_INV_RATE={basefoldLogInvRate}"
   IO.println s!"EVM_BASEFOLD_QUERIES={basefoldProfileAQueries}"
   IO.println s!"EVM_BASEFOLD_POW_BITS={basefoldPowBits}"
+
+  -- Layer 8: Bare-Metal REVM Shift-Stitch `fast_memcpy` & Yellow Paper Hex-Prefix Nibble Codec
+  let w0 : BitVec 64 := 0x0807060504030201#64
+  let w1 : BitVec 64 := 0x100f0e0d0c0b0a09#64
+  let stitch3 := shiftStitch64 w0 w1 3
+  IO.println s!"REVM_STITCH64_OFF3={stitch3.toNat}"
+  let hpOddLeaf := hpEncode [1#4, 0xa#4, 0xf#4] true
+  let hpEvenExt := hpEncode [0xc#4, 0x0#4, 0xd#4, 0xe#4] false
+  IO.println s!"REVM_HP_ODD_LEAF_B0={(hpOddLeaf.getD 0 0#8).toNat}"
+  IO.println s!"REVM_HP_ODD_LEAF_B1={(hpOddLeaf.getD 1 0#8).toNat}"
+  IO.println s!"REVM_HP_EVEN_EXT_B0={(hpEvenExt.getD 0 0#8).toNat}"
+  IO.println s!"REVM_HP_EVEN_EXT_B1={(hpEvenExt.getD 1 0#8).toNat}"
+  IO.println s!"REVM_HP_EVEN_EXT_B2={(hpEvenExt.getD 2 0#8).toNat}"

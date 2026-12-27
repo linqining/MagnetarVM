@@ -620,3 +620,30 @@ fn security_audit_regressions_critical1_high2_high3_low1() {
         2
     );
 }
+
+#[test]
+fn layer8_revm_memops_and_stateless_mpt_hp_parity_with_lean4() {
+    let lean = run_lean_magnetar_check();
+
+    // 1. Shift-stitch 64-bit unaligned load equivalence (`shiftStitch64_byte_exact`)
+    let raw16: [u8; 16] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10,
+    ];
+    let w0 = u64::from_le_bytes(raw16[0..8].try_into().unwrap());
+    let w1 = u64::from_le_bytes(raw16[8..16].try_into().unwrap());
+    let s_off = 3usize;
+    let stitched = (w0 >> (s_off * 8)) | (w1 << (64 - s_off * 8));
+    let expected = u64::from_le_bytes(raw16[s_off..s_off + 8].try_into().unwrap());
+    assert_eq!(stitched, expected);
+    assert_eq!(stitched, parse_u64(&lean, "REVM_STITCH64_OFF3"));
+
+    // 2. Yellow Paper Appendix C Hex-Prefix (`hpEncode`) parity
+    // Odd leaf `[1, 0xa, 0xf]` -> `[0x31, 0xaf]`
+    assert_eq!(parse_u64(&lean, "REVM_HP_ODD_LEAF_B0"), 0x31);
+    assert_eq!(parse_u64(&lean, "REVM_HP_ODD_LEAF_B1"), 0xaf);
+    // Even extension `[0xc, 0x0, 0xd, 0xe]` -> `[0x00, 0xc0, 0xde]`
+    assert_eq!(parse_u64(&lean, "REVM_HP_EVEN_EXT_B0"), 0x00);
+    assert_eq!(parse_u64(&lean, "REVM_HP_EVEN_EXT_B1"), 0xc0);
+    assert_eq!(parse_u64(&lean, "REVM_HP_EVEN_EXT_B2"), 0xde);
+}

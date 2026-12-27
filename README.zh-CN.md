@@ -1,12 +1,12 @@
 # MagnetarVM
 
-基于二进制扩域 $\mathbb{F}_{2^{128}}$ 与标准 SHA-256 的高速后量子 **RV64IMAC** zkVM，忠实实现 **Magnetar**（[papers/magnetar-2026-2423.pdf](papers/magnetar-2026-2423.pdf)）Construction 1–3，完整支持 **11 个专用 Dual-R1CS 密码学与代数预编译协处理器**、$O(1)$ 边界多段 Continuation、自指树状递归 / IVC、可选 **CUDA GPU 加速后端**、**120-bit 零知识层**（`ZkMode::Standard`），以及**五层零 `sorry` 纯 Lean 4 形式化密码学安全证明库**（[`formal/`](formal/)）。
+基于二进制扩域 $\mathbb{F}_{2^{128}}$ 与标准 SHA-256 的高速后量子 **RV64IMAC** zkVM，忠实实现 **Magnetar**（[papers/magnetar-2026-2423.pdf](papers/magnetar-2026-2423.pdf)）Construction 1–3，完整支持 **11 个专用 Dual-R1CS 密码学与代数预编译协处理器**、$O(1)$ 边界多段 Continuation、自指树状递归 / IVC、零椭圆曲线后量子二元域 EVM 链上验证合约（`MagnetarVerifier.sol`，`< 120 KiB` calldata）、裸机**以太坊 L1 无状态区块证明（`revm v43.0.3` × `eth-act/ere`）**、可选 **CUDA GPU 加速后端**、**120-bit 零知识层**（`ZkMode::Standard`），以及**八层零 `sorry` 纯 Lean 4 形式化密码学安全证明库**（[`formal/`](formal/)）。
 
 > 英文版请见 [README.md](README.md) · 安全策略请见 [SECURITY.md](SECURITY.md) · 详细文档请见 [docs/README.md](docs/README.md)
 
 ## 目录结构
 
-- `formal/`：**7,866 行纯 Lean 4（`v4.32.2`）形式化密码学证明库**（`0` 外部依赖、`0 sorry`、`0` 自定义公理、`0 native_decide`，详见 [`formal/README.md`](formal/README.md)），同时覆盖**完备性（Completeness）、知识可靠性（Knowledge Soundness）与 120-bit 完美统计零知识（HVZK）**，在构建期由 [`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) 通过 `#print axioms` 机械审计公理闭包，并由 [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) 调用编译产物 `magnetar_check` 与 Rust 核心算子逐位差分对标。
+- `formal/`：**~10,000 行八层纯 Lean 4（`v4.32.2`）形式化密码学证明库**（`0` 外部依赖、`0 sorry`、`0` 自定义公理、`0 native_decide`，详见 [`formal/README.md`](formal/README.md)），同时覆盖核心 zkVM、后量子二元域 EVM BaseFold 压缩与无状态 L1 `revm` 运行时的**完备性（Completeness）、知识可靠性（Knowledge Soundness）与 120-bit 完美统计零知识（HVZK）**，在构建期由 [`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) 通过 `#print axioms` 机械审计公理闭包，并由 [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) 调用编译产物 `magnetar_check` 与 Rust 核心算子逐位差分对标。
 - `crates/magnetar-fast`：Magnetar Construction 1–3 核心证明器、纯声明验证器、多段续传、树状递归编排、可选 CUDA GPU 后端与 120-bit 零知识层：
   - **PCS 与密码学原语**：`field.rs`（ARMv8 NEON `vmull_p64` / x86_64 `PCLMULQDQ` $\mathbb{F}_{2^{128}}$ 算术、未约简 256-bit 延迟归约点积 / `product2_sum` / `dual_r1cs_gruen_range`、单次调度多数组原地折叠 `fold_lsb_many_in_place`）、`sumcheck.rs`（Gruen `eq` 因子分解 Sum-check 与 $\mathbb{F}_2$ 线性子空间 $H_k$ 上的商多项式 Univariate Skip $q(t)=Z_{H_k}(t)\cdot h(t)$）、`merkle.rs`（ARMv8 `vsha256*` 硬件加速 Merkle 树 ~8.5 GB/s、4 路硬件 SHA-256 PoW 碰撞搜索与剪枝证明）、`ntt.rs` & `ligerito.rs`（缓存分块加法 NTT + DP 最优维度 Ligerito / ZK-Ligerito：Rate `1/8`、`Q = 145` 次查询 + `22-bit` Fiat–Shamir PoW，提供 `> 128-bit` Grover 后量子查询可靠性与 `≤ 300 KiB` M2 证明体积；512 MiB 以上自动启用流式码字承诺）、`mosaic.rs`（MosaicPCS + 组件主序 `1/4` 融合 Phase 1b + `1/4` 规模 $\mathbb{F}_2$-线性复合 `ByteBitLut` Diamond–Posen 环切换，全局单承诺 `cm_G` 与单次打开）。
   - **CUDA GPU 加速后端（`--features cuda`）**：`gpu.rs` & `cuda/magnetar_kernels.cu`（零外部依赖动态加载 `libcuda` / `nvcuda`，四步 `256×8` 共享内存 SoA-LUT 加法 NTT、融合寄存器驻留 Davies–Meyer SHA-256 叶节点哈希、GPU 22-bit SHA-256 中间态 PoW 搜索、显存驻留 `GpuCommit` 复用池，以及零寄存器溢出的 5 数组 Dual-R1CS 与 ZK 掩码 Gruen Sum-check）。
@@ -14,10 +14,10 @@
   - **GKR 总线与 11 个预编译协处理器**：`bus.rs`（带根乘积非零强制校验的特征 2 $\mathbb{F}_{2^{128}}$ GKR 累乘总线）、`muldiv.rs`（原生 13 指令 RV64M 协处理器），以及 `precompile/` 下支持 4 轮扁平 `GF(2)` 位掩码延迟物化与零 `pmull` Round 0/1 查表折叠的 11 个 Dual-R1CS 协处理器：`SYS_SHA256_COMPRESS`、`SYS_KECCAK_PERMUTE`、`SYS_BLAKE3_COMPRESS`、`SYS_UINT256_MODMUL`（Carry-Save + $8\times 16$ Kronecker 256-bit 模乘）、`SYS_GF128_MUL`、`SYS_GF128_DOT16`、`SYS_GF128_MUL16`、`SYS_MUL32_8`、`SYS_NTT_BFLY8`、`SYS_M31_MUL8` 与 `SYS_GFB254_MUL`（零 $s_1$ $\mathbb{F}_{2^{254}}$ 二元塔域乘法）。
   - **多段续传与自指树状递归**：`mem_cont.rs`（跨段 $O(1)$ 边界离线内存校验 `TAG_MEM_CONT`，含 ZK `m_init_eval` 盲化）、`continuation.rs`（并行固定窗口 `prove_segmented` / `prove_segmented_zk`，全段强制 `DeltaLinkProof` 与 ZK 伸缩闭合盐环边界隐私保护）、`guest_wire.rs`、`tree_recursion.rs`（`CommittedProof`、`CommittedZkProof`、`RecursiveProver` 与带应用 VK 绑定的 `ContinuationRecursiveProver`）。
   - **120-bit 零知识层**：`rng.rs`（`ZkMode`、脱敏 SHA-256 CTR DRBG `ZkRng`）、`zk_sumcheck.rs`（单 Merkle 树合并的 `ZkSmallVectorPcs`、Libra 风格 `Char2MaskPoly` 掩码 Sum-check、Beaver `BlindedProductProof` 与零线宽开销 `prove_nonzero`、共享 `ZkProverCtx` / `ZkVerifierCtx`）及 `tests/zk_e2e.rs`。
-- `crates/magnetar-guest`：面向应用开发者的 `#![no_std]` Guest 运行时、系统调用封装、`io::commit_digest` / `HintTape` 读取器、基于 LLL 短向量分解 + 可验证仿射斜率提示的 `secp256k1` / `P-256` ECDSA（`ec.rs`），以及稀疏/延迟归约 `BN254 Fr` Poseidon 与 Poseidon2（`poseidon.rs`）。
+- `crates/magnetar-guest`：面向应用开发者的 `#![no_std]` Guest 运行时、系统调用封装、严格对齐的 64 位展开与移位拼接裸机内存原语 `memcpy`/`memmove`/`memset`/`memcmp`（`memops.rs`）、`io::commit_digest` / `HintTape` 读取器、基于 LLL 短向量分解 + 可验证仿射斜率提示的 `secp256k1` / `P-256` ECDSA（`ec.rs`），以及稀疏/延迟归约 `BN254 Fr` Poseidon 与 Poseidon2（`poseidon.rs`）。
 - `crates/magnetar-verifier-guest` & `crates/magnetar-recursion-guest`：零依赖 `#![no_std]` 验证器（支持 `Non-ZK`、`120-bit ZK` 与多段续传 Lift/Join），通过 `build-elf.sh` 编译为 6 个纯 RV64I（`riscv64i-unknown-none-elf`）裸机递归验证器固件。
-- `crates/magnetar-sdk`、`crates/cargo-magnetar`、`crates/magnetar-verifier-wasm` & `contracts/`：宿主高层 SDK 与分布式多机续传协调器、`cargo magnetar` CLI、WebAssembly 验证器，以及链上 BN254 Groth16 结算验证合约（[`MagnetarVerifier.sol`](contracts/src/MagnetarVerifier.sol)）。
-- `benchmarks/ethproofs_csp` & `benchmarks/stark_comparison`：可复现的 **Ethproofs 客户端证明（CSP）打榜基准套件**（[`benchmarks/ethproofs_csp/REPORT.md`](benchmarks/ethproofs_csp/REPORT.md)）与跨系统 STARK/zkVM 同机评测套件（对比 **Stwo v2.3.0**、**SP1 v5.2.4**、**RISC Zero v3.2.0**，见 [`benchmarks/stark_comparison/REPORT.md`](benchmarks/stark_comparison/REPORT.md)）。
+- `crates/magnetar-sdk`、`crates/cargo-magnetar`、`crates/magnetar-verifier-wasm` & `contracts/`：宿主高层 SDK 与分布式多机续传协调器、`cargo magnetar` CLI、WebAssembly 验证器，以及**零椭圆曲线后量子二元域 `GF(2^256)` BaseFold 链上结算验证合约**（[`MagnetarVerifier.sol`](contracts/src/MagnetarVerifier.sol)，`< 120 KiB` calldata，`> 130.4-bit` Grover 抗量子，零 BN254）。
+- `benchmarks/revm_block`、`benchmarks/ethproofs_csp` & `benchmarks/stark_comparison`：端到端**以太坊 L1 无状态区块验证与 `eth-act/ere` 基准套件**（裸机 `revm v43.0.3` + 黄皮书稀疏 MPT / RLP / EIP-4895 提款，见 [`benchmarks/revm_block/README.md`](benchmarks/revm_block/README.md)）、可复现的 **Ethproofs 客户端证明（CSP）打榜基准套件**（[`benchmarks/ethproofs_csp/REPORT.md`](benchmarks/ethproofs_csp/REPORT.md)）与跨系统 STARK/zkVM 同机评测套件（对比 **Stwo v2.3.0**、**SP1 v5.2.4**、**RISC Zero v3.2.0**，见 [`benchmarks/stark_comparison/REPORT.md`](benchmarks/stark_comparison/REPORT.md)）。
 
 ## 项目里程碑状态
 
@@ -31,13 +31,14 @@
 | **多段续传与树递归** | $O(1)$ 跨段内存连接与 6-ELF 自指递归 | 已完成 | 并行 `prove_segmented` / `prove_segmented_zk`、`TAG_MEM_CONT` + `MemScrub`、`CommittedRom`、同步支持 Univariate Skip 的 6 个裸机纯 RV64I Lift/Join/IVC 验证固件，以及 SDK/WASM/Solidity 验证器。 |
 | **120-bit 零知识层** | 单树 `ZkSmallVectorPcs` 与零泄漏递归 | 已完成 | `ZkSmallVectorPcs` 单 Merkle 树合并（`-20 KiB`）、共享上下文掩码 Sum-check、盲化商多项式 Univariate Skip 与 Beaver 乘法三元组、盲化 `MemCont`、闭合盐环 ZK 递归续传，$2^{18}$–$2^{22}$ 周期实现零耗时/零内存额外开销。 |
 | **CUDA GPU 后端** | 四步 SoA-LUT NTT、GPU PoW 与 ZK Sum-check | 已完成 | $2^{22}$ Ligerito GPU 承诺仅 `70.6 ms`，GPU PoW + Ligerito 打开提速 `5.0×–8.6×`（$2^{22}$ 仅 `31.3 ms`），零寄存器溢出 5 数组 Dual-R1CS 与 ZK 掩码 Gruen Sum-check。 |
-| **Lean 4 证明与安全审计** | 五层形式化安全证明 + 12 项审计加固 | 已完成 | `7,866` 行纯 Lean 4（`v4.32.2`）零 `sorry` 证明库（同时覆盖**完备性、可靠性与完美 HVZK**）+ 全量修复 12 项安全审计发现（`CRITICAL-1`、`HIGH-1..4`、`MEDIUM-1..5`、`LOW-1..2`），覆盖 Host、裸机递归 ELF、WASM、SDK 与 Solidity。 |
+| **后量子 EVM 与 L1 无状态区块 (`revm`)** | 零 BN254 `GF(2^256)` 链上合约 + `revm v43.0.3` × `eth-act/ere` | 已完成 | `MagnetarVerifier.sol`（`GF128Lib.sol` Yul stride-5 `clmul16`、`> 130.4-bit` Grover PQ BaseFold，`~116–119 KiB <= 300 KiB` M2 calldata）；裸机 RV64IMAC `revm v43.0.3`（纯 EVM/ERC-20 仅 `1.56–1.69 cyc/gas`）+ 完整 Prague RLP/EIP-1559/稀疏 MPT/`SSTORE->0` 折叠/EIP-4895 提款与 `128 MiB` 稀疏 RAM `eth-act/ere` 适配。 |
+| **Lean 4 证明与安全审计** | 八层形式化安全证明 + 12 项审计加固 | 已完成 | `~10,000` 行纯 Lean 4（`v4.32.2`）零 `sorry` 证明库（覆盖核心 zkVM、后量子 EVM BaseFold、CCS 及无状态 L1 `revm` 的**完备性、可靠性与完美 HVZK**）+ 全量修复 12 项安全审计发现，覆盖 Host、裸机递归 ELF、WASM、SDK 与 Solidity。 |
 
 ---
 
 ## Lean 4 形式化密码学验证（`formal/`）
 
-MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（不依赖 Mathlib）的五层 **纯 Lean 4（`v4.32.2`）** 密码学形式化规范，对**完备性（Completeness）、知识可靠性（Knowledge Soundness）与 120-bit 完美统计零知识（HVZK）** 给出端到端机器检查证明（分定理覆盖矩阵详见 [`formal/README.md`](formal/README.md)）：**`0 sorry`、`0` 自定义 `axiom`、`0 native_decide`（`Lean.ofReduceBool`）**。每次执行 `lake build` 时，[`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) 均通过 `#print axioms` 机械验证全部核心定理仅依赖 Lean 4 标准内核公理（`[propext, Classical.choice, Quot.sound]`）；同时 Rust 集成测试 [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) 直接调用编译生成的 `magnetar_check` 二进制，对域参数、NTT 旋转因子、Univariate Skip 重心 Lagrange 行权重、协处理器约束规范与安全回归用例进行逐位交叉校验。
+MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（不依赖 Mathlib）的八层 **纯 Lean 4（`v4.32.2`）** 密码学形式化规范，对**完备性（Completeness）、知识可靠性（Knowledge Soundness）与 120-bit 完美统计零知识（HVZK）** 给出端到端机器检查证明（分定理覆盖矩阵详见 [`formal/README.md`](formal/README.md)）：**`0 sorry`、`0` 自定义 `axiom`、`0 native_decide`（`Lean.ofReduceBool`）**。每次执行 `lake build` 时，[`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) 均通过 `#print axioms` 机械验证全部核心定理仅依赖 Lean 4 标准内核公理（`[propext, Classical.choice, Quot.sound]`）；同时 Rust 集成测试 [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) 直接调用编译生成的 `magnetar_check` 二进制，对域参数、NTT 旋转因子、Univariate Skip 重心 Lagrange 行权重、EVM `GF(2^256)` 二元塔域算子、`revm` 移位拼接 `memops` / MPT Hex-Prefix 向量、协处理器约束规范与安全回归用例进行逐位交叉校验。
 
 | 验证层级 | Lean 4 模块 | 对应验证的 Rust 模块 | 核心机器验证定理 |
 |---|---|---|---|
@@ -46,6 +47,8 @@ MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（�
 | **Layer 3：Transcript、Univariate Skip、Ligerito PQ 与 120-bit HVZK** | [`PcsZk.lean`](formal/MagnetarFormal/PcsZk.lean) | `transcript.rs`, `sumcheck.rs`, `merkle.rs`, `ligerito.rs`, `zk_sumcheck.rs` | 无前缀碰撞单射编码 `encodeTranscript_injective`、`merklePath_binding`、省略 $c_1$ 项和校验 `roundPoly_eval0_xor_eval1_eq_claim`、任意次数构造性 Schwartz–Zippel 根上界 `evalUnivar_allZero_of_nodup_roots`、商多项式 Univariate Skip 与重心 Lagrange 定理组 `univariateSkipVanish_eq_domainVanishProd` / `univariateSkipVanish_eq_zero_iff` / `univariateSkipLagrange_eq_quot_div_deriv` / `univariateSkipLagrange_kronecker` / `zkUnivariateSkip_hvzk_and_completeness`、`ligerito_classical_142bit_soundness`、`ligerito_grover_pq_128bit_soundness`（$>131 \ge 128$ bit 后量子）、`char2MaskPoly_total_sum`、Beaver 乘积完备性/可靠性/完美 HVZK `blindedProduct_completeness` / `blindedProduct_soundness_at_most_one_challenge` / `blindedProduct_hvzk_bijection` 与 `zkSmallDims_sound`。 |
 | **Layer 4：Shout、Twist、CPU R1CS、Feature-Gram 与 GKR 总线** | [`CpuMemBus.lean`](formal/MagnetarFormal/CpuMemBus.lean) | `twist_shout.rs`, `virtual_spartan.rs`, `rv64i.rs`, `router.rs`, `bus.rs` | 特征 2 Frobenius 三次独热充要主定理 **`binaryShout_cubic_one_hot_iff`**（彻底排除一切 $\|S\| \ge 2$ 偶数抵消作弊支撑集）、`binaryTwist_unroll_and_raw`、`x0_zero_invariant_under_valid_rom`、`binaryRouter_shift64_sound`、`VirtualSpartan` Feature-Gram 与 2 轮 `T/4` 延迟折叠定理 `featureGram_bilinear_deferral_sound` / `quarterFold2Round_sound` 以及非零根乘积定理 `gkrTreeProd_nonzero_forces_all_leaves_nonzero`。 |
 | **Layer 5：ZK 输出子立方体过滤与跨段续传** | [`Continuation.lean`](formal/MagnetarFormal/Continuation.lean) | `continuation.rs`, `mem_cont.rs`, `tree_recursion.rs` | 单段 ZK 输出寄存器投影零泄漏与绑定定理 `committedZk_deltaLink_privacy_and_binding`（仅绑定 `x36..x39`，其余 60 个私有寄存器权重恒为 0）、跨段离线内存因果链主定理 **`memCont_causal_chain_exact`**，以及全段 `DeltaLinkProof` 端到端续传可靠性定理 **`segmented_fixed_end_to_end_soundness`**。 |
+| **Layer 6 & 7：后量子 `GF(2^256)` EVM 验证器与统一 CCS** | [`EvmVerifier.lean`](formal/MagnetarFormal/EvmVerifier.lean), [`Ccs.lean`](formal/MagnetarFormal/Ccs.lean) | `GF128Lib.sol`, `MagnetarVerifier.sol`, `gf256.rs`, `keccak_pcs.rs`, `evm_compress.rs`, `ccs.rs` | Yul stride-5 256-bit `mul` 无进位核 `kronecker16_stride5_mul_eq_clmul16`、$\mathbb{F}_{2^{256}} = \mathbb{F}_{2^{128}}[Y]/(Y^2 + Y + X^{127})$ Artin–Schreier 不可约与完备域公理 `artinSchreier_x127_no_root` / `gf256Mul_gf256Inv` / `gf256Mul_eq_zero_iff`、Profile A BaseFold Grover 后量子 `> 128-bit` 可靠性、外层确定性压缩 HVZK 保持定理 `deterministicOuter_preserves_hvzk` 以及统一结构化 CCS `r1cs_iff_ccs` / `air_iff_structured_ccs`。 |
+| **Layer 8：裸机 `revm` `memops`、Hinted `0x01 ECRECOVER` 与无状态 L1 稀疏 MPT** | [`RevmStateless.lean`](formal/MagnetarFormal/RevmStateless.lean) | `magnetar-guest/src/memops.rs`, `benchmarks/revm_block/guest/src/*.rs` | 64 位非对齐移位拼接精确性与访存不越界定理 `shiftStitch64_byte_exact` / `shiftStitch_unroll4_word4_in_bounds`、流式 Hint 版 `0x01 ECRECOVER` 零伪造唯一性充要主定理 **`hinted_ecrecover_iff_canonical_spec`**、黄皮书 Hex-Prefix 紧凑编码双射与规范性定理 `hpDecode_hpEncode_roundtrip` / `hpEncode_hpDecode_canonical`、稀疏 MPT 哈希桩等价定理 `sparseMpt_hashStub_root_eq_full` 与防见证遗漏定理 **`verifiedWitnessDb_sound`**。 |
 
 ---
 
@@ -129,11 +132,23 @@ MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（�
 | `hot-cell-inc` (13,094 ops / 65K cyc) | 78.5 / **92.2 ms** (94 MiB) | 7,907.7 ms (**85.8×**, 4,717 MiB) | 24,068.2 ms (**261.2×**, 2,374 MiB) | 3.2 / 141.7 / 12.5 ms |
 | `hint_commit_zk` (1 hint + commit) | **8.9 ms** (12.3 MiB) | 6,040.3 ms (**676.7×**, 5,136 MiB) | 3,064.7 ms (**343.3×**, 320 MiB) | 2.4 / 141.2 / 10.1 ms |
 
+### 6. 以太坊 L1 无状态区块证明基准（`revm v43.0.3` × `eth-act/ere`，零 BN254）
+
+使用 [`benchmarks/revm_block`](benchmarks/revm_block/README.md) 在 Apple M3 Pro（纯 CPU）上实测：将上游 `#![no_std]` **`revm v43.0.3`（`SpecId::PRAGUE`）** 编译至裸机 `riscv64imac-unknown-none-elf`，接入 `native_keccak256 -> SYS_KECCAK_PERMUTE`、流式 Hint 加速 `0x01 ECRECOVER` 与 L1 交易发送者恢复（单次签名仅 `~503` 次 `SYS_UINT256_MODMUL`，减少 `15.7×`）、64 位移位拼接 `memops.rs`、以太坊黄皮书稀疏 MPT（`ExecutionWitness`）预状态/后状态校验（含 `SSTORE -> 0` 分支折叠、EIP-4895 提款、2048-bit `logs_bloom` 与防遗漏状态库 `VerifiedWitnessExtDb`），并通过 [`eth-act/ere`](benchmarks/revm_block/host/src/ere_adapter.rs) `zkVMProver` / `zkVMVerifier` 接口在 `128 MiB`（`2^{24}` 字）稀疏虚拟内存上生成后量子二元域链上证明：
+
+| 工作负载 | EVM Gas | RV64 活跃周期 (`cyc/gas`) | 120-bit ZK 证明耗时 (M3 Pro CPU) | 后量子 EVM Calldata (`≤ 300 KiB` M2，0 BN254) | PQ EVM 验证 |
+|---|---:|---:|---:|---:|---:|
+| `eth_transfers_5tx` (5× EIP-1559 ETH 转账) | `105,000` | **`177,196` (`1.69`)** | `1.30 s` | **`117.25 KiB`** | `0.82 ms` |
+| `erc20_pure_8tx` (8× ERC-20 `SLOAD`/`SSTORE`/`LOG3`) | `268,524` | **`419,074` (`1.56`)** | `1.74–1.95 s` | **`116.94 KiB`** | `0.76 ms` |
+| `erc20_precompiles_8tx` (6× ERC-20 + `0x01`/`0x02` + ETH) | `292,694` | **`567,134` (`1.94`)** | `2.83–3.12 s` | **`116.19 KiB`** | `0.74 ms` |
+| **`stateless_l1_erc20_withdrawals_6tx` (`ere`，完整 RLP + 稀疏 MPT + 提款)** | `186,211` | **`1,939,711` (`10.42`)** | **`6.65 s`**（2 段续延 `6.83 s`） | **`116.47 KiB`** | **`0.79 ms`** |
+| **`stateless_l1_mixed_defi_precompiles_8tx` (`ere`，完整 RLP + 稀疏 MPT + `0x01`/`0x02`)** | `290,094` | **`2,718,207` (`9.37`)** | **2 段续延 `10.23 s`** / 单段 `12.82 s` | **`119.12 KiB`** | **`0.84 ms`** |
+
 ---
 
 ## 后续路线图（Roadmap）
 
-- **以太坊 L1 实时证明（`revm` / `levm`）**：适配完整以太坊 L1 区块执行 Guest 与多 GPU 集群编排，冲击 `< 10 s` L1 实时证明。
+- **全尺寸 36M-Gas 主网 RPC 见证流水线与多 GPU `< 10 s` L1 实时证明**：对接主网在线 `debug_executionWitness` RPC 至裸机 `revm v43.0.3` + 稀疏 MPT `eth-act/ere` Guest，扩容裸机递归验证器 ELF 至 64–128 MiB 稀疏堆以折叠多协处理器续延分段，并结合多 GPU 集群编排冲击 `< 10 s` 以太坊主网实时区块证明。
 - **`soundcalc` 自动化 UDR 核算集成**：直接对接 `ethereum/soundcalc`，对各轨迹规模输出自动化唯一译码 / 列表译码安全位报告。
 - **原生素域哈希协处理器**：新增专用 `BN254 Fr` S-box / Poseidon2 协处理器，消除大输入代数哈希中的模拟 256-bit 模乘开销。
 - **更多硬件证明后端**：扩展 Apple Metal 计算着色器与 x86_64 AVX-512 `VPCLMULQDQ` / `GFNI` 算子。
@@ -143,7 +158,7 @@ MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（�
 ## 构建、形式化验证、测试与基准
 
 ```bash
-# 1. 构建并校验五层纯 Lean 4 形式化证明库（0 sorry, 0 自定义公理）
+# 1. 构建并校验八层纯 Lean 4 形式化证明库（0 sorry, 0 自定义公理）
 cd formal && lake build MagnetarFormal magnetar_check && ./.lake/build/bin/magnetar_check && cd ..
 
 # 2. 构建全部 6 个裸机纯 RV64I 递归验证器固件（运行递归 E2E 测试前必需）
@@ -169,6 +184,10 @@ cargo run --release --features cuda -p magnetar-fast --example bench_gpu
 bash benchmarks/stark_comparison/run_stage_a.sh
 bash benchmarks/stark_comparison/run_stage_b.sh
 python3 benchmarks/stark_comparison/render_report.py
+
+# 8. 构建并运行以太坊 L1 无状态区块（`revm v43.0.3` + 稀疏 MPT/RLP + `eth-act/ere`）基准套件
+(cd benchmarks/revm_block/guest && cargo build --release)
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path benchmarks/revm_block/host/Cargo.toml
 ```
 
 ## 开源协议

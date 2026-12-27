@@ -8,16 +8,18 @@ import MagnetarFormal.CpuMemBus
 import MagnetarFormal.Continuation
 import MagnetarFormal.EvmVerifier
 import MagnetarFormal.Ccs
+import MagnetarFormal.RevmStateless
 import MagnetarFormal.AxiomCheck
 
 /-!
-# `MagnetarFormal`: Pure Lean 4 Cryptographic Verification Suite for `magnetar-fast`
+# `MagnetarFormal`: Pure Lean 4 Cryptographic Verification Suite for `MagnetarVM`
 
-Machine-checked formal proofs (Lean `v4.32.0`, zero external dependencies, zero `sorry`, zero
+Machine-checked formal proofs (Lean `v4.32.2`, zero external dependencies, zero `sorry`, zero
 custom `axiom`s, zero `native_decide`) covering **Completeness**, **Knowledge Soundness**
-(classical `> 142`-bit & strict Grover post-quantum `> 131 ≥ 128`-bit), and **120-Bit Perfect
-Statistical HVZK** across Layers 1–5 of `MagnetarVM` (`crates/magnetar-fast` &
-`crates/magnetar-verifier-guest`):
+(classical `> 142`-bit & strict Grover post-quantum `> 130 ≥ 128`-bit), and **120-Bit Perfect
+Statistical HVZK** across Layers 1–8 of `MagnetarVM` (`crates/magnetar-fast`,
+`crates/magnetar-verifier-guest`, `crates/magnetar-guest`, `contracts/src/MagnetarVerifier.sol`,
+and `benchmarks/revm_block`):
 
 - `MagnetarFormal.Field` & `MagnetarFormal.FieldIrred`: `GF(2)[X] / (X^128 + X^7 + X^2 + X + 1)`
   commutative ring & irreducibility (Rabin's criterion), ARM64 NEON / x86 PCLMULQDQ 2-`pmull`

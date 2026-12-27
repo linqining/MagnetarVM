@@ -8,6 +8,7 @@ import MagnetarFormal.CpuMemBus
 import MagnetarFormal.Continuation
 import MagnetarFormal.EvmVerifier
 import MagnetarFormal.Ccs
+import MagnetarFormal.RevmStateless
 
 /-!
 # Soundness & Axiom Hygiene Audit (`#print axioms`)
@@ -97,3 +98,16 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.Ccs.inc_shift_exact
 #print axioms MagnetarFormal.Ccs.ccs_deg_d_schwartz_zippel
 #print axioms MagnetarFormal.Ccs.alpha_batch_at_most_one_root
+
+-- Layer 8: Bare-Metal REVM 64-Bit Memory Ops, Hinted 0x01 ECRECOVER, & Stateless L1 Sparse MPT
+#print axioms MagnetarFormal.RevmStateless.shiftStitch64_byte_exact
+#print axioms MagnetarFormal.RevmStateless.shiftStitch_word1_in_bounds
+#print axioms MagnetarFormal.RevmStateless.shiftStitch_unroll4_word4_in_bounds
+#print axioms MagnetarFormal.RevmStateless.diffU64Le_isolates_first_diff_byte
+#print axioms MagnetarFormal.RevmStateless.hinted_ecrecover_iff_canonical_spec
+#print axioms MagnetarFormal.RevmStateless.hpDecode_hpEncode_roundtrip
+#print axioms MagnetarFormal.RevmStateless.hpEncode_injective
+#print axioms MagnetarFormal.RevmStateless.hpEncode_hpDecode_canonical
+#print axioms MagnetarFormal.RevmStateless.sparseMpt_hashStub_root_eq_full
+#print axioms MagnetarFormal.RevmStateless.emptyDb_silent_zero_forgery
+#print axioms MagnetarFormal.RevmStateless.verifiedWitnessDb_sound
