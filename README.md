@@ -1,155 +1,173 @@
 # MagnetarVM
 
-High-speed, post-quantum RV64IM zkVM implementing **Magnetar** ([papers/magnetar-2026-2423.pdf](papers/magnetar-2026-2423.pdf)) over `GF(2^128)` and standard SHA-256, with cryptographic precompiles, $O(1)$-boundary continuations, self-referential tree recursion / IVC, and 120-bit zero-knowledge (`ZkMode::Standard`).
+High-speed, post-quantum **RV64IMAC** zkVM implementing **Magnetar** ([papers/magnetar-2026-2423.pdf](papers/magnetar-2026-2423.pdf)) over $\mathbb{F}_{2^{128}}$ and standard SHA-256, with 11 dedicated Dual-R1CS cryptographic/algebraic precompiles, $O(1)$-boundary continuations, self-referential tree recursion / IVC, optional CUDA GPU acceleration, **120-bit zero-knowledge** (`ZkMode::Standard`), and a **5-layer zero-`sorry` Lean 4 formal cryptographic proof suite** ([`formal/`](formal/)).
 
 ## Workspace Layout
 
-- `crates/magnetar-fast`: Full Magnetar Construction 1–3 prover, statement-only verifier, continuations, recursion orchestrator, and 120-bit ZK layer:
-  - **PCS & Primitives**: `field.rs` (NEON `vmull_p64` / x86_64 `PCLMULQDQ` `GF(2^128)` arithmetic, deferred-reduction `dot` & `product2_sum`, zero-allocation in-place `fold_lsb_in_place`), `merkle.rs` (hardware ARMv8 `vsha256*` Merkle tree ~8.5 GB/s + pruned paths), `ntt.rs` & `ligerito.rs` (cache-blocked additive NTT + Multilinear Ligerito PCS & ZK-Ligerito with `inv_rate = 4`, `Q = 182` queries, canonical config verification), `mosaic.rs` (MosaicPCS + Diamond–Posen Ring Switching, single `cm_G` commitment & opening).
-  - **RV64IM CPU, Memory & Tooling**: `rv64i.rs` & `virtual_spartan.rs` (full 47-op RV64I + RV64M dispatch, 2-uop `JALR`, strict alignment & trap isolation, 56 B/cycle SoA executor, Dual SIMD R1CS, Construction 2 Virtual Spartan & PC continuity), `twist_shout.rs` & `router.rs` (linear-time Sparse-to-Dense `BinaryTwist`, batched `BinaryShout`, Frobenius One-Hot Collision Check, Shift/Store `BinaryRouter`s), `sparse_ram.rs` (4 KiB paged sparse RAM up to 28-bit / 2 GiB), `elf.rs` (zero-dependency RISC-V ELF64 loader), `profiler.rs` (cycle-accurate opcode/RAM/symbol profiler).
-  - **GKR Bus & Coprocessors**: `bus.rs` (characteristic-2 `GF(2^128)` GKR grand-product accumulator bus), `muldiv.rs` (native 13-op RV64M coprocessor), `precompile/{mod,sha256,keccak,gf128}.rs` (bit-level R1CS coprocessors for `SYS_SHA256_COMPRESS`, `SYS_KECCAK_PERMUTE`, `SYS_GF128_MUL`, and batched `SYS_GF128_DOT16`).
-  - **Continuations & Recursion**: `mem_cont.rs` ($O(1)$-boundary cross-segment offline memory checking via `TAG_MEM_CONT`), `continuation.rs` (parallel fixed-window `prove_segmented` / `verify_segmented` + `SaltedBoundaryCommitment`), `guest_wire.rs` (compact wire encoder for guest verifier hints), `tree_recursion.rs` (`CommittedProof`, `CommittedZkProof`, and self-referential `RecursiveProver::{wrap_leaf, wrap_leaf_zk, merge_two, step_ivc, prove_tree}`).
-  - **120-bit Zero-Knowledge Layer**: `rng.rs` (`ZkMode`, SHA-256 CTR DRBG `ZkRng`), `zk_sumcheck.rs` (`ZkSmallVectorPcs`, Libra-style masked sumchecks, Beaver `BlindedProductProof`, shared `ZkProverCtx` / `ZkVerifierCtx`), end-to-end `prove_magnetar_zk*` / `verify_magnetar_zk*` in `magnetar.rs`, and `tests/zk_e2e.rs`.
-  - **Benchmarks & Examples**: `workloads.rs`, `examples/bench_magnetar.rs`, `examples/bench_pcs.rs`, `examples/bench_recursion.rs`, `examples/bench_stark_suite.rs`, `examples/profile_guest.rs`.
-- `benchmarks/stark_comparison`: Cross-system STARK & zkVM benchmark suite comparing **MagnetarVM** vs **Stwo v2.3.0**, **SP1 v5.2.4**, and **RISC Zero v3.2.0** (`run_stage_a.sh`, `run_stage_b.sh`, `render_report.py`, [REPORT.md](benchmarks/stark_comparison/REPORT.md)).
-- `crates/magnetar-spec`: RV64I/M/A/C/F/D instruction codec, syscall ABI (`SYS_SHA256_COMPRESS`, `SYS_KECCAK_PERMUTE`, `SYS_GF128_MUL`, `SYS_GF128_DOT16`, `SYS_HINT`, `SYS_HINT_LEN`, `SYS_COMMIT`, `SYS_EXIT`), `ProgramImage`, and `MachineConfig`.
-- `crates/magnetar-verifier-guest`: Zero-dependency `#![no_std]` recursive verifier crate (`verify_magnetar_guest`, `verify_magnetar_guest_committed_rom`, `execute_recursion_step`) plus feature-gated ZK verifier parity (`zk.rs`, enabled by default feature `zk`).
-- `crates/magnetar-recursion-guest`: Bare-metal pure-RV64I (`riscv64i-unknown-none-elf`) self-referential recursive verifier binary (`build-elf.sh`, built with `default-features = false` to stay `<= 131,072` B `.text`).
-- `papers/magnetar-2026-2423.pdf`: Reference Magnetar specification.
+- `formal/`: **7,000+ line pure Lean 4 (`v4.32.0`) formal cryptographic verification suite** (`0` external dependencies, `0 sorry`, `0` custom axioms, `0 native_decide`), mechanically audited via `#print axioms` ([`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean)) and differentially cross-checked against live Rust kernels via [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs).
+- `crates/magnetar-fast`: Full Magnetar Construction 1–3 prover, statement-only verifier, continuations, tree-recursion orchestrator, optional CUDA GPU backend, and 120-bit ZK layer:
+  - **PCS & Primitives**: `field.rs` (ARMv8 NEON `vmull_p64` / x86_64 `PCLMULQDQ` $\mathbb{F}_{2^{128}}$ arithmetic, deferred-reduction `dot` & `product2_sum`, in-place `fold_lsb_in_place`), `merkle.rs` (hardware ARMv8 `vsha256*` Merkle tree ~8.5 GB/s, 4-way hardware SHA-256 PoW grinding, pruned batched paths), `ntt.rs` & `ligerito.rs` (cache-blocked additive NTT + DP-optimal Multilinear Ligerito & ZK-Ligerito with rate `1/8`, `Q = 145` queries + `22-bit` Fiat–Shamir PoW grinding for `> 128-bit` Grover post-quantum query soundness and `≤ 300 KiB` M2 proofs, streaming codeword commitment above 512 MiB), `mosaic.rs` (MosaicPCS + Diamond–Posen Ring Switching, single `cm_G` commitment & opening).
+  - **CUDA GPU Prover Backend (`--features cuda`)**: `gpu.rs` & `cuda/magnetar_kernels.cu` (zero-dependency dynamic `libcuda` / `nvcuda` driver loader, Four-Step `256×8` SoA-LUT shared-memory Additive NTT, fused register-resident Davies–Meyer SHA-256 leaf hashing, GPU 22-bit SHA-256 midstate PoW grinding, VRAM-resident `GpuCommit` recycling pool, and zero-spill 5-array Dual-R1CS & ZK-masked Gruen sumchecks).
+  - **RV64IMAC CPU, Memory & Tooling**: `rv64i.rs` & `virtual_spartan.rs` (full RV64I + RV64M + 22-op RV64A atomics + RV64C compressed instruction lowering, strict alignment & `trap_mpc` isolation, circuit-constrained `REG_HINT_REM` hint-length tracking, hardened `PreprocessedRom::validate()`, Dual SIMD R1CS, Construction 2 Virtual Spartan & PC continuity), `twist_shout.rs` & `router.rs` (linear-time Sparse-to-Dense `BinaryTwist`, batched `BinaryShout`, characteristic-2 Frobenius cubic one-hot check, Shift/Store `BinaryRouter`s), `sparse_ram.rs` (4 KiB paged sparse RAM up to 28-bit / 2 GiB), `elf.rs` (hardened zero-dependency RISC-V ELF64 loader), `profiler.rs` (cycle-accurate opcode/RAM/symbol profiler).
+  - **GKR Bus & 11 Coprocessors**: `bus.rs` (characteristic-2 $\mathbb{F}_{2^{128}}$ GKR grand-product accumulator bus with non-zero root enforcement), `muldiv.rs` (native 13-op RV64M coprocessor), and `precompile/` Dual-R1CS coprocessors for `SYS_SHA256_COMPRESS`, `SYS_KECCAK_PERMUTE`, `SYS_BLAKE3_COMPRESS`, `SYS_UINT256_MODMUL` (Carry-Save + $8\times 16$ Kronecker 256-bit modular multiplication), `SYS_GF128_MUL`, `SYS_GF128_DOT16`, `SYS_GF128_MUL16`, `SYS_MUL32_8`, `SYS_NTT_BFLY8`, `SYS_M31_MUL8`, and `SYS_GFB254_MUL` (zero-$s_1$ $\mathbb{F}_{2^{254}}$ binary tower multiply).
+  - **Continuations & Tree Recursion**: `mem_cont.rs` ($O(1)$-boundary cross-segment offline memory checking via `TAG_MEM_CONT` with ZK `m_init_eval` blinding), `continuation.rs` (parallel fixed-window `prove_segmented` / `prove_segmented_zk` with mandatory all-segment `DeltaLinkProof` and telescoping ZK salt-ring boundary privacy), `guest_wire.rs`, and `tree_recursion.rs` (`CommittedProof`, `CommittedZkProof`, `RecursiveProver`, and `ContinuationRecursiveProver` with application VK binding).
+  - **120-bit Zero-Knowledge Layer**: `rng.rs` (`ZkMode`, redacted SHA-256 CTR DRBG `ZkRng`), `zk_sumcheck.rs` (single-Merkle-tree `ZkSmallVectorPcs`, Libra-style `Char2MaskPoly` sumcheck masking, Beaver `BlindedProductProof` & zero-wire-overhead `prove_nonzero`, shared `ZkProverCtx` / `ZkVerifierCtx`), and `tests/zk_e2e.rs`.
+- `crates/magnetar-guest`: `#![no_std]` guest runtime, syscall wrappers, `io::commit_digest` / `HintTape` readers, LLL-decomposed GLV `secp256k1` & `P-256` ECDSA with verified affine slope hints (`ec.rs`), and sparse/lazy-`Fr` `BN254` Poseidon & Poseidon2 (`poseidon.rs`).
+- `crates/magnetar-verifier-guest` & `crates/magnetar-recursion-guest`: Zero-dependency `#![no_std]` verifier (`Non-ZK` + `120-bit ZK` + continuation lift/join) compiled into 6 bare-metal `riscv64i-unknown-none-elf` recursion guest ELFs (`build-elf.sh`).
+- `crates/magnetar-sdk`, `crates/cargo-magnetar`, `crates/magnetar-verifier-wasm`, & `contracts/`: High-level Rust Prover/Verifier SDK + distributed continuation coordinator, `cargo magnetar` CLI, WebAssembly verifier (`magnetar-verifier-wasm`), and BN254 Groth16 EVM settlement verifier ([`MagnetarVerifier.sol`](contracts/src/MagnetarVerifier.sol)).
+- `benchmarks/ethproofs_csp` & `benchmarks/stark_comparison`: Reproducible **Ethproofs Client-Side Proving (CSP)** suite ([`benchmarks/ethproofs_csp/REPORT.md`](benchmarks/ethproofs_csp/REPORT.md)) and cross-system STARK/zkVM suite vs **Stwo v2.3.0**, **SP1 v5.2.4**, and **RISC Zero v3.2.0** ([`benchmarks/stark_comparison/REPORT.md`](benchmarks/stark_comparison/REPORT.md)).
 
-## Project Status & Progress
+## Project Status & Milestones
 
-All core protocol, engineering, recursion, zero-knowledge, and benchmark phases (**Phases 0–9**) are implemented and verified across the workspace (debug + release tests passing with **0 failures, 0 compiler warnings**):
+All protocol, ISA, coprocessor, zero-knowledge, recursion, GPU, client-side benchmark, and formal-verification milestones are complete and passing across the workspace (`163+` unit, guest-parity, recursion E2E, and Lean 4 differential parity tests with **0 failures**):
 
-| Phase | Milestone | Status | Key Highlights |
+| Milestone | Scope | Status | Key Highlights |
 |---|---|---:|---|
-| **Core** | Magnetar Construction 1–3 + Soundness Audit | Done | Unified MosaicPCS + Ring Switching + Ligerito PCS (`Q = 182`, 120-bit UDR SHA-256); 4.41–4.47 GiB peak memory at $2^{22}$ cycles; canonical config, alignment & trap-isolation hardening (`F-1..F-5`). |
-| **Phase 1** | ELF64 Loader & Cycle Profiler | Done | Zero-dependency RISC-V ELF64 loader (`elf.rs`) + cycle/opcode/RAM/symbol profiler (`profiler.rs`, `profile_guest`). |
-| **Phase 2** | Large Sparse RAM (up to 2 GiB) | Done | 4 KiB paged `SparseInitialRam` / `PagedRam` + `SplitEqLookup` supporting `ram_addr_bits` in `4..=28`. |
-| **Phase 3** | Char-2 GKR Bus & Native RV64M | Done | Log-depth `GF(2^128)` GKR grand-product bus (`bus.rs`) + 13-op RV64M coprocessor (`muldiv.rs`), zero overhead on pure RV64I traces. |
-| **Phase 4** | Cryptographic Precompiles | Done | Bit-level R1CS coprocessors for `SYS_SHA256_COMPRESS`, `SYS_KECCAK_PERMUTE`, `SYS_GF128_MUL`, and batched `SYS_GF128_DOT16` via shared DMA stubs and split IN/OUT bus checks. |
-| **Phase 5 & 6** | Continuations, $O(1)$ RAM Linkage & `SYS_HINT` | Done | Parallel fixed-window continuations (`continuation.rs`), $O(1)$-boundary cross-segment offline memory checking (`mem_cont.rs`), private witness stream (`SYS_HINT` / `SYS_HINT_LEN`), and 32-byte `SYS_COMMIT` public outputs. |
-| **Phase 7** | Self-Referential Tree Recursion & IVC | Done | Full `#![no_std]` verifier (`magnetar-verifier-guest`), succinct `CommittedRom`, bare-metal pure-RV64I verifier ELF (`.text = 130,640 B <= 131,072 B`, `RVC=0 AMO=0 MULDIV=0 FP=0 MISC_MEM=0`), and end-to-end `wrap_leaf` / `merge_two` / `step_ivc` / `prove_tree`. |
-| **Phase 8** | Full 120-bit Zero-Knowledge Layer (`ZkMode::Standard`) | Done | `ZkRng`, ZK-Ligerito (256-row blinding + masked folding), `ZkSmallVectorPcs`, Libra-style masked sumchecks & Beaver products (`zk_sumcheck.rs`), `MosaicZkSharedProof`, `MagnetarZkProof`, `SaltedBoundaryCommitment`, `CommittedZkProof` (binds only `x36..x39`), `wrap_leaf_zk`, feature-gated guest ZK parity (`zk.rs`), and E2E ZK/HVZK/tamper suite (`zk_e2e.rs`). |
-| **Phase 9** | ZK Overhead & Recursion Benchmarks | Done | `bench_magnetar` (`none` / `zk` / `compare` modes) measuring `+5.8%–11.9%` ZK proving overhead at $2^{16}$ and `+18.8%` at $2^{20}$; `examples/bench_recursion.rs` measuring `7.63×` `SYS_GF128_DOT16` speedup, ELF hotspots, `wrap_leaf` vs `wrap_leaf_zk`, and self-referential `step_ivc`. |
+| **Core & PCS** | Construction 1–3 + Grover PQ `128-bit` M2 PCS | Done | MosaicPCS + Ring Switching + DP-optimal Ligerito (`inv_rate = 8`, `Q = 145`, `pow_bits = 22`: `142.4-bit` classical / `131.4-bit` Grover PQ per level); 512 MiB streaming threshold cutting $2^{22}$ peak RAM from `4.46 GiB` to **`2.43 GiB`**. |
+| **RV64IMAC & ELF** | Full ISA, 2 GiB Sparse RAM & Profiler | Done | RV64I + RV64M + 22 RV64A atomics + RV64C compressed decoding, 28-bit (2 GiB) paged `SparseInitialRam`, hardened ELF64 loader & `PreprocessedRom::validate()`. |
+| **11 Precompiles** | GKR Bus & Bit- Sliced Dual-R1CS Coprocessors | Done | Flat CSR + 64-way bitsliced witness/R1CS provers for `SHA-256`, `Keccak`, `BLAKE3`, Carry-Save/Kronecker `UINT256` (`2×` smaller witness & $s_1$), `GF(2^128)` (`mul`/`dot16`/`mul16`), `MUL32×8`, `NTT_BFLY8`, `M31×8`, and zero-$s_1$ `GF(2^254)`. |
+| **Continuations & IVC** | $O(1)$ RAM Linkage & 6-ELF Tree Recursion | Done | Parallel `prove_segmented` / `prove_segmented_zk`, `TAG_MEM_CONT` + `MemScrub`, `CommittedRom`, 6 bare-metal pure-RV64I lift/join/IVC verifier ELFs, SDK/WASM/Solidity verifiers. |
+| **120-bit ZK Layer** | Unified `ZkSmallVectorPcs` & Zero-Leakage Recursion | Done | Single-Merkle-tree `ZkSmallVectorPcs` (`-20 KiB`), shared-context masked sumchecks & Beaver triples, blinded `MemCont`, telescoping ZK continuation salt-ring, and zero speed penalty at $2^{20}$–$2^{22}$ cycles. |
+| **CUDA GPU Backend** | Four-Step SoA-LUT NTT, GPU PoW & ZK Sumchecks | Done | `70.6 ms` $2^{22}$ Ligerito GPU commit, `5.0×–8.6×` faster GPU PoW + Ligerito open (`31.3 ms` at $2^{22}$), and zero-spill 5-array Dual-R1CS + ZK-masked Gruen sumchecks. |
+| **Lean 4 Proofs & Audit** | 5-Layer Formal Proofs + 12 Security Fixes | Done | `7,059`-line pure Lean 4 proof suite (`0 sorry`, `0` custom axioms) + resolution of all 12 audit findings (`CRITICAL-1`, `HIGH-1..4`, `MEDIUM-1..5`, `LOW-1..2`) across host, guest ELFs, WASM, SDK, and Solidity. |
+
+---
+
+## Formal Cryptographic Verification in Lean 4 (`formal/`)
+
+MagnetarVM includes a self-contained, 5-layer machine-checked cryptographic specification and soundness/HVZK proof suite in pure **Lean 4 (`v4.32.0`)** under [`formal/`](formal/), built with **zero external dependencies** (no Mathlib required), **zero `sorry`**, **zero custom `axiom`s**, and **zero `native_decide`** (`Lean.ofReduceBool`). Every flagship theorem is mechanically audited during `lake build` in [`AxiomCheck.lean`](formal/MagnetarFormal/AxiomCheck.lean) to depend solely on Lean's kernel axioms (`[propext, Classical.choice, Quot.sound]`), and [`lean_formal_parity.rs`](crates/magnetar-fast/tests/lean_formal_parity.rs) executes the compiled Lean binary `magnetar_check` to cross-check live Rust field tables, NTT twiddles, coprocessor specs, and security regressions bit-for-bit.
+
+| Layer | Lean 4 Modules | Verified Rust Modules | Key Machine-Checked Theorems |
+|---|---|---|---|
+| **Layer 1: Algebra, NTT & Ring-Switching** | [`Field.lean`](formal/MagnetarFormal/Field.lean), [`FieldIrred.lean`](formal/MagnetarFormal/FieldIrred.lean), [`Ntt.lean`](formal/MagnetarFormal/Ntt.lean), [`RingSwitch.lean`](formal/MagnetarFormal/RingSwitch.lean) | `field.rs`, `ntt.rs`, `mosaic.rs` | Constructive polynomial Bézout & Rabin irreducibility `polyP_isIrred` ($X^{128}+X^7+X^2+X+1$ irreducible over $\mathbb{F}_2$), `gfMul_gfInv`, `gfMul_eq_zero_iff`, hardware kernel equivalence `mulKaratsubaNeon_eq_gfMul` / `mulFixedNeon_eq_gfMul` / `reduceNeon_eq`, additive NTT invertibility `nttButterfly_left_inv`, and Diamond–Posen `ringSwitch_hypercube_sum_identity`. |
+| **Layer 2: Coprocessor Dual-R1CS & MulDiv** | [`Coprocessor.lean`](formal/MagnetarFormal/Coprocessor.lean) | `precompile/*.rs`, `muldiv.rs` | Bit-sliced `s1Row_iff_gf128_r1cs`, constant-1 wire split `col_const_one_split_sound`, $8\times 16$ Kronecker non-wraparound `kronecker8x16_s2_sound` ($\deg \le 127 < 128$), `uint256_modmul_active_row_unique`, `gfb254_canonical_127bit_out`, `sha256_csa32_mod_exact`, `keccak_chi_iota_sound`, `m31_canonical_lt_prime`, and RV64M `muldiv_b_is_zero_unique` / `muldiv_div_by_zero_scratch_independent`. |
+| **Layer 3: Transcript, Ligerito PQ & 120-bit HVZK** | [`PcsZk.lean`](formal/MagnetarFormal/PcsZk.lean) | `transcript.rs`, `merkle.rs`, `ligerito.rs`, `zk_sumcheck.rs` | Prefix-free `encodeTranscript_injective`, `merklePath_binding`, omitted-$c_1$ `roundPoly_eval0_xor_eval1_eq_claim`, constructive degree-3 root bound `deg3_at_most_three_roots`, `ligerito_classical_142bit_soundness`, `ligerito_grover_pq_128bit_soundness` ($>131 \ge 128$ bits PQ), `char2MaskPoly_total_sum`, Beaver `blindedProduct_soundness_at_most_one_challenge` ($\le \frac{1}{2^{128}-1}$), perfect HVZK bijection `blindedProduct_hvzk_bijection`, and `zkSmallDims_sound`. |
+| **Layer 4: Shout, Twist, CPU R1CS & GKR Bus** | [`CpuMemBus.lean`](formal/MagnetarFormal/CpuMemBus.lean) | `twist_shout.rs`, `rv64i.rs`, `router.rs`, `bus.rs` | Characteristic-2 Frobenius cubic one-hotness **`binaryShout_cubic_one_hot_iff`** (ruling out all $\|S\| \ge 2$ cancellation sets), `binaryTwist_unroll_and_raw`, `x0_zero_invariant_under_valid_rom`, `binaryRouter_shift64_sound`, and GKR non-zero root soundness `gkrTreeProd_nonzero_forces_all_leaves_nonzero`. |
+| **Layer 5: ZK Output Filter & Continuations** | [`Continuation.lean`](formal/MagnetarFormal/Continuation.lean) | `continuation.rs`, `mem_cont.rs`, `tree_recursion.rs` | Single-segment ZK output subcube isolation & binding `committedZk_deltaLink_privacy_and_binding` (`x36..x39` bound with zero weight on all 60 private registers), cross-segment offline RAM causal chain **`memCont_causal_chain_exact`**, and end-to-end multi-segment soundness **`segmented_fixed_end_to_end_soundness`**. |
+
+---
+
+## Performance Benchmarks
+
+> **Security & Hardware Note:** Unless otherwise noted, all current benchmarks below run at **rate `1/8` (`LIGERITO_LOG_INV_RATE = 3`), `Q = 145` queries + `22-bit` Fiat–Shamir PoW grinding** (`142.36-bit` classical / `131.36-bit` Grover post-quantum query soundness per level, `128.78-bit` union-bounded across 6 levels; conservative `~104–110-bit` BCIKS20 UDR over $\mathbb{F}_{2^{128}}$) and **120-bit Zero-Knowledge** (`ZkMode::Standard`, `LIGERITO_ZK_BLIND_ROWS = 256`) on **Apple M3 Pro** (6 P-cores @ 4.05 GHz + 6 E-cores, 36 GiB RAM, 150 GB/s DRAM, native `arm64`). Reference paper figures ([papers/magnetar-2026-2423.pdf](papers/magnetar-2026-2423.pdf)) were measured on **Apple M4 Max** (12 P-cores @ 4.5 GHz, 546 GB/s DRAM, Non-ZK).
+
+### 1. Ethproofs Client-Side Proving (CSP) Benchmarks (`120-bit ZK` + Grover PQ `128-bit`, 8 Threads)
+
+Measured with [`bench_ethproofs_csp.rs`](crates/magnetar-fast/examples/bench_ethproofs_csp.rs) (`--mode zk --threads 8`, matching the 8-core count of Ethproofs' `mac2.metal` Apple M1 reference host) using `prove_single_segment_with_hints_zk` / `verify_single_segment_zk` (`CommittedZkProof`). Full competitor breakdown lives in [`benchmarks/ethproofs_csp/REPORT.md`](benchmarks/ethproofs_csp/REPORT.md):
+
+| Target | Feature / Input | ZK Prove (8T) | ZK Verify | ZK Proof Size | Guest Cycles (Padded) | Precompile Calls | Guest ELF |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`sha256`** | `128 / 256 / 512 B` | **49.8 / 56.3 / 65.2 ms** | **3.7–4.2 ms** | **274.0 / 274.0 / 297.8 KiB** *(≤ 300 KiB M2)* | `1,165–3,005` ($2^{11}$–$2^{12}$) | `3 / 5 / 9` | 16.6 KiB |
+| **`sha256`** | `1024 / 2048 B` | **92.1 / 81.8 ms** | **4.0–4.2 ms** | **326.0 / 348.6 KiB** | `5,450–10,335` ($2^{13}$–$2^{14}$) | `17 / 33` | 16.6 KiB |
+| **`keccak`** | `128 / 256 / 512 B` | **36.7 / 44.2 / 82.6 ms** | **4.4–4.5 ms** | **277.4 / 301.4 / 327.7 KiB** | `1,598–4,924` ($2^{11}$–$2^{13}$) | `1 / 2 / 4` | 16.4 KiB |
+| **`keccak`** | `1024 / 2048 B` | **127.8 / 81.8 ms** | **4.6–4.7 ms** | **332.3 / 350.9 KiB** | `9,349–18,223` ($2^{14}$–$2^{15}$) | `8 / 16` | 16.4 KiB |
+| **`blake3`** | `128 / 256 / 512 B` | **37.5 / 65.8 / 40.8 ms** | **2.9 ms** | **274.4 / 272.0 / 294.2 KiB** *(≤ 300 KiB M2)* | `2,704–5,798` ($2^{12}$–$2^{13}$) | `2 / 4 / 8` | 19.8 KiB |
+| **`blake3`** | `1024 / 2048 B` | **72.5 / 78.1 ms** | **3.1 ms** | **318.1 / 339.1 KiB** | `9,916–18,568` ($2^{14}$–$2^{15}$) | `16 / 33` | 19.8 KiB |
+| **`ecdsa`** | `secp256k1` (`32 B`, hinted) | **566.5 ms** | **19.8 ms** | **492.5 KiB** | `181,302` ($2^{18}$) | `509` (`uint256`) | 63.3 KiB |
+| **`ecdsa`** | `secp256r1 / P-256` (`32 B`, hinted) | **585.7 ms** | **20.2 ms** | **493.4 KiB** | `222,246` ($2^{18}$) | `811` (`uint256`) | 51.3 KiB |
+| **`poseidon`** | `BN254 Fr` (`2 / 4 / 8 / 12 / 16` elems) | **384.8 / 625.5 / 1,186.3 / 1,487.0 / 2,213.1 ms** | **6.0–6.5 ms** | **437.9 – 592.1 KiB** | `32,889–260,484` ($2^{16}$–$2^{18}$) | `599–4,792` (`uint256`) | 42.0 KiB |
+| **`poseidon2`** | `BN254 Fr` (`2 / 4 / 8 / 12 / 16` elems) | **165.9 / 257.3 / 482.7 / 683.2 / 850.9 ms** | **5.6–6.4 ms** | **378.2 – 483.2 KiB** | `20,868–163,529` ($2^{15}$–$2^{18}$) | `240–1,920` (`uint256`) | 23.8 KiB |
+
+- **Peak Memory (`sha256` 128–2048 B, 10-run `/usr/bin/time` avg)**: **`69.5 – 132.5 MiB`** (all workloads including ECDSA & Poseidon stay `< 2.5 GiB`, well within the 16 GiB client limit).
+
+### 2. End-to-End zkVM Scaling & Zero-Knowledge Overhead (`bench_magnetar`, Apple M3 Pro)
+
+#### Cross-Scale Comparison (`erc20-mixed-block`, Non-ZK vs 120-bit ZK)
+
+| Scale | Mode / Reference | Prove Time | Throughput (Mcyc/s) | Verify Time | Proof Size | Peak Memory (`RSS` / `phys_footprint`) |
+|---|---|---:|---:|---:|---:|---:|
+| $2^{16}$ | Paper (M4 Max 12P, Non-ZK) | 35 ms | 1.87 | 8.0 ms | 380 KiB | 0.20 GiB |
+| $2^{16}$ | **`magnetar-fast` (M3 Pro 6T, Non-ZK / 120-bit ZK)** | **165.2 / 116.3 ms** *(other ZK workloads 88.3–156.5 ms)* | **0.40 / 0.56** *(up to 0.74)* | **1.07 / 1.38 ms** | **241.6 / 319.0 KiB** | **0.15 / 0.17 GiB** |
+| $2^{18}$ | Paper (M4 Max 12P, Non-ZK) | 59 ms | 4.44 | 9.0 ms | 462 KiB | 0.40 GiB |
+| $2^{18}$ | **`magnetar-fast` (M3 Pro 8T, Non-ZK / 120-bit ZK)** | **283.7 / 258.4 ms** | **0.92 / 1.01** | **1.23 / 1.54 ms** | **289.1 / 377.1 KiB** | **0.59 / 0.68 GiB** |
+| $2^{20}$ | Paper (M4 Max 12P, Non-ZK) | 157 ms | 6.68 | 10.0 ms | 529 KiB | 1.60 GiB |
+| $2^{20}$ | **`magnetar-fast` (M3 Pro 8T, Non-ZK / 120-bit ZK)** | **885.1 / 862.5 ms** | **1.18 / 1.22** | **1.33 / 1.60 ms** | **345.5 / 436.5 KiB** | **0.92 / 1.01 GiB** |
+| $2^{22}$ | Paper (M4 Max 12P, Non-ZK) | 547 ms | 7.2–8.7 | 11–13 ms | ~600 KiB | 6.0–6.8 GiB *(opt 4.0 GiB)* |
+| $2^{22}$ | **`magnetar-fast` (M3 Pro 12T, Non-ZK / 120-bit ZK)** | **3,048.5 / 2,983.8 ms** | **1.38 / 1.41** | **1.61 / 2.06 ms** | **442.6 / 559.8 KiB** | **2.43 / 2.43 GiB** |
+
+> *Note:* At $2^{16}$, deterministic 22-bit Fiat–Shamir PoW grinding contributes ~20–60 ms depending on the transcript hash draw (explaining why single-seed ZK runs can finish faster than Non-ZK); at $2^{20}$–$2^{22}$, shared-context `ZkProverCtx` + single-tree `ZkSmallVectorPcs` achieves **essentially zero proving-time and zero peak-RAM overhead** for 120-bit ZK while cutting $2^{22}$ peak RAM by **45.5%** (`4.46 GiB -> 2.43 GiB`) and ZK proof size by **26%–33%** compared to v1.
+
+#### $2^{22}$ Cycles (4,194,304 cycles) — All 5 Workloads (Apple M3 Pro, 12 Threads)
+
+| Workload ($2^{22}$ cycles) | Mode | Prove (M3 Pro) | Throughput | Verify (Statement-Only) | Proof Size | Peak RSS | Stage Breakdown (ms) |
+|---|---|---:|---:|---:|---:|---:|---|
+| `hot-cell-inc` | `NONE` | **2,880.9 ms** | **1.46 Mcyc/s** | **1.27 ms** | **443.2 KiB** | **2.79 GiB** | `pack=16 commit=731 vs=646 reg=234 ram=156 routers=74 shout=70 open=955` |
+| `fibonacci` | `NONE` | **2,912.7 ms** | **1.44 Mcyc/s** | **1.22 ms** | **443.6 KiB** | **2.79 GiB** | `pack=15 commit=745 vs=677 reg=254 ram=146 routers=42 shout=70 open=964` |
+| `sha256-mix` | `NONE` | **2,938.9 ms** | **1.43 Mcyc/s** | **1.31 ms** | **445.2 KiB** | **2.94 GiB** | `pack=20 commit=731 vs=708 reg=270 ram=151 routers=56 shout=85 open=917` |
+| `stream-copy` | `NONE` | **3,014.8 ms** | **1.39 Mcyc/s** | **2.01 ms** | **444.2 KiB** | **2.94 GiB** | `pack=16 commit=735 vs=654 reg=258 ram=213 routers=67 shout=82 open=991` |
+| `erc20-mixed-block` | `NONE` | **3,048.5 ms** | **1.38 Mcyc/s** | **1.61 ms** | **442.6 KiB** | **2.43 GiB** | `pack=37 commit=748 vs=681 reg=280 ram=176 routers=83 shout=84 open=960` |
+| `erc20-mixed-block` | **`120-bit ZK`** | **2,983.8 ms** | **1.41 Mcyc/s** | **2.06 ms** | **559.8 KiB** | **2.43 GiB** | `pack=39 commit=763 vs=668 reg=258 ram=169 routers=76 shout=79 open=931` |
+
+### 3. CUDA GPU Prover Acceleration (`--features cuda`)
+
+Enabling `--features cuda` dynamically loads `libcuda.so` / `nvcuda.dll` (falling back seamlessly to CPU if absent or `MAGNETAR_NO_GPU=1`) and offloads Ligerito commitment, recursive folding, 22-bit PoW grinding, and both Non-ZK and 120-bit ZK masked sumchecks:
+
+- **Four-Step Shared-Memory SoA-LUT Additive NTT + Fused Davies–Meyer SHA-256**: Eliminates 4-bank `LDS.128` conflicts via `256×8` (4 KiB) coalesced tiles with 32-bit SoA `ByteLut256SoA` / `__syncwarp` `WarpNibLut16SoA`, cutting **`2^22` Ligerito commit to `70.6 ms`** and accelerating recursive `8192×16` levels by **`5.2×` (`10.4 ms -> 2.0 ms`)**.
+- **GPU 22-Bit Fiat–Shamir PoW Grinding (`sha256_pow_grind_kernel`)**: 9-round SHA-256 midstate + `atomicMin` preserves bit-for-bit identical minimum nonces to the CPU prover while accelerating **Ligerito `open` by `5.0×–8.6×`** (**`202.8 ms -> 31.3 ms` at `2^22`**, **`165.5 ms -> 19.2 ms` at `2^18`**) and `ZkSmallVectorPcs` PoW grinding.
+- **Zero-Spill 5-Array Dual-R1CS & ZK Masked Gruen Sumchecks**: Eliminates the 255-register ceiling and 368-byte local-memory spilling via `template<bool NEED_Q1>`, deferred $256 \to 128$-bit reduction (formally justified by `MagnetarFormal.Field.reduceNeon_eq`), shared-memory `eq_lo`, and callback-driven `prove_product2_rounds_with_cb_cuda` / `prove_eq_dual_r1cs_gruen_with_cb_cuda` across `VirtualSpartan`, `MulDiv`, all 10 `Precompile` coprocessors, and `ZkRoundMasker`.
+
+### 4. Precompile Acceleration & Self-Referential Recursion (`bench_recursion`, Apple M3 Pro)
+
+- **`SYS_GF128_DOT16` vs Scalar `SYS_GF128_MUL`** (128 × 16-elem $\mathbb{F}_{2^{128}}$ dot products = 2,048 muls):
+  - Scalar `SYS_GF128_MUL`: `68,228` cyc ($2^{17}$), `2,048` calls, prove `510.4 ms`, proof `335.1 KiB`
+  - Batched `SYS_GF128_DOT16`: **`10,500` cyc** ($2^{14}$), `128` calls, prove **`66.9 ms`**, proof **`246.8 KiB`** (**`6.50×`** fewer cycles, **`7.63×`** faster proving)
+- **6 Bare-Metal Pure-RV64I Verifier ELFs (`magnetar-recursion-guest`)**: Full Non-ZK & 120-bit ZK tree recursion (`wrap_leaf`, `wrap_leaf_zk`, `merge_two`, `step_ivc`) and multi-segment continuation compression (`WrapContSeg`, `MergeCont`, `FinalizeCont`, and `WrapContSegZk` / `MergeContZk` / `FinalizeContZk` with zeroed intermediate MPCs and telescoping salt-ring privacy).
+
+### 5. Cross-System STARK & zkVM Comparison (Apple M3 Pro, CPU-Only 12 Threads)
+
+> *Baseline note:* The cross-system Stage A / Stage B suite in [`benchmarks/stark_comparison/REPORT.md`](benchmarks/stark_comparison/REPORT.md) was recorded under an aligned rate-`1/4`, `120-bit` UDR configuration (`Q = 182`, no PoW) across isolated `/usr/bin/time -l` subprocesses; MagnetarVM's subsequent rate-`1/8` + unified-`ZkSmallVectorPcs` upgrades reduce MagnetarVM's ZK proof sizes and $2^{20}$/$2^{22}$ peak RAM even further (see Sections 1–2 above).
+
+- **PCS Head-to-Head (`64 MiB` raw witness, rate `1/4` aligned at `120-bit` security)**:
+  - **Magnetar Ligerito (`none` / `zk`)**: Total Prove **`133.8` / `135.8 ms`** (`478.5` / `471.4 MiB/s`), Verify **`0.83` / `1.02 ms`**, Proof `334.8` / `401.3 KiB`, Peak RSS **`441.7` / `463.8 MiB`**.
+  - **Stwo v2.3.0 Circle PCS (`aligned_120b`, blowup=4, `pow_bits=20`)**: Total Prove `1,306.7 ms` (`49.0 MiB/s`, **`9.6×–9.8×` slower**), Verify `2.61 ms`, Proof `218.3 KiB`, Peak RSS `1,619.2 MiB` (**`3.5×–3.7×` higher**).
+
+| Workload (12 CPU Threads, Apple M3 Pro) | MagnetarVM `none` / `zk` (120b) | SP1 v5.2.4 `core` (100b) | RISC Zero v3.2.0 `composite` (100b) | Verify (Mag-ZK / SP1 / R0) |
+|---|---:|---:|---:|---:|
+| `sha256_precompile` (1,024 blocks) | 671.4 / **780.8 ms** (324 MiB) | 21,501.9 ms (**27.5×**, 4,533 MiB) | 34,065.7 ms (**43.6×**, 1,822 MiB) | 14.9 / 391.0 / 13.0 ms |
+| `keccak_precompile` (256 perms) | 1,003.8 / **823.0 ms** (490 MiB) | 10,732.2 ms (**13.0×**, 3,735 MiB) | 91,018.7 ms (**110.6×**, 4,022 MiB) | 17.7 / 559.3 / 23.1 ms |
+| `fibonacci` (209,708 iters / 1M Mag cyc) | 1,068.2 / **1,054.6 ms** (1,427 MiB*) | 36,978.6 ms (**35.1×**, 5,848 MiB) | 202,993.7 ms (**192.5×**, 6,509 MiB) | 3.9 / 404.2 / 36.5 ms |
+| `erc20-mixed-block` (2,336 tx / 65K Mag cyc) | 96.9 / **96.9 ms** (104 MiB) | 8,713.6 ms (**89.9×**, 6,165 MiB) | 21,788.1 ms (**224.8×**, 2,376 MiB) | 3.2 / 133.7 / 11.6 ms |
+| `stream-copy` (7,274 words / 65K Mag cyc) | 85.9 / **97.4 ms** (101 MiB) | 7,590.6 ms (**78.0×**, 6,241 MiB) | 23,360.4 ms (**240.0×**, 2,377 MiB) | 4.0 / 138.6 / 13.2 ms |
+| `hot-cell-inc` (13,094 ops / 65K Mag cyc) | 78.5 / **92.2 ms** (94 MiB) | 7,907.7 ms (**85.8×**, 4,717 MiB) | 24,068.2 ms (**261.2×**, 2,374 MiB) | 3.2 / 141.7 / 12.5 ms |
+| `hint_commit_zk` (1 hint + commit) | **8.9 ms** (12.3 MiB) | 6,040.3 ms (**676.7×**, 5,136 MiB) | 3,064.7 ms (**343.3×**, 320 MiB) | 2.4 / 141.2 / 10.1 ms |
+
+---
 
 ## Roadmap
 
-### Future Engineering Directions
-- **Full Multi-Segment ZK Continuations**: End-to-end `prove_segmented_zk` / `verify_segmented_zk` combining `SaltedBoundaryCommitment`, ZK `mem_cont`, and `wrap_leaf_zk`.
-- **Extended Guest ISA & SDK**: Guest crate templates, streamlined Rust `no_std`/`std` compilation workflows, and optional RV64C/A/F/D lowering or native constraints.
-- **Hardware Prover Acceleration**: AVX-512 / GFNI x86_64 kernels and Metal / CUDA GPU acceleration for additive NTT, Merkle hashing, and sum-check hot loops.
-- **Outer Settlement Wrapper**: Optional outer SNARK compression (e.g., BN254/Groth16) for compact on-chain EVM verification.
+- **Ethereum L1 Real-Time Proving (`revm` / `levm`)**: End-to-end Ethereum L1 block execution guest + multi-GPU cluster orchestration targeting sub-10s L1 proving.
+- **Automated `soundcalc` UDR Accounting**: Direct integration with `ethereum/soundcalc` for automated unique-decoding / list-decoding soundness reporting across all trace sizes.
+- **Native Prime-Field Hash Coprocessors**: Dedicated `BN254 Fr` S-box / Poseidon2 coprocessor to eliminate emulated 256-bit modular multiplications on large algebraic hash arities.
+- **Additional Prover Backends**: Apple Metal compute shaders and AVX-512 `VPCLMULQDQ` / `GFNI` x86_64 kernels.
 
-## Performance Comparison (End-to-End + Statement-Only Verification)
+---
 
-> **Hardware note:** Local benchmarks ran on **Apple M3 Pro** (6 P-cores @ 4.05 GHz + 6 E-cores, 150 GB/s DRAM); the Magnetar reference paper ([papers/magnetar-2026-2423.pdf](papers/magnetar-2026-2423.pdf)) reports results on **Apple M4 Max** (12 P-cores @ 4.5 GHz, 546 GB/s DRAM; ~2.2× compute, ~3.6× memory bandwidth). All proofs are verified end-to-end with the statement-only verifier (`Q = 182` queries, 120-bit UDR security, standard SHA-256).
-
-### Cross-Scale Comparison (`erc20-mixed-block`)
-
-| Scale | Implementation | Prove Time | Throughput (Mcyc/s) | Verify Time | Proof Size | Peak Memory (`ru_maxrss` / `phys_footprint`) |
-|---|---|---:|---:|---:|---:|---:|
-| $2^{16}$ | Legacy implementation | 30,000–440,000 ms | 0.0001–0.002 | — | 1,000–1,580 KiB | 1.22–2.08 GiB |
-| $2^{16}$ | Paper (M4 Max 12P) | 35 ms *(~77 ms scaled to M3 Pro)* | 1.87 | 8.0 ms | 380 KiB | 0.20 GiB |
-| $2^{16}$ | **`magnetar-fast` (M3 Pro 6T)** | **73.3 ms** *(other workloads 58.2–62.0 ms)* | **0.89** *(up to 1.13)* | **1.14 ms** | **274.6 KiB** | **0.09 GiB** |
-| $2^{18}$ | Paper (M4 Max 12P) | 59 ms | 4.44 | 9.0 ms | 462 KiB | 0.40 GiB |
-| $2^{18}$ | **`magnetar-fast` (M3 Pro 8T)** | **231.6 ms** | **1.13** | **1.32 ms** | **310.3 KiB** | **0.34 / 0.34 GiB** |
-| $2^{20}$ | Legacy implementation | ~9,720,000 ms (2.7 h) | 0.0001 | — | — | 8.81 GiB |
-| $2^{20}$ | Paper (M4 Max 12P) | 157 ms | 6.68 | 10.0 ms | 529 KiB | 1.60 GiB |
-| $2^{20}$ | **`magnetar-fast` (M3 Pro 8T)** | **732.0 ms** *(13,280× faster)* | **1.43** | **1.49 ms** | **390.3 KiB** | **1.37 / 1.37 GiB** |
-| $2^{22}$ | Paper (M4 Max 12P) | 547 ms | 7.2–8.7 | 11–13 ms | ~600 KiB | 6.0–6.8 GiB *(opt 4.0 GiB)* |
-| $2^{22}$ | **`magnetar-fast` (M3 Pro 12T)** | **3,124.0 ms** | **1.34** | **1.71 ms** | **502.0 KiB** | **4.46 / 4.46 GiB** |
-
-### $2^{22}$ Cycles (4,194,304 cycles) — All 5 Workloads (Apple M3 Pro)
-
-| Workload ($2^{22}$ cycles) | Prove (M3 Pro) | Throughput | Verify (Statement-Only) | Proof Size | Peak RSS / `phys_footprint` | Stage Breakdown (ms) |
-|---|---:|---:|---:|---:|---:|---|
-| `sha256-mix` | **2,814.3 ms** | **1.49 Mcyc/s** | **1.62 ms** | **503.3 KiB** | **4.42 / 4.42 GiB** | `pack=54 commit=668 vs=914 reg=357 ram=175 routers=65 shout=135 open=446` |
-| `stream-copy` | **3,067.3 ms** | **1.37 Mcyc/s** | **2.08 ms** | **501.3 KiB** | **4.47 / 4.47 GiB** | `pack=50 commit=644 vs=871 reg=380 ram=340 routers=82 shout=154 open=546` |
-| `hot-cell-inc` | **3,100.3 ms** | **1.35 Mcyc/s** | **1.49 ms** | **501.9 KiB** | **4.41 / 4.41 GiB** | `pack=53 commit=762 vs=905 reg=368 ram=228 routers=92 shout=135 open=557` |
-| `erc20-mixed-block` | **3,124.0 ms** | **1.34 Mcyc/s** | **1.71 ms** | **502.0 KiB** | **4.46 / 4.46 GiB** | `pack=50 commit=706 vs=834 reg=365 ram=215 routers=100 shout=149 open=705` |
-| `fibonacci` | **3,137.3 ms** | **1.34 Mcyc/s** | **1.59 ms** | **502.5 KiB** | **4.41 / 4.41 GiB** | `pack=51 commit=644 vs=878 reg=358 ram=197 routers=65 shout=174 open=770` |
-
-> *Note:* Subsequent canonical Ligerito configuration and verifier bounds hardening (`88c39c1`) adds ~5–10 KiB to proof size (`~279–512 KiB`) with negligible impact on runtime or memory.
-
-### Zero-Knowledge Overhead (`ZkMode::None` vs `ZkMode::Standard`, Apple M3 Pro)
-
-| Scale | Workload | None Prove | ZK Prove | Prove Overhead | None Verify | ZK Verify | None Size | ZK Size | Peak RSS (None / ZK) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| $2^{16}$ (6T) | `erc20-mixed-block` | 89.9 ms | **98.1 ms** | **+9.1%** | 1.15 ms | 3.32 ms | 283.0 KiB | 476.1 KiB | 97.8 / 104.2 MiB |
-| $2^{16}$ (6T) | `fibonacci` | 73.2 ms | **77.4 ms** | **+5.8%** | 1.01 ms | 2.98 ms | 282.8 KiB | 477.5 KiB | 105.3 / 105.7 MiB |
-| $2^{16}$ (6T) | `stream-copy` | 84.8 ms | **90.9 ms** | **+7.1%** | 1.87 ms | 3.98 ms | 283.0 KiB | 480.0 KiB | 109.1 / 109.6 MiB |
-| $2^{16}$ (6T) | `sha256-mix` | 84.1 ms | **94.2 ms** | **+11.9%** | 1.15 ms | 3.16 ms | 282.9 KiB | 480.6 KiB | 111.3 / 111.4 MiB |
-| $2^{20}$ (8T) | `erc20-mixed-block` | 955.4 ms | **1,135.2 ms** | **+18.8%** | 1.56 ms | 3.70 ms | 399.0 KiB | 603.7 KiB | 1.36 / 1.42 GiB |
-
-### Precompile Acceleration & Self-Referential Recursion (`bench_recursion`, Apple M3 Pro)
-
-- **`SYS_GF128_DOT16` vs Scalar `SYS_GF128_MUL`** (128 × 16-elem `GF(2^128)` dot products = 2,048 muls):
-  - Scalar `SYS_GF128_MUL`: `68,228` cyc ($2^{17}$), `2,048` calls, prove `510.4 ms`, proof `335.1 KiB`
-  - Batched `SYS_GF128_DOT16`: **`10,500` cyc** ($2^{14}$), `128` calls, prove **`66.9 ms`**, proof **`246.8 KiB`** (**`6.50×`** fewer cycles, **`7.63×`** faster proving)
-- **Bare-Metal Pure-RV64I Verifier ELF (`magnetar-recursion-guest`, `.text = 130,640 B`)**:
-
-| Operation | Guest Cycles (Padded) | Precompile Syscalls (`sha256` / `gf128` / `dot16`) | Prove | Verify | Proof Size | Peak RSS |
-|---|---:|---|---:|---:|---:|---:|
-| Base Leaf (`CommittedProof`) | $2^{8}$ | — | 4.7 ms | 0.70 ms | 34.9 KiB | — |
-| `wrap_leaf` (depth 1, Non-ZK) | 4,347,344 ($2^{23}$, 51.8%) | `2,387` / `43,503` / `1,565` | 27.21 s | 25.48 ms | 847.7 KiB | 4.66 GiB |
-| `wrap_leaf_zk` (depth 1, **120-bit ZK**) | 4,347,344 ($2^{23}$, 51.8%) | `2,387` / `43,503` / `1,565` | **20.63 s** | **30.70 ms** | **1,297.5 KiB** | 7.13 GiB |
-| `step_ivc` (depth 2, self-referential) | 31,725,250 ($2^{25}$, 94.5%) | `30,056` / `268,121` / `13,737` | 153.76 s | 29.96 ms | 953.7 KiB | 7.13 GiB |
-| `merge_two` (guest exec profile) | 54,191,553 ($2^{26}$, 80.8%) | `55,016` / `449,236` / `24,344` | — | — | — | — |
-
-### Cross-System STARK & zkVM Comparison (Apple M3 Pro, CPU-Only 12 Threads)
-
-All systems were compiled as native `arm64` binaries (`RUSTFLAGS="-C target-cpu=native"`) and executed in isolated subprocesses wrapped with `/usr/bin/time -l` to measure exact per-run `maximum resident set size`. Full 95-row CSV datasets and analysis live in [`benchmarks/stark_comparison/REPORT.md`](benchmarks/stark_comparison/REPORT.md) ([`stage_a.csv`](benchmarks/stark_comparison/results/stage_a.csv), [`stage_b.csv`](benchmarks/stark_comparison/results/stage_b.csv)).
-
-#### 1. PCS & Dedicated AIR Comparison (MagnetarVM vs Stwo v2.3.0 Circle STARK)
-
-- **Tier 1 PCS (`64 MiB` raw witness, rate 1/4 aligned at `120-bit` security)**:
-  - **Magnetar Ligerito (`none` / `zk`)**: Commit `115.30` / `108.90 ms`, Total Prove **`133.76` / `135.76 ms`** (`478.47` / `471.43 MiB/s`), Verify `0.83` / `1.02 ms`, Proof `334.8` / `401.3 KiB`, Peak RSS `441.72` / `463.84 MiB`.
-  - **Stwo Circle PCS (`aligned_120b`, blowup=4, `pow_bits=20`)**: Commit `270.21 ms`, Total Prove `1,306.74 ms` (`48.98 MiB/s`, **9.6×–9.8× slower**), Verify `2.61 ms`, Proof **`218.3 KiB`**, Peak RSS `1,619.17 MiB` (**3.5×–3.7× higher**). Under `default_96b` (blowup=2, `pow_bits=26`), Stwo proves `64 MiB` in `958.58 ms` (`891.81 MiB` RSS, `254.3 KiB` proof).
-- **Tier 2 Dedicated AIR vs General RV64IM zkVM (`120-bit`, `aligned_120b`)**:
-  - **Bitwise Hash**: Stwo's dedicated `blake2s` AIR proves `4,096` instances in `2,450.62 ms` (`1,671.41 inst/s`, `738.5 KiB` proof, `1,489.66 MiB` RSS); Magnetar's RV64IM zkVM with GKR precompiles proves `1,024` SHA-256 blocks in `671.38 ms` (`none`, `1,525.21 blocks/s`, `307.95 MiB` RSS) / `780.78 ms` (`zk`, `1,311.51 blocks/s`, `324.44 MiB` RSS) and `256` Keccak-f[1600] permutations in `1,003.80 ms` (`none`) / `823.01 ms` (`zk`). *(Note: Stwo v2.3.0 `poseidon` is marked `#[ignore = "AIRs with constraint degree >= 2 are not supported yet in the lifted protocol."]`, so only `blake2s` and `wide_fibonacci` are benchmarked.)*
-  - **Arithmetic (`1,048,576` steps/cycles)**: Stwo's dedicated `wide_fibonacci` AIR proves in `111.67 ms` (`9.39 Mstep/s`, `110.8 KiB` proof, `37.66 MiB` RSS, without general ISA decode or Twist RAM), while MagnetarVM proves a full RV64IM `fibonacci` trace in `1,068.21 ms` (`none`) / `1,054.59 ms` (`zk`).
-
-#### 2. General-Purpose zkVM Head-to-Head (MagnetarVM vs SP1 v5.2.4 vs RISC Zero v3.2.0)
-
-Identical Rust guest iteration counts and native SHA-256/Keccak precompiles on Apple M3 Pro (12 CPU threads; SP1 `ProverClient::builder().cpu().build()`, RISC Zero `LocalProver` CPU-only without Metal GPU):
-
-| Workload | MagnetarVM `none` / `zk` (120b) | SP1 v5.2.4 `core` (100b) | RISC Zero v3.2.0 `composite` (100b) | Verify (Mag-ZK / SP1 / R0) | Proof Size (Mag-ZK / SP1 / R0) |
-|---|---:|---:|---:|---:|---:|
-| `sha256_precompile` (1,024 blocks) | 671.4 / **780.8 ms** (324 MiB) | 21,501.9 ms (**27.5×**, 4,533 MiB) | 34,065.7 ms (**43.6×**, 1,822 MiB) | 14.9 / 391.0 / 13.0 ms | 587 / 5,541 / 250 KiB |
-| `keccak_precompile` (256 perms) | 1,003.8 / **823.0 ms** (490 MiB) | 10,732.2 ms (**13.0×**, 3,735 MiB) | 91,018.7 ms (**110.6×**, 4,022 MiB) | 17.7 / 559.3 / 23.1 ms | 589 / 5,650 / 480 KiB |
-| `fibonacci` (209,708 iters / 1M Mag cyc) | 1,068.2 / **1,054.6 ms** (1,427 MiB) | 36,978.6 ms (**35.1×**, 5,848 MiB) | 202,993.7 ms (**192.5×**, 6,509 MiB) | 3.9 / 404.2 / 36.5 ms | 601 / 6,080 / 788 KiB |
-| `erc20-mixed-block` (2,336 tx / 65K Mag cyc) | 96.9 / **96.9 ms** (104 MiB) | 8,713.6 ms (**89.9×**, 6,165 MiB) | 21,788.1 ms (**224.8×**, 2,376 MiB) | 3.2 / 133.7 / 11.6 ms | 476 / 1,757 / 250 KiB |
-| `stream-copy` (7,274 words / 65K Mag cyc) | 85.9 / **97.4 ms** (101 MiB) | 7,590.6 ms (**78.0×**, 6,241 MiB) | 23,360.4 ms (**240.0×**, 2,377 MiB) | 4.0 / 138.6 / 13.2 ms | 480 / 1,757 / 250 KiB |
-| `hot-cell-inc` (13,094 ops / 65K Mag cyc) | 78.5 / **92.2 ms** (94 MiB) | 7,907.7 ms (**85.8×**, 4,717 MiB) | 24,068.2 ms (**261.2×**, 2,374 MiB) | 3.2 / 141.7 / 12.5 ms | 482 / 1,757 / 250 KiB |
-| `hint_commit_zk` (1 hint + commit) | **8.9 ms** (12.3 MiB) | 6,040.3 ms (**676.7×**, 5,136 MiB) | 3,064.7 ms (**343.3×**, 320 MiB) | 2.4 / 141.2 / 10.1 ms | 226 / 1,757 / 205 KiB |
-| `erc20-mixed-block` *(recursion compressed/succinct)* | — | 16,127.8 ms (5,907 MiB) | 34,605.7 ms (2,438 MiB) | 66.4 / 11.3 ms | 1,285 / 218 KiB |
-
-## Build, Test & Benchmark
+## Build, Formal Verification, Test & Benchmark
 
 ```bash
-# Build the bare-metal pure-RV64I recursive verifier ELF (required before recursion_e2e)
+# 1. Build & verify the 5-layer pure Lean 4 formal proof suite (0 sorry, 0 custom axioms)
+cd formal && lake build MagnetarFormal magnetar_check && ./.lake/build/bin/magnetar_check && cd ..
+
+# 2. Build all 6 bare-metal pure-RV64I recursion verifier ELFs (required before recursion E2E tests)
 bash crates/magnetar-recursion-guest/build-elf.sh
 
-# Run full workspace tests (unit + recursion_e2e + zk_e2e + guest parity + tamper tests)
+# 3. Run full workspace tests (unit + Lean 4 differential parity + recursion_e2e + continuation_recursion_e2e + zk_e2e)
 RUSTFLAGS="-C target-cpu=native" cargo test --workspace --release --offline -- --test-threads=1
 
-# Run only the Phase 8 ZK / HVZK / tamper integration test suite
-RUSTFLAGS="-C target-cpu=native" cargo test -p magnetar-fast --test zk_e2e --release --offline
+# 4. Run the Ethproofs Client-Side Proving (CSP) benchmark suite (7 RV64IMAC guests, 120-bit ZK)
+bash benchmarks/ethproofs_csp/build_guests.sh
+RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_ethproofs_csp --offline -- --target all --mode zk --threads 8 --runs 3
 
-# Profile guest workloads and cycle/padding utilization
-RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example profile_guest --offline -- --target 65536
+# 5. Benchmark end-to-end RV64I workloads across scales (Non-ZK vs 120-bit ZK side-by-side)
+RAYON_NUM_THREADS=6  RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 16 all compare
+RAYON_NUM_THREADS=8  RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 20 erc20 compare
+/usr/bin/time -l env RAYON_NUM_THREADS=12 RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 22 erc20 zk
 
-# Benchmark all 5 workloads at 2^16 cycles (Non-ZK vs 120-bit ZK side-by-side)
-RAYON_NUM_THREADS=6 RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 16 all compare
+# 6. Run CUDA GPU benchmarks (on Linux/Windows hosts with NVIDIA CUDA Toolkit)
+cargo test --release --features cuda -p magnetar-fast
+cargo run --release --features cuda -p magnetar-fast --example bench_gpu
 
-# Benchmark SYS_GF128_DOT16 speedup, verifier ELF profile, wrap_leaf_zk, and self-referential IVC
-RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_recursion --offline -- --mode all --ivc-leaves 2
-
-# Benchmark 2^22 cycles with memory footprint measurement
-/usr/bin/time -l env RUSTFLAGS="-C target-cpu=native" cargo run --release -p magnetar-fast --example bench_magnetar --offline -- 22 erc20
-
-# Run Stage A (MagnetarVM vs Stwo Circle STARK) and Stage B (SP1 v5.2.4 + RISC Zero v3.2.0) comparisons and render REPORT.md
+# 7. Run cross-system Stage A (Stwo) and Stage B (SP1 + RISC Zero) benchmarks
 bash benchmarks/stark_comparison/run_stage_a.sh
 bash benchmarks/stark_comparison/run_stage_b.sh
 python3 benchmarks/stark_comparison/render_report.py
