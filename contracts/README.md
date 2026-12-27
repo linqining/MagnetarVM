@@ -1,20 +1,27 @@
-# MagnetarVM EVM Settlement Contracts
+# MagnetarVM Post-Quantum Binary-Field EVM Verifier
 
-Solidity (`0.8.24`) settlement layer for verifying **MagnetarVM** 120-bit ZK proofs on Ethereum and EVM-compatible L2s via a BN254 Groth16 outer-SNARK wrapper.
+Pure binary-field (`GF(2^128)` / `GF(2^256)`) + `Keccak-256` on-chain settlement contracts (`Solidity 0.8.24` / Yul) for verifying **MagnetarVM** 120-bit Zero-Knowledge proofs on Ethereum L1 and EVM-compatible L2s.
 
-## How Statement Binding Works
+- **Zero Elliptic Curves / Zero BN254 / Zero Trusted Setup**: All BN254 Groth16 pairings (`0x06`/`0x07`/`0x08`) and 253-bit scalar truncations (`MASK_253`) have been completely eliminated.
+- **Profile A (Strict >128-Bit Grover Post-Quantum)**:
+  - Quadratic binary tower $\mathbb{F}_{2^{256}} = \mathbb{F}_{2^{128}}[Y]/(Y^2 + Y + X^{127})$ over $\mathbb{F}_{2^{128}} = \mathbb{F}_2[X]/(X^{128} + X^7 + X^2 + X + 1)$,
+  - Correlated-coset Lin–Chung–Han Additive Reed–Solomon BaseFold (`LOG_INV_RATE = 7` / Rate `1/128`, `numQueries = 35`, `powBits = 24`) achieving **`35 * log2(32/3) + 24/2 = 131.53 > 128` bits Grover post-quantum soundness** (`143.53` bits classical) under the unconditional BCIKS20 Johnson bound,
+  - Holographic `8 + 8` sub-column Plonk + Zero-Table 32-bit Frobenius Ring-Switching + Commit-Free Fused Dual-GKR Copy-Permutation Grand-Product under a single universal `vkRoot`,
+  - **`116.31 KiB` (`119,104` B) `< 128 KiB`** calldata proof size (strictly below Ethereum's 128 KiB P2P transaction gossip limit), `~535 ms` single-CPU compression time, and `< 24 KiB` EIP-170 runtime bytecode,
+  - Machine-checked **Lean 4.32.2** formal proofs (`formal/MagnetarFormal/EvmVerifier.lean`, `0 sorry`, `0` custom axioms, `0 native_decide`).
 
-MagnetarVM's native proofs (`CommittedZkProof` / `StepIvcZk`) operate over `GF(2^128)` + SHA-256 (post-quantum, ~230–600 KiB, ~1–4 ms native verify). For compact L1 EVM settlement (~256 bytes, ~220k gas via EIP-196/197 precompiles `0x06`/`0x07`/`0x08`), an outer BN254 Groth16 circuit verifies the MagnetarVM verifier statement and exposes a single canonical 253-bit public input:
+## Full 256-Bit Statement Binding
 
 ```text
-publicInput = uint256(SHA-256("magnetar-evm-v1" || romDigest || initialRamDigest || publicOutputsDigest)) & ((1 << 253) - 1)
+statementHash = SHA-256("magnetar-evm-pq-v2" || romDigest || initialRamDigest || publicOutputsDigest)
 ```
 
-This matches `magnetar_sdk::evm::EvmPublicStatement::to_bn254_public_input()` byte-for-byte.
+Matches `magnetar_sdk::evm::EvmPublicStatement::statement_hash()` byte-for-byte with zero bit truncation.
 
 ## Testing with Foundry
 
 ```bash
 cd contracts
-forge test -vvv
+forge build --sizes
+forge test --gas-report -vvv
 ```

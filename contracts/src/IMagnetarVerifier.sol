@@ -2,15 +2,9 @@
 pragma solidity ^0.8.24;
 
 /// @title IMagnetarVerifier
-/// @notice On-chain settlement interface for MagnetarVM outer-SNARK (BN254 Groth16) proofs.
+/// @notice Post-quantum, zero-elliptic-curve binary-field (`GF(2^128)` / `GF(2^256)` + `Keccak-256`)
+///         on-chain settlement interface for MagnetarVM 120-bit ZK proofs.
 interface IMagnetarVerifier {
-    /// @notice Groth16 proof points on BN254 (G1: A, C; G2: B).
-    struct Groth16Proof {
-        uint256[2] a;
-        uint256[2][2] b;
-        uint256[2] c;
-    }
-
     /// @notice Emitted when a MagnetarVM execution statement is verified and settled on-chain.
     event ProofVerified(
         bytes32 indexed romDigest,
@@ -19,27 +13,29 @@ interface IMagnetarVerifier {
         bytes32 statementHash
     );
 
-    /// @notice Compute the canonical BN254 scalar public input (< 2^253) from a MagnetarVM statement.
-    /// @dev Matches `magnetar_sdk::evm::EvmPublicStatement::to_bn254_public_input()` byte-for-byte.
-    function computePublicInput(
+    /// @notice Compute the full 256-bit post-quantum statement digest (zero BN254 253-bit truncation):
+    ///         `SHA-256("magnetar-evm-pq-v2" || romDigest || initialRamDigest || publicOutputsDigest)`.
+    /// @dev Matches `magnetar_sdk::evm::EvmPublicStatement::statement_hash()` byte-for-byte.
+    function computeStatementHash(
         bytes32 romDigest,
         bytes32 initialRamDigest,
         bytes32 publicOutputsDigest
-    ) external pure returns (uint256);
+    ) external pure returns (bytes32);
 
-    /// @notice Statelessly verify a Groth16 outer-SNARK wrapping a MagnetarVM 120-bit ZK proof.
+    /// @notice Statelessly verify a compressed binary-field BaseFold proof wrapping a MagnetarVM
+    ///         120-bit HVZK execution or recursive root proof.
     function verifyProof(
         bytes32 romDigest,
         bytes32 initialRamDigest,
         bytes32 publicOutputsDigest,
-        Groth16Proof calldata proof
+        bytes calldata proof
     ) external view returns (bool);
 
-    /// @notice Verify and record a proof statement hash in on-chain storage (idempotent replay guard).
+    /// @notice Verify and record the full 256-bit statement hash in on-chain storage.
     function verifyAndSettle(
         bytes32 romDigest,
         bytes32 initialRamDigest,
         bytes32 publicOutputsDigest,
-        Groth16Proof calldata proof
+        bytes calldata proof
     ) external returns (bytes32 statementHash);
 }

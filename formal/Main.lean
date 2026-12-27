@@ -6,6 +6,7 @@ open MagnetarFormal.Coprocessor
 open MagnetarFormal.PcsZk
 open MagnetarFormal.CpuMemBus
 open MagnetarFormal.Continuation
+open MagnetarFormal.EvmVerifier
 
 /-- Fast Itoh–Tsujii inverse using proven-equivalent `mulKaratsubaNeon` and `squareFast` for CLI execution. -/
 def gfInvExec (self : Gf128) : Gf128 :=
@@ -108,3 +109,19 @@ def main : IO Unit := do
   IO.println s!"USKIP_PI3={(univariateSkipDeriv 3).toNat}"
   for u in [0:8] do
     IO.println s!"USKIP_LAG3_{u}={(univariateSkipLagrange 3 u b).toNat}"
+
+  -- Layer 6: EVM Verifier Yul Stride-5 clmul16, `mul_x127`, & `GF(2^256)` quadratic tower parity
+  let cl16 := clmul16Stride5 0xbeef#16 0xcafe#16
+  let mx127A := mulX127Fast a
+  let zA : Gf256 := (a, b)
+  let zB : Gf256 := (c, d)
+  let zProd := gf256Mul zA zB
+  let zNormA := gf256Norm zA
+  IO.println s!"EVM_CLMUL16_BEEF_CAFE={cl16.toNat}"
+  IO.println s!"EVM_MULX127_A={mx127A.toNat}"
+  IO.println s!"EVM_GF256_PROD_LO={zProd.1.toNat}"
+  IO.println s!"EVM_GF256_PROD_HI={zProd.2.toNat}"
+  IO.println s!"EVM_GF256_NORMA={zNormA.toNat}"
+  IO.println s!"EVM_BASEFOLD_LOG_INV_RATE={basefoldLogInvRate}"
+  IO.println s!"EVM_BASEFOLD_QUERIES={basefoldProfileAQueries}"
+  IO.println s!"EVM_BASEFOLD_POW_BITS={basefoldPowBits}"

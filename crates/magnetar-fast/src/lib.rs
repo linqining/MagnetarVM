@@ -3,9 +3,12 @@
 pub mod bus;
 pub mod continuation;
 pub mod elf;
+pub mod evm_compress;
 pub mod field;
+pub mod gf256;
 pub mod gpu;
 pub mod guest_wire;
+pub mod keccak_pcs;
 pub mod ligerito;
 pub mod magnetar;
 pub mod mem_cont;

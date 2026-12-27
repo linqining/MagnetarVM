@@ -6,6 +6,7 @@ import MagnetarFormal.Coprocessor
 import MagnetarFormal.PcsZk
 import MagnetarFormal.CpuMemBus
 import MagnetarFormal.Continuation
+import MagnetarFormal.EvmVerifier
 
 /-!
 # Soundness & Axiom Hygiene Audit (`#print axioms`)
@@ -72,3 +73,16 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.Continuation.memCont_causal_chain_exact
 #print axioms MagnetarFormal.Continuation.segmented_current_final_end_regs_forgery
 #print axioms MagnetarFormal.Continuation.segmented_fixed_end_to_end_soundness
+
+-- Layer 6: Post-Quantum Binary-Field EVM Verifier (`GF128Lib.sol`, `gf256.rs`, `keccak_pcs.rs`, `evm_compress.rs`)
+#print axioms MagnetarFormal.EvmVerifier.kronecker16_stride5_mul_eq_clmul16
+#print axioms MagnetarFormal.EvmVerifier.mulX127Fast_eq_gfMul
+#print axioms MagnetarFormal.EvmVerifier.trace_gammaX127_eq_one
+#print axioms MagnetarFormal.EvmVerifier.artinSchreier_x127_no_root
+#print axioms MagnetarFormal.EvmVerifier.gf256Norm_eq_zero_iff
+#print axioms MagnetarFormal.EvmVerifier.gf256Mul_gf256Inv
+#print axioms MagnetarFormal.EvmVerifier.gf256Mul_eq_zero_iff
+#print axioms MagnetarFormal.EvmVerifier.frob128Poly_add
+#print axioms MagnetarFormal.EvmVerifier.basefold_profileA_grover_pq_128bit_soundness
+#print axioms MagnetarFormal.EvmVerifier.deterministicOuter_preserves_hvzk
+#print axioms MagnetarFormal.EvmVerifier.dataProcessing_fiber_contraction

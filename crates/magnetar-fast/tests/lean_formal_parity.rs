@@ -153,6 +153,33 @@ fn layer1_gf128_rabin_ntt_and_shout_parity_with_lean4() {
     let d = Gf128::new(0xdeadbeefcafebabe_0102030405060708u128);
     let dot3 = Gf128::dot(&[a, c, a + c], &[b, d, b + d]);
     assert_eq!(dot3.raw(), parse_u128(&lean, "DEFERRED_CLMUL_SUM3"));
+
+    // 6. Layer 6 EVM Verifier parity: Yul stride-5 `clmul16`, `mul_x127`, `Gf256` tower, & Profile A params
+    let cl16_rust = Gf128::new(0xbeef) * Gf128::new(0xcafe); // deg <= 30 < 128 => unreduced clmul16!
+    assert_eq!(cl16_rust.raw(), parse_u128(&lean, "EVM_CLMUL16_BEEF_CAFE"));
+    assert_eq!(
+        magnetar_fast::gf256::mul_x127(a).raw(),
+        parse_u128(&lean, "EVM_MULX127_A")
+    );
+    let za = magnetar_fast::gf256::Gf256::new(a, b);
+    let zb = magnetar_fast::gf256::Gf256::new(c, d);
+    let zprod = za * zb;
+    assert_eq!(zprod.lo.raw(), parse_u128(&lean, "EVM_GF256_PROD_LO"));
+    assert_eq!(zprod.hi.raw(), parse_u128(&lean, "EVM_GF256_PROD_HI"));
+    let znorm_a = a * (a + b) + magnetar_fast::gf256::mul_x127(b.square());
+    assert_eq!(znorm_a.raw(), parse_u128(&lean, "EVM_GF256_NORMA"));
+    assert_eq!(
+        magnetar_fast::keccak_pcs::BASEFOLD_LOG_INV_RATE as u64,
+        parse_u64(&lean, "EVM_BASEFOLD_LOG_INV_RATE")
+    );
+    assert_eq!(
+        magnetar_fast::keccak_pcs::BASEFOLD_PROFILE_A_QUERIES as u64,
+        parse_u64(&lean, "EVM_BASEFOLD_QUERIES")
+    );
+    assert_eq!(
+        magnetar_fast::keccak_pcs::BASEFOLD_DEFAULT_POW_BITS as u64,
+        parse_u64(&lean, "EVM_BASEFOLD_POW_BITS")
+    );
 }
 
 #[test]
