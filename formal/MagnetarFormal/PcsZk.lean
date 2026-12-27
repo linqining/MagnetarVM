@@ -1172,4 +1172,183 @@ theorem zkUnivariateSkip_hvzk_and_completeness :
   rw [evalUnivar_xorPoly h v r_uni hlen, gfMul_xor_right,
       BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
 
+/-- Uniform formal derivative `Π_k = Z'_{H_k}(ω_u) = ∏_{i=0}^{k-1} W_i(2^i)` computed in `O(k)` steps
+    by `univariate_skip_vanishing_and_deriv` (`sumcheck.rs`, `magnetar-verifier-guest/src/transcript.rs`). -/
+def univariateSkipDeriv : Nat → Gf128
+  | 0 => 1#128
+  | k + 1 => gfMul (univariateSkipDeriv k) (univariateSkipVanish k (BitVec.ofNat 128 (2 ^ k)))
+
+/-- `Π_k ≠ 0` for every subspace dimension `k < 128`, guaranteeing invertibility in `univariate_skip_row_weights`. -/
+theorem univariateSkipDeriv_nonzero :
+    ∀ (k : Nat), k < 128 → univariateSkipDeriv k ≠ 0#128
+  | 0, _ => by decide
+  | k + 1, hk => by
+    dsimp only [univariateSkipDeriv]
+    intro hz
+    cases (gfMul_eq_zero_iff _ _).mp hz with
+    | inl hderiv => exact univariateSkipDeriv_nonzero k (by omega) hderiv
+    | inr hvan =>
+      rcases (univariateSkipVanish_eq_zero_iff k (by omega) _).mp hvan with ⟨u, hu, heq⟩
+      have hpow_lt : 2 ^ k < 2 ^ 128 := Nat.pow_lt_pow_right (by omega) (by omega)
+      have hu_lt : u < 2 ^ 128 := Nat.lt_trans hu hpow_lt
+      have hnat := congrArg BitVec.toNat heq
+      simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hpow_lt, Nat.mod_eq_of_lt hu_lt] at hnat
+      omega
+
+/-- Exact deflated product `∏_{v < 2^k, v ≠ u} (t ⊕ ω_v)` without the `(t ⊕ ω_u)` root factor. -/
+def domainQuotProd : Nat → Nat → Gf128 → Gf128
+  | 0, _, _ => 1#128
+  | k + 1, u, t =>
+    let b := BitVec.ofNat 128 (2 ^ k)
+    if u < 2 ^ k then
+      gfMul (domainQuotProd k u t) (domainVanishProd k (t ^^^ b))
+    else
+      gfMul (domainVanishProd k t) (domainQuotProd k (u - 2 ^ k) (t ^^^ b))
+
+/-- Factor theorem for `Z_{H_k}(t)`: `Z_{H_k}(t) = (t ⊕ ω_u) * domainQuotProd k u t` for every `u < 2^k`. -/
+theorem univariateSkipVanish_eq_mul_domainQuotProd :
+    ∀ (k u : Nat), k < 128 → u < 2 ^ k → ∀ (t : Gf128),
+      univariateSkipVanish k t = gfMul (t ^^^ BitVec.ofNat 128 u) (domainQuotProd k u t)
+  | 0, u, _, hu, t => by
+    have hu0 : u = 0 := Nat.lt_one_iff.mp hu
+    subst hu0
+    dsimp only [univariateSkipVanish, domainQuotProd]
+    have h0 : BitVec.ofNat 128 0 = 0#128 := rfl
+    rw [h0, BitVec.xor_zero, gfMul_one]
+  | k + 1, u, hk, hu, t => by
+    rw [univariateSkipVanish_eq_domainVanishProd (k + 1) t]
+    dsimp only [domainVanishProd, domainQuotProd]
+    let b := BitVec.ofNat 128 (2 ^ k)
+    by_cases hlt : u < 2 ^ k
+    · simp only [hlt, ite_true]
+      rw [← univariateSkipVanish_eq_domainVanishProd k t,
+          univariateSkipVanish_eq_mul_domainQuotProd k u (by omega) hlt t,
+          gfMul_assoc]
+    · simp only [hlt, ite_false]
+      have hge : 2 ^ k ≤ u := Nat.le_of_not_lt hlt
+      let u0 := u - 2 ^ k
+      have hu0 : u0 < 2 ^ k := by rw [Nat.pow_succ] at hu; omega
+      have hsum : u0 + 2 ^ k = u := Nat.sub_add_cancel hge
+      have hxor_u : (t ^^^ b) ^^^ BitVec.ofNat 128 u0 = t ^^^ BitVec.ofNat 128 u := by
+        have h1 := ofNat_xor_pow2_of_lt (by omega : k < 128) hu0
+        rw [hsum] at h1
+        calc (t ^^^ b) ^^^ BitVec.ofNat 128 u0
+          _ = t ^^^ (BitVec.ofNat 128 u0 ^^^ b) := by
+              rw [BitVec.xor_assoc, BitVec.xor_comm b]
+          _ = t ^^^ BitVec.ofNat 128 u := by
+              rw [← h1, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+      rw [← univariateSkipVanish_eq_domainVanishProd k (t ^^^ b),
+          univariateSkipVanish_eq_mul_domainQuotProd k u0 (by omega) hu0 (t ^^^ b),
+          hxor_u,
+          ← gfMul_assoc (domainVanishProd k t),
+          gfMul_comm (domainVanishProd k t) (t ^^^ BitVec.ofNat 128 u),
+          gfMul_assoc]
+
+/-- **Uniform Subspace Derivative Theorem**:
+    Because `H_k` is an `F_2`-linear subspace, `∏_{v < 2^k, v ≠ u} (ω_u ⊕ ω_v)` equals `Π_k`
+    (`univariateSkipDeriv k`) **independently of `u ∈ H_k`**! -/
+theorem domainQuotProd_at_self_eq_deriv :
+    ∀ (k u : Nat), k < 128 → u < 2 ^ k →
+      domainQuotProd k u (BitVec.ofNat 128 u) = univariateSkipDeriv k
+  | 0, _, _, _ => rfl
+  | k + 1, u, hk, hu => by
+    dsimp only [domainQuotProd, univariateSkipDeriv]
+    let b := BitVec.ofNat 128 (2 ^ k)
+    by_cases hlt : u < 2 ^ k
+    · simp only [hlt, ite_true]
+      have hvu : univariateSkipVanish k (BitVec.ofNat 128 u) = 0#128 :=
+        (univariateSkipVanish_eq_zero_iff k (by omega) _).mpr ⟨u, hlt, rfl⟩
+      rw [domainQuotProd_at_self_eq_deriv k u (by omega) hlt,
+          ← univariateSkipVanish_eq_domainVanishProd k _,
+          univariateSkipVanish_linear, hvu, BitVec.zero_xor]
+    · simp only [hlt, ite_false]
+      have hge : 2 ^ k ≤ u := Nat.le_of_not_lt hlt
+      let u0 := u - 2 ^ k
+      have hu0 : u0 < 2 ^ k := by rw [Nat.pow_succ] at hu; omega
+      have hsum : u0 + 2 ^ k = u := Nat.sub_add_cancel hge
+      have h1 : BitVec.ofNat 128 u ^^^ b = BitVec.ofNat 128 u0 := by
+        rw [← hsum]; exact ofNat_xor_pow2_of_lt (by omega) hu0
+      have h2 : BitVec.ofNat 128 u = BitVec.ofNat 128 u0 ^^^ b := by
+        rw [← h1, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+      have hvu0 : univariateSkipVanish k (BitVec.ofNat 128 u0) = 0#128 :=
+        (univariateSkipVanish_eq_zero_iff k (by omega) _).mpr ⟨u0, hu0, rfl⟩
+      rw [h1, domainQuotProd_at_self_eq_deriv k u0 (by omega) hu0,
+          ← univariateSkipVanish_eq_domainVanishProd k _,
+          h2, univariateSkipVanish_linear, hvu0, BitVec.zero_xor,
+          gfMul_comm]
+
+/-- Barycentric Lagrange basis evaluator `L_{H_k, u}(t)` matching `univariate_skip_lagrange_evals`
+    (`sumcheck.rs`) and `univariate_skip_row_weights` (`magnetar-verifier-guest/src/transcript.rs`). -/
+def univariateSkipLagrange (k u : Nat) (t : Gf128) : Gf128 :=
+  let omega_u := BitVec.ofNat 128 u
+  if t == omega_u then 1#128
+  else gfMul (univariateSkipVanish k t) (gfInv (gfMul (univariateSkipDeriv k) (t ^^^ omega_u)))
+
+/-- **Theorem (Barycentric Subspace Lagrange Equivalence & Kronecker-Delta Soundness)**:
+    1. For EVERY `t ∈ GF(2^128)` (both on and off `H_k`), the closed-form barycentric evaluator
+       `univariateSkipLagrange k u t` equals the true Lagrange basis polynomial
+       `(∏_{v ≠ u} (t ⊕ ω_v)) * Π_k^{-1}`!
+    2. On `H_k`, `univariateSkipLagrange k u ω_v = δ_{u,v}` (`1#128` if `u = v`, `0#128` otherwise)! -/
+theorem univariateSkipLagrange_eq_quot_div_deriv (k u : Nat) (hk : k < 128) (hu : u < 2 ^ k)
+    (t : Gf128) :
+    univariateSkipLagrange k u t =
+      gfMul (domainQuotProd k u t) (gfInv (univariateSkipDeriv k)) := by
+  unfold univariateSkipLagrange
+  let omega_u := BitVec.ofNat 128 u
+  have hpi_nz : univariateSkipDeriv k ≠ 0#128 := univariateSkipDeriv_nonzero k hk
+  by_cases hteq : t = omega_u
+  · subst hteq
+    dsimp only [omega_u]
+    simp only [beq_self_eq_true, ite_true]
+    rw [domainQuotProd_at_self_eq_deriv k u hk hu, gfMul_gfInv _ hpi_nz]
+  · have hbeq : (t == omega_u) = false := beq_false_of_ne hteq
+    simp only [omega_u, hbeq, Bool.false_eq_true, ite_false]
+    have hdiff_nz : t ^^^ omega_u ≠ 0#128 := fun hz => hteq ((xor_eq_zero_iff_eq t omega_u).mp hz)
+    let D := gfMul (univariateSkipDeriv k) (t ^^^ omega_u)
+    have hD_nz : D ≠ 0#128 := fun hz => by
+      cases (gfMul_eq_zero_iff _ _).mp hz with
+      | inl h1 => exact hpi_nz h1
+      | inr h2 => exact hdiff_nz h2
+    have hmulD :
+        gfMul (gfMul (domainQuotProd k u t) (gfInv (univariateSkipDeriv k))) D =
+          univariateSkipVanish k t := by
+      dsimp only [D]
+      calc gfMul (gfMul (domainQuotProd k u t) (gfInv (univariateSkipDeriv k)))
+                 (gfMul (univariateSkipDeriv k) (t ^^^ omega_u))
+        _ = gfMul (domainQuotProd k u t)
+              (gfMul (gfMul (gfInv (univariateSkipDeriv k)) (univariateSkipDeriv k)) (t ^^^ omega_u)) := by
+            rw [gfMul_assoc (domainQuotProd k u t), ← gfMul_assoc (gfInv (univariateSkipDeriv k))]
+        _ = gfMul (domainQuotProd k u t) (t ^^^ omega_u) := by
+            rw [gfInv_gfMul _ hpi_nz, one_gfMul]
+        _ = gfMul (t ^^^ omega_u) (domainQuotProd k u t) := gfMul_comm _ _
+        _ = univariateSkipVanish k t :=
+            (univariateSkipVanish_eq_mul_domainQuotProd k u hk hu t).symm
+    calc gfMul (univariateSkipVanish k t) (gfInv D)
+      _ = gfMul (gfMul (gfMul (domainQuotProd k u t) (gfInv (univariateSkipDeriv k))) D) (gfInv D) := by
+          rw [hmulD]
+      _ = gfMul (domainQuotProd k u t) (gfInv (univariateSkipDeriv k)) := by
+          rw [gfMul_assoc, gfMul_gfInv D hD_nz, gfMul_one]
+
+theorem univariateSkipLagrange_kronecker (k u v : Nat) (hk : k < 128) (hu : u < 2 ^ k) (hv : v < 2 ^ k) :
+    univariateSkipLagrange k u (BitVec.ofNat 128 v) = if u = v then 1#128 else 0#128 := by
+  by_cases huv : u = v
+  · subst huv
+    unfold univariateSkipLagrange
+    simp
+  · simp only [huv, ite_false]
+    have hpow_lt : 2 ^ k < 2 ^ 128 := Nat.pow_lt_pow_right (by omega) hk
+    have hbv_ne : BitVec.ofNat 128 v ≠ BitVec.ofNat 128 u := by
+      intro heq
+      have hnat := congrArg BitVec.toNat heq
+      simp only [BitVec.toNat_ofNat,
+        Nat.mod_eq_of_lt (Nat.lt_trans hv hpow_lt),
+        Nat.mod_eq_of_lt (Nat.lt_trans hu hpow_lt)] at hnat
+      exact huv hnat.symm
+    unfold univariateSkipLagrange
+    have hbeq : (BitVec.ofNat 128 v == BitVec.ofNat 128 u) = false := beq_false_of_ne hbv_ne
+    simp only [hbeq, Bool.false_eq_true, ite_false]
+    have hz : univariateSkipVanish k (BitVec.ofNat 128 v) = 0#128 :=
+      (univariateSkipVanish_eq_zero_iff k hk _).mpr ⟨v, hv, rfl⟩
+    rw [hz, gfMul_zero_left]
+
 end MagnetarFormal.PcsZk

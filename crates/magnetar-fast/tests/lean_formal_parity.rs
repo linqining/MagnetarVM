@@ -30,7 +30,9 @@ use magnetar_fast::rv64i::{
     HintTape, F_RD_SUM, F_RD_XOR, REG_PUB_IO_0,
 };
 use magnetar_fast::sparse_ram::SparseInitialRam;
-use magnetar_fast::sumcheck::RoundPoly;
+use magnetar_fast::sumcheck::{
+    univariate_skip_lagrange_evals, univariate_skip_vanishing_and_deriv, RoundPoly,
+};
 use magnetar_fast::transcript::Transcript;
 use magnetar_fast::zk_sumcheck::{zk_small_dims, Char2MaskPoly};
 use magnetar_spec::{MachineConfig, ProgramImage};
@@ -145,6 +147,12 @@ fn layer1_gf128_rabin_ntt_and_shout_parity_with_lean4() {
         let eq_r_cubed = eq_r * eq_r.square();
         assert_eq!(eq_r_cubed, shout_c1 * eq_rp);
     }
+
+    // 5. Deferred 256-bit unreduced clmul sum parity (`deferredClmulSum_eq_gfMulSum`)
+    let c = Gf128::new(0x13579bdf2468ace0_0eca8642fdb97531u128);
+    let d = Gf128::new(0xdeadbeefcafebabe_0102030405060708u128);
+    let dot3 = Gf128::dot(&[a, c, a + c], &[b, d, b + d]);
+    assert_eq!(dot3.raw(), parse_u128(&lean, "DEFERRED_CLMUL_SUM3"));
 }
 
 #[test]
@@ -298,6 +306,35 @@ fn layer3_ligerito_pq_params_sumcheck_and_zk_mask_parity_with_lean4() {
         hypercube_sum += mask.eval_at(&pt);
     }
     assert_eq!(hypercube_sum, mask.total_sum());
+
+    // 5. Quotient Univariate Skip (`k = 4` & `k = 3`) vanishing, uniform derivative, and Lagrange weights
+    let a = Gf128::new(parse_u128(&lean, "GF_A"));
+    let b = Gf128::new(parse_u128(&lean, "GF_B"));
+    let (z4, pi4) = univariate_skip_vanishing_and_deriv(4, a);
+    assert_eq!(z4.raw(), parse_u128(&lean, "USKIP_Z4_A"));
+    assert_eq!(pi4.raw(), parse_u128(&lean, "USKIP_PI4"));
+    let lag4 = univariate_skip_lagrange_evals(4, a);
+    assert_eq!(lag4.len(), 16);
+    for (u, &lu) in lag4.iter().enumerate() {
+        assert_eq!(
+            lu.raw(),
+            parse_u128(&lean, &format!("USKIP_LAG4_{u}")),
+            "univariate_skip_lagrange_evals(4, a)[{u}] diverged from Lean 4"
+        );
+    }
+
+    let (z3, pi3) = univariate_skip_vanishing_and_deriv(3, b);
+    assert_eq!(z3.raw(), parse_u128(&lean, "USKIP_Z3_B"));
+    assert_eq!(pi3.raw(), parse_u128(&lean, "USKIP_PI3"));
+    let lag3 = univariate_skip_lagrange_evals(3, b);
+    assert_eq!(lag3.len(), 8);
+    for (u, &lu) in lag3.iter().enumerate() {
+        assert_eq!(
+            lu.raw(),
+            parse_u128(&lean, &format!("USKIP_LAG3_{u}")),
+            "univariate_skip_lagrange_evals(3, b)[{u}] diverged from Lean 4"
+        );
+    }
 }
 
 #[test]

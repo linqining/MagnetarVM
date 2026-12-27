@@ -94,3 +94,17 @@ def main : IO Unit := do
   IO.println s!"MULDIV_DIVW_OVF32={divwOverflow32.toNat}"
   IO.println s!"MULDIV_DIV_ZERO={divZero.toNat}"
   IO.println s!"MULDIV_REMW_ZERO={remwZero.toNat}"
+
+  -- Quotient Univariate Skip (`k = 4` for Virtual Spartan `s1`, `k = 3` for `s2`) & Deferred 256-bit clmul
+  let c : Gf128 := 0x13579bdf2468ace0_0eca8642fdb97531#128
+  let d : Gf128 := 0xdeadbeefcafebabe_0102030405060708#128
+  let defSum := deferredClmulSum [(a, b), (c, d), (a ^^^ c, b ^^^ d)]
+  IO.println s!"DEFERRED_CLMUL_SUM3={defSum.toNat}"
+  IO.println s!"USKIP_Z4_A={(univariateSkipVanish 4 a).toNat}"
+  IO.println s!"USKIP_PI4={(univariateSkipDeriv 4).toNat}"
+  for u in [0:16] do
+    IO.println s!"USKIP_LAG4_{u}={(univariateSkipLagrange 4 u a).toNat}"
+  IO.println s!"USKIP_Z3_B={(univariateSkipVanish 3 b).toNat}"
+  IO.println s!"USKIP_PI3={(univariateSkipDeriv 3).toNat}"
+  for u in [0:8] do
+    IO.println s!"USKIP_LAG3_{u}={(univariateSkipLagrange 3 u b).toNat}"

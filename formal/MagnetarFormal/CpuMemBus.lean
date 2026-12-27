@@ -1,6 +1,7 @@
 import MagnetarFormal.Field
 import MagnetarFormal.FieldIrred
 import MagnetarFormal.Ntt
+import MagnetarFormal.RingSwitch
 import MagnetarFormal.Coprocessor
 
 /-!
@@ -46,6 +47,7 @@ namespace MagnetarFormal.CpuMemBus
 open MagnetarFormal.Field
 open MagnetarFormal.FieldIrred
 open MagnetarFormal.Ntt
+open MagnetarFormal.RingSwitch
 open MagnetarFormal.Coprocessor
 
 /-! ## 1. Characteristic-2 Frobenius Cubic One-Hotness (`BinaryShout`, `twist_shout.rs:82-606`) -/
@@ -744,5 +746,113 @@ theorem gkrTreeProd_nonzero_forces_all_leaves_nonzero :
 theorem gkr_zero_root_annihilates_arbitrary_multiset (forged_sender_prod forged_receiver_prod : Gf128) :
     gfMul 0#128 forged_sender_prod = gfMul 0#128 forged_receiver_prod := by
   rw [gfMul_zero_left, gfMul_zero_left]
+
+/-! ## 5. `VirtualSpartan` Feature-Gram Deferral & 2-Round Small-Field / `GF(2)` Quarter-Size Folding
+(`virtual_spartan.rs`, `twist_shout.rs`, `precompile/mod.rs`) -/
+
+/-- Single-pass Feature-Gram matrix entry `G[p][q] = ∑_{j < T} eqW(j) * featA(p, j) * featB(q, j)`
+    (`virtual_spartan.rs`: `58×52` `s2` Feature-Gram matrix `G_2` and `8×8` `s1` correlation matrix `M_1`). -/
+def featureGramEntry (T : Nat) (eqW : Nat → Gf128) (featA featB : Nat → Nat → Gf128) (p q : Nat) : Gf128 :=
+  gfSum T (fun j => gfMul (eqW j) (gfMul (featA p j) (featB q j)))
+
+/-- **Theorem (Single-Pass Feature-Gram Bilinear Deferral Soundness & Completeness, `virtual_spartan.rs`)**:
+    Precomputing the `FA × FB` Feature-Gram matrix `G[p][q]` in a SINGLE scan over all `T` cycles and
+    evaluating the tiny bilinear form `∑_p α_p * (∑_q G[p][q] * β_q)` for each Univariate-Skip evaluation
+    point equals scanning all `T` cycles to evaluate `∑_j eqW(j) * A(j) * B(j)` directly! -/
+theorem featureGram_bilinear_deferral_sound
+    (T FA FB : Nat) (eqW : Nat → Gf128) (featA featB : Nat → Nat → Gf128)
+    (alpha beta : Nat → Gf128) :
+    gfSum T (fun j =>
+      gfMul (eqW j)
+        (gfMul (gfSum FA (fun p => gfMul (alpha p) (featA p j)))
+               (gfSum FB (fun q => gfMul (beta q) (featB q j))))) =
+    gfSum FA (fun p =>
+      gfMul (alpha p)
+        (gfSum FB (fun q => gfMul (featureGramEntry T eqW featA featB p q) (beta q)))) := by
+  have hexpA :
+      gfSum T (fun j =>
+        gfMul (eqW j)
+          (gfMul (gfSum FA (fun p => gfMul (alpha p) (featA p j)))
+                 (gfSum FB (fun q => gfMul (beta q) (featB q j))))) =
+      gfSum T (fun j =>
+        gfSum FA (fun p =>
+          gfMul (alpha p)
+            (gfMul (gfMul (eqW j) (featA p j))
+                   (gfSum FB (fun q => gfMul (beta q) (featB q j)))))) := by
+    apply gfSum_ext
+    intro j _
+    rw [← gfMul_gfSum_left, gfMul_gfSum_right]
+    apply gfSum_ext
+    intro p _
+    rw [← gfMul_assoc (eqW j), ← gfMul_assoc (eqW j) (alpha p) (featA p j),
+        gfMul_comm (eqW j) (alpha p), gfMul_assoc (alpha p) (eqW j) (featA p j),
+        gfMul_assoc (alpha p)]
+  rw [hexpA, gfSum_swap]
+  apply gfSum_ext
+  intro p _
+  rw [← gfMul_gfSum_right]
+  apply congrArg (gfMul (alpha p))
+  have hexpB :
+      gfSum T (fun j =>
+        gfMul (gfMul (eqW j) (featA p j))
+              (gfSum FB (fun q => gfMul (beta q) (featB q j)))) =
+      gfSum T (fun j =>
+        gfSum FB (fun q =>
+          gfMul (gfMul (eqW j) (gfMul (featA p j) (featB q j))) (beta q))) := by
+    apply gfSum_ext
+    intro j _
+    rw [gfMul_gfSum_right]
+    apply gfSum_ext
+    intro q _
+    rw [← gfMul_assoc, gfMul_assoc (eqW j) (featA p j) (beta q),
+        gfMul_comm (featA p j) (beta q), ← gfMul_assoc (eqW j) (beta q) (featA p j),
+        gfMul_comm (eqW j) (beta q), gfMul_assoc (beta q) (eqW j) (featA p j),
+        gfMul_assoc (beta q), gfMul_comm (beta q),
+        gfMul_assoc (eqW j) (featA p j) (featB q j)]
+  rw [hexpB, gfSum_swap]
+  apply gfSum_ext
+  intro q _
+  rw [gfMul_gfSum_left]
+  rfl
+
+/-- Single-round LSB multilinear folding step `v_0 ⊕ r * (v_0 ⊕ v_1)` (`field.rs:fold_lsb_in_place`). -/
+@[inline] def foldLsbStep (v0 v1 r : Gf128) : Gf128 :=
+  v0 ^^^ gfMul r (v0 ^^^ v1)
+
+/-- Small-field 2-digit lookup table `pair_lut[(d0, d1)]` (`twist_shout.rs`: 256-entry `u8` pair LUT). -/
+@[inline] def smallFieldPairLut {α : Type} (valOf : α → Gf128) (r0 : Gf128) (d0 d1 : α) : Gf128 :=
+  foldLsbStep (valOf d0) (valOf d1) r0
+
+/-- Zero-`pmull` 4-entry `GF(2)` Boolean pair lookup table (`precompile/mod.rs`, `virtual_spartan.rs`). -/
+def boolPairLut (r0 : Gf128) (b0 b1 : Bool) : Gf128 :=
+  match b0, b1 with
+  | false, false => 0#128
+  | false, true  => r0
+  | true,  false => 1#128 ^^^ r0
+  | true,  true  => 1#128
+
+/-- **Theorem (Zero-`pmull` Boolean Pair-LUT & 2-Round Quarter-Size `T/4` Deferred Materialization)**:
+    1. The zero-multiplication 4-entry Boolean table `boolPairLut r0 b0 b1` equals
+       `foldLsbStep (bitToGf b0) (bitToGf b1) r0` for all `b0, b1 ∈ {false, true}`!
+    2. Materializing directly into a quarter-size (`T/4`) `Gf128` buffer after 2 small-field rounds via
+       `smallFieldPairLut` (`twist_shout.rs`) or `boolPairLut` (`precompile/mod.rs`) is bit-for-bit
+       identical to materializing at full length `T` and folding twice with `r0` then `r1`! -/
+theorem boolPairLut_eq_smallFieldPairLut (r0 : Gf128) (b0 b1 : Bool) :
+    boolPairLut r0 b0 b1 = smallFieldPairLut bitToGf r0 b0 b1 := by
+  cases b0 <;> cases b1 <;>
+    simp [boolPairLut, smallFieldPairLut, foldLsbStep, bitToGf,
+      gfMul_zero_right, gfMul_one, BitVec.xor_self]
+
+theorem quarterFold2Round_sound {α : Type} (valOf : α → Gf128) (r0 r1 : Gf128) (d0 d1 d2 d3 : α) :
+    foldLsbStep (smallFieldPairLut valOf r0 d0 d1) (smallFieldPairLut valOf r0 d2 d3) r1 =
+      foldLsbStep (foldLsbStep (valOf d0) (valOf d1) r0) (foldLsbStep (valOf d2) (valOf d3) r0) r1 ∧
+    ∀ b0 b1 b2 b3 : Bool,
+      foldLsbStep (boolPairLut r0 b0 b1) (boolPairLut r0 b2 b3) r1 =
+        foldLsbStep (foldLsbStep (bitToGf b0) (bitToGf b1) r0)
+                    (foldLsbStep (bitToGf b2) (bitToGf b3) r0) r1 := by
+  refine ⟨rfl, ?_⟩
+  intro b0 b1 b2 b3
+  rw [boolPairLut_eq_smallFieldPairLut, boolPairLut_eq_smallFieldPairLut]
+  rfl
 
 end MagnetarFormal.CpuMemBus

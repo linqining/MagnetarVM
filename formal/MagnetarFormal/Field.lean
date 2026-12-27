@@ -902,6 +902,63 @@ theorem mulKaratsubaNeon_eq_gfMul (a b : Gf128) :
     cases (iterMulX 64 (gfMul (a1.setWidth 128) (b0.setWidth 128))).getLsbD i <;>
     cases (iterMulX 128 (gfMul (a1.setWidth 128) (b1.setWidth 128))).getLsbD i <;> rfl
 
+/-- Unreduced 128×128 -> 256-bit Karatsuba carryless product `(lo, hi)` (`field.rs:clmul_u128_unreduced`). -/
+def clmul128Unreduced (a b : Gf128) : Gf128 × Gf128 :=
+  let a0 : BitVec 64 := a.setWidth 64
+  let a1 : BitVec 64 := (a >>> 64).setWidth 64
+  let b0 : BitVec 64 := b.setWidth 64
+  let b1 : BitVec 64 := (b >>> 64).setWidth 64
+  let z0 : Gf128 := clmul64 a0 b0
+  let z2 : Gf128 := clmul64 a1 b1
+  let z1 : Gf128 := clmul64 (a0 ^^^ a1) (b0 ^^^ b1) ^^^ z0 ^^^ z2
+  (z0 ^^^ (z1 <<< 64), z2 ^^^ ((z1 >>> 64).setWidth 64).setWidth 128)
+
+theorem reduceNeon_clmul128Unreduced (a b : Gf128) :
+    reduceNeon (clmul128Unreduced a b).1 (clmul128Unreduced a b).2 = gfMul a b :=
+  mulKaratsubaNeon_eq_gfMul a b
+
+theorem reduceNeon_zero : reduceNeon 0#128 0#128 = 0#128 := by
+  rw [reduceNeon_eq, gfMul_zero_left, BitVec.xor_zero]
+
+/-- **`F_2`-Linearity of 256 -> 128 Hardware Reduction (`field.rs:reduce_gf128_256`)**:
+    Accumulating unreduced 256-bit carryless products via 128-bit XOR before reducing produces the
+    exact same result as reducing each product individually! -/
+theorem reduceNeon_xor (lo1 hi1 lo2 hi2 : Gf128) :
+    reduceNeon (lo1 ^^^ lo2) (hi1 ^^^ hi2) = reduceNeon lo1 hi1 ^^^ reduceNeon lo2 hi2 := by
+  rw [reduceNeon_eq, reduceNeon_eq, reduceNeon_eq, gfMul_xor_left]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i _
+  simp only [BitVec.getLsbD_xor]
+  cases lo1.getLsbD i <;> cases lo2.getLsbD i <;>
+    cases (gfMul hi1 polyMod).getLsbD i <;> cases (gfMul hi2 polyMod).getLsbD i <;> rfl
+
+/-- Unreduced 256-bit accumulator loop used by `dual_r1cs_gruen_range`, `VirtualSpartan`, and
+    `Precompile` Dual-R1CS (`field.rs`, `virtual_spartan.rs`, `precompile/mod.rs`). -/
+def deferredClmulAcc : List (Gf128 × Gf128) → Gf128 × Gf128
+  | [] => (0#128, 0#128)
+  | (a, b) :: rest =>
+    let u := clmul128Unreduced a b
+    let acc := deferredClmulAcc rest
+    (u.1 ^^^ acc.1, u.2 ^^^ acc.2)
+
+def deferredClmulSum (pairs : List (Gf128 × Gf128)) : Gf128 :=
+  let s := deferredClmulAcc pairs
+  reduceNeon s.1 s.2
+
+/-- **Theorem (Deferred 256-Bit Carryless Accumulation Soundness & Completeness)**:
+    XOR-accumulating arbitrarily many unreduced 256-bit Karatsuba products `(lo_i, hi_i)` and
+    applying `reduceNeon` (`reduce_gf128_256`) ONCE at the end equals `∑_i gfMul a_i b_i` bit-for-bit! -/
+theorem deferredClmulSum_eq_gfMulSum :
+    ∀ (pairs : List (Gf128 × Gf128)),
+      deferredClmulSum pairs = pairs.foldr (fun p acc => gfMul p.1 p.2 ^^^ acc) 0#128
+  | [] => reduceNeon_zero
+  | (a, b) :: rest => by
+    unfold deferredClmulSum
+    dsimp only [deferredClmulAcc, List.foldr]
+    rw [reduceNeon_xor, reduceNeon_clmul128Unreduced a b]
+    rw [← deferredClmulSum_eq_gfMulSum rest]
+    rfl
+
 /-- Exact model of `FixedGf128::new` + `mul_fixed_neon_vec` (`field.rs:607-702`). -/
 def mulFixedNeon (a b : Gf128) : Gf128 :=
   let b0 : BitVec 64 := b.setWidth 64

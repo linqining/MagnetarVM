@@ -18,6 +18,7 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 -- Layer 1: Binary Extension Field GF(2^128), Irreducibility, Additive NTT, & Ring-Switching
 #print axioms MagnetarFormal.Field.mulKaratsubaNeon_eq_gfMul
 #print axioms MagnetarFormal.Field.mulFixedNeon_eq_gfMul
+#print axioms MagnetarFormal.Field.deferredClmulSum_eq_gfMulSum
 #print axioms MagnetarFormal.Field.rabinY64_is_unit
 #print axioms MagnetarFormal.FieldIrred.polyP_isIrred
 #print axioms MagnetarFormal.FieldIrred.gfMul_gfInv
@@ -25,6 +26,7 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.Ntt.packBits128_inj
 #print axioms MagnetarFormal.Ntt.nttButterfly_left_inv
 #print axioms MagnetarFormal.RingSwitch.ringSwitch_hypercube_sum_identity
+#print axioms MagnetarFormal.RingSwitch.rsCompositeLaneLut_sound
 
 -- Layer 2: Coprocessor Dual-R1CS & RV64M MulDiv
 #print axioms MagnetarFormal.Coprocessor.s1Row_iff_gf128_r1cs
@@ -45,6 +47,8 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.PcsZk.univariateSkipVanish_eq_zero_iff
 #print axioms MagnetarFormal.PcsZk.univariateSkipQuotient_zero_on_domain
 #print axioms MagnetarFormal.PcsZk.zkUnivariateSkip_hvzk_and_completeness
+#print axioms MagnetarFormal.PcsZk.univariateSkipLagrange_eq_quot_div_deriv
+#print axioms MagnetarFormal.PcsZk.univariateSkipLagrange_kronecker
 #print axioms MagnetarFormal.PcsZk.ligerito_classical_142bit_soundness
 #print axioms MagnetarFormal.PcsZk.ligerito_grover_pq_128bit_soundness
 #print axioms MagnetarFormal.PcsZk.char2MaskPoly_total_sum
@@ -60,6 +64,8 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.CpuMemBus.unvalidated_rom_x0_mutation_and_flag_cancellation
 #print axioms MagnetarFormal.CpuMemBus.sys_hint_len_unconstrained_forgery
 #print axioms MagnetarFormal.CpuMemBus.gkrTreeProd_nonzero_forces_all_leaves_nonzero
+#print axioms MagnetarFormal.CpuMemBus.featureGram_bilinear_deferral_sound
+#print axioms MagnetarFormal.CpuMemBus.quarterFold2Round_sound
 
 -- Layer 5: CommittedZkProof Subcube Privacy, MemCont Causal Chain, & Continuation Forgery vs Fix
 #print axioms MagnetarFormal.Continuation.committedZk_deltaLink_privacy_and_binding

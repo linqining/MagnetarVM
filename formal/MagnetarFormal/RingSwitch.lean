@@ -256,4 +256,61 @@ theorem ringSwitch_hypercube_sum_identity (W : Nat) (P alpha lam w : Nat → Gf1
   intro j _
   rw [transposePartials_rsPartial_eq, gfMul_gfSum_left]
 
+/-! ## 4. Quarter-Size `F_2`-Linear Composite `ByteBitLut` Ring Switching (`mosaic.rs:rs_lane_basis_weights`) -/
+
+/-- `F_2`-basis expansion of `L_λ(f * e)` in terms of the 128 basis images `L_λ(f * X^j)`. -/
+theorem frobLinearMap_mul_eq_bit_weighted (lam : Nat → Gf128) (f e : Gf128) :
+    frobLinearMap lam (gfMul f e) =
+      gfSum 128 (fun j => if e.getLsbD j then frobLinearMap lam (gfMul f (iterMulX j 1#128)) else 0#128) := by
+  have hlin := frobLinearMap_isF2Linear lam
+  have haux : ∀ n ≤ 128,
+      frobLinearMap lam (gfMul f (packBitsAux (fun j => e.getLsbD j) n)) =
+      gfSum n (fun j => if e.getLsbD j then frobLinearMap lam (gfMul f (iterMulX j 1#128)) else 0#128) := by
+    intro n hn
+    induction n with
+    | zero => simp [packBitsAux, gfMul_zero_right, hlin.map_zero]
+    | succ k ih =>
+      have hk : k < 128 := Nat.lt_of_succ_le hn
+      simp only [packBitsAux, gfSum_succ]
+      by_cases hek : e.getLsbD k = true
+      · simp only [hek, ite_true]
+        rw [gfMul_xor_right, hlin.map_xor, ih (Nat.le_of_lt hk)]
+      · have hef : e.getLsbD k = false := Bool.eq_false_iff.mpr hek
+        simp only [hef, Bool.false_eq_true, ite_false, BitVec.xor_zero]
+        exact ih (Nat.le_of_lt hk)
+  have h128 := haux 128 (by omega)
+  rw [show packBitsAux (fun j => e.getLsbD j) 128 = packBits128 (fun j => e.getLsbD j) from rfl,
+      packBits128_of_getLsbD e] at h128
+  exact h128
+
+/-- Composite 128-bit `F_2`-basis weights for folding two Ring-Switching lanes `(f0, f1)` with outer
+    sumcheck challenge `r0` (`mosaic.rs:rs_lane_basis_weights`).
+    Note that `r0` scales `L_λ((f0 ⊕ f1) * X^j)` *outside* `L_λ` (preserving `F_2`-linearity in `e`). -/
+def rsCompositeBasisWeight (lam : Nat → Gf128) (f0 f1 r0 : Gf128) (j : Nat) : Gf128 :=
+  let xj := iterMulX j 1#128
+  frobLinearMap lam (gfMul f0 xj) ^^^ gfMul r0 (frobLinearMap lam (gfMul (f0 ^^^ f1) xj))
+
+/-- **Theorem (Quarter-Size Composite `ByteBitLut` Ring-Switching Fold Soundness, `mosaic.rs`)**:
+    Evaluating the single `F_2`-linear composite lookup table `rsCompositeBasisWeight lam f0 f1 r0`
+    on any high-point weight `e : Gf128` equals folding the two lane projections
+    `T_0(e) = L_λ(f_0 * e)` and `T_1(e) = L_λ(f_1 * e)` by `r_0` (`T_0(e) ⊕ r_0 * (T_0(e) ⊕ T_1(e))`)! -/
+theorem rsCompositeLaneLut_sound (lam : Nat → Gf128) (f0 f1 r0 e : Gf128) :
+    gfSum 128 (fun j => if e.getLsbD j then rsCompositeBasisWeight lam f0 f1 r0 j else 0#128) =
+      frobLinearMap lam (gfMul f0 e) ^^^
+        gfMul r0 (frobLinearMap lam (gfMul f0 e) ^^^ frobLinearMap lam (gfMul f1 e)) := by
+  have hsplit :
+      gfSum 128 (fun j => if e.getLsbD j then rsCompositeBasisWeight lam f0 f1 r0 j else 0#128) =
+      gfSum 128 (fun j =>
+        (if e.getLsbD j then frobLinearMap lam (gfMul f0 (iterMulX j 1#128)) else 0#128) ^^^
+        gfMul r0 (if e.getLsbD j then frobLinearMap lam (gfMul (f0 ^^^ f1) (iterMulX j 1#128)) else 0#128)) := by
+    apply gfSum_ext
+    intro j _
+    cases e.getLsbD j
+    · simp [gfMul_zero_right]
+    · simp [rsCompositeBasisWeight]
+  rw [hsplit, gfSum_xor, ← gfMul_gfSum_right,
+      ← frobLinearMap_mul_eq_bit_weighted lam f0 e,
+      ← frobLinearMap_mul_eq_bit_weighted lam (f0 ^^^ f1) e,
+      gfMul_xor_left, (frobLinearMap_isF2Linear lam).map_xor]
+
 end MagnetarFormal.RingSwitch
