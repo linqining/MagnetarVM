@@ -99,7 +99,7 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.Ccs.ccs_deg_d_schwartz_zippel
 #print axioms MagnetarFormal.Ccs.alpha_batch_at_most_one_root
 
--- Layer 8: Bare-Metal REVM 64-Bit Memory Ops, Hinted 0x01 ECRECOVER, & Stateless L1 Sparse MPT
+-- Layer 8: Bare-Metal REVM 64-Bit Memory Ops, Hinted 0x01 ECRECOVER, Stateless L1 RLP/Bloom/MPT, & 128M RV64 Recursion
 #print axioms MagnetarFormal.RevmStateless.shiftStitch64_byte_exact
 #print axioms MagnetarFormal.RevmStateless.shiftStitch_word1_in_bounds
 #print axioms MagnetarFormal.RevmStateless.shiftStitch_unroll4_word4_in_bounds
@@ -111,3 +111,24 @@ with **zero `sorryAx`**, **zero `Lean.ofReduceBool` (`native_decide`)**, and **z
 #print axioms MagnetarFormal.RevmStateless.sparseMpt_hashStub_root_eq_full
 #print axioms MagnetarFormal.RevmStateless.emptyDb_silent_zero_forgery
 #print axioms MagnetarFormal.RevmStateless.verifiedWitnessDb_sound
+#print axioms MagnetarFormal.RevmStateless.beBytesToNat_natToBeBytes_roundtrip
+#print axioms MagnetarFormal.RevmStateless.natToBeBytes_beBytesToNat_canonical
+#print axioms MagnetarFormal.RevmStateless.rlpDecodeBytesStream_append_roundtrip
+#print axioms MagnetarFormal.RevmStateless.rlpEncodeBytes_rlpDecodeBytes_canonical
+#print axioms MagnetarFormal.RevmStateless.rlpDecodeU64Stream_append_roundtrip
+#print axioms MagnetarFormal.RevmStateless.rlpEncodeU64_injective
+#print axioms MagnetarFormal.RevmStateless.eip2_lowS_unique_of_malleability_pair
+#print axioms MagnetarFormal.RevmStateless.ecrecover_recid_unique_affine_coords
+#print axioms MagnetarFormal.RevmStateless.bloomBitCoord_in_bounds_and_bijective
+#print axioms MagnetarFormal.RevmStateless.blockBloomUnion_bit_iff
+#print axioms MagnetarFormal.RevmStateless.collapseExt_preserves_get
+#print axioms MagnetarFormal.RevmStateless.collapseBranch_preserves_get
+#print axioms MagnetarFormal.RevmStateless.mptGet_mptInsert_exact
+#print axioms MagnetarFormal.RevmStateless.mptGet_mptDelete_exact
+#print axioms MagnetarFormal.RevmStateless.eip161_postState_clears_iff_empty
+#print axioms MagnetarFormal.RevmStateless.statelessL1_end_to_end_consensus_soundness
+#print axioms MagnetarFormal.RevmStateless.zkTelescopingGpRing_telescopes_exact
+#print axioms MagnetarFormal.RevmStateless.zkTelescopingGp_hvzk_bijection
+#print axioms MagnetarFormal.RevmStateless.eqBoolVec_dyadic_prefix_sum_collapse
+#print axioms MagnetarFormal.RevmStateless.keccak_c_const_dyadic_collapse
+#print axioms MagnetarFormal.RevmStateless.u256WireId_pack_unpack_and_fanin_bound

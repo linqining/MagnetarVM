@@ -12,6 +12,13 @@
 //! - Zero-spill templated Gruen split-eq degree-3 R1CS sum-checks
 
 use crate::field::Gf128;
+#[cfg(feature = "cuda")]
+use crate::gf256::Gf256;
+#[cfg(feature = "cuda")]
+use crate::keccak_pcs::{
+    dedup_parent_queries, FoldedLayerOpening, KeccakPrunedProof, BASEFOLD_COSET_SIZE,
+    BASEFOLD_LOG_COSET,
+};
 use crate::merkle::MerkleTree;
 #[cfg(feature = "cuda")]
 use crate::merkle::{Hash, PrunedMerkleProof};
@@ -26,7 +33,42 @@ mod cuda_impl {
     use std::ptr;
     use std::sync::{Mutex, OnceLock};
 
-    const PTX_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/magnetar_kernels.ptx"));
+    #[repr(align(16))]
+    struct AlignedFatbin<const N: usize>([u8; N]);
+
+    const FATBIN_LEN: usize =
+        include_bytes!(concat!(env!("OUT_DIR"), "/magnetar_kernels.fatbin")).len();
+    static FATBIN_IMAGE: AlignedFatbin<FATBIN_LEN> = AlignedFatbin(*include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/magnetar_kernels.fatbin"
+    )));
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct RawGf128([u64; 2]);
+
+    impl RawGf128 {
+        #[inline]
+        fn from_gf128(v: Gf128) -> Self {
+            Self([v.0 as u64, (v.0 >> 64) as u64])
+        }
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct RawGf256([u64; 4]);
+
+    impl RawGf256 {
+        #[inline]
+        fn from_gf256(v: Gf256) -> Self {
+            Self([
+                v.lo.0 as u64,
+                (v.lo.0 >> 64) as u64,
+                v.hi.0 as u64,
+                (v.hi.0 >> 64) as u64,
+            ])
+        }
+    }
 
     type CUresult = i32;
     type CUdevice = i32;
@@ -178,6 +220,7 @@ mod cuda_impl {
         ) -> CUresult,
         cuMemAlloc_v2: unsafe extern "system" fn(*mut CUdeviceptr, usize) -> CUresult,
         cuMemFree_v2: unsafe extern "system" fn(CUdeviceptr) -> CUresult,
+        cuMemsetD8_v2: unsafe extern "system" fn(CUdeviceptr, u8, usize) -> CUresult,
         cuMemcpyHtoD_v2: unsafe extern "system" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
         cuMemcpyDtoH_v2: unsafe extern "system" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
         cuMemAllocHost_v2: Option<unsafe extern "system" fn(*mut *mut c_void, usize) -> CUresult>,
@@ -245,6 +288,41 @@ mod cuda_impl {
         fn_gf128_mul_batch: CUfunction,
         fn_gather_rows: CUfunction,
         fn_gather_hashes: CUfunction,
+        // Group 8 & 9: Keccak-256 & DualBaseFold
+        c_subspace_sk: CUdeviceptr,
+        c_subspace_inv_sk: CUdeviceptr,
+        subspace_uploaded: bool,
+        fn_keccak_pow_grind: CUfunction,
+        fn_keccak_cosets_gf128: CUfunction,
+        fn_keccak_cosets_gf256: CUfunction,
+        fn_keccak_nodes: CUfunction,
+        fn_replicate_1d_cosets: CUfunction,
+        fn_basefold_fold_l0: CUfunction,
+        fn_basefold_fold_gf256: CUfunction,
+        fn_gather_cosets_gf128: CUfunction,
+        // Group 10: Streaming GpuCommit, Ligerito fold & MosaicPCS
+        fn_gather_group_rows: CUfunction,
+        fn_ligerito_fold_rows: CUfunction,
+        fn_ligerito_fold_cols: CUfunction,
+        fn_axpy_offset: CUfunction,
+        fn_mosaic_p1b_r7: CUfunction,
+        fn_mosaic_p1b_r8: CUfunction,
+        fn_mosaic_p1b_build_q: CUfunction,
+        fn_mosaic_rs_partials: CUfunction,
+        fn_mosaic_rs_r0: CUfunction,
+        fn_mosaic_rs_r1: CUfunction,
+        fn_mosaic_rs_fold: CUfunction,
+        // Group 11: GKR Bus / BusLeaf, Coprocessor S1 & BinaryShout
+        fn_gkr_tree_mul: CUfunction,
+        fn_eq_prod2_noq1: CUfunction,
+        fn_eq_prod2_q1: CUfunction,
+        fn_coproc_s1_bm_noq1: CUfunction,
+        fn_coproc_s1_bm_q1: CUfunction,
+        fn_coproc_s1_mat_fold: CUfunction,
+        fn_coproc_s1_fold_noq1: CUfunction,
+        fn_coproc_s1_fold_q1: CUfunction,
+        fn_shout_hist_xor: CUfunction,
+        live_commit_bytes: usize,
         cached_basis_sig: Option<(usize, usize)>,
         // Persistent scratch buffers & recycled resident-commit pool to eliminate WDDM cuMemAlloc churn.
         ws_poly: (CUdeviceptr, usize),
@@ -608,6 +686,7 @@ mod cuda_impl {
                     cuModuleGetGlobal_v2: load_sym(lib, "cuModuleGetGlobal_v2")?,
                     cuMemAlloc_v2: load_sym(lib, "cuMemAlloc_v2")?,
                     cuMemFree_v2: load_sym(lib, "cuMemFree_v2")?,
+                    cuMemsetD8_v2: load_sym(lib, "cuMemsetD8_v2")?,
                     cuMemcpyHtoD_v2: load_sym(lib, "cuMemcpyHtoD_v2")?,
                     cuMemcpyDtoH_v2: load_sym(lib, "cuMemcpyDtoH_v2")?,
                     cuMemAllocHost_v2: load_sym(lib, "cuMemAllocHost_v2"),
@@ -647,9 +726,9 @@ mod cuda_impl {
                     return None;
                 }
 
-                let ptx_c = CString::new(PTX_SOURCE).ok()?;
                 let mut module: CUmodule = ptr::null_mut();
-                let rc = (api.cuModuleLoadData)(&mut module, ptx_c.as_ptr() as *const c_void);
+                let rc =
+                    (api.cuModuleLoadData)(&mut module, FATBIN_IMAGE.0.as_ptr() as *const c_void);
                 if rc != CUDA_SUCCESS {
                     eprintln!("magnetar-fast cuda: cuModuleLoadData failed with code {rc}");
                     return None;
@@ -708,6 +787,38 @@ mod cuda_impl {
                     fn_gf128_mul_batch: get_fn("gf128_mul_batch_kernel")?,
                     fn_gather_rows: get_fn("gather_rows_kernel")?,
                     fn_gather_hashes: get_fn("gather_hashes_kernel")?,
+                    c_subspace_sk: get_global("c_subspace_sk")?,
+                    c_subspace_inv_sk: get_global("c_subspace_inv_sk")?,
+                    subspace_uploaded: false,
+                    fn_keccak_pow_grind: get_fn("keccak256_pow_grind_kernel")?,
+                    fn_keccak_cosets_gf128: get_fn("keccak256_cosets_gf128_kernel")?,
+                    fn_keccak_cosets_gf256: get_fn("keccak256_cosets_gf256_kernel")?,
+                    fn_keccak_nodes: get_fn("keccak256_nodes_level_kernel")?,
+                    fn_replicate_1d_cosets: get_fn("replicate_1d_cosets_kernel")?,
+                    fn_basefold_fold_l0: get_fn("basefold_fold_layer0_kernel")?,
+                    fn_basefold_fold_gf256: get_fn("basefold_fold_layer_gf256_kernel")?,
+                    fn_gather_cosets_gf128: get_fn("gather_cosets_gf128_kernel")?,
+                    fn_gather_group_rows: get_fn("gather_group_rows_kernel")?,
+                    fn_ligerito_fold_rows: get_fn("ligerito_fold_rows_kernel")?,
+                    fn_ligerito_fold_cols: get_fn("ligerito_fold_cols_kernel")?,
+                    fn_axpy_offset: get_fn("axpy_offset_kernel")?,
+                    fn_mosaic_p1b_r7: get_fn("mosaic_p1b_round7_kernel")?,
+                    fn_mosaic_p1b_r8: get_fn("mosaic_p1b_round8_kernel")?,
+                    fn_mosaic_p1b_build_q: get_fn("mosaic_p1b_build_quarter_kernel")?,
+                    fn_mosaic_rs_partials: get_fn("mosaic_rs_partials_quad_kernel")?,
+                    fn_mosaic_rs_r0: get_fn("mosaic_rs_round0_quad_kernel")?,
+                    fn_mosaic_rs_r1: get_fn("mosaic_rs_round1_quad_kernel")?,
+                    fn_mosaic_rs_fold: get_fn("mosaic_rs_fold_quad_kernel")?,
+                    fn_gkr_tree_mul: get_fn("gkr_tree_layer_mul_kernel")?,
+                    fn_eq_prod2_noq1: get_fn("eq_prod2_gruen_reduce_noq1_kernel")?,
+                    fn_eq_prod2_q1: get_fn("eq_prod2_gruen_reduce_q1_kernel")?,
+                    fn_coproc_s1_bm_noq1: get_fn("coproc_s1_bitmask_round_noq1_kernel")?,
+                    fn_coproc_s1_bm_q1: get_fn("coproc_s1_bitmask_round_q1_kernel")?,
+                    fn_coproc_s1_mat_fold: get_fn("coproc_s1_materialize_fold_kernel")?,
+                    fn_coproc_s1_fold_noq1: get_fn("coproc_s1_folded_round_noq1_kernel")?,
+                    fn_coproc_s1_fold_q1: get_fn("coproc_s1_folded_round_q1_kernel")?,
+                    fn_shout_hist_xor: get_fn("shout_histogram_xor_kernel")?,
+                    live_commit_bytes: 0,
                     cached_basis_sig: None,
                     ws_poly: (0, 0),
                     ws_group_cols: (0, 0),
@@ -1044,15 +1155,286 @@ mod cuda_impl {
         }
     }
 
-    /// Resident GPU commitment holding the encoded codeword (`d_cols`) and full
-    /// binary Merkle tree (`d_nodes`) in VRAM across `commit` -> `open`.
-    /// Recycles its VRAM buffers into `DeviceState::commit_pool` on `Drop` to
-    /// eliminate WDDM `cuMemAlloc` / `cuMemFree` latency across proofs!
+    unsafe fn upload_subspace_twiddles(st: &mut DeviceState) -> bool {
+        if st.subspace_uploaded {
+            return true;
+        }
+        let tw = crate::keccak_pcs::universal_subspace_twiddles();
+        let bytes = 28 * std::mem::size_of::<Gf128>();
+        if (st.api.cuMemcpyHtoD_v2)(st.c_subspace_sk, tw.sk_vk.as_ptr() as *const c_void, bytes)
+            != CUDA_SUCCESS
+        {
+            return false;
+        }
+        if (st.api.cuMemcpyHtoD_v2)(
+            st.c_subspace_inv_sk,
+            tw.inv_sk_vk.as_ptr() as *const c_void,
+            bytes,
+        ) != CUDA_SUCCESS
+        {
+            return false;
+        }
+        st.subspace_uploaded = true;
+        true
+    }
+
+    unsafe fn launch_keccak_merkle_internal_nodes(
+        st: &DeviceState,
+        d_nodes: CUdeviceptr,
+        num_leaves: u32,
+    ) -> bool {
+        let mut level_size = num_leaves >> 1;
+        let block_dim = 256u32;
+        while level_size >= 1 {
+            let parents_ptr = d_nodes + (level_size as u64) * 32;
+            let children_ptr = d_nodes + (level_size as u64) * 64;
+            let grid = (level_size + block_dim - 1) / block_dim;
+            let mut p_arg = parents_ptr;
+            let mut c_arg = children_ptr;
+            let mut l_arg = level_size;
+            let mut params: [*mut c_void; 3] = [
+                &mut p_arg as *mut _ as *mut c_void,
+                &mut c_arg as *mut _ as *mut c_void,
+                &mut l_arg as *mut _ as *mut c_void,
+            ];
+            if (st.api.cuLaunchKernel)(
+                st.fn_keccak_nodes,
+                grid,
+                1,
+                1,
+                block_dim,
+                1,
+                1,
+                0,
+                ptr::null_mut(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ) != CUDA_SUCCESS
+            {
+                return false;
+            }
+            level_size >>= 1;
+        }
+        true
+    }
+
+    fn gather_pruned_siblings_from_nodes(
+        d_nodes: CUdeviceptr,
+        num_leaves: usize,
+        log_leaves: usize,
+        queries: &[usize],
+    ) -> Vec<[u8; 32]> {
+        if queries.is_empty() || num_leaves <= 1 {
+            return Vec::new();
+        }
+        assert!(
+            queries.windows(2).all(|w| w[0] < w[1]),
+            "gather_pruned_siblings_from_nodes: queries must be strictly sorted"
+        );
+        assert!(
+            *queries.last().unwrap() < num_leaves,
+            "gather_pruned_siblings_from_nodes: query {} out of bounds (num_leaves = {})",
+            *queries.last().unwrap(),
+            num_leaves
+        );
+
+        let mut sibling_indices: Vec<u32> = Vec::new();
+        let mut current: Vec<usize> = queries.iter().map(|&q| q + num_leaves).collect();
+        let mut next = Vec::with_capacity(current.len());
+
+        for _level in 0..log_leaves {
+            next.clear();
+            let mut i = 0;
+            while i < current.len() {
+                let idx = current[i];
+                let sibling = idx ^ 1;
+                if i + 1 < current.len() && current[i + 1] == sibling {
+                    i += 2;
+                } else {
+                    sibling_indices.push(sibling as u32);
+                    i += 1;
+                }
+                next.push(idx >> 1);
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+
+        let count = sibling_indices.len();
+        let mut siblings = vec![[0u8; 32]; count];
+        if count == 0 {
+            return siblings;
+        }
+        let engine = ENGINE
+            .get()
+            .and_then(|o| o.as_ref())
+            .expect("gather_pruned_siblings_from_nodes: CUDA engine unavailable");
+        let mut st = engine
+            .state
+            .lock()
+            .expect("gather_pruned_siblings_from_nodes: CUDA state mutex poisoned");
+        unsafe {
+            assert!(
+                ensure_ctx(&st),
+                "gather_pruned_siblings_from_nodes: cuCtxSetCurrent failed"
+            );
+            let idx_bytes = (count * 4).div_ceil(32) * 32;
+            let out_bytes = count * 32;
+            let ws_base = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, idx_bytes + out_bytes)
+                    .expect("gather_pruned_siblings_from_nodes: workspace alloc failed")
+            };
+            let d_idx_ptr = ws_base;
+            let d_out_ptr = ws_base + idx_bytes as u64;
+            assert!(
+                (st.api.cuMemcpyHtoD_v2)(
+                    d_idx_ptr,
+                    sibling_indices.as_ptr() as *const c_void,
+                    count * 4
+                ) == CUDA_SUCCESS,
+                "gather_pruned_siblings_from_nodes: failed to upload sibling indices"
+            );
+            let block_dim = 256u32;
+            let grid = ((count as u32) + block_dim - 1) / block_dim;
+            let mut pn = d_nodes;
+            let mut pi = d_idx_ptr;
+            let mut po = d_out_ptr;
+            let mut cnt = count as u32;
+            let mut params: [*mut c_void; 4] = [
+                &mut pn as *mut _ as *mut c_void,
+                &mut pi as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void,
+                &mut cnt as *mut _ as *mut c_void,
+            ];
+            let launch = (st.api.cuLaunchKernel)(
+                st.fn_gather_hashes,
+                grid,
+                1,
+                1,
+                block_dim,
+                1,
+                1,
+                0,
+                ptr::null_mut(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            );
+            assert!(
+                launch == CUDA_SUCCESS,
+                "gather_pruned_siblings_from_nodes: cuLaunchKernel failed ({launch})"
+            );
+            assert!(
+                (st.api.cuMemcpyDtoH_v2)(
+                    siblings.as_mut_ptr() as *mut c_void,
+                    d_out_ptr,
+                    out_bytes
+                ) == CUDA_SUCCESS,
+                "gather_pruned_siblings_from_nodes: D2H download failed"
+            );
+        }
+        siblings
+    }
+
+    /// Deterministic GPU Keccak-256 Fiat-Shamir PoW grinder (`atomicMin`).
+    /// Returns the exact smallest `u64` nonce matching `KeccakTranscript::grind_pow`.
+    pub fn grind_keccak_pow_cuda(state: &[u8; 32], pow_bits: u32) -> Option<u64> {
+        if pow_bits == 0 {
+            return Some(0);
+        }
+        if pow_bits > 32 {
+            return None;
+        }
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let d_best = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, 16)?
+            };
+            let s0 = u64::from_le_bytes(state[0..8].try_into().unwrap());
+            let s1 = u64::from_le_bytes(state[8..16].try_into().unwrap());
+            let s2 = u64::from_le_bytes(state[16..24].try_into().unwrap());
+            let s3 = u64::from_le_bytes(state[24..32].try_into().unwrap());
+
+            let block_dim = 256u32;
+            let nonces_per_thread = 16u32;
+            let per_block = (block_dim * nonces_per_thread) as u64;
+            let target_wave = (1u64 << pow_bits.min(23)).max(262_144);
+            let grid = ((target_wave + per_block - 1) / per_block) as u32;
+            let wave_span = (grid as u64) * per_block;
+
+            let mut base_nonce = 0u64;
+            loop {
+                let sentinel = u64::MAX;
+                if (st.api.cuMemcpyHtoD_v2)(d_best, &sentinel as *const u64 as *const c_void, 8)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut a_s0 = s0;
+                let mut a_s1 = s1;
+                let mut a_s2 = s2;
+                let mut a_s3 = s3;
+                let mut a_pb = pow_bits;
+                let mut a_bn = base_nonce;
+                let mut a_npt = nonces_per_thread;
+                let mut a_best = d_best;
+                let mut params: [*mut c_void; 8] = [
+                    &mut a_s0 as *mut _ as *mut c_void,
+                    &mut a_s1 as *mut _ as *mut c_void,
+                    &mut a_s2 as *mut _ as *mut c_void,
+                    &mut a_s3 as *mut _ as *mut c_void,
+                    &mut a_pb as *mut _ as *mut c_void,
+                    &mut a_bn as *mut _ as *mut c_void,
+                    &mut a_npt as *mut _ as *mut c_void,
+                    &mut a_best as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_keccak_pow_grind,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut found = u64::MAX;
+                if (st.api.cuMemcpyDtoH_v2)(&mut found as *mut u64 as *mut c_void, d_best, 8)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if found != u64::MAX {
+                    return Some(found);
+                }
+                base_nonce = base_nonce.checked_add(wave_span)?;
+            }
+        }
+    }
+
+    /// Resident GPU commitment holding either `(d_cols, d_nodes)` (+ optional `d_poly`)
+    /// OR `(d_poly, d_nodes)` in streaming-resident mode (`d_cols == 0`, for `log = 25..26`
+    /// where `cols_bytes` is `4..8 GiB`!), downloading ONLY the 32-byte Merkle root at commit time!
     pub struct GpuCommit {
         d_cols: CUdeviceptr,
         cols_cap: usize,
         d_nodes: CUdeviceptr,
         nodes_cap: usize,
+        d_poly: CUdeviceptr,
+        poly_cap: usize,
+        m_rows: usize,
+        flip_rows: bool,
+        accounted_bytes: usize,
         num_leaves: usize,
         log_leaves: usize,
         num_cols: usize,
@@ -1066,6 +1448,11 @@ mod cuda_impl {
                 if let Ok(mut st) = engine.state.lock() {
                     unsafe {
                         let _ = (st.api.cuCtxSetCurrent)(st.ctx);
+                        if self.accounted_bytes != 0 {
+                            st.live_commit_bytes =
+                                st.live_commit_bytes.saturating_sub(self.accounted_bytes);
+                            self.accounted_bytes = 0;
+                        }
                         if self.d_cols != 0 {
                             let p = self.d_cols;
                             let c = self.cols_cap;
@@ -1076,6 +1463,12 @@ mod cuda_impl {
                             let p = self.d_nodes;
                             let c = self.nodes_cap;
                             self.d_nodes = 0;
+                            st.free_pooled(p, c);
+                        }
+                        if self.d_poly != 0 {
+                            let p = self.d_poly;
+                            let c = self.poly_cap;
+                            self.d_poly = 0;
                             st.free_pooled(p, c);
                         }
                     }
@@ -1095,7 +1488,17 @@ mod cuda_impl {
             self.num_leaves
         }
 
-        pub fn extract_rows(&self, queries: &[usize]) -> Vec<Vec<Gf128>> {
+        #[inline]
+        pub fn has_resident_poly(&self) -> bool {
+            self.d_poly != 0
+        }
+
+        #[inline]
+        pub fn packed_len(&self) -> usize {
+            self.m_rows * self.num_cols
+        }
+
+        pub fn extract_rows(&self, rs: &BinaryRsCode, queries: &[usize]) -> Vec<Vec<Gf128>> {
             if queries.is_empty() {
                 return Vec::new();
             }
@@ -1139,38 +1542,149 @@ mod cuda_impl {
                     "GpuCommit::extract_rows: failed to upload query indices"
                 );
                 let block_dim = 256u32;
-                let grid = ((total as u32) + block_dim - 1) / block_dim;
-                let mut pc = self.d_cols;
-                let mut pq = d_q_ptr;
-                let mut po = d_out_ptr;
-                let mut nq_a = nq as u32;
-                let mut nc_a = self.num_cols as u32;
-                let mut nl_a = self.num_leaves as u32;
-                let mut params: [*mut c_void; 6] = [
-                    &mut pc as *mut _ as *mut c_void,
-                    &mut pq as *mut _ as *mut c_void,
-                    &mut po as *mut _ as *mut c_void,
-                    &mut nq_a as *mut _ as *mut c_void,
-                    &mut nc_a as *mut _ as *mut c_void,
-                    &mut nl_a as *mut _ as *mut c_void,
-                ];
-                let launch = (st.api.cuLaunchKernel)(
-                    st.fn_gather_rows,
-                    grid,
-                    1,
-                    1,
-                    block_dim,
-                    1,
-                    1,
-                    0,
-                    ptr::null_mut(),
-                    params.as_mut_ptr(),
-                    ptr::null_mut(),
-                );
-                assert!(
-                    launch == CUDA_SUCCESS,
-                    "GpuCommit::extract_rows: cuLaunchKernel failed ({launch})"
-                );
+
+                if self.d_cols != 0 {
+                    let grid = ((total as u32) + block_dim - 1) / block_dim;
+                    let mut pc = self.d_cols;
+                    let mut pq = d_q_ptr;
+                    let mut po = d_out_ptr;
+                    let mut nq_a = nq as u32;
+                    let mut nc_a = self.num_cols as u32;
+                    let mut nl_a = self.num_leaves as u32;
+                    let mut params: [*mut c_void; 6] = [
+                        &mut pc as *mut _ as *mut c_void,
+                        &mut pq as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut nq_a as *mut _ as *mut c_void,
+                        &mut nc_a as *mut _ as *mut c_void,
+                        &mut nl_a as *mut _ as *mut c_void,
+                    ];
+                    let launch = (st.api.cuLaunchKernel)(
+                        st.fn_gather_rows,
+                        grid,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    );
+                    assert!(
+                        launch == CUDA_SUCCESS,
+                        "GpuCommit::extract_rows: cuLaunchKernel failed ({launch})"
+                    );
+                } else {
+                    assert!(
+                        self.d_poly != 0,
+                        "GpuCommit::extract_rows: neither d_cols nor d_poly resident"
+                    );
+                    assert!(
+                        upload_rs_basis(&mut st, rs),
+                        "GpuCommit::extract_rows: upload_rs_basis failed"
+                    );
+                    const GROUP_COLS: usize = 4;
+                    let block = self.num_leaves;
+                    let num_cosets = block / self.m_rows;
+                    let row_mask: u32 = if self.flip_rows {
+                        (self.m_rows - 1) as u32
+                    } else {
+                        0
+                    };
+                    let group_bytes = GROUP_COLS * block * 16;
+                    let d_group_cols_ptr = {
+                        let s = &mut *st;
+                        DeviceState::ensure_ws(&s.api, &mut s.ws_group_cols, group_bytes)
+                            .expect("GpuCommit::extract_rows: ws_group_cols alloc failed")
+                    };
+                    let grid_rows = (self.m_rows as u32 + block_dim - 1) / block_dim;
+                    let gather_total = (nq * GROUP_COLS) as u32;
+                    let grid_gather = (gather_total + block_dim - 1) / block_dim;
+
+                    for c0 in (0..self.num_cols).step_by(GROUP_COLS) {
+                        let mut p_in = self.d_poly;
+                        let mut p_out = d_group_cols_ptr;
+                        let mut m_arg = self.m_rows as u32;
+                        let mut stride_arg = self.num_cols as u32;
+                        let mut c0_arg = c0 as u32;
+                        let mut b_arg = block as u32;
+                        let mut cs_arg = num_cosets as u32;
+                        let mut rm_arg = row_mask;
+                        let mut tr_params: [*mut c_void; 8] = [
+                            &mut p_in as *mut _ as *mut c_void,
+                            &mut p_out as *mut _ as *mut c_void,
+                            &mut m_arg as *mut _ as *mut c_void,
+                            &mut stride_arg as *mut _ as *mut c_void,
+                            &mut c0_arg as *mut _ as *mut c_void,
+                            &mut b_arg as *mut _ as *mut c_void,
+                            &mut cs_arg as *mut _ as *mut c_void,
+                            &mut rm_arg as *mut _ as *mut c_void,
+                        ];
+                        assert!(
+                            (st.api.cuLaunchKernel)(
+                                st.fn_transpose_replicate_group,
+                                grid_rows,
+                                1,
+                                1,
+                                block_dim,
+                                1,
+                                1,
+                                0,
+                                ptr::null_mut(),
+                                tr_params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ) == CUDA_SUCCESS,
+                            "GpuCommit::extract_rows: transpose_replicate_group failed"
+                        );
+                        assert!(
+                            launch_ntt_inplace(
+                                &st,
+                                d_group_cols_ptr,
+                                rs.log_msg,
+                                GROUP_COLS as u32,
+                                num_cosets as u32,
+                            ),
+                            "GpuCommit::extract_rows: launch_ntt_inplace failed"
+                        );
+
+                        let mut pg = d_group_cols_ptr;
+                        let mut pq = d_q_ptr;
+                        let mut po = d_out_ptr;
+                        let mut nq_a = nq as u32;
+                        let mut tc_a = self.num_cols as u32;
+                        let mut c0_a = c0 as u32;
+                        let mut gw_a = GROUP_COLS as u32;
+                        let mut bl_a = block as u32;
+                        let mut g_params: [*mut c_void; 8] = [
+                            &mut pg as *mut _ as *mut c_void,
+                            &mut pq as *mut _ as *mut c_void,
+                            &mut po as *mut _ as *mut c_void,
+                            &mut nq_a as *mut _ as *mut c_void,
+                            &mut tc_a as *mut _ as *mut c_void,
+                            &mut c0_a as *mut _ as *mut c_void,
+                            &mut gw_a as *mut _ as *mut c_void,
+                            &mut bl_a as *mut _ as *mut c_void,
+                        ];
+                        assert!(
+                            (st.api.cuLaunchKernel)(
+                                st.fn_gather_group_rows,
+                                grid_gather,
+                                1,
+                                1,
+                                block_dim,
+                                1,
+                                1,
+                                0,
+                                ptr::null_mut(),
+                                g_params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ) == CUDA_SUCCESS,
+                            "GpuCommit::extract_rows: gather_group_rows failed"
+                        );
+                    }
+                }
                 assert!(
                     (st.api.cuMemcpyDtoH_v2)(
                         flat.as_mut_ptr() as *mut c_void,
@@ -1185,95 +1699,57 @@ mod cuda_impl {
                 .collect()
         }
 
-        pub fn prove_merkle(&self, queries: &[usize]) -> PrunedMerkleProof {
-            if queries.is_empty() || self.num_leaves == 1 {
-                return PrunedMerkleProof {
-                    siblings: Vec::new(),
-                };
+        /// Compute `u[col] = sum_{row=0}^{m0-1} poly[(row ^ row_mask) * n0 + col] * eq_row[row]`
+        /// directly from resident `d_poly` in VRAM!
+        pub fn fold_rows(&self, eq_row: &[Gf128]) -> Option<Vec<Gf128>> {
+            if self.d_poly == 0 || eq_row.len() != self.m_rows || self.m_rows < 4096 {
+                return None;
             }
-            assert!(
-                queries.windows(2).all(|w| w[0] < w[1]),
-                "GpuCommit::prove_merkle: queries must be strictly sorted"
-            );
-            assert!(
-                *queries.last().unwrap() < self.num_leaves,
-                "GpuCommit::prove_merkle: query {} out of bounds (num_leaves = {})",
-                *queries.last().unwrap(),
-                self.num_leaves
-            );
-
-            let mut sibling_indices: Vec<u32> = Vec::new();
-            let mut current: Vec<usize> = queries.iter().map(|&q| q + self.num_leaves).collect();
-            let mut next = Vec::with_capacity(current.len());
-
-            for _level in 0..self.log_leaves {
-                next.clear();
-                let mut i = 0;
-                while i < current.len() {
-                    let idx = current[i];
-                    let sibling = idx ^ 1;
-                    if i + 1 < current.len() && current[i + 1] == sibling {
-                        i += 2;
-                    } else {
-                        sibling_indices.push(sibling as u32);
-                        i += 1;
-                    }
-                    next.push(idx >> 1);
-                }
-                std::mem::swap(&mut current, &mut next);
-            }
-
-            let count = sibling_indices.len();
-            let mut siblings = vec![[0u8; 32]; count];
-            if count == 0 {
-                return PrunedMerkleProof { siblings };
-            }
-            let engine = ENGINE
-                .get()
-                .and_then(|o| o.as_ref())
-                .expect("GpuCommit::prove_merkle: CUDA engine unavailable");
-            let mut st = engine
-                .state
-                .lock()
-                .expect("GpuCommit::prove_merkle: CUDA state mutex poisoned");
+            let engine = ENGINE.get().and_then(|o| o.as_ref())?;
+            let mut st = engine.state.lock().ok()?;
             unsafe {
-                assert!(
-                    ensure_ctx(&st),
-                    "GpuCommit::prove_merkle: cuCtxSetCurrent failed"
-                );
-                let idx_bytes = (count * 4).div_ceil(32) * 32;
-                let out_bytes = count * 32;
+                if !ensure_ctx(&st) {
+                    return None;
+                }
+                let eq_bytes = self.m_rows * 16;
+                let out_bytes = self.num_cols * 16;
                 let ws_base = {
                     let s = &mut *st;
-                    DeviceState::ensure_ws(&s.api, &mut s.ws_sc, idx_bytes + out_bytes)
-                        .expect("GpuCommit::prove_merkle: workspace alloc failed")
+                    DeviceState::ensure_ws(&s.api, &mut s.ws_sc, eq_bytes + out_bytes)?
                 };
-                let d_idx_ptr = ws_base;
-                let d_out_ptr = ws_base + idx_bytes as u64;
-                assert!(
-                    (st.api.cuMemcpyHtoD_v2)(
-                        d_idx_ptr,
-                        sibling_indices.as_ptr() as *const c_void,
-                        count * 4
-                    ) == CUDA_SUCCESS,
-                    "GpuCommit::prove_merkle: failed to upload sibling indices"
-                );
+                let d_eq = ws_base;
+                let d_out = ws_base + eq_bytes as u64;
+                if !st.upload_fast(d_eq, eq_row.as_ptr() as *const u8, eq_bytes) {
+                    return None;
+                }
+                if (st.api.cuMemsetD8_v2)(d_out, 0, out_bytes) != CUDA_SUCCESS {
+                    return None;
+                }
                 let block_dim = 256u32;
-                let grid = ((count as u32) + block_dim - 1) / block_dim;
-                let mut pn = self.d_nodes;
-                let mut pi = d_idx_ptr;
-                let mut po = d_out_ptr;
-                let mut cnt = count as u32;
-                let mut params: [*mut c_void; 4] = [
-                    &mut pn as *mut _ as *mut c_void,
-                    &mut pi as *mut _ as *mut c_void,
+                let blocks_x = self.m_rows.div_ceil(256).min(256).max(1) as u32;
+                let row_mask: u32 = if self.flip_rows {
+                    (self.m_rows - 1) as u32
+                } else {
+                    0
+                };
+                let mut pp = self.d_poly;
+                let mut pe = d_eq;
+                let mut po = d_out;
+                let mut m0 = self.m_rows as u32;
+                let mut n0 = self.num_cols as u32;
+                let mut rm = row_mask;
+                let mut params: [*mut c_void; 6] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pe as *mut _ as *mut c_void,
                     &mut po as *mut _ as *mut c_void,
-                    &mut cnt as *mut _ as *mut c_void,
+                    &mut m0 as *mut _ as *mut c_void,
+                    &mut n0 as *mut _ as *mut c_void,
+                    &mut rm as *mut _ as *mut c_void,
                 ];
-                let launch = (st.api.cuLaunchKernel)(
-                    st.fn_gather_hashes,
-                    grid,
-                    1,
+                if (st.api.cuLaunchKernel)(
+                    st.fn_ligerito_fold_rows,
+                    blocks_x,
+                    self.num_cols as u32,
                     1,
                     block_dim,
                     1,
@@ -1282,107 +1758,72 @@ mod cuda_impl {
                     ptr::null_mut(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
-                );
-                assert!(
-                    launch == CUDA_SUCCESS,
-                    "GpuCommit::prove_merkle: cuLaunchKernel failed ({launch})"
-                );
-                assert!(
-                    (st.api.cuMemcpyDtoH_v2)(
-                        siblings.as_mut_ptr() as *mut c_void,
-                        d_out_ptr,
-                        out_bytes
-                    ) == CUDA_SUCCESS,
-                    "GpuCommit::prove_merkle: D2H download failed"
-                );
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut out = vec![Gf128::ZERO; self.num_cols];
+                if (st.api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, d_out, out_bytes)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                Some(out)
             }
-            PrunedMerkleProof { siblings }
         }
-    }
 
-    /// Encode & Merkle-commit a matrix on GPU, keeping `d_cols` and `d_nodes`
-    /// resident in VRAM and downloading only the 32-byte Merkle root!
-    pub fn commit_matrix_resident_cuda(
-        poly: &[Gf128],
-        m: usize,
-        n: usize,
-        rs: &BinaryRsCode,
-        flip_rows: bool,
-    ) -> Option<GpuCommit> {
-        let block = rs.block_len();
-        let num_cosets = block / m;
-        if n < 4 || n % 4 != 0 || m < 256 || rs.log_block > 30 {
-            return None;
-        }
-        let cols_bytes = n.checked_mul(block)?.checked_mul(16)?;
-        let nodes_bytes = 2usize.checked_mul(block)?.checked_mul(32)?;
-        let poly_bytes = poly.len().checked_mul(16)?;
-        let total_vram = cols_bytes
-            .checked_add(nodes_bytes)?
-            .checked_add(poly_bytes)?;
-        if total_vram > 4usize * 1024 * 1024 * 1024 {
-            return None;
-        }
-        let m_u32 = u32::try_from(m).ok()?;
-        let n_u32 = u32::try_from(n).ok()?;
-        let block_u32 = u32::try_from(block).ok()?;
-        let num_cosets_u32 = u32::try_from(num_cosets).ok()?;
-
-        let engine = CudaEngine::get()?;
-        let mut st = engine.state.lock().ok()?;
-        unsafe {
-            if !ensure_ctx(&st) || !upload_rs_basis(&mut st, rs) {
-                return None;
-            }
-            let profile = std::env::var_os("MAGNETAR_PROFILE_GPU").is_some();
-            let t0 = std::time::Instant::now();
-            let row_mask: u32 = if flip_rows { (m - 1) as u32 } else { 0 };
-
-            let d_poly_ptr = {
-                let s = &mut *st;
-                DeviceState::ensure_ws(&s.api, &mut s.ws_poly, poly_bytes)?
-            };
-            let (d_cols_ptr, cols_cap) = st.alloc_pooled(cols_bytes)?;
-            let Some((d_nodes_ptr, nodes_cap)) = st.alloc_pooled(nodes_bytes) else {
-                st.free_pooled(d_cols_ptr, cols_cap);
-                return None;
-            };
-            let d_leaves_ptr = d_nodes_ptr + (block as u64) * 32;
-
-            if !st.upload_fast(d_poly_ptr, poly.as_ptr() as *const u8, poly_bytes) {
-                st.free_pooled(d_cols_ptr, cols_cap);
-                st.free_pooled(d_nodes_ptr, nodes_cap);
-                return None;
-            }
-            if profile {
-                let _ = (st.api.cuCtxSynchronize)();
-            }
-            let t_h2d = t0.elapsed().as_secs_f64() * 1000.0;
-
-            let block_dim = 256u32;
-
-            // 1. Transpose + replicate all columns
+        /// Compute `v[row] = sum_{col=0}^{n0-1} poly[(row ^ row_mask) * n0 + col] * eq_col[col]`
+        /// directly from resident `d_poly` in VRAM!
+        pub fn fold_cols(&self, eq_col: &[Gf128]) -> Option<Vec<Gf128>> {
+            if self.d_poly == 0
+                || eq_col.len() != self.num_cols
+                || self.num_cols > 256
+                || self.m_rows < 4096
             {
-                let total = (m * n) as u64;
-                let grid = ((total + block_dim as u64 - 1) / block_dim as u64) as u32;
-                let mut p_in = d_poly_ptr;
-                let mut p_out = d_cols_ptr;
-                let mut m_arg = m_u32;
-                let mut n_arg = n_u32;
-                let mut b_arg = block_u32;
-                let mut cs_arg = num_cosets_u32;
-                let mut rm_arg = row_mask;
-                let mut params: [*mut c_void; 7] = [
-                    &mut p_in as *mut _ as *mut c_void,
-                    &mut p_out as *mut _ as *mut c_void,
-                    &mut m_arg as *mut _ as *mut c_void,
-                    &mut n_arg as *mut _ as *mut c_void,
-                    &mut b_arg as *mut _ as *mut c_void,
-                    &mut cs_arg as *mut _ as *mut c_void,
-                    &mut rm_arg as *mut _ as *mut c_void,
+                return None;
+            }
+            let engine = ENGINE.get().and_then(|o| o.as_ref())?;
+            let mut st = engine.state.lock().ok()?;
+            unsafe {
+                if !ensure_ctx(&st) {
+                    return None;
+                }
+                let eq_bytes = self.num_cols * 16;
+                let out_bytes = self.m_rows * 16;
+                let ws_base = {
+                    let s = &mut *st;
+                    DeviceState::ensure_ws(&s.api, &mut s.ws_sc, eq_bytes + out_bytes)?
+                };
+                let d_eq = ws_base;
+                let d_out = ws_base + eq_bytes as u64;
+                if (st.api.cuMemcpyHtoD_v2)(d_eq, eq_col.as_ptr() as *const c_void, eq_bytes)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let block_dim = 256u32;
+                let grid = self.m_rows.div_ceil(256) as u32;
+                let row_mask: u32 = if self.flip_rows {
+                    (self.m_rows - 1) as u32
+                } else {
+                    0
+                };
+                let mut pp = self.d_poly;
+                let mut pe = d_eq;
+                let mut po = d_out;
+                let mut m0 = self.m_rows as u32;
+                let mut n0 = self.num_cols as u32;
+                let mut rm = row_mask;
+                let mut params: [*mut c_void; 6] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut m0 as *mut _ as *mut c_void,
+                    &mut n0 as *mut _ as *mut c_void,
+                    &mut rm as *mut _ as *mut c_void,
                 ];
                 if (st.api.cuLaunchKernel)(
-                    st.fn_transpose_replicate,
+                    st.fn_ligerito_fold_cols,
                     grid,
                     1,
                     1,
@@ -1395,42 +1836,313 @@ mod cuda_impl {
                     ptr::null_mut(),
                 ) != CUDA_SUCCESS
                 {
-                    st.free_pooled(d_cols_ptr, cols_cap);
-                    st.free_pooled(d_nodes_ptr, nodes_cap);
                     return None;
                 }
+                let mut out = vec![Gf128::ZERO; self.m_rows];
+                if !st.download_fast(out.as_mut_ptr() as *mut u8, d_out, out_bytes) {
+                    return None;
+                }
+                Some(out)
             }
-            if profile {
-                let _ = (st.api.cuCtxSynchronize)();
-            }
-            let t_tr = t0.elapsed().as_secs_f64() * 1000.0;
+        }
 
-            // 2. Four-Step Shared-Memory Additive NTT across all `n * num_cosets` cosets
-            if !launch_ntt_inplace(&st, d_cols_ptr, rs.log_msg, n_u32, num_cosets_u32) {
-                st.free_pooled(d_cols_ptr, cols_cap);
-                st.free_pooled(d_nodes_ptr, nodes_cap);
+        pub fn prove_merkle(&self, queries: &[usize]) -> PrunedMerkleProof {
+            PrunedMerkleProof {
+                siblings: gather_pruned_siblings_from_nodes(
+                    self.d_nodes,
+                    self.num_leaves,
+                    self.log_leaves,
+                    queries,
+                ),
+            }
+        }
+    }
+
+    /// Encode & Merkle-commit a matrix on GPU, keeping either `(d_cols, d_nodes)` (+ optional
+    /// `d_poly`) or `(d_poly, d_nodes)` (for `log = 25..26` streaming-resident mode!) in VRAM
+    /// and downloading ONLY the 32-byte Merkle root!
+    pub fn commit_matrix_resident_cuda(
+        poly: &[Gf128],
+        m: usize,
+        n: usize,
+        rs: &BinaryRsCode,
+        flip_rows: bool,
+        keep_poly: bool,
+    ) -> Option<GpuCommit> {
+        let block = rs.block_len();
+        let num_cosets = block / m;
+        if n < 4 || n % 4 != 0 || m < 256 || rs.log_block > 30 {
+            return None;
+        }
+        let cols_bytes = n.checked_mul(block)?.checked_mul(16)?;
+        let nodes_bytes = 2usize.checked_mul(block)?.checked_mul(32)?;
+        let poly_bytes = poly.len().checked_mul(16)?;
+        let m_u32 = u32::try_from(m).ok()?;
+        let n_u32 = u32::try_from(n).ok()?;
+        let block_u32 = u32::try_from(block).ok()?;
+        let num_cosets_u32 = u32::try_from(num_cosets).ok()?;
+
+        const MAX_RESIDENT_COLS_COMMIT_BYTES: usize = 2_684_354_560; // 2.5 GiB
+        const MAX_STREAMING_COMMIT_BYTES: usize = 2_147_483_648; // 2.0 GiB
+        const MAX_TOTAL_LIVE_COMMIT_BYTES: usize = 4_500_000_000;
+
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        unsafe {
+            if !ensure_ctx(&st) || !upload_rs_basis(&mut st, rs) {
                 return None;
             }
+            let profile = std::env::var_os("MAGNETAR_PROFILE_GPU").is_some();
+            let t0 = std::time::Instant::now();
+            let row_mask: u32 = if flip_rows { (m - 1) as u32 } else { 0 };
+            let block_dim = 256u32;
+
+            let res_bytes = cols_bytes
+                .saturating_add(nodes_bytes)
+                .saturating_add(if keep_poly { poly_bytes } else { 0 });
+            let try_res_cols = res_bytes <= MAX_RESIDENT_COLS_COMMIT_BYTES
+                && st.live_commit_bytes.saturating_add(res_bytes) <= MAX_TOTAL_LIVE_COMMIT_BYTES;
+
+            if try_res_cols {
+                let (d_poly_ptr, poly_cap) = if keep_poly {
+                    match st.alloc_pooled(poly_bytes) {
+                        Some(pair) => pair,
+                        None => (0, 0),
+                    }
+                } else {
+                    let s = &mut *st;
+                    match DeviceState::ensure_ws(&s.api, &mut s.ws_poly, poly_bytes) {
+                        Some(p) => (p, 0),
+                        None => (0, 0),
+                    }
+                };
+                if d_poly_ptr != 0 {
+                    if let Some((d_cols_ptr, cols_cap)) = st.alloc_pooled(cols_bytes) {
+                        if let Some((d_nodes_ptr, nodes_cap)) = st.alloc_pooled(nodes_bytes) {
+                            let d_leaves_ptr = d_nodes_ptr + (block as u64) * 32;
+                            macro_rules! bail_res {
+                                () => {{
+                                    st.free_pooled(d_cols_ptr, cols_cap);
+                                    st.free_pooled(d_nodes_ptr, nodes_cap);
+                                    if keep_poly {
+                                        st.free_pooled(d_poly_ptr, poly_cap);
+                                    }
+                                    return None;
+                                }};
+                            }
+                            if !st.upload_fast(d_poly_ptr, poly.as_ptr() as *const u8, poly_bytes) {
+                                bail_res!();
+                            }
+                            if profile {
+                                let _ = (st.api.cuCtxSynchronize)();
+                            }
+                            let t_h2d = t0.elapsed().as_secs_f64() * 1000.0;
+
+                            // 1. Transpose + replicate all columns
+                            {
+                                let total = (m * n) as u64;
+                                let grid =
+                                    ((total + block_dim as u64 - 1) / block_dim as u64) as u32;
+                                let mut p_in = d_poly_ptr;
+                                let mut p_out = d_cols_ptr;
+                                let mut m_arg = m_u32;
+                                let mut n_arg = n_u32;
+                                let mut b_arg = block_u32;
+                                let mut cs_arg = num_cosets_u32;
+                                let mut rm_arg = row_mask;
+                                let mut params: [*mut c_void; 7] = [
+                                    &mut p_in as *mut _ as *mut c_void,
+                                    &mut p_out as *mut _ as *mut c_void,
+                                    &mut m_arg as *mut _ as *mut c_void,
+                                    &mut n_arg as *mut _ as *mut c_void,
+                                    &mut b_arg as *mut _ as *mut c_void,
+                                    &mut cs_arg as *mut _ as *mut c_void,
+                                    &mut rm_arg as *mut _ as *mut c_void,
+                                ];
+                                if (st.api.cuLaunchKernel)(
+                                    st.fn_transpose_replicate,
+                                    grid,
+                                    1,
+                                    1,
+                                    block_dim,
+                                    1,
+                                    1,
+                                    0,
+                                    ptr::null_mut(),
+                                    params.as_mut_ptr(),
+                                    ptr::null_mut(),
+                                ) != CUDA_SUCCESS
+                                {
+                                    bail_res!();
+                                }
+                            }
+                            if profile {
+                                let _ = (st.api.cuCtxSynchronize)();
+                            }
+                            let t_tr = t0.elapsed().as_secs_f64() * 1000.0;
+
+                            // 2. Four-Step Shared-Memory Additive NTT
+                            if !launch_ntt_inplace(
+                                &st,
+                                d_cols_ptr,
+                                rs.log_msg,
+                                n_u32,
+                                num_cosets_u32,
+                            ) {
+                                bail_res!();
+                            }
+                            if profile {
+                                let _ = (st.api.cuCtxSynchronize)();
+                            }
+                            let t_ntt = t0.elapsed().as_secs_f64() * 1000.0;
+
+                            // 3. Single-pass register-resident SHA-256 leaf hashing
+                            {
+                                let grid_leaves = (block_u32 + block_dim - 1) / block_dim;
+                                let mut lp = d_leaves_ptr;
+                                let mut cp = d_cols_ptr;
+                                let mut bl = block_u32;
+                                let mut nc = n_u32;
+                                let mut params: [*mut c_void; 4] = [
+                                    &mut lp as *mut _ as *mut c_void,
+                                    &mut cp as *mut _ as *mut c_void,
+                                    &mut bl as *mut _ as *mut c_void,
+                                    &mut nc as *mut _ as *mut c_void,
+                                ];
+                                if (st.api.cuLaunchKernel)(
+                                    st.fn_sha_leaves_full,
+                                    grid_leaves,
+                                    1,
+                                    1,
+                                    block_dim,
+                                    1,
+                                    1,
+                                    0,
+                                    ptr::null_mut(),
+                                    params.as_mut_ptr(),
+                                    ptr::null_mut(),
+                                ) != CUDA_SUCCESS
+                                {
+                                    bail_res!();
+                                }
+                            }
+                            if profile {
+                                let _ = (st.api.cuCtxSynchronize)();
+                            }
+                            let t_leaves = t0.elapsed().as_secs_f64() * 1000.0;
+
+                            // 4. Merkle internal nodes
+                            if !launch_merkle_internal_nodes(&st, d_nodes_ptr, block_u32) {
+                                bail_res!();
+                            }
+                            let t_merkle = if profile {
+                                if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS {
+                                    bail_res!();
+                                }
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            } else {
+                                0.0
+                            };
+
+                            // 5. Download ONLY the 32-byte Merkle root!
+                            let mut root: Hash = [0u8; 32];
+                            if (st.api.cuMemcpyDtoH_v2)(
+                                root.as_mut_ptr() as *mut c_void,
+                                d_nodes_ptr + 32,
+                                32,
+                            ) != CUDA_SUCCESS
+                            {
+                                bail_res!();
+                            }
+                            if profile {
+                                let t_end = t0.elapsed().as_secs_f64() * 1000.0;
+                                eprintln!(
+                                    "  [cuda RESIDENT {m}x{n} blk={block}] h2d={t_h2d:.1}ms tr={:.1}ms ntt={:.1}ms leaves={:.1}ms merkle={:.1}ms root_d2h={:.2}ms total={t_end:.1}ms",
+                                    t_tr - t_h2d,
+                                    t_ntt - t_tr,
+                                    t_leaves - t_ntt,
+                                    t_merkle - t_leaves,
+                                    t_end - t_merkle
+                                );
+                            }
+                            st.live_commit_bytes += res_bytes;
+                            return Some(GpuCommit {
+                                d_cols: d_cols_ptr,
+                                cols_cap,
+                                d_nodes: d_nodes_ptr,
+                                nodes_cap,
+                                d_poly: if keep_poly { d_poly_ptr } else { 0 },
+                                poly_cap: if keep_poly { poly_cap } else { 0 },
+                                m_rows: m,
+                                flip_rows,
+                                accounted_bytes: res_bytes,
+                                num_leaves: block,
+                                log_leaves: block.trailing_zeros() as usize,
+                                num_cols: n,
+                                root,
+                            });
+                        } else {
+                            st.free_pooled(d_cols_ptr, cols_cap);
+                            if keep_poly {
+                                st.free_pooled(d_poly_ptr, poly_cap);
+                            }
+                        }
+                    } else if keep_poly {
+                        st.free_pooled(d_poly_ptr, poly_cap);
+                    }
+                }
+            }
+
+            // Streaming-resident path (`log = 25..26` where `cols_bytes` is `4..8 GiB`!):
+            // Keeps `d_poly` (`512 MiB..1 GiB`) and `d_nodes` (`256..512 MiB`) resident in VRAM,
+            // streams 4 columns at a time through `ws_group_cols`, and downloads ONLY the 32B root!
+            let stream_bytes = poly_bytes.checked_add(nodes_bytes)?;
+            if m < 1024
+                || stream_bytes > MAX_STREAMING_COMMIT_BYTES
+                || st.live_commit_bytes.saturating_add(stream_bytes) > MAX_TOTAL_LIVE_COMMIT_BYTES
+            {
+                return None;
+            }
+            const GROUP_COLS: usize = 4;
+            let group_bytes = GROUP_COLS.checked_mul(block)?.checked_mul(16)?;
+            let d_group_cols_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_group_cols, group_bytes)?
+            };
+            let (d_poly_ptr, poly_cap) = st.alloc_pooled(poly_bytes)?;
+            let Some((d_nodes_ptr, nodes_cap)) = st.alloc_pooled(nodes_bytes) else {
+                st.free_pooled(d_poly_ptr, poly_cap);
+                return None;
+            };
+            macro_rules! bail_stream {
+                () => {{
+                    st.free_pooled(d_poly_ptr, poly_cap);
+                    st.free_pooled(d_nodes_ptr, nodes_cap);
+                    return None;
+                }};
+            }
+            if !st.upload_fast(d_poly_ptr, poly.as_ptr() as *const u8, poly_bytes) {
+                bail_stream!();
+            }
             if profile {
                 let _ = (st.api.cuCtxSynchronize)();
             }
-            let t_ntt = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_h2d = t0.elapsed().as_secs_f64() * 1000.0;
 
-            // 3. Single-pass register-resident SHA-256 leaf hashing across all `n` columns!
+            let d_leaves_ptr = d_nodes_ptr + (block as u64) * 32;
+            let grid_leaves = (block_u32 + block_dim - 1) / block_dim;
+            let grid_rows = (m_u32 + block_dim - 1) / block_dim;
+            let total_row_bytes = (n * 16) as u64;
+
             {
-                let grid_leaves = (block_u32 + block_dim - 1) / block_dim;
                 let mut lp = d_leaves_ptr;
-                let mut cp = d_cols_ptr;
                 let mut bl = block_u32;
-                let mut nc = n_u32;
-                let mut params: [*mut c_void; 4] = [
+                let mut params: [*mut c_void; 2] = [
                     &mut lp as *mut _ as *mut c_void,
-                    &mut cp as *mut _ as *mut c_void,
                     &mut bl as *mut _ as *mut c_void,
-                    &mut nc as *mut _ as *mut c_void,
                 ];
                 if (st.api.cuLaunchKernel)(
-                    st.fn_sha_leaves_full,
+                    st.fn_sha_init,
                     grid_leaves,
                     1,
                     1,
@@ -1443,61 +2155,152 @@ mod cuda_impl {
                     ptr::null_mut(),
                 ) != CUDA_SUCCESS
                 {
-                    st.free_pooled(d_cols_ptr, cols_cap);
-                    st.free_pooled(d_nodes_ptr, nodes_cap);
-                    return None;
+                    bail_stream!();
+                }
+            }
+
+            for c0 in (0..n).step_by(GROUP_COLS) {
+                {
+                    let mut p_in = d_poly_ptr;
+                    let mut p_out = d_group_cols_ptr;
+                    let mut m_arg = m_u32;
+                    let mut stride_arg = n_u32;
+                    let mut c0_arg = c0 as u32;
+                    let mut b_arg = block_u32;
+                    let mut cs_arg = num_cosets_u32;
+                    let mut rm_arg = row_mask;
+                    let mut params: [*mut c_void; 8] = [
+                        &mut p_in as *mut _ as *mut c_void,
+                        &mut p_out as *mut _ as *mut c_void,
+                        &mut m_arg as *mut _ as *mut c_void,
+                        &mut stride_arg as *mut _ as *mut c_void,
+                        &mut c0_arg as *mut _ as *mut c_void,
+                        &mut b_arg as *mut _ as *mut c_void,
+                        &mut cs_arg as *mut _ as *mut c_void,
+                        &mut rm_arg as *mut _ as *mut c_void,
+                    ];
+                    if (st.api.cuLaunchKernel)(
+                        st.fn_transpose_replicate_group,
+                        grid_rows,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        bail_stream!();
+                    }
+                }
+                if !launch_ntt_inplace(
+                    &st,
+                    d_group_cols_ptr,
+                    rs.log_msg,
+                    GROUP_COLS as u32,
+                    num_cosets_u32,
+                ) {
+                    bail_stream!();
+                }
+                {
+                    let mut lp = d_leaves_ptr;
+                    let mut cp = d_group_cols_ptr;
+                    let mut bl = block_u32;
+                    let mut params: [*mut c_void; 3] = [
+                        &mut lp as *mut _ as *mut c_void,
+                        &mut cp as *mut _ as *mut c_void,
+                        &mut bl as *mut _ as *mut c_void,
+                    ];
+                    if (st.api.cuLaunchKernel)(
+                        st.fn_sha_update4,
+                        grid_leaves,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        bail_stream!();
+                    }
+                }
+            }
+
+            {
+                let mut lp = d_leaves_ptr;
+                let mut bl = block_u32;
+                let mut tb = total_row_bytes;
+                let mut params: [*mut c_void; 3] = [
+                    &mut lp as *mut _ as *mut c_void,
+                    &mut bl as *mut _ as *mut c_void,
+                    &mut tb as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sha_finalize,
+                    grid_leaves,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    bail_stream!();
                 }
             }
             if profile {
                 let _ = (st.api.cuCtxSynchronize)();
             }
-            let t_leaves = t0.elapsed().as_secs_f64() * 1000.0;
-
-            // 4. Merkle internal nodes
+            let t_ntt_leaves = t0.elapsed().as_secs_f64() * 1000.0;
             if !launch_merkle_internal_nodes(&st, d_nodes_ptr, block_u32) {
-                st.free_pooled(d_cols_ptr, cols_cap);
-                st.free_pooled(d_nodes_ptr, nodes_cap);
-                return None;
+                bail_stream!();
             }
             let t_merkle = if profile {
                 if (st.api.cuCtxSynchronize)() != CUDA_SUCCESS {
-                    st.free_pooled(d_cols_ptr, cols_cap);
-                    st.free_pooled(d_nodes_ptr, nodes_cap);
-                    return None;
+                    bail_stream!();
                 }
                 t0.elapsed().as_secs_f64() * 1000.0
             } else {
                 0.0
             };
 
-            // 5. Download ONLY the 32-byte Merkle root (synchronous DtoH implicitly syncs default stream)!
             let mut root: Hash = [0u8; 32];
-            if (st.api.cuMemcpyDtoH_v2)(
-                root.as_mut_ptr() as *mut c_void,
-                d_nodes_ptr + 32, // nodes[1]
-                32,
-            ) != CUDA_SUCCESS
+            if (st.api.cuMemcpyDtoH_v2)(root.as_mut_ptr() as *mut c_void, d_nodes_ptr + 32, 32)
+                != CUDA_SUCCESS
             {
-                st.free_pooled(d_cols_ptr, cols_cap);
-                st.free_pooled(d_nodes_ptr, nodes_cap);
-                return None;
+                bail_stream!();
             }
             if profile {
                 let t_end = t0.elapsed().as_secs_f64() * 1000.0;
                 eprintln!(
-                    "  [cuda RESIDENT {m}x{n} blk={block}] h2d={t_h2d:.1}ms tr={:.1}ms ntt={:.1}ms leaves={:.1}ms merkle={:.1}ms root_d2h={:.2}ms total={t_end:.1}ms",
-                    t_tr - t_h2d,
-                    t_ntt - t_tr,
-                    t_leaves - t_ntt,
-                    t_merkle - t_leaves,
+                    "  [cuda RESIDENT-STREAM {m}x{n} blk={block}] h2d={t_h2d:.1}ms ntt+leaves={:.1}ms merkle={:.1}ms root_d2h={:.2}ms total={t_end:.1}ms",
+                    t_ntt_leaves - t_h2d,
+                    t_merkle - t_ntt_leaves,
                     t_end - t_merkle
                 );
             }
+            st.live_commit_bytes += stream_bytes;
             Some(GpuCommit {
-                d_cols: d_cols_ptr,
-                cols_cap,
+                d_cols: 0,
+                cols_cap: 0,
                 d_nodes: d_nodes_ptr,
                 nodes_cap,
+                d_poly: d_poly_ptr,
+                poly_cap,
+                m_rows: m,
+                flip_rows,
+                accounted_bytes: stream_bytes,
                 num_leaves: block,
                 log_leaves: block.trailing_zeros() as usize,
                 num_cols: n,
@@ -2961,14 +3764,2523 @@ mod cuda_impl {
             Some((state, rem_vecs, rounds_done))
         }
     }
+
+    // =========================================================================
+    // Group 8 & 9: PQ EVM Keccak-256 BaseFold Oracle & DualBaseFold Session
+    // =========================================================================
+
+    pub struct GpuBaseFoldPoly {
+        d_cw: CUdeviceptr,
+        cw_cap: usize,
+        d_nodes: CUdeviceptr,
+        nodes_cap: usize,
+        accounted_bytes: usize,
+        log_vars: usize,
+        num_leaves: usize,
+        log_leaves: usize,
+        root: [u8; 32],
+    }
+
+    impl Drop for GpuBaseFoldPoly {
+        fn drop(&mut self) {
+            if let Some(engine) = ENGINE.get().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = engine.state.lock() {
+                    unsafe {
+                        let _ = (st.api.cuCtxSetCurrent)(st.ctx);
+                        if self.accounted_bytes != 0 {
+                            st.live_commit_bytes =
+                                st.live_commit_bytes.saturating_sub(self.accounted_bytes);
+                            self.accounted_bytes = 0;
+                        }
+                        if self.d_cw != 0 {
+                            let p = self.d_cw;
+                            let c = self.cw_cap;
+                            self.d_cw = 0;
+                            st.free_pooled(p, c);
+                        }
+                        if self.d_nodes != 0 {
+                            let p = self.d_nodes;
+                            let c = self.nodes_cap;
+                            self.d_nodes = 0;
+                            st.free_pooled(p, c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl GpuBaseFoldPoly {
+        #[inline]
+        pub fn root(&self) -> [u8; 32] {
+            self.root
+        }
+
+        pub fn extract_cosets(
+            &self,
+            sorted_queries: &[usize],
+        ) -> Vec<[Gf128; BASEFOLD_COSET_SIZE]> {
+            if sorted_queries.is_empty() {
+                return Vec::new();
+            }
+            for &q in sorted_queries {
+                assert!(q < self.num_leaves, "GpuBaseFoldPoly query out of bounds");
+            }
+            let nq = sorted_queries.len();
+            let q_u32: Vec<u32> = sorted_queries.iter().map(|&q| q as u32).collect();
+            let mut out = vec![[Gf128::ZERO; BASEFOLD_COSET_SIZE]; nq];
+
+            let engine = ENGINE
+                .get()
+                .and_then(|o| o.as_ref())
+                .expect("GpuBaseFoldPoly::extract_cosets: CUDA unavailable");
+            let mut st = engine
+                .state
+                .lock()
+                .expect("GpuBaseFoldPoly::extract_cosets: mutex poisoned");
+            unsafe {
+                assert!(ensure_ctx(&st));
+                let q_bytes = (nq * 4).div_ceil(16) * 16;
+                let out_bytes = nq * BASEFOLD_COSET_SIZE * 16;
+                let ws_base = {
+                    let s = &mut *st;
+                    DeviceState::ensure_ws(&s.api, &mut s.ws_sc, q_bytes + out_bytes)
+                        .expect("GpuBaseFoldPoly::extract_cosets: ws_sc alloc failed")
+                };
+                let d_q = ws_base;
+                let d_out = ws_base + q_bytes as u64;
+                assert!(
+                    (st.api.cuMemcpyHtoD_v2)(d_q, q_u32.as_ptr() as *const c_void, nq * 4)
+                        == CUDA_SUCCESS
+                );
+                let block_dim = 256u32;
+                let total = (nq * BASEFOLD_COSET_SIZE) as u32;
+                let grid = total.div_ceil(block_dim);
+                let mut pcw = self.d_cw;
+                let mut pq = d_q;
+                let mut po = d_out;
+                let mut nq_a = nq as u32;
+                let mut params: [*mut c_void; 4] = [
+                    &mut pcw as *mut _ as *mut c_void,
+                    &mut pq as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut nq_a as *mut _ as *mut c_void,
+                ];
+                assert!(
+                    (st.api.cuLaunchKernel)(
+                        st.fn_gather_cosets_gf128,
+                        grid,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) == CUDA_SUCCESS
+                );
+                assert!(
+                    (st.api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, d_out, out_bytes)
+                        == CUDA_SUCCESS
+                );
+            }
+            out
+        }
+
+        pub fn open_pruned(&self, sorted_queries: &[usize]) -> KeccakPrunedProof {
+            KeccakPrunedProof {
+                siblings: gather_pruned_siblings_from_nodes(
+                    self.d_nodes,
+                    self.num_leaves,
+                    self.log_leaves,
+                    sorted_queries,
+                ),
+            }
+        }
+    }
+
+    /// Encode a monomial `Gf128` polynomial `mono` (`2^log_vars`) into a Rate-`1/128` additive RS
+    /// codeword on GPU, hash `8`-element cosets with `keccak256`, build the full `KeccakMerkleTree`
+    /// in VRAM, and download ONLY the 32-byte Merkle root!
+    pub fn commit_basefold_gf128_cuda(
+        mono: &[Gf128],
+        log_vars: usize,
+        rs: &BinaryRsCode,
+    ) -> Option<GpuBaseFoldPoly> {
+        let m = 1usize << log_vars;
+        let n = rs.block_len();
+        if mono.len() != m || m < 256 || n < m || rs.log_block > 28 {
+            return None;
+        }
+        let num_cosets = n / m;
+        let num_leaves = n >> BASEFOLD_LOG_COSET;
+        let log_leaves = num_leaves.trailing_zeros() as usize;
+        let mono_bytes = m.checked_mul(16)?;
+        let cw_bytes = n.checked_mul(16)?;
+        let nodes_bytes = 2usize.checked_mul(num_leaves)?.checked_mul(32)?;
+        let total_keep = cw_bytes.checked_add(nodes_bytes)?;
+
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        unsafe {
+            if !ensure_ctx(&st) || !upload_rs_basis(&mut st, rs) {
+                return None;
+            }
+            if st.live_commit_bytes.saturating_add(total_keep) > 4_500_000_000 {
+                return None;
+            }
+            let d_mono = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, mono_bytes)?
+            };
+            let (d_cw, cw_cap) = st.alloc_pooled(cw_bytes)?;
+            let Some((d_nodes, nodes_cap)) = st.alloc_pooled(nodes_bytes) else {
+                st.free_pooled(d_cw, cw_cap);
+                return None;
+            };
+            macro_rules! bail_bf {
+                () => {{
+                    st.free_pooled(d_cw, cw_cap);
+                    st.free_pooled(d_nodes, nodes_cap);
+                    return None;
+                }};
+            }
+
+            if !st.upload_fast(d_mono, mono.as_ptr() as *const u8, mono_bytes) {
+                bail_bf!();
+            }
+            let block_dim = 256u32;
+            {
+                let grid = ((n as u64).div_ceil(block_dim as u64)) as u32;
+                let mut pm = d_mono;
+                let mut pcw = d_cw;
+                let mut m_a = m as u32;
+                let mut cs_a = num_cosets as u32;
+                let mut params: [*mut c_void; 4] = [
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut pcw as *mut _ as *mut c_void,
+                    &mut m_a as *mut _ as *mut c_void,
+                    &mut cs_a as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_replicate_1d_cosets,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    bail_bf!();
+                }
+            }
+            if !launch_ntt_inplace(&st, d_cw, log_vars, 1, num_cosets as u32) {
+                bail_bf!();
+            }
+            let d_leaves = d_nodes + (num_leaves as u64) * 32;
+            {
+                let grid = (num_leaves as u32).div_ceil(block_dim);
+                let mut pcw = d_cw;
+                let mut pl = d_leaves;
+                let mut nl = num_leaves as u32;
+                let mut params: [*mut c_void; 3] = [
+                    &mut pcw as *mut _ as *mut c_void,
+                    &mut pl as *mut _ as *mut c_void,
+                    &mut nl as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_keccak_cosets_gf128,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    bail_bf!();
+                }
+            }
+            if !launch_keccak_merkle_internal_nodes(&st, d_nodes, num_leaves as u32) {
+                bail_bf!();
+            }
+            let mut root = [0u8; 32];
+            if (st.api.cuMemcpyDtoH_v2)(root.as_mut_ptr() as *mut c_void, d_nodes + 32, 32)
+                != CUDA_SUCCESS
+            {
+                bail_bf!();
+            }
+            st.live_commit_bytes += total_keep;
+            Some(GpuBaseFoldPoly {
+                d_cw,
+                cw_cap,
+                d_nodes,
+                nodes_cap,
+                accounted_bytes: total_keep,
+                log_vars,
+                num_leaves,
+                log_leaves,
+                root,
+            })
+        }
+    }
+
+    struct GpuInterTree {
+        d_cw: CUdeviceptr,
+        cw_cap: usize,
+        d_nodes: CUdeviceptr,
+        nodes_cap: usize,
+        num_leaves: usize,
+        log_leaves: usize,
+        root: [u8; 32],
+    }
+
+    /// GPU-resident `DualBaseFold` folding session keeping all `Gf256` intermediate codewords
+    /// and `KeccakMerkleTree`s in VRAM across all 3-layer steps!
+    pub struct GpuBaseFoldSession {
+        d_vk_cw: CUdeviceptr,
+        d_wit_cw: CUdeviceptr,
+        gamma: Gf256,
+        cur_cw_len: usize,
+        d_buf0: CUdeviceptr,
+        buf0_cap: usize,
+        d_buf1: CUdeviceptr,
+        buf1_cap: usize,
+        inter_trees: Vec<GpuInterTree>,
+    }
+
+    impl Drop for GpuBaseFoldSession {
+        fn drop(&mut self) {
+            if let Some(engine) = ENGINE.get().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = engine.state.lock() {
+                    unsafe {
+                        let _ = (st.api.cuCtxSetCurrent)(st.ctx);
+                        if self.d_buf0 != 0 {
+                            st.free_pooled(self.d_buf0, self.buf0_cap);
+                            self.d_buf0 = 0;
+                        }
+                        if self.d_buf1 != 0 {
+                            st.free_pooled(self.d_buf1, self.buf1_cap);
+                            self.d_buf1 = 0;
+                        }
+                        for t in self.inter_trees.drain(..) {
+                            st.free_pooled(t.d_cw, t.cw_cap);
+                            st.free_pooled(t.d_nodes, t.nodes_cap);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl GpuBaseFoldSession {
+        pub fn new(
+            vk: &GpuBaseFoldPoly,
+            wit: &GpuBaseFoldPoly,
+            log_inv_rate: usize,
+            gamma: Gf256,
+        ) -> Option<Self> {
+            if vk.log_vars != wit.log_vars {
+                return None;
+            }
+            let n0 = 1usize << (wit.log_vars + log_inv_rate);
+            let half0 = n0 / 2;
+            let quarter0 = n0 / 4;
+            let engine = CudaEngine::get()?;
+            let mut st = engine.state.lock().ok()?;
+            unsafe {
+                if !ensure_ctx(&st) || !upload_subspace_twiddles(&mut st) {
+                    return None;
+                }
+                let (d_buf0, buf0_cap) = st.alloc_pooled(half0 * 32)?;
+                let Some((d_buf1, buf1_cap)) = st.alloc_pooled(quarter0 * 32) else {
+                    st.free_pooled(d_buf0, buf0_cap);
+                    return None;
+                };
+                Some(Self {
+                    d_vk_cw: vk.d_cw,
+                    d_wit_cw: wit.d_cw,
+                    gamma,
+                    cur_cw_len: n0,
+                    d_buf0,
+                    buf0_cap,
+                    d_buf1,
+                    buf1_cap,
+                    inter_trees: Vec::new(),
+                })
+            }
+        }
+
+        /// Fold 3 consecutive BaseFold layers `(base_round, base_round + 1, base_round + 2)`
+        /// and (when `commit_intermediate == true`) build the intermediate `KeccakMerkleTree`
+        /// in VRAM, returning its 32-byte Merkle root!
+        pub fn fold_3_layers(
+            &mut self,
+            base_round: usize,
+            alphas: [Gf256; 3],
+            commit_intermediate: bool,
+        ) -> Option<Option<[u8; 32]>> {
+            if !commit_intermediate {
+                // Terminal 3-layer block has no intermediate tree commitment (`c_final` comes from `f_evals`).
+                self.cur_cw_len >>= 3;
+                return Some(None);
+            }
+            let half0 = self.cur_cw_len / 2;
+            let half1 = half0 / 2;
+            let half2 = half1 / 2;
+            let num_leaves = half2 >> BASEFOLD_LOG_COSET;
+            let log_leaves = num_leaves.trailing_zeros() as usize;
+
+            let engine = CudaEngine::get()?;
+            let mut st = engine.state.lock().ok()?;
+            unsafe {
+                if !ensure_ctx(&st) {
+                    return None;
+                }
+                let (d_inter_cw, cw_cap) = st.alloc_pooled(half2 * 32)?;
+                let Some((d_inter_nodes, nodes_cap)) = st.alloc_pooled(2 * num_leaves * 32) else {
+                    st.free_pooled(d_inter_cw, cw_cap);
+                    return None;
+                };
+                macro_rules! bail_step {
+                    () => {{
+                        st.free_pooled(d_inter_cw, cw_cap);
+                        st.free_pooled(d_inter_nodes, nodes_cap);
+                        return None;
+                    }};
+                }
+
+                let block_dim = 256u32;
+                // Stage 0: `base_round`
+                if base_round == 0 {
+                    let grid = (half0 as u32).div_ceil(block_dim);
+                    let mut pvk = self.d_vk_cw;
+                    let mut pwit = self.d_wit_cw;
+                    let mut pout = self.d_buf0;
+                    let mut g_arg = RawGf256::from_gf256(self.gamma);
+                    let mut a0_arg = RawGf256::from_gf256(alphas[0]);
+                    let mut h_arg = half0 as u32;
+                    let mut params: [*mut c_void; 6] = [
+                        &mut pvk as *mut _ as *mut c_void,
+                        &mut pwit as *mut _ as *mut c_void,
+                        &mut pout as *mut _ as *mut c_void,
+                        &mut g_arg as *mut _ as *mut c_void,
+                        &mut a0_arg as *mut _ as *mut c_void,
+                        &mut h_arg as *mut _ as *mut c_void,
+                    ];
+                    if (st.api.cuLaunchKernel)(
+                        st.fn_basefold_fold_l0,
+                        grid,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        bail_step!();
+                    }
+                } else {
+                    let d_prev = self.inter_trees.last()?.d_cw;
+                    let grid = (half0 as u32).div_ceil(block_dim);
+                    let mut pin = d_prev;
+                    let mut pout = self.d_buf0;
+                    let mut lk = base_round as i32;
+                    let mut a0_arg = RawGf256::from_gf256(alphas[0]);
+                    let mut h_arg = half0 as u32;
+                    let mut params: [*mut c_void; 5] = [
+                        &mut pin as *mut _ as *mut c_void,
+                        &mut pout as *mut _ as *mut c_void,
+                        &mut lk as *mut _ as *mut c_void,
+                        &mut a0_arg as *mut _ as *mut c_void,
+                        &mut h_arg as *mut _ as *mut c_void,
+                    ];
+                    if (st.api.cuLaunchKernel)(
+                        st.fn_basefold_fold_gf256,
+                        grid,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        bail_step!();
+                    }
+                }
+
+                // Stage 1: `base_round + 1`
+                {
+                    let grid = (half1 as u32).div_ceil(block_dim);
+                    let mut pin = self.d_buf0;
+                    let mut pout = self.d_buf1;
+                    let mut lk = (base_round + 1) as i32;
+                    let mut a1_arg = RawGf256::from_gf256(alphas[1]);
+                    let mut h_arg = half1 as u32;
+                    let mut params: [*mut c_void; 5] = [
+                        &mut pin as *mut _ as *mut c_void,
+                        &mut pout as *mut _ as *mut c_void,
+                        &mut lk as *mut _ as *mut c_void,
+                        &mut a1_arg as *mut _ as *mut c_void,
+                        &mut h_arg as *mut _ as *mut c_void,
+                    ];
+                    if (st.api.cuLaunchKernel)(
+                        st.fn_basefold_fold_gf256,
+                        grid,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        bail_step!();
+                    }
+                }
+
+                // Stage 2: `base_round + 2` -> `d_inter_cw`
+                {
+                    let grid = (half2 as u32).div_ceil(block_dim);
+                    let mut pin = self.d_buf1;
+                    let mut pout = d_inter_cw;
+                    let mut lk = (base_round + 2) as i32;
+                    let mut a2_arg = RawGf256::from_gf256(alphas[2]);
+                    let mut h_arg = half2 as u32;
+                    let mut params: [*mut c_void; 5] = [
+                        &mut pin as *mut _ as *mut c_void,
+                        &mut pout as *mut _ as *mut c_void,
+                        &mut lk as *mut _ as *mut c_void,
+                        &mut a2_arg as *mut _ as *mut c_void,
+                        &mut h_arg as *mut _ as *mut c_void,
+                    ];
+                    if (st.api.cuLaunchKernel)(
+                        st.fn_basefold_fold_gf256,
+                        grid,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        bail_step!();
+                    }
+                }
+
+                // Hash `Gf256` cosets & build Keccak Merkle internal nodes
+                let d_leaves = d_inter_nodes + (num_leaves as u64) * 32;
+                {
+                    let grid = (num_leaves as u32).div_ceil(block_dim);
+                    let mut pcw = d_inter_cw;
+                    let mut pl = d_leaves;
+                    let mut nl = num_leaves as u32;
+                    let mut params: [*mut c_void; 3] = [
+                        &mut pcw as *mut _ as *mut c_void,
+                        &mut pl as *mut _ as *mut c_void,
+                        &mut nl as *mut _ as *mut c_void,
+                    ];
+                    if (st.api.cuLaunchKernel)(
+                        st.fn_keccak_cosets_gf256,
+                        grid,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        bail_step!();
+                    }
+                }
+                if !launch_keccak_merkle_internal_nodes(&st, d_inter_nodes, num_leaves as u32) {
+                    bail_step!();
+                }
+                let mut root = [0u8; 32];
+                if (st.api.cuMemcpyDtoH_v2)(
+                    root.as_mut_ptr() as *mut c_void,
+                    d_inter_nodes + 32,
+                    32,
+                ) != CUDA_SUCCESS
+                {
+                    bail_step!();
+                }
+
+                self.cur_cw_len = half2;
+                self.inter_trees.push(GpuInterTree {
+                    d_cw: d_inter_cw,
+                    cw_cap,
+                    d_nodes: d_inter_nodes,
+                    nodes_cap,
+                    num_leaves,
+                    log_leaves,
+                    root,
+                });
+                Some(Some(root))
+            }
+        }
+
+        pub fn open_intermediate_layers(&self, l0_queries: &[usize]) -> Vec<FoldedLayerOpening> {
+            let mut cur_queries = l0_queries.to_vec();
+            let mut out = Vec::with_capacity(self.inter_trees.len());
+
+            for tree in &self.inter_trees {
+                let parent_queries = dedup_parent_queries(&cur_queries);
+                let np = parent_queries.len();
+                // Gather each 8-element `Gf256` coset (`16` `Gf128`s = two 8-`Gf128` cosets `2*p, 2*p+1`) in 1 kernel launch!
+                let mut q_x2 = Vec::with_capacity(np * 2);
+                for &p in &parent_queries {
+                    q_x2.push((2 * p) as u32);
+                    q_x2.push((2 * p + 1) as u32);
+                }
+                let mut full_cosets = vec![[Gf256::ZERO; BASEFOLD_COSET_SIZE]; np];
+                {
+                    let engine = ENGINE
+                        .get()
+                        .and_then(|o| o.as_ref())
+                        .expect("open_intermediate_layers: CUDA unavailable");
+                    let mut st = engine
+                        .state
+                        .lock()
+                        .expect("open_intermediate_layers: mutex poisoned");
+                    unsafe {
+                        assert!(ensure_ctx(&st));
+                        let q_bytes = (q_x2.len() * 4).div_ceil(16) * 16;
+                        let out_bytes = np * BASEFOLD_COSET_SIZE * 32;
+                        let ws_base = {
+                            let s = &mut *st;
+                            DeviceState::ensure_ws(&s.api, &mut s.ws_sc, q_bytes + out_bytes)
+                                .expect("open_intermediate_layers: ws_sc alloc failed")
+                        };
+                        let d_q = ws_base;
+                        let d_out = ws_base + q_bytes as u64;
+                        assert!(
+                            (st.api.cuMemcpyHtoD_v2)(
+                                d_q,
+                                q_x2.as_ptr() as *const c_void,
+                                q_x2.len() * 4
+                            ) == CUDA_SUCCESS
+                        );
+                        let block_dim = 256u32;
+                        let total = (q_x2.len() * BASEFOLD_COSET_SIZE) as u32;
+                        let grid = total.div_ceil(block_dim);
+                        let mut pcw = tree.d_cw;
+                        let mut pq = d_q;
+                        let mut po = d_out;
+                        let mut nq_a = q_x2.len() as u32;
+                        let mut params: [*mut c_void; 4] = [
+                            &mut pcw as *mut _ as *mut c_void,
+                            &mut pq as *mut _ as *mut c_void,
+                            &mut po as *mut _ as *mut c_void,
+                            &mut nq_a as *mut _ as *mut c_void,
+                        ];
+                        assert!(
+                            (st.api.cuLaunchKernel)(
+                                st.fn_gather_cosets_gf128,
+                                grid,
+                                1,
+                                1,
+                                block_dim,
+                                1,
+                                1,
+                                0,
+                                ptr::null_mut(),
+                                params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ) == CUDA_SUCCESS
+                        );
+                        assert!(
+                            (st.api.cuMemcpyDtoH_v2)(
+                                full_cosets.as_mut_ptr() as *mut c_void,
+                                d_out,
+                                out_bytes
+                            ) == CUDA_SUCCESS
+                        );
+                    }
+                }
+
+                let mut coset_siblings = Vec::with_capacity(np);
+                let mut cq_cursor = 0usize;
+                for (pi, &p) in parent_queries.iter().enumerate() {
+                    while (cur_queries[cq_cursor] >> BASEFOLD_LOG_COSET) < p {
+                        cq_cursor += 1;
+                    }
+                    let omit_slot = cur_queries[cq_cursor] & (BASEFOLD_COSET_SIZE - 1);
+                    let mut sibs = [Gf256::ZERO; BASEFOLD_COSET_SIZE - 1];
+                    let mut dst = 0usize;
+                    for s in 0..BASEFOLD_COSET_SIZE {
+                        if s != omit_slot {
+                            sibs[dst] = full_cosets[pi][s];
+                            dst += 1;
+                        }
+                    }
+                    coset_siblings.push(sibs);
+                }
+
+                let merkle = KeccakPrunedProof {
+                    siblings: gather_pruned_siblings_from_nodes(
+                        tree.d_nodes,
+                        tree.num_leaves,
+                        tree.log_leaves,
+                        &parent_queries,
+                    ),
+                };
+                out.push(FoldedLayerOpening {
+                    root: tree.root,
+                    coset_siblings,
+                    merkle,
+                });
+                cur_queries = parent_queries;
+            }
+            out
+        }
+    }
+
+    // =========================================================================
+    // Group 10: GPU-Resident MosaicPCS (Phase 1a, Phase 1b, Phase 2 Ring-Switch)
+    // =========================================================================
+
+    /// Compute 128-entry bit-bucketed sums `[Gf128; 128]` directly from resident `gpu.d_poly`
+    /// for one or more quad-aligned components sharing `hi_pt` (`hi_pt.len() >= 12`).
+    pub fn mosaic_p1a_bit_sums_resident_cuda(
+        gpu: &GpuCommit,
+        hi_pt: &[Gf128],
+        word_offsets: &[usize],
+    ) -> Option<Vec<[Gf128; 128]>> {
+        if gpu.d_poly == 0 || hi_pt.len() < 12 || hi_pt.len() > 26 || word_offsets.is_empty() {
+            return None;
+        }
+        let word_len = 1usize << hi_pt.len();
+        let quarter_len = word_len / 4;
+        let packed_len = gpu.packed_len();
+        if word_offsets
+            .iter()
+            .any(|&off| (off & 3) != 0 || off.saturating_add(word_len) > packed_len)
+        {
+            return None;
+        }
+        let f_vec = crate::field::eq_table(&hi_pt[..2]);
+        let hi_rem = &hi_pt[2..];
+        let q_bytes = quarter_len * 16;
+        let tau_bytes = (hi_rem.len() * 16).max(16);
+        let total_ws = q_bytes + tau_bytes + 2048;
+
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            let d_eq_q = base_ptr;
+            let d_tau = base_ptr + q_bytes as u64;
+            let d_partials = d_tau + tau_bytes as u64;
+
+            if !hi_rem.is_empty()
+                && (st.api.cuMemcpyHtoD_v2)(
+                    d_tau,
+                    hi_rem.as_ptr() as *const c_void,
+                    hi_rem.len() * 16,
+                ) != CUDA_SUCCESS
+            {
+                return None;
+            }
+            if !launch_build_eq_table(&st, d_tau, d_eq_q, hi_rem.len() as u32) {
+                return None;
+            }
+
+            let block_dim = 256u32;
+            let grid = quarter_len.div_ceil(256).min(1024).max(1) as u32;
+            let f0_raw = RawGf128::from_gf128(f_vec[0]);
+            let f1_raw = RawGf128::from_gf128(f_vec[1]);
+            let f2_raw = RawGf128::from_gf128(f_vec[2]);
+            let f3_raw = RawGf128::from_gf128(f_vec[3]);
+
+            let mut results = Vec::with_capacity(word_offsets.len());
+            for &off in word_offsets {
+                if (st.api.cuMemsetD8_v2)(d_partials, 0, 2048) != CUDA_SUCCESS {
+                    return None;
+                }
+                let mut pp = gpu.d_poly + (off as u64) * 16;
+                let mut pe = d_eq_q;
+                let mut a_f0 = f0_raw;
+                let mut a_f1 = f1_raw;
+                let mut a_f2 = f2_raw;
+                let mut a_f3 = f3_raw;
+                let mut po = d_partials;
+                let mut ql = quarter_len as u64;
+                let mut params: [*mut c_void; 8] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut a_f0 as *mut _ as *mut c_void,
+                    &mut a_f1 as *mut _ as *mut c_void,
+                    &mut a_f2 as *mut _ as *mut c_void,
+                    &mut a_f3 as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut ql as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_mosaic_rs_partials,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut sums = [Gf128::ZERO; 128];
+                if (st.api.cuMemcpyDtoH_v2)(sums.as_mut_ptr() as *mut c_void, d_partials, 2048)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                results.push(sums);
+            }
+            Some(results)
+        }
+    }
+
+    /// 100% GPU-resident MosaicPCS Phase 1b word-level batching sumcheck (`rounds 7..total_log_bits`)
+    /// directly over resident `gpu.d_poly` (`ZERO` PCIe upload of `committed.packed`!).
+    ///
+    /// Builds `d_w` on GPU via `build_eq_table_kernel` + `axpy_offset_kernel`, fuses Rounds 7 & 8
+    /// via `8 KiB` shared-memory `NibLut128`, materializes quarter-size `(d_g_q, d_w_q)`, and folds
+    /// in VRAM down to `<= 4096` elements!
+    pub fn mosaic_p1b_resident_cuda<S, F>(
+        gpu: &GpuCommit,
+        weights_g128: &[Gf128],
+        hi_tasks: &[(&[Gf128], Vec<(usize, usize, Gf128)>)],
+        init_state: S,
+        mut on_round: F,
+    ) -> Option<(S, Vec<Gf128>, Vec<Gf128>, usize)>
+    where
+        S: Clone,
+        F: FnMut(&mut S, usize, Gf128, Gf128) -> Gf128,
+    {
+        let packed_len = gpu.packed_len();
+        if gpu.d_poly == 0
+            || weights_g128.len() != 128
+            || !packed_len.is_power_of_two()
+            || !(65_536..=(1usize << 26)).contains(&packed_len)
+        {
+            return None;
+        }
+        let packed_log_len = packed_len.trailing_zeros() as usize;
+        let half_len = packed_len / 2;
+        let quarter_len = packed_len / 4;
+
+        let mut max_eq_len = 1usize;
+        for (hi_pt, comps) in hi_tasks {
+            if comps.is_empty() {
+                continue;
+            }
+            if hi_pt.len() > 26 {
+                return None;
+            }
+            let eq_len = 1usize << hi_pt.len();
+            if comps
+                .iter()
+                .any(|&(off, len, _)| len != eq_len || off.saturating_add(len) > packed_len)
+            {
+                return None;
+            }
+            max_eq_len = max_eq_len.max(eq_len);
+        }
+
+        let bytes = packed_len.checked_mul(16)?;
+        let q_bytes = quarter_len * 16;
+        let mid_bytes = (2 * q_bytes).max(max_eq_len * 16);
+        let max_grid = 1024usize;
+        let tail_bytes = 32 * 16 + 128 * 16 + 2 * max_grid * 16 + 32;
+        let total_ws = bytes.checked_add(mid_bytes)?.checked_add(tail_bytes)?;
+        if total_ws > 2_684_354_560 {
+            return None;
+        }
+
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        let mut state = init_state.clone();
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            let d_w = base_ptr;
+            let d_mid = base_ptr + bytes as u64;
+            let d_tau = d_mid + mid_bytes as u64;
+            let d_weights = d_tau + (32 * 16) as u64;
+            let d_c0 = d_weights + (128 * 16) as u64;
+            let d_c2 = d_c0 + (max_grid * 16) as u64;
+            let d_pair = d_c2 + (max_grid * 16) as u64;
+
+            if (st.api.cuMemsetD8_v2)(d_w, 0, bytes) != CUDA_SUCCESS {
+                return None;
+            }
+            if (st.api.cuMemcpyHtoD_v2)(d_weights, weights_g128.as_ptr() as *const c_void, 128 * 16)
+                != CUDA_SUCCESS
+            {
+                return None;
+            }
+
+            let block_dim = 256u32;
+            for (hi_pt, comps) in hi_tasks {
+                if comps.is_empty() {
+                    continue;
+                }
+                if !hi_pt.is_empty()
+                    && (st.api.cuMemcpyHtoD_v2)(
+                        d_tau,
+                        hi_pt.as_ptr() as *const c_void,
+                        hi_pt.len() * 16,
+                    ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if !launch_build_eq_table(&st, d_tau, d_mid, hi_pt.len() as u32) {
+                    return None;
+                }
+                for &(off, len, scale) in comps {
+                    if scale.is_zero() {
+                        continue;
+                    }
+                    let grid = len.div_ceil(256) as u32;
+                    let mut pw = d_w;
+                    let mut pe = d_mid;
+                    let mut sc = RawGf128::from_gf128(scale);
+                    let mut off_a = off as u64;
+                    let mut len_a = len as u64;
+                    let mut params: [*mut c_void; 5] = [
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut pe as *mut _ as *mut c_void,
+                        &mut sc as *mut _ as *mut c_void,
+                        &mut off_a as *mut _ as *mut c_void,
+                        &mut len_a as *mut _ as *mut c_void,
+                    ];
+                    if (st.api.cuLaunchKernel)(
+                        st.fn_axpy_offset,
+                        grid,
+                        1,
+                        1,
+                        block_dim,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        return None;
+                    }
+                }
+            }
+
+            let mut pair_host = [Gf128::ZERO; 2];
+
+            // Round 7 (`rel_round = 0`)
+            let r7 = {
+                let grid = half_len.div_ceil(256).min(max_grid).max(1) as u32;
+                let mut pp = gpu.d_poly;
+                let mut pw = d_w;
+                let mut pwg = d_weights;
+                let mut pc0 = d_c0;
+                let mut pc2 = d_c2;
+                let mut hl = half_len as u64;
+                let mut params: [*mut c_void; 6] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pwg as *mut _ as *mut c_void,
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut hl as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_mosaic_p1b_r7,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut pout = d_pair;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 4] = [
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(pair_host.as_mut_ptr() as *mut c_void, d_pair, 32)
+                        != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                on_round(&mut state, 0, pair_host[0], pair_host[1])
+            };
+
+            // Round 8 (`rel_round = 1`)
+            let r8 = {
+                let grid = quarter_len.div_ceil(256).min(max_grid).max(1) as u32;
+                let mut pp = gpu.d_poly;
+                let mut pw = d_w;
+                let mut pwg = d_weights;
+                let mut r7_a = RawGf128::from_gf128(r7);
+                let mut pc0 = d_c0;
+                let mut pc2 = d_c2;
+                let mut ql = quarter_len as u64;
+                let mut params: [*mut c_void; 7] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pwg as *mut _ as *mut c_void,
+                    &mut r7_a as *mut _ as *mut c_void,
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut ql as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_mosaic_p1b_r8,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut pout = d_pair;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 4] = [
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(pair_host.as_mut_ptr() as *mut c_void, d_pair, 32)
+                        != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                on_round(&mut state, 1, pair_host[0], pair_host[1])
+            };
+
+            // Materialize `(d_g0, d_w0)` of length `quarter_len` in `d_mid`, then reuse `d_w` as `(d_g1, d_w1)`!
+            let d_g0 = d_mid;
+            let d_w0 = d_mid + q_bytes as u64;
+            let d_g1 = d_w;
+            let d_w1 = d_w + (q_bytes / 2) as u64;
+            {
+                let grid = quarter_len.div_ceil(256) as u32;
+                let mut pp = gpu.d_poly;
+                let mut pw = d_w;
+                let mut pgq = d_g0;
+                let mut pwq = d_w0;
+                let mut pwg = d_weights;
+                let mut r7_a = RawGf128::from_gf128(r7);
+                let mut r8_a = RawGf128::from_gf128(r8);
+                let mut ql = quarter_len as u64;
+                let mut params: [*mut c_void; 8] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pgq as *mut _ as *mut c_void,
+                    &mut pwq as *mut _ as *mut c_void,
+                    &mut pwg as *mut _ as *mut c_void,
+                    &mut r7_a as *mut _ as *mut c_void,
+                    &mut r8_a as *mut _ as *mut c_void,
+                    &mut ql as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_mosaic_p1b_build_q,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+            }
+
+            let mut cur_len = quarter_len;
+            let mut src_is_0 = true;
+            let mut rounds_done = 2usize;
+            const GPU_SUMCHECK_MIN_LEN: usize = 1 << 12;
+
+            for rel_round in 2..packed_log_len {
+                if cur_len <= GPU_SUMCHECK_MIN_LEN {
+                    break;
+                }
+                let half = cur_len / 2;
+                let grid = half.div_ceil(256).min(max_grid).max(1) as u32;
+                let (mut pf_s, mut pg_s, mut pf_d, mut pg_d) = if src_is_0 {
+                    (d_g0, d_w0, d_g1, d_w1)
+                } else {
+                    (d_g1, d_w1, d_g0, d_w0)
+                };
+                let mut pc0 = d_c0;
+                let mut pc2 = d_c2;
+                let mut h = half as u64;
+                let mut params: [*mut c_void; 5] = [
+                    &mut pf_s as *mut _ as *mut c_void,
+                    &mut pg_s as *mut _ as *mut c_void,
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut h as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut pout = d_pair;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 4] = [
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(pair_host.as_mut_ptr() as *mut c_void, d_pair, 32)
+                        != CUDA_SUCCESS
+                {
+                    return None;
+                }
+
+                let r = on_round(&mut state, rel_round, pair_host[0], pair_host[1]);
+                let fgrid = half.div_ceil(256) as u32;
+                let mut r_arg = RawGf128::from_gf128(r);
+                let mut fh = half as u64;
+                let mut fp: [*mut c_void; 6] = [
+                    &mut pf_s as *mut _ as *mut c_void,
+                    &mut pg_s as *mut _ as *mut c_void,
+                    &mut pf_d as *mut _ as *mut c_void,
+                    &mut pg_d as *mut _ as *mut c_void,
+                    &mut r_arg as *mut _ as *mut c_void,
+                    &mut fh as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_fold_lsb_pair,
+                    fgrid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fp.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                cur_len = half;
+                src_is_0 = !src_is_0;
+                rounds_done += 1;
+            }
+
+            let (gp, wp) = if src_is_0 { (d_g0, d_w0) } else { (d_g1, d_w1) };
+            let mut g_rem = vec![Gf128::ZERO; cur_len];
+            let mut w_rem = vec![Gf128::ZERO; cur_len];
+            if (st.api.cuMemcpyDtoH_v2)(g_rem.as_mut_ptr() as *mut c_void, gp, cur_len * 16)
+                != CUDA_SUCCESS
+                || (st.api.cuMemcpyDtoH_v2)(w_rem.as_mut_ptr() as *mut c_void, wp, cur_len * 16)
+                    != CUDA_SUCCESS
+            {
+                return None;
+            }
+            Some((state, g_rem, w_rem, rounds_done))
+        }
+    }
+
+    /// 100% GPU-resident MosaicPCS Phase 2 Ring-Switching sumcheck (`rs_sumcheck`)
+    /// directly over resident `gpu.d_poly`!
+    pub fn mosaic_rs_resident_cuda<S, F>(
+        gpu: &GpuCommit,
+        r_g_hi: &[Gf128],
+        w_4x128: &[[Gf128; 128]; 4],
+        init_state: S,
+        mut on_round: F,
+    ) -> Option<(S, Vec<Gf128>, Vec<Gf128>, usize)>
+    where
+        S: Clone,
+        F: FnMut(&mut S, usize, Gf128, Gf128) -> Gf128,
+    {
+        let packed_len = gpu.packed_len();
+        if gpu.d_poly == 0
+            || !packed_len.is_power_of_two()
+            || !(65_536..=(1usize << 26)).contains(&packed_len)
+        {
+            return None;
+        }
+        let packed_log_len = packed_len.trailing_zeros() as usize;
+        if r_g_hi.len() != packed_log_len {
+            return None;
+        }
+        let quarter_len = packed_len / 4;
+        let q_bytes = quarter_len * 16;
+        let max_grid = 1024usize;
+        // Layout: `d_eq_q` (q_bytes) + `(d_p0, d_a0)` (2 * q_bytes) + `(d_p1, d_a1)` (q_bytes) + tail
+        let tail_bytes = 32 * 16 + 4 * 128 * 16 + 2 * max_grid * 16 + 32;
+        let total_ws = (4 * q_bytes).checked_add(tail_bytes)?;
+        if total_ws > 2_684_354_560 {
+            return None;
+        }
+
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        let mut state = init_state.clone();
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            let d_eq_q = base_ptr;
+            let d_p0 = d_eq_q + q_bytes as u64;
+            let d_a0 = d_p0 + q_bytes as u64;
+            let d_p1 = d_a0 + q_bytes as u64;
+            let d_a1 = d_p1 + (q_bytes / 2) as u64;
+            let d_tau = d_a1 + (q_bytes / 2) as u64;
+            let d_w4 = d_tau + (32 * 16) as u64;
+            let d_c0 = d_w4 + (4 * 128 * 16) as u64;
+            let d_c2 = d_c0 + (max_grid * 16) as u64;
+            let d_pair = d_c2 + (max_grid * 16) as u64;
+
+            let hi_rem = &r_g_hi[2..];
+            if (st.api.cuMemcpyHtoD_v2)(d_tau, hi_rem.as_ptr() as *const c_void, hi_rem.len() * 16)
+                != CUDA_SUCCESS
+            {
+                return None;
+            }
+            if !launch_build_eq_table(&st, d_tau, d_eq_q, hi_rem.len() as u32) {
+                return None;
+            }
+
+            let block_dim = 256u32;
+            let [ref w_t0, ref w_t2, ref w_t01, ref w_t23] = *w_4x128;
+            let mut pair_host = [Gf128::ZERO; 2];
+
+            // 1. Ring-Switch Round 0 (`rel_round = 0`)
+            if (st.api.cuMemcpyHtoD_v2)(d_w4, w_4x128.as_ptr() as *const c_void, 4 * 128 * 16)
+                != CUDA_SUCCESS
+            {
+                return None;
+            }
+            let rs_r0 = {
+                let grid = quarter_len.div_ceil(256).min(max_grid).max(1) as u32;
+                let mut pp = gpu.d_poly;
+                let mut pe = d_eq_q;
+                let mut pw = d_w4;
+                let mut pc0 = d_c0;
+                let mut pc2 = d_c2;
+                let mut ql = quarter_len as u64;
+                let mut params: [*mut c_void; 6] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut ql as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_mosaic_rs_r0,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut pout = d_pair;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 4] = [
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(pair_host.as_mut_ptr() as *mut c_void, d_pair, 32)
+                        != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                on_round(&mut state, 0, pair_host[0], pair_host[1])
+            };
+
+            // 3. Ring-Switch Round 1 (`rel_round = 1`)
+            let mut w_2x128 = [[Gf128::ZERO; 128]; 2];
+            for b in 0..128 {
+                let af0_b = w_t0[b] + rs_r0 * w_t01[b];
+                let af1_b = w_t2[b] + rs_r0 * w_t23[b];
+                w_2x128[0][b] = af0_b;
+                w_2x128[1][b] = af0_b + af1_b;
+            }
+            if (st.api.cuMemcpyHtoD_v2)(d_w4, w_2x128.as_ptr() as *const c_void, 2 * 128 * 16)
+                != CUDA_SUCCESS
+            {
+                return None;
+            }
+            let rs_r1 = {
+                let grid = quarter_len.div_ceil(256).min(max_grid).max(1) as u32;
+                let mut pp = gpu.d_poly;
+                let mut pe = d_eq_q;
+                let mut pw = d_w4;
+                let mut r0_a = RawGf128::from_gf128(rs_r0);
+                let mut pc0 = d_c0;
+                let mut pc2 = d_c2;
+                let mut ql = quarter_len as u64;
+                let mut params: [*mut c_void; 7] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut r0_a as *mut _ as *mut c_void,
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut ql as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_mosaic_rs_r1,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut pout = d_pair;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 4] = [
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(pair_host.as_mut_ptr() as *mut c_void, d_pair, 32)
+                        != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                on_round(&mut state, 1, pair_host[0], pair_host[1])
+            };
+
+            // 4. Materialize quarter-size `(d_p0, d_a0)`
+            let mut w_fold = [Gf128::ZERO; 128];
+            for b in 0..128 {
+                w_fold[b] = w_2x128[0][b] + rs_r1 * w_2x128[1][b];
+            }
+            if (st.api.cuMemcpyHtoD_v2)(d_w4, w_fold.as_ptr() as *const c_void, 128 * 16)
+                != CUDA_SUCCESS
+            {
+                return None;
+            }
+            {
+                let grid = quarter_len.div_ceil(256) as u32;
+                let mut pp = gpu.d_poly;
+                let mut pe = d_eq_q;
+                let mut ppq = d_p0;
+                let mut paq = d_a0;
+                let mut pw = d_w4;
+                let mut r0_a = RawGf128::from_gf128(rs_r0);
+                let mut r1_a = RawGf128::from_gf128(rs_r1);
+                let mut ql = quarter_len as u64;
+                let mut params: [*mut c_void; 8] = [
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut ppq as *mut _ as *mut c_void,
+                    &mut paq as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut r0_a as *mut _ as *mut c_void,
+                    &mut r1_a as *mut _ as *mut c_void,
+                    &mut ql as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_mosaic_rs_fold,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+            }
+
+            // 5. Remaining `packed_log_len - 2` degree-2 sumcheck rounds in VRAM!
+            let mut cur_len = quarter_len;
+            let mut src_is_0 = true;
+            let mut rounds_done = 2usize;
+            const GPU_SUMCHECK_MIN_LEN: usize = 1 << 12;
+
+            for rel_round in 2..packed_log_len {
+                if cur_len <= GPU_SUMCHECK_MIN_LEN {
+                    break;
+                }
+                let half = cur_len / 2;
+                let grid = half.div_ceil(256).min(max_grid).max(1) as u32;
+                let (mut pf_s, mut pg_s, mut pf_d, mut pg_d) = if src_is_0 {
+                    (d_p0, d_a0, d_p1, d_a1)
+                } else {
+                    (d_p1, d_a1, d_p0, d_a0)
+                };
+                let mut pc0 = d_c0;
+                let mut pc2 = d_c2;
+                let mut h = half as u64;
+                let mut params: [*mut c_void; 5] = [
+                    &mut pf_s as *mut _ as *mut c_void,
+                    &mut pg_s as *mut _ as *mut c_void,
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut h as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut pout = d_pair;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 4] = [
+                    &mut pc0 as *mut _ as *mut c_void,
+                    &mut pc2 as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_sc_prod2_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(pair_host.as_mut_ptr() as *mut c_void, d_pair, 32)
+                        != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let r = on_round(&mut state, rel_round, pair_host[0], pair_host[1]);
+                let fgrid = half.div_ceil(256) as u32;
+                let mut r_arg = RawGf128::from_gf128(r);
+                let mut fh = half as u64;
+                let mut fp: [*mut c_void; 6] = [
+                    &mut pf_s as *mut _ as *mut c_void,
+                    &mut pg_s as *mut _ as *mut c_void,
+                    &mut pf_d as *mut _ as *mut c_void,
+                    &mut pg_d as *mut _ as *mut c_void,
+                    &mut r_arg as *mut _ as *mut c_void,
+                    &mut fh as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_fold_lsb_pair,
+                    fgrid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fp.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                cur_len = half;
+                src_is_0 = !src_is_0;
+                rounds_done += 1;
+            }
+
+            let (pp_rem, pa_rem) = if src_is_0 { (d_p0, d_a0) } else { (d_p1, d_a1) };
+            let mut p_rem = vec![Gf128::ZERO; cur_len];
+            let mut a_rem = vec![Gf128::ZERO; cur_len];
+            if (st.api.cuMemcpyDtoH_v2)(p_rem.as_mut_ptr() as *mut c_void, pp_rem, cur_len * 16)
+                != CUDA_SUCCESS
+                || (st.api.cuMemcpyDtoH_v2)(a_rem.as_mut_ptr() as *mut c_void, pa_rem, cur_len * 16)
+                    != CUDA_SUCCESS
+            {
+                return None;
+            }
+            Some((state, p_rem, a_rem, rounds_done))
+        }
+    }
+
+    // =========================================================================
+    // Group 11: GPU GKR Tree / BusLeaf, Coprocessor S1 Bitmask & BinaryShout
+    // =========================================================================
+
+    /// Build GKR Grand-Product parent layers `[layer_0 (len 1), ..., layer_{n-1} (len N/2)]`
+    /// from `leaves` (`len = 2^n >= 65_536`) on GPU in one batch!
+    pub fn gkr_build_upper_tree_cuda(leaves: &[Gf128]) -> Option<Vec<Vec<Gf128>>> {
+        let len = leaves.len();
+        if !len.is_power_of_two() || len < 65_536 {
+            return None;
+        }
+        let n = len.trailing_zeros() as usize;
+        let leaves_bytes = len.checked_mul(16)?;
+        let upper_bytes = (len - 1) * 16;
+        let total_ws = leaves_bytes.checked_add(upper_bytes)?;
+        if total_ws > 1_610_612_736 {
+            return None;
+        }
+
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            let d_leaves = base_ptr;
+            let d_upper = base_ptr + leaves_bytes as u64;
+            if !st.upload_fast(d_leaves, leaves.as_ptr() as *const u8, leaves_bytes) {
+                return None;
+            }
+
+            let block_dim = 256u32;
+            const GPU_MIN_HALF: usize = 4096;
+            let mut layer_offsets = vec![(0usize, 0usize); n];
+            let mut cur_child_ptr = d_leaves;
+            let mut cur_off_elems = 0usize;
+            let mut lowest_gpu_k = n;
+
+            for k in (0..n).rev() {
+                let half = 1usize << k;
+                if half < GPU_MIN_HALF {
+                    break;
+                }
+                let d_parent = d_upper + (cur_off_elems * 16) as u64;
+                let grid = (half as u32).div_ceil(block_dim);
+                let mut pc = cur_child_ptr;
+                let mut pp = d_parent;
+                let mut h_a = half as u32;
+                let mut params: [*mut c_void; 3] = [
+                    &mut pc as *mut _ as *mut c_void,
+                    &mut pp as *mut _ as *mut c_void,
+                    &mut h_a as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_gkr_tree_mul,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                layer_offsets[k] = (cur_off_elems, half);
+                cur_child_ptr = d_parent;
+                cur_off_elems += half;
+                lowest_gpu_k = k;
+            }
+
+            let mut flat_upper = vec![Gf128::ZERO; cur_off_elems];
+            if !st.download_fast(
+                flat_upper.as_mut_ptr() as *mut u8,
+                d_upper,
+                cur_off_elems * 16,
+            ) {
+                return None;
+            }
+            drop(st);
+
+            let mut upper = vec![Vec::new(); n];
+            for k in lowest_gpu_k..n {
+                let (off, sz) = layer_offsets[k];
+                upper[k] = flat_upper[off..off + sz].to_vec();
+            }
+            for k in (0..lowest_gpu_k).rev() {
+                let child = &upper[k + 1];
+                let half = 1usize << k;
+                upper[k] = (0..half).map(|i| child[2 * i] * child[2 * i + 1]).collect();
+            }
+            Some(upper)
+        }
+    }
+
+    /// 100% GPU-resident 2-array Gruen Split-Eq Degree-3 Product Sum-Check engine:
+    ///   `sum_x eq(tau, x) * a[x] * b[x]`
+    /// Supporting both plain and Zero-Knowledge (`ZkRoundMasker`) callbacks for
+    /// `prove_grand_product_inner` and `prove_bus_leaf_inner`!
+    pub fn prove_eq_prod2_gruen_with_cb_cuda<S, F>(
+        a: &[Gf128],
+        b: &[Gf128],
+        tau: &[Gf128],
+        init_state: S,
+        mut on_round: F,
+    ) -> Option<(S, Vec<Gf128>, Vec<Gf128>, usize)>
+    where
+        S: Clone,
+        F: FnMut(&mut S, usize, Gf128, Gf128, Gf128) -> Gf128,
+    {
+        let num_rounds = tau.len();
+        let n = a.len();
+        if num_rounds == 0 || n != (1usize << num_rounds) || b.len() != n || n < (1usize << 15) {
+            return None;
+        }
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        let mut state = init_state.clone();
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let bytes = n.checked_mul(16)?;
+            let half_bytes = bytes / 2;
+            let max_grid = 1024usize;
+            let block_dim = 256u32;
+            let max_eq_len = 1usize << num_rounds.div_ceil(2);
+            let max_eq_bytes = max_eq_len * 16;
+            let tau_bytes = num_rounds * 16;
+
+            let off_b0 = bytes;
+            let off_a1 = off_b0 + bytes;
+            let off_b1 = off_a1 + half_bytes;
+            let off_eq_lo = off_b1 + half_bytes;
+            let off_eq_hi = off_eq_lo + max_eq_bytes;
+            let off_q0 = off_eq_hi + max_eq_bytes;
+            let off_q1 = off_q0 + max_grid * 16;
+            let off_q2 = off_q1 + max_grid * 16;
+            let off_tau = off_q2 + max_grid * 16;
+            let off_triple = off_tau + tau_bytes;
+            let total_ws = off_triple + 48;
+            if total_ws > 2_684_354_560 {
+                return None;
+            }
+
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            let d_a0 = base_ptr;
+            let d_b0 = base_ptr + off_b0 as u64;
+            let d_a1 = base_ptr + off_a1 as u64;
+            let d_b1 = base_ptr + off_b1 as u64;
+            let d_eq_lo = base_ptr + off_eq_lo as u64;
+            let d_eq_hi = base_ptr + off_eq_hi as u64;
+            let d_q0 = base_ptr + off_q0 as u64;
+            let d_q1 = base_ptr + off_q1 as u64;
+            let d_q2 = base_ptr + off_q2 as u64;
+            let d_tau = base_ptr + off_tau as u64;
+            let d_triple = base_ptr + off_triple as u64;
+
+            if !st.upload_slices_fast(&[
+                (d_a0, a.as_ptr() as *const u8, bytes),
+                (d_b0, b.as_ptr() as *const u8, bytes),
+                (d_tau, tau.as_ptr() as *const u8, tau_bytes),
+            ]) {
+                return None;
+            }
+
+            let mut cur_len = n;
+            let mut src_is_0 = true;
+            let mut triple_host = [Gf128::ZERO; 3];
+            let mut rounds_done = 0usize;
+            const GPU_GRUEN_MIN_LEN: usize = 1 << 12;
+
+            for round in 0..num_rounds {
+                if cur_len <= GPU_GRUEN_MIN_LEN {
+                    break;
+                }
+                let half = cur_len / 2;
+                let tau_i = tau[round];
+                let rem_len = num_rounds - round - 1;
+                let lo_bits = rem_len / 2;
+                let hi_bits = rem_len - lo_bits;
+                let d_rem_lo = d_tau + ((round + 1) * 16) as u64;
+                let d_rem_hi = d_tau + ((round + 1 + lo_bits) * 16) as u64;
+
+                if !launch_build_eq_table(&st, d_rem_lo, d_eq_lo, lo_bits as u32)
+                    || !launch_build_eq_table(&st, d_rem_hi, d_eq_hi, hi_bits as u32)
+                {
+                    return None;
+                }
+
+                let need_q1 = tau_i.is_zero();
+                let lo_len = 1usize << lo_bits;
+                let hi_len = 1usize << hi_bits;
+                let hi_per_blk = if lo_len < block_dim as usize {
+                    (block_dim as usize) >> lo_bits
+                } else {
+                    1usize
+                };
+                let grid = hi_len.div_ceil(hi_per_blk).min(max_grid).max(1) as u32;
+
+                let (mut pa_s, mut pb_s, mut pa_d, mut pb_d) = if src_is_0 {
+                    (d_a0, d_b0, d_a1, d_b1)
+                } else {
+                    (d_a1, d_b1, d_a0, d_b0)
+                };
+                let mut pe_lo = d_eq_lo;
+                let mut pe_hi = d_eq_hi;
+                let mut pq0 = d_q0;
+                let mut pq1 = d_q1;
+                let mut pq2 = d_q2;
+                let mut h = half as u64;
+                let mut lb = lo_bits as u32;
+                let mut params: [*mut c_void; 9] = [
+                    &mut pa_s as *mut _ as *mut c_void,
+                    &mut pb_s as *mut _ as *mut c_void,
+                    &mut pe_lo as *mut _ as *mut c_void,
+                    &mut pe_hi as *mut _ as *mut c_void,
+                    &mut pq0 as *mut _ as *mut c_void,
+                    &mut pq1 as *mut _ as *mut c_void,
+                    &mut pq2 as *mut _ as *mut c_void,
+                    &mut h as *mut _ as *mut c_void,
+                    &mut lb as *mut _ as *mut c_void,
+                ];
+                let kernel_fn = if need_q1 {
+                    st.fn_eq_prod2_q1
+                } else {
+                    st.fn_eq_prod2_noq1
+                };
+                if (st.api.cuLaunchKernel)(
+                    kernel_fn,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+
+                let mut pt = d_triple;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 5] = [
+                    &mut pq0 as *mut _ as *mut c_void,
+                    &mut pq1 as *mut _ as *mut c_void,
+                    &mut pq2 as *mut _ as *mut c_void,
+                    &mut pt as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_eq_r1cs_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(
+                        triple_host.as_mut_ptr() as *mut c_void,
+                        d_triple,
+                        48,
+                    ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+
+                let r = on_round(
+                    &mut state,
+                    round,
+                    triple_host[0],
+                    triple_host[1],
+                    triple_host[2],
+                );
+                let fgrid = half.div_ceil(256) as u32;
+                let mut r_arg = RawGf128::from_gf128(r);
+                let mut fh = half as u64;
+                let mut fp: [*mut c_void; 6] = [
+                    &mut pa_s as *mut _ as *mut c_void,
+                    &mut pb_s as *mut _ as *mut c_void,
+                    &mut pa_d as *mut _ as *mut c_void,
+                    &mut pb_d as *mut _ as *mut c_void,
+                    &mut r_arg as *mut _ as *mut c_void,
+                    &mut fh as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_fold_lsb_pair,
+                    fgrid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fp.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                cur_len = half;
+                src_is_0 = !src_is_0;
+                rounds_done += 1;
+            }
+
+            let (ap, bp) = if src_is_0 { (d_a0, d_b0) } else { (d_a1, d_b1) };
+            let mut a_rem = vec![Gf128::ZERO; cur_len];
+            let mut b_rem = vec![Gf128::ZERO; cur_len];
+            if (st.api.cuMemcpyDtoH_v2)(a_rem.as_mut_ptr() as *mut c_void, ap, cur_len * 16)
+                != CUDA_SUCCESS
+                || (st.api.cuMemcpyDtoH_v2)(b_rem.as_mut_ptr() as *mut c_void, bp, cur_len * 16)
+                    != CUDA_SUCCESS
+            {
+                return None;
+            }
+            Some((state, a_rem, b_rem, rounds_done))
+        }
+    }
+
+    /// 100% GPU-resident Coprocessor `s1` Bitmask + Folded Gruen Degree-3 Sum-Check engine!
+    ///
+    /// Uploads compact `F_2` bitmasks `(a_masks, b_masks)` (`t_m * s1_bytes`, e.g. `128 MiB` for
+    /// `8,192` `Uint256` calls instead of `16 GiB` of `Gf128`s!), evaluates rounds `0..fold_round`
+    /// directly on bitmasks via shared-memory byte LUTs, materializes folded `Gf128` arrays at
+    /// `fold_round in {4, 5}`, folds all remaining rounds down to `1` element per call in VRAM,
+    /// and returns `(final_state, va1[0..t_m], vb1[0..t_m])`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_coproc_s1_bitmask_with_cb_cuda<S, F>(
+        a_masks: &[u8],
+        b_masks: &[u8],
+        c1_folded: &[Gf128],
+        eq_cyc: &[Gf128],
+        tau_row_1: &[Gf128],
+        t_m: usize,
+        s1_log_rows: usize,
+        init_state: S,
+        mut on_round: F,
+    ) -> Option<(S, Vec<Gf128>, Vec<Gf128>)>
+    where
+        S: Clone,
+        F: FnMut(&mut S, usize, Gf128, Gf128, Gf128) -> Gf128,
+    {
+        if !(6..=20).contains(&s1_log_rows) || !t_m.is_power_of_two() || t_m == 0 {
+            return None;
+        }
+        let s1_rows = 1usize << s1_log_rows;
+        let s1_bytes = s1_rows / 8;
+        let mask_total = t_m.checked_mul(s1_bytes)?;
+        if mask_total < 131_072
+            || a_masks.len() != mask_total
+            || b_masks.len() != mask_total
+            || c1_folded.len() != s1_rows
+            || eq_cyc.len() != t_m
+            || tau_row_1.len() != s1_log_rows
+        {
+            return None;
+        }
+
+        let fold_round = if t_m.saturating_mul(s1_rows >> 4).saturating_mul(32) <= 536_870_912 {
+            4usize
+        } else {
+            5usize
+        };
+        let out_len0 = s1_rows >> fold_round;
+        let fold_one_bytes = t_m.checked_mul(out_len0)?.checked_mul(16)?;
+        let fold_three_bytes = fold_one_bytes.checked_mul(3)?;
+        if fold_three_bytes > 2_147_483_648 {
+            return None;
+        }
+        debug_assert!(2 * mask_total <= fold_one_bytes);
+
+        let max_grid = 1024usize;
+        let eq_cyc_bytes = t_m * 16;
+        let max_eq_hi_bytes = (s1_rows / 2) * 16;
+        let tail_bytes =
+            eq_cyc_bytes + max_eq_hi_bytes + 32 * 16 + s1_log_rows * 16 + 3 * max_grid * 16 + 48;
+        let total_ws = fold_three_bytes.checked_add(tail_bytes)?;
+        if total_ws > 2_684_354_560 {
+            return None;
+        }
+
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        let mut state = init_state.clone();
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            // `(d_a0, d_b0)` = `2 * fold_one_bytes`; `(d_a1, d_b1)` = `fold_one_bytes` (also holds `a_masks, b_masks` before `fold_round`!)
+            let d_a0 = base_ptr;
+            let d_b0 = d_a0 + fold_one_bytes as u64;
+            let d_a1 = d_b0 + fold_one_bytes as u64;
+            let d_b1 = d_a1 + (fold_one_bytes / 2) as u64;
+            let d_a_masks = d_a1;
+            let d_b_masks = d_a1 + mask_total as u64;
+
+            let d_eq_cyc = d_a1 + fold_one_bytes as u64;
+            let d_eq_hi = d_eq_cyc + eq_cyc_bytes as u64;
+            let d_eq_r = d_eq_hi + max_eq_hi_bytes as u64;
+            let d_tau = d_eq_r + (32 * 16) as u64;
+            let d_q0 = d_tau + (s1_log_rows * 16) as u64;
+            let d_q1 = d_q0 + (max_grid * 16) as u64;
+            let d_q2 = d_q1 + (max_grid * 16) as u64;
+            let d_triple = d_q2 + (max_grid * 16) as u64;
+
+            if !st.upload_slices_fast(&[
+                (d_a_masks, a_masks.as_ptr(), mask_total),
+                (d_b_masks, b_masks.as_ptr(), mask_total),
+                (d_eq_cyc, eq_cyc.as_ptr() as *const u8, eq_cyc_bytes),
+                (d_tau, tau_row_1.as_ptr() as *const u8, s1_log_rows * 16),
+            ]) {
+                return None;
+            }
+
+            let mut c1_loc = c1_folded.to_vec();
+            let mut r_row = Vec::with_capacity(s1_log_rows);
+            let mut triple_host = [Gf128::ZERO; 3];
+            let block_dim = 256u32;
+
+            // Phase A: Bitmask rounds `0 .. fold_round`
+            for round in 0..fold_round {
+                let tau_i = tau_row_1[round];
+                let need_q1 = tau_i.is_zero();
+                let rem_bits = s1_log_rows - round - 1;
+                if !launch_build_eq_table(
+                    &st,
+                    d_tau + ((round + 1) * 16) as u64,
+                    d_eq_hi,
+                    rem_bits as u32,
+                ) {
+                    return None;
+                }
+                if round > 0 {
+                    let eq_r = crate::field::eq_table(&r_row);
+                    if (st.api.cuMemcpyHtoD_v2)(
+                        d_eq_r,
+                        eq_r.as_ptr() as *const c_void,
+                        eq_r.len() * 16,
+                    ) != CUDA_SUCCESS
+                    {
+                        return None;
+                    }
+                }
+                let work = if round < 3 {
+                    mask_total
+                } else {
+                    let stride = 1usize << (round - 3);
+                    t_m * (s1_bytes / (2 * stride))
+                };
+                let grid = work.div_ceil(256).min(max_grid).max(1) as u32;
+                let mut pam = d_a_masks;
+                let mut pbm = d_b_masks;
+                let mut pec = d_eq_cyc;
+                let mut peh = d_eq_hi;
+                let mut per = d_eq_r;
+                let mut pq0 = d_q0;
+                let mut pq1 = d_q1;
+                let mut pq2 = d_q2;
+                let mut tm_a = t_m as u32;
+                let mut sb_a = s1_bytes as u32;
+                let mut rnd_a = round as u32;
+                let mut params: [*mut c_void; 11] = [
+                    &mut pam as *mut _ as *mut c_void,
+                    &mut pbm as *mut _ as *mut c_void,
+                    &mut pec as *mut _ as *mut c_void,
+                    &mut peh as *mut _ as *mut c_void,
+                    &mut per as *mut _ as *mut c_void,
+                    &mut pq0 as *mut _ as *mut c_void,
+                    &mut pq1 as *mut _ as *mut c_void,
+                    &mut pq2 as *mut _ as *mut c_void,
+                    &mut tm_a as *mut _ as *mut c_void,
+                    &mut sb_a as *mut _ as *mut c_void,
+                    &mut rnd_a as *mut _ as *mut c_void,
+                ];
+                let kernel_fn = if need_q1 {
+                    st.fn_coproc_s1_bm_q1
+                } else {
+                    st.fn_coproc_s1_bm_noq1
+                };
+                if (st.api.cuLaunchKernel)(
+                    kernel_fn,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+
+                // While GPU reduces `ab_q*`, compute tiny `c_q0, c_q1` on CPU!
+                let eq_hi_cpu = crate::field::eq_table(&tau_row_1[round + 1..]);
+                let num_pairs = eq_hi_cpu.len();
+                let mut c_q0 = Gf128::ZERO;
+                let mut c_q1 = Gf128::ZERO;
+                for p in 0..num_pairs {
+                    c_q0 += eq_hi_cpu[p] * c1_loc[2 * p];
+                    if need_q1 {
+                        c_q1 += eq_hi_cpu[p] * (c1_loc[2 * p] + c1_loc[2 * p + 1]);
+                    }
+                }
+
+                let mut pt = d_triple;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 5] = [
+                    &mut pq0 as *mut _ as *mut c_void,
+                    &mut pq1 as *mut _ as *mut c_void,
+                    &mut pq2 as *mut _ as *mut c_void,
+                    &mut pt as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_eq_r1cs_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(
+                        triple_host.as_mut_ptr() as *mut c_void,
+                        d_triple,
+                        48,
+                    ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+
+                let r = on_round(
+                    &mut state,
+                    round,
+                    triple_host[0] + c_q0,
+                    triple_host[1] + c_q1,
+                    triple_host[2],
+                );
+                crate::field::fold_lsb_in_place(&mut c1_loc, r);
+                r_row.push(r);
+            }
+
+            // Materialize `(d_a0, d_b0)` (`t_m * out_len0`) from `(d_a_masks, d_b_masks)`
+            {
+                let eq_r = crate::field::eq_table(&r_row);
+                if (st.api.cuMemcpyHtoD_v2)(d_eq_r, eq_r.as_ptr() as *const c_void, eq_r.len() * 16)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let stride = (1usize << (fold_round - 3)) as u32;
+                let total_mat = t_m * out_len0;
+                let grid = total_mat.div_ceil(256) as u32;
+                let mut pam = d_a_masks;
+                let mut pbm = d_b_masks;
+                let mut per = d_eq_r;
+                let mut poa = d_a0;
+                let mut pob = d_b0;
+                let mut tm_a = t_m as u32;
+                let mut sb_a = s1_bytes as u32;
+                let mut ol_a = out_len0 as u32;
+                let mut st_a = stride;
+                let mut params: [*mut c_void; 9] = [
+                    &mut pam as *mut _ as *mut c_void,
+                    &mut pbm as *mut _ as *mut c_void,
+                    &mut per as *mut _ as *mut c_void,
+                    &mut poa as *mut _ as *mut c_void,
+                    &mut pob as *mut _ as *mut c_void,
+                    &mut tm_a as *mut _ as *mut c_void,
+                    &mut sb_a as *mut _ as *mut c_void,
+                    &mut ol_a as *mut _ as *mut c_void,
+                    &mut st_a as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_coproc_s1_mat_fold,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+            }
+
+            // Phase B: Folded `Gf128` rounds `fold_round .. s1_log_rows` down to `1` elem/call!
+            let mut src_is_0 = true;
+            for round in fold_round..s1_log_rows {
+                let tau_i = tau_row_1[round];
+                let need_q1 = tau_i.is_zero();
+                let rem_bits = s1_log_rows - round - 1;
+                let num_pairs = 1usize << rem_bits;
+                if !launch_build_eq_table(
+                    &st,
+                    d_tau + ((round + 1) * 16) as u64,
+                    d_eq_hi,
+                    rem_bits as u32,
+                ) {
+                    return None;
+                }
+
+                let (mut pa_s, mut pb_s, mut pa_d, mut pb_d) = if src_is_0 {
+                    (d_a0, d_b0, d_a1, d_b1)
+                } else {
+                    (d_a1, d_b1, d_a0, d_b0)
+                };
+                let total_work = t_m * num_pairs;
+                let grid = total_work.div_ceil(256).min(max_grid).max(1) as u32;
+                let mut pec = d_eq_cyc;
+                let mut peh = d_eq_hi;
+                let mut pq0 = d_q0;
+                let mut pq1 = d_q1;
+                let mut pq2 = d_q2;
+                let mut tm_a = t_m as u32;
+                let mut np_a = num_pairs as u32;
+                let mut params: [*mut c_void; 9] = [
+                    &mut pa_s as *mut _ as *mut c_void,
+                    &mut pb_s as *mut _ as *mut c_void,
+                    &mut pec as *mut _ as *mut c_void,
+                    &mut peh as *mut _ as *mut c_void,
+                    &mut pq0 as *mut _ as *mut c_void,
+                    &mut pq1 as *mut _ as *mut c_void,
+                    &mut pq2 as *mut _ as *mut c_void,
+                    &mut tm_a as *mut _ as *mut c_void,
+                    &mut np_a as *mut _ as *mut c_void,
+                ];
+                let kernel_fn = if need_q1 {
+                    st.fn_coproc_s1_fold_q1
+                } else {
+                    st.fn_coproc_s1_fold_noq1
+                };
+                if (st.api.cuLaunchKernel)(
+                    kernel_fn,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+
+                let eq_hi_cpu = crate::field::eq_table(&tau_row_1[round + 1..]);
+                let mut c_q0 = Gf128::ZERO;
+                let mut c_q1 = Gf128::ZERO;
+                for p in 0..num_pairs {
+                    c_q0 += eq_hi_cpu[p] * c1_loc[2 * p];
+                    if need_q1 {
+                        c_q1 += eq_hi_cpu[p] * (c1_loc[2 * p] + c1_loc[2 * p + 1]);
+                    }
+                }
+
+                let mut pt = d_triple;
+                let mut cnt = grid;
+                let mut fparams: [*mut c_void; 5] = [
+                    &mut pq0 as *mut _ as *mut c_void,
+                    &mut pq1 as *mut _ as *mut c_void,
+                    &mut pq2 as *mut _ as *mut c_void,
+                    &mut pt as *mut _ as *mut c_void,
+                    &mut cnt as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_eq_r1cs_final,
+                    1,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                    || (st.api.cuMemcpyDtoH_v2)(
+                        triple_host.as_mut_ptr() as *mut c_void,
+                        d_triple,
+                        48,
+                    ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+
+                let r = on_round(
+                    &mut state,
+                    round,
+                    triple_host[0] + c_q0,
+                    triple_host[1] + c_q1,
+                    triple_host[2],
+                );
+                crate::field::fold_lsb_in_place(&mut c1_loc, r);
+                r_row.push(r);
+
+                let fgrid = total_work.div_ceil(256) as u32;
+                let mut r_arg = RawGf128::from_gf128(r);
+                let mut fh = total_work as u64;
+                let mut fp: [*mut c_void; 6] = [
+                    &mut pa_s as *mut _ as *mut c_void,
+                    &mut pb_s as *mut _ as *mut c_void,
+                    &mut pa_d as *mut _ as *mut c_void,
+                    &mut pb_d as *mut _ as *mut c_void,
+                    &mut r_arg as *mut _ as *mut c_void,
+                    &mut fh as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_fold_lsb_pair,
+                    fgrid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    fp.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                src_is_0 = !src_is_0;
+            }
+
+            let (pa_fin, pb_fin) = if src_is_0 { (d_a0, d_b0) } else { (d_a1, d_b1) };
+            let mut va1 = vec![Gf128::ZERO; t_m];
+            let mut vb1 = vec![Gf128::ZERO; t_m];
+            if (st.api.cuMemcpyDtoH_v2)(va1.as_mut_ptr() as *mut c_void, pa_fin, t_m * 16)
+                != CUDA_SUCCESS
+                || (st.api.cuMemcpyDtoH_v2)(vb1.as_mut_ptr() as *mut c_void, pb_fin, t_m * 16)
+                    != CUDA_SUCCESS
+            {
+                return None;
+            }
+            Some((state, va1, vb1))
+        }
+    }
+
+    /// Build deduplicated BinaryShout histograms `H_u[k] = sum_{j : mpc[j] == k} eq(r_j, j)`
+    /// across all non-boolean unique `r_j` points in Ada 32 MiB L2 cache (`atomicXor`)!
+    pub fn shout_histograms_cuda(
+        mpc: &[u32],
+        dense_rjs: &[&[Gf128]],
+        k_size: usize,
+    ) -> Option<Vec<Vec<Gf128>>> {
+        if dense_rjs.is_empty() {
+            return Some(Vec::new());
+        }
+        let t_len = mpc.len();
+        if !t_len.is_power_of_two()
+            || t_len < 16_384
+            || !k_size.is_power_of_two()
+            || !(256..=(1usize << 24)).contains(&k_size)
+        {
+            return None;
+        }
+        let log_t = t_len.trailing_zeros() as usize;
+        if dense_rjs.iter().any(|rj| rj.len() != log_t) {
+            return None;
+        }
+
+        let mpc_bytes = (t_len * 4).div_ceil(16) * 16;
+        let eq_bytes = t_len.checked_mul(16)?;
+        let h_bytes = k_size.checked_mul(16)?;
+        let tau_bytes = (log_t * 16).max(16);
+        let total_ws = mpc_bytes
+            .checked_add(eq_bytes)?
+            .checked_add(h_bytes)?
+            .checked_add(tau_bytes)?;
+        if total_ws > 1_073_741_824 {
+            return None;
+        }
+
+        let engine = CudaEngine::get()?;
+        let mut st = engine.state.lock().ok()?;
+        unsafe {
+            if !ensure_ctx(&st) {
+                return None;
+            }
+            let base_ptr = {
+                let s = &mut *st;
+                DeviceState::ensure_ws(&s.api, &mut s.ws_sc, total_ws)?
+            };
+            let d_mpc = base_ptr;
+            let d_eq = d_mpc + mpc_bytes as u64;
+            let d_h = d_eq + eq_bytes as u64;
+            let d_tau = d_h + h_bytes as u64;
+
+            if !st.upload_fast(d_mpc, mpc.as_ptr() as *const u8, t_len * 4) {
+                return None;
+            }
+
+            let block_dim = 256u32;
+            let grid = (t_len as u32).div_ceil(block_dim);
+            let mut out = Vec::with_capacity(dense_rjs.len());
+
+            for &rj in dense_rjs {
+                if (st.api.cuMemcpyHtoD_v2)(d_tau, rj.as_ptr() as *const c_void, log_t * 16)
+                    != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if !launch_build_eq_table(&st, d_tau, d_eq, log_t as u32) {
+                    return None;
+                }
+                if (st.api.cuMemsetD8_v2)(d_h, 0, h_bytes) != CUDA_SUCCESS {
+                    return None;
+                }
+                let mut pm = d_mpc;
+                let mut pe = d_eq;
+                let mut ph = d_h;
+                let mut tl = t_len as u32;
+                let mut params: [*mut c_void; 4] = [
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut ph as *mut _ as *mut c_void,
+                    &mut tl as *mut _ as *mut c_void,
+                ];
+                if (st.api.cuLaunchKernel)(
+                    st.fn_shout_hist_xor,
+                    grid,
+                    1,
+                    1,
+                    block_dim,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return None;
+                }
+                let mut h_vec = vec![Gf128::ZERO; k_size];
+                if !st.download_fast(h_vec.as_mut_ptr() as *mut u8, d_h, h_bytes) {
+                    return None;
+                }
+                out.push(h_vec);
+            }
+            Some(out)
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
-    commit_matrix_opt_cuda, commit_matrix_resident_cuda, commit_matrix_streaming_cuda, device_name,
-    fold_lsb_cuda, gf128_mul_batch_cuda, grind_pow_cuda, prove_eq_dual_r1cs_gruen_with_cb_cuda,
-    prove_eq_r1cs_gruen_cuda, prove_product2_rounds_cuda, prove_product2_rounds_with_cb_cuda,
-    sumcheck_product2_sum_cuda, GpuCommit,
+    commit_basefold_gf128_cuda, commit_matrix_opt_cuda, commit_matrix_resident_cuda,
+    commit_matrix_streaming_cuda, device_name, fold_lsb_cuda, gf128_mul_batch_cuda,
+    gkr_build_upper_tree_cuda, grind_keccak_pow_cuda, grind_pow_cuda,
+    mosaic_p1a_bit_sums_resident_cuda, mosaic_p1b_resident_cuda, mosaic_rs_resident_cuda,
+    prove_coproc_s1_bitmask_with_cb_cuda, prove_eq_dual_r1cs_gruen_with_cb_cuda,
+    prove_eq_prod2_gruen_with_cb_cuda, prove_eq_r1cs_gruen_cuda, prove_product2_rounds_cuda,
+    prove_product2_rounds_with_cb_cuda, shout_histograms_cuda, sumcheck_product2_sum_cuda,
+    GpuBaseFoldPoly, GpuBaseFoldSession, GpuCommit,
 };
 
 #[cfg(not(feature = "cuda"))]
@@ -2979,6 +6291,12 @@ pub fn device_name() -> Option<String> {
 #[cfg(not(feature = "cuda"))]
 #[inline]
 pub fn grind_pow_cuda(_state: &[u8; 32], _pow_bits: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+#[inline]
+pub fn grind_keccak_pow_cuda(_state: &[u8; 32], _pow_bits: u32) -> Option<u64> {
     None
 }
 
@@ -3082,6 +6400,59 @@ where
     S: Clone,
     F: FnMut(&mut S, usize, Gf128, Gf128, Gf128) -> Gf128,
 {
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+#[inline]
+pub fn gkr_build_upper_tree_cuda(_leaves: &[Gf128]) -> Option<Vec<Vec<Gf128>>> {
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+#[inline]
+pub fn prove_eq_prod2_gruen_with_cb_cuda<S, F>(
+    _a: &[Gf128],
+    _b: &[Gf128],
+    _tau: &[Gf128],
+    _init_state: S,
+    _on_round: F,
+) -> Option<(S, Vec<Gf128>, Vec<Gf128>, usize)>
+where
+    S: Clone,
+    F: FnMut(&mut S, usize, Gf128, Gf128, Gf128) -> Gf128,
+{
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn prove_coproc_s1_bitmask_with_cb_cuda<S, F>(
+    _a_masks: &[u8],
+    _b_masks: &[u8],
+    _c1_folded: &[Gf128],
+    _eq_cyc: &[Gf128],
+    _tau_row_1: &[Gf128],
+    _t_m: usize,
+    _s1_log_rows: usize,
+    _init_state: S,
+    _on_round: F,
+) -> Option<(S, Vec<Gf128>, Vec<Gf128>)>
+where
+    S: Clone,
+    F: FnMut(&mut S, usize, Gf128, Gf128, Gf128) -> Gf128,
+{
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+#[inline]
+pub fn shout_histograms_cuda(
+    _mpc: &[u32],
+    _dense_rjs: &[&[Gf128]],
+    _k_size: usize,
+) -> Option<Vec<Vec<Gf128>>> {
     None
 }
 
@@ -3238,5 +6609,180 @@ mod tests {
             &vrhs.scale(crate::field::eq_eval(&tau, &v_chals)),
         );
         v_ctx.finish(&aux_proof, &mut vt).unwrap();
+    }
+
+    #[test]
+    fn cuda_keccak_pow_and_dual_basefold_match_cpu_bit_for_bit() {
+        if device_name().is_none() {
+            return;
+        }
+        use crate::gf256::mle_eval_gf128_at_gf256;
+        use crate::keccak_pcs::{
+            prove_dual_basefold, verify_dual_basefold, BaseFoldCommittedPoly, KeccakTranscript,
+            BASEFOLD_PROFILE_A_QUERIES,
+        };
+
+        // 1. Deterministic Keccak-256 PoW minimal nonce check
+        for seed in 0u8..3 {
+            let mut tr_gpu = KeccakTranscript::new(&[b'k', seed]);
+            let gpu_nonce = grind_keccak_pow_cuda(&tr_gpu.state(), 15).expect("keccak pow cuda");
+            assert!(tr_gpu.verify_pow(15, gpu_nonce));
+            for cand in 0..gpu_nonce {
+                let mut tr_chk = KeccakTranscript::new(&[b'k', seed]);
+                assert!(
+                    !tr_chk.verify_pow(15, cand),
+                    "Keccak PoW nonce {gpu_nonce} was not minimal (found {cand})"
+                );
+            }
+        }
+
+        // 2. Full `DualBaseFold` wire-level bit-exact parity (`log_vars = 14`, 2 intermediate Keccak trees!)
+        let log_vars = 14usize;
+        let n = 1usize << log_vars;
+        let vk_vals: Vec<Gf128> = (0..n)
+            .map(|i| Gf128(((i as u128).wrapping_mul(0x517c_c1b7_2722_0a95)) ^ 0xdead_beef))
+            .collect();
+        let wit_vals: Vec<Gf128> = (0..n)
+            .map(|i| Gf128(((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ ((i as u128) << 71)))
+            .collect();
+
+        let vk_gpu = BaseFoldCommittedPoly::commit(vk_vals.clone());
+        let wit_gpu = BaseFoldCommittedPoly::commit(wit_vals.clone());
+        #[cfg(feature = "cuda")]
+        assert!(vk_gpu.gpu.is_some() && wit_gpu.gpu.is_some());
+
+        let mut pt_tr = KeccakTranscript::new(b"bf-gpu-pt");
+        let r = pt_tr.challenge_gf256_vec(log_vars);
+        let v_vk = mle_eval_gf128_at_gf256(&vk_vals, &r);
+        let v_wit = mle_eval_gf128_at_gf256(&wit_vals, &r);
+
+        let mut tr_g = KeccakTranscript::new(b"bf-gpu-prove");
+        tr_g.absorb_word(&vk_gpu.root());
+        tr_g.absorb_word(&wit_gpu.root());
+        let proof_gpu = prove_dual_basefold(
+            &vk_gpu,
+            &wit_gpu,
+            &r,
+            v_vk,
+            v_wit,
+            BASEFOLD_PROFILE_A_QUERIES,
+            14,
+            &mut tr_g,
+        );
+
+        let mut tr_v = KeccakTranscript::new(b"bf-gpu-prove");
+        tr_v.absorb_word(&vk_gpu.root());
+        tr_v.absorb_word(&wit_gpu.root());
+        verify_dual_basefold(
+            &vk_gpu.root(),
+            &wit_gpu.root(),
+            log_vars,
+            &r,
+            v_vk,
+            v_wit,
+            BASEFOLD_PROFILE_A_QUERIES,
+            14,
+            &proof_gpu,
+            &mut tr_v,
+        )
+        .expect("GPU DualBaseFoldProof must verify");
+    }
+
+    #[test]
+    fn cuda_shout_histograms_gkr_and_coproc_s1_match_cpu_bit_for_bit() {
+        if device_name().is_none() {
+            return;
+        }
+        use crate::bus::{
+            prove_bus_leaf, prove_grand_product, verify_bus_leaf, verify_grand_product,
+        };
+        use crate::field::{eq_table, fold_lsb_in_place};
+        use crate::muldiv::{
+            pack_muldiv_component, prove_muldiv, universal_muldiv_r1cs, verify_muldiv, MulDivEvent,
+            MulDivOp, MULDIV_ROW_GF128_WORDS,
+        };
+
+        // 1. `shout_histograms_cuda` vs CPU
+        let t_len = 1usize << 15;
+        let k_size = 1usize << 12;
+        let mpc: Vec<u32> = (0..t_len)
+            .map(|j| ((j.wrapping_mul(2654435761)) & (k_size - 1)) as u32)
+            .collect();
+        let rj0: Vec<Gf128> = (0..15).map(|i| Gf128(0x1234 + i * 777)).collect();
+        let rj1: Vec<Gf128> = (0..15).map(|i| Gf128(0x9876 + i * 333)).collect();
+        let gpu_hs =
+            shout_histograms_cuda(&mpc, &[&rj0, &rj1], k_size).expect("shout_histograms_cuda");
+        for (idx, rj) in [&rj0, &rj1].iter().enumerate() {
+            let eq = eq_table(rj);
+            let mut cpu_h = vec![Gf128::ZERO; k_size];
+            for j in 0..t_len {
+                cpu_h[mpc[j] as usize] += eq[j];
+            }
+            assert_eq!(gpu_hs[idx], cpu_h, "shout histogram {idx} mismatch");
+        }
+
+        // 2. `prove_grand_product` & `prove_bus_leaf` (`2^16 = 65,536` leaves -> exercises GPU GKR + eq_prod2!)
+        let bus_len = 1usize << 16;
+        let en_bits: Vec<u8> = (0..bus_len).map(|i| ((i * 7 + 3) & 1) as u8).collect();
+        let h_vals: Vec<Gf128> = (0..bus_len)
+            .map(|i| Gf128(0xabcd_0001 + (i as u128) * 0x10203))
+            .collect();
+        let leaves: Vec<Gf128> = (0..bus_len)
+            .map(|i| {
+                if en_bits[i] != 0 {
+                    h_vals[i]
+                } else {
+                    Gf128::ONE
+                }
+            })
+            .collect();
+        let mut tr_gp = Transcript::new(b"gpu-gkr-bus-test");
+        let (gp_proof, r_leaf, v_leaf) = prove_grand_product(leaves, &mut tr_gp);
+        let (leaf_proof, _r_prime) = prove_bus_leaf(&en_bits, &h_vals, &r_leaf, v_leaf, &mut tr_gp);
+
+        let mut tr_v = Transcript::new(b"gpu-gkr-bus-test");
+        let (vr_leaf, vv_leaf) = verify_grand_product(16, &gp_proof, &mut tr_v).unwrap();
+        assert_eq!((vr_leaf.as_slice(), vv_leaf), (r_leaf.as_slice(), v_leaf));
+        verify_bus_leaf(&vr_leaf, vv_leaf, &leaf_proof, &mut tr_v).unwrap();
+
+        // 3. `prove_muldiv` (`log_rows = 8`, `256 * 2048 = 524,288 B >= 131,072` -> exercises `prove_coproc_s1_bitmask_with_cb_cuda`!)
+        let log_rows = 8usize;
+        let events: Vec<MulDivEvent> = (0..180)
+            .map(|i| {
+                let a = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 17;
+                let b = (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1;
+                let op = if i % 2 == 0 {
+                    MulDivOp::Mul
+                } else {
+                    MulDivOp::Divu
+                };
+                MulDivEvent {
+                    op,
+                    a,
+                    b,
+                    rd: op.eval(a, b),
+                }
+            })
+            .collect();
+        let mut packed = vec![Gf128::ZERO; (1usize << log_rows) * MULDIV_ROW_GF128_WORDS];
+        let rows = pack_muldiv_component(&events, log_rows, &mut packed);
+        let r1cs = universal_muldiv_r1cs();
+        let mut tr_md = Transcript::new(b"gpu-muldiv-s1-test");
+        let r_bus_bit = tr_md.challenge_vec(6);
+        let beta_v = tr_md.challenge_vec(5);
+        let beta_bus: [Gf128; 5] = beta_v.try_into().unwrap();
+        let gamma_bus = tr_md.challenge_gf128();
+        let (md_proof, _md_claims) = prove_muldiv(
+            0, &rows, log_rows, &r_bus_bit, &beta_bus, gamma_bus, r1cs, &mut tr_md,
+        );
+
+        let mut tr_md_v = Transcript::new(b"gpu-muldiv-s1-test");
+        let vr_bus = tr_md_v.challenge_vec(6);
+        let vbeta: [Gf128; 5] = tr_md_v.challenge_vec(5).try_into().unwrap();
+        let vgamma = tr_md_v.challenge_gf128();
+        verify_muldiv(0, &vr_bus, &vbeta, vgamma, r1cs, &md_proof, &mut tr_md_v)
+            .expect("GPU MulDivProof must verify");
+        let mut dummy = vec![Gf128::ONE, Gf128::ZERO];
+        fold_lsb_in_place(&mut dummy, Gf128::ONE);
     }
 }

@@ -1110,7 +1110,7 @@ __device__ void eq_r1cs_gruen_reduce_device(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void eq_r1cs_gruen_reduce_noq1_kernel(
+extern "C" __global__ void eq_r1cs_gruen_reduce_noq1_kernel(
     const Gf128* __restrict__ a,
     const Gf128* __restrict__ b,
     const Gf128* __restrict__ c,
@@ -1491,3 +1491,1466 @@ extern "C" __global__ void gf128_mul_batch_kernel(
     if (i >= count) return;
     out[i] = gf128_mul(a[i], b[i]);
 }
+
+// ===========================================================================
+// Kernel Group 8: Keccak-f[1600] & EVM-Native Keccak-256 (PQ BaseFold & PoW)
+// ===========================================================================
+
+__constant__ uint64_t c_keccak_rc[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+    0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+    0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL
+};
+
+__device__ __forceinline__ uint64_t bswap64_dev(uint64_t x) {
+    uint32_t lo = __byte_perm((uint32_t)x, 0u, 0x0123u);
+    uint32_t hi = __byte_perm((uint32_t)(x >> 32), 0u, 0x0123u);
+    return ((uint64_t)lo << 32) | (uint64_t)hi;
+}
+
+__device__ __forceinline__ uint64_t rotl64_dev(uint64_t x, uint32_t s) {
+    return (x << s) | (x >> (64u - s));
+}
+
+// Zero-spill register-resident Keccak-f[1600] using compile-time constant indices
+// for in-place 24-step Rho+Pi cycle and 5-lane row Chi (`0` stack frame, `0` spills!).
+__device__ __forceinline__ void keccak_f1600_device(uint64_t (&st)[25]) {
+    #pragma unroll 1
+    for (int rnd = 0; rnd < 24; ++rnd) {
+        uint64_t c0 = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
+        uint64_t c1 = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21];
+        uint64_t c2 = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22];
+        uint64_t c3 = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23];
+        uint64_t c4 = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24];
+
+        uint64_t d0 = c4 ^ rotl64_dev(c1, 1u);
+        uint64_t d1 = c0 ^ rotl64_dev(c2, 1u);
+        uint64_t d2 = c1 ^ rotl64_dev(c3, 1u);
+        uint64_t d3 = c2 ^ rotl64_dev(c4, 1u);
+        uint64_t d4 = c3 ^ rotl64_dev(c0, 1u);
+
+        st[0] ^= d0; st[5] ^= d0; st[10] ^= d0; st[15] ^= d0; st[20] ^= d0;
+        st[1] ^= d1; st[6] ^= d1; st[11] ^= d1; st[16] ^= d1; st[21] ^= d1;
+        st[2] ^= d2; st[7] ^= d2; st[12] ^= d2; st[17] ^= d2; st[22] ^= d2;
+        st[3] ^= d3; st[8] ^= d3; st[13] ^= d3; st[18] ^= d3; st[23] ^= d3;
+        st[4] ^= d4; st[9] ^= d4; st[14] ^= d4; st[19] ^= d4; st[24] ^= d4;
+
+        uint64_t t = st[1];
+        uint64_t u;
+        #define KECCAK_PI_RHO(dst, rot) do { u = st[dst]; st[dst] = rotl64_dev(t, rot); t = u; } while (0)
+        KECCAK_PI_RHO(10,  1u);
+        KECCAK_PI_RHO( 7,  3u);
+        KECCAK_PI_RHO(11,  6u);
+        KECCAK_PI_RHO(17, 10u);
+        KECCAK_PI_RHO(18, 15u);
+        KECCAK_PI_RHO( 3, 21u);
+        KECCAK_PI_RHO( 5, 28u);
+        KECCAK_PI_RHO(16, 36u);
+        KECCAK_PI_RHO( 8, 45u);
+        KECCAK_PI_RHO(21, 55u);
+        KECCAK_PI_RHO(24,  2u);
+        KECCAK_PI_RHO( 4, 14u);
+        KECCAK_PI_RHO(15, 27u);
+        KECCAK_PI_RHO(23, 41u);
+        KECCAK_PI_RHO(19, 56u);
+        KECCAK_PI_RHO(13,  8u);
+        KECCAK_PI_RHO(12, 25u);
+        KECCAK_PI_RHO( 2, 43u);
+        KECCAK_PI_RHO(20, 62u);
+        KECCAK_PI_RHO(14, 18u);
+        KECCAK_PI_RHO(22, 39u);
+        KECCAK_PI_RHO( 9, 61u);
+        KECCAK_PI_RHO( 6, 20u);
+        KECCAK_PI_RHO( 1, 44u);
+        #undef KECCAK_PI_RHO
+
+        #define KECCAK_CHI_ROW(b) do { \
+            uint64_t r0 = st[(b)+0], r1 = st[(b)+1], r2 = st[(b)+2], r3 = st[(b)+3], r4 = st[(b)+4]; \
+            st[(b)+0] = r0 ^ ((~r1) & r2); \
+            st[(b)+1] = r1 ^ ((~r2) & r3); \
+            st[(b)+2] = r2 ^ ((~r3) & r4); \
+            st[(b)+3] = r3 ^ ((~r4) & r0); \
+            st[(b)+4] = r4 ^ ((~r0) & r1); \
+        } while (0)
+        KECCAK_CHI_ROW(0);
+        KECCAK_CHI_ROW(5);
+        KECCAK_CHI_ROW(10);
+        KECCAK_CHI_ROW(15);
+        KECCAK_CHI_ROW(20);
+        #undef KECCAK_CHI_ROW
+
+        st[0] ^= c_keccak_rc[rnd];
+    }
+}
+
+extern "C" __global__ void keccak256_pow_grind_kernel(
+    uint64_t s0,
+    uint64_t s1,
+    uint64_t s2,
+    uint64_t s3,
+    uint32_t pow_bits,
+    uint64_t base_nonce,
+    uint32_t nonces_per_thread,
+    unsigned long long* __restrict__ best_nonce
+) {
+    uint64_t tid_global = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t start = base_nonce + tid_global * (uint64_t)nonces_per_thread;
+    uint64_t w7 = bswap64_dev(3ULL);
+    uint64_t w11 = bswap64_dev((uint64_t)pow_bits);
+    uint32_t shift = 64u - pow_bits;
+
+    for (uint32_t step = 0; step < nonces_per_thread; ++step) {
+        if (*best_nonce <= start + step) break;
+        uint64_t cand = start + step;
+        uint64_t st[25];
+        st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+        st[4] = 0ULL; st[5] = 0ULL; st[6] = 0ULL; st[7] = w7;
+        st[8] = 0ULL; st[9] = 0ULL; st[10] = 0ULL; st[11] = w11;
+        st[12] = 0ULL; st[13] = 0ULL; st[14] = 0ULL; st[15] = bswap64_dev(cand);
+        st[16] = 0x8000000000000001ULL;
+        st[17] = 0ULL; st[18] = 0ULL; st[19] = 0ULL; st[20] = 0ULL;
+        st[21] = 0ULL; st[22] = 0ULL; st[23] = 0ULL; st[24] = 0ULL;
+        keccak_f1600_device(st);
+        uint64_t top64 = bswap64_dev(st[0]);
+        if ((top64 >> shift) == 0ULL) {
+            atomicMin(best_nonce, (unsigned long long)cand);
+            break;
+        }
+    }
+}
+
+extern "C" __global__ void keccak256_cosets_gf128_kernel(
+    const Gf128* __restrict__ cw,
+    uint64_t* __restrict__ out_leaves_u64,
+    uint32_t num_leaves
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_leaves) return;
+    const Gf128* src = cw + (uint64_t)idx * 8ULL;
+    uint64_t st[25];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        Gf128 v = src[i];
+        st[2 * i]     = bswap64_dev(v.hi);
+        st[2 * i + 1] = bswap64_dev(v.lo);
+    }
+    st[16] = 0x8000000000000001ULL;
+    #pragma unroll
+    for (int i = 17; i < 25; ++i) st[i] = 0ULL;
+    keccak_f1600_device(st);
+
+    uint64_t* dst = out_leaves_u64 + (uint64_t)idx * 4ULL;
+    dst[0] = st[0];
+    dst[1] = st[1];
+    dst[2] = st[2];
+    dst[3] = st[3];
+}
+
+typedef struct __align__(16) {
+    Gf128 lo;
+    Gf128 hi;
+} Gf256Ext;
+
+extern "C" __global__ void keccak256_cosets_gf256_kernel(
+    const Gf256Ext* __restrict__ cw,
+    uint64_t* __restrict__ out_leaves_u64,
+    uint32_t num_leaves
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_leaves) return;
+    const Gf256Ext* src = cw + (uint64_t)idx * 8ULL;
+
+    // First 136-byte sponge block: elements 0..3 (16 u64s) + first u64 of element 4 (`e4.hi.hi`).
+    uint64_t st[25];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        Gf256Ext e = src[i];
+        st[4 * i + 0] = bswap64_dev(e.hi.hi);
+        st[4 * i + 1] = bswap64_dev(e.hi.lo);
+        st[4 * i + 2] = bswap64_dev(e.lo.hi);
+        st[4 * i + 3] = bswap64_dev(e.lo.lo);
+    }
+    Gf256Ext e4 = src[4];
+    st[16] = bswap64_dev(e4.hi.hi);
+    #pragma unroll
+    for (int i = 17; i < 25; ++i) st[i] = 0ULL;
+    keccak_f1600_device(st);
+
+    // Second 120-byte sponge block: remaining 3 u64s of e4 + elements 5..7 (12 u64s) = 15 u64s.
+    st[0] ^= bswap64_dev(e4.hi.lo);
+    st[1] ^= bswap64_dev(e4.lo.hi);
+    st[2] ^= bswap64_dev(e4.lo.lo);
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        Gf256Ext e = src[5 + i];
+        st[3 + 4 * i + 0] ^= bswap64_dev(e.hi.hi);
+        st[3 + 4 * i + 1] ^= bswap64_dev(e.hi.lo);
+        st[3 + 4 * i + 2] ^= bswap64_dev(e.lo.hi);
+        st[3 + 4 * i + 3] ^= bswap64_dev(e.lo.lo);
+    }
+    st[15] ^= 0x0000000000000001ULL;
+    st[16] ^= 0x8000000000000000ULL;
+    keccak_f1600_device(st);
+
+    uint64_t* dst = out_leaves_u64 + (uint64_t)idx * 4ULL;
+    dst[0] = st[0];
+    dst[1] = st[1];
+    dst[2] = st[2];
+    dst[3] = st[3];
+}
+
+extern "C" __global__ void keccak256_nodes_level_kernel(
+    uint64_t* __restrict__ parents_u64,
+    const uint64_t* __restrict__ children_u64,
+    uint32_t level_size
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= level_size) return;
+    const uint64_t* ch = children_u64 + (uint64_t)idx * 8ULL;
+    uint64_t st[25];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) st[i] = ch[i];
+    st[8] = 0x0000000000000001ULL;
+    #pragma unroll
+    for (int i = 9; i < 16; ++i) st[i] = 0ULL;
+    st[16] = 0x8000000000000000ULL;
+    #pragma unroll
+    for (int i = 17; i < 25; ++i) st[i] = 0ULL;
+    keccak_f1600_device(st);
+
+    uint64_t* dst = parents_u64 + (uint64_t)idx * 4ULL;
+    dst[0] = st[0];
+    dst[1] = st[1];
+    dst[2] = st[2];
+    dst[3] = st[3];
+}
+
+// ===========================================================================
+// Kernel Group 9: GF(2^256) Tower Arithmetic & DualBaseFold Codeword Folding
+// ===========================================================================
+
+__constant__ Gf128 c_subspace_sk[28];
+__constant__ Gf128 c_subspace_inv_sk[28];
+
+__device__ __forceinline__ Gf128 gf128_mul_x127_dev(Gf128 u) {
+    uint64_t b0_hi = (u.lo & 1ULL) << 63;
+    uint64_t q_lo = (u.lo >> 1) | (u.hi << 63);
+    uint64_t q_hi = u.hi >> 1;
+    uint64_t qh_lo = q_hi & ((1ULL << 57) - 1ULL);
+    uint64_t qh_top = q_hi >> 57;
+
+    uint64_t lo_prod = q_lo ^ (q_lo << 1) ^ (q_lo << 2) ^ (q_lo << 7);
+    uint64_t mid_carry = (q_lo >> 63) ^ (q_lo >> 62) ^ (q_lo >> 57);
+    uint64_t hi_prod = qh_lo ^ (qh_lo << 1) ^ (qh_lo << 2) ^ (qh_lo << 7);
+
+    uint64_t p = qh_top ^ (qh_top << 1) ^ (qh_top << 2) ^ (qh_top << 7);
+    uint64_t p_in_hi = (p & 0x7FULL) << 57;
+    uint64_t t = p >> 7;
+    uint64_t t_red_lo = t ^ (t << 1) ^ (t << 2) ^ (t << 7);
+
+    Gf128 res;
+    res.lo = lo_prod ^ t_red_lo;
+    res.hi = b0_hi ^ mid_carry ^ hi_prod ^ p_in_hi;
+    return res;
+}
+
+__device__ __forceinline__ Gf256Ext gf256_add_dev(Gf256Ext a, Gf256Ext b) {
+    return Gf256Ext{ gf128_add(a.lo, b.lo), gf128_add(a.hi, b.hi) };
+}
+
+__device__ __forceinline__ Gf256Ext gf256_add_gf128_dev(Gf256Ext a, Gf128 s) {
+    return Gf256Ext{ gf128_add(a.lo, s), a.hi };
+}
+
+__device__ __forceinline__ Gf256Ext gf256_mul_dev(Gf256Ext a, Gf256Ext b) {
+    Gf128 p0 = gf128_mul_ni(a.lo, b.lo);
+    Gf128 p1 = gf128_mul_ni(a.hi, b.hi);
+    Gf128 p01 = gf128_mul_ni(gf128_add(a.lo, a.hi), gf128_add(b.lo, b.hi));
+    return Gf256Ext{
+        gf128_add(p0, gf128_mul_x127_dev(p1)),
+        gf128_add(p01, p0)
+    };
+}
+
+__device__ __forceinline__ Gf128 s_hat_eval_device(int layer_k, uint64_t domain_idx) {
+    Gf128 t = { domain_idx, 0ULL };
+    for (int j = 0; j < layer_k; ++j) {
+        t = gf128_mul_ni(t, gf128_add(t, c_subspace_sk[j]));
+    }
+    return gf128_mul_ni(t, c_subspace_inv_sk[layer_k]);
+}
+
+extern "C" __global__ void replicate_1d_cosets_kernel(
+    const Gf128* __restrict__ mono,
+    Gf128* __restrict__ out_cw,
+    uint32_t m,
+    uint32_t num_cosets
+) {
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = (uint64_t)m * (uint64_t)num_cosets;
+    if (idx >= total) return;
+    out_cw[idx] = mono[idx & (m - 1u)];
+}
+
+extern "C" __global__ void basefold_fold_layer0_kernel(
+    const Gf128* __restrict__ vk_cw,
+    const Gf128* __restrict__ wit_cw,
+    Gf256Ext* __restrict__ out_cw,
+    Gf256Ext gamma,
+    Gf256Ext alpha0,
+    uint32_t half
+) {
+    __shared__ ByteLut256SoA s_glo;
+    __shared__ ByteLut256SoA s_ghi;
+    build_byte_lut256_soa_coop(gamma.lo, s_glo, threadIdx.x);
+    build_byte_lut256_soa_coop(gamma.hi, s_ghi, threadIdx.x);
+    __syncthreads();
+
+    uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= half) return;
+
+    Gf128 vk0 = vk_cw[2u * p], vk1 = vk_cw[2u * p + 1u];
+    Gf128 wt0 = wit_cw[2u * p], wt1 = wit_cw[2u * p + 1u];
+    Gf256Ext y0 = {
+        gf128_add(vk0, gf128_mul_lut256_soa(s_glo, wt0)),
+        gf128_mul_lut256_soa(s_ghi, wt0)
+    };
+    Gf256Ext y1 = {
+        gf128_add(vk1, gf128_mul_lut256_soa(s_glo, wt1)),
+        gf128_mul_lut256_soa(s_ghi, wt1)
+    };
+    Gf128 lam = gf128_mul_ni(Gf128{ (uint64_t)(2u * p), 0ULL }, c_subspace_inv_sk[0]);
+    Gf256Ext dy = gf256_add_dev(y0, y1);
+    out_cw[p] = gf256_add_dev(y0, gf256_mul_dev(gf256_add_gf128_dev(alpha0, lam), dy));
+}
+
+extern "C" __global__ void basefold_fold_layer_gf256_kernel(
+    const Gf256Ext* __restrict__ in_cw,
+    Gf256Ext* __restrict__ out_cw,
+    int layer_k,
+    Gf256Ext alpha,
+    uint32_t half
+) {
+    uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= half) return;
+
+    Gf256Ext y0 = in_cw[2u * p];
+    Gf256Ext y1 = in_cw[2u * p + 1u];
+    uint64_t dom = ((uint64_t)(2u * p)) << layer_k;
+    Gf128 lam = s_hat_eval_device(layer_k, dom);
+    out_cw[p] = gf256_add_dev(y0, gf256_mul_dev(gf256_add_gf128_dev(alpha, lam), gf256_add_dev(y0, y1)));
+}
+
+extern "C" __global__ void gather_cosets_gf128_kernel(
+    const Gf128* __restrict__ cw,
+    const uint32_t* __restrict__ queries,
+    Gf128* __restrict__ out_cosets,
+    uint32_t num_queries
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = num_queries * 8u;
+    if (idx >= total) return;
+    uint32_t qi = idx >> 3;
+    uint32_t lane = idx & 7u;
+    uint64_t base = (uint64_t)queries[qi] * 8ULL;
+    out_cosets[idx] = cw[base + lane];
+}
+
+// ===========================================================================
+// Kernel Group 10: Streaming GpuCommit Gather, Ligerito Fold & MosaicPCS
+// ===========================================================================
+
+extern "C" __global__ void gather_group_rows_kernel(
+    const Gf128* __restrict__ group_cols,
+    const uint32_t* __restrict__ queries,
+    Gf128* __restrict__ out_rows,
+    uint32_t num_queries,
+    uint32_t total_cols,
+    uint32_t c0,
+    uint32_t group_width,
+    uint32_t block
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = num_queries * group_width;
+    if (idx >= total) return;
+    uint32_t qi = idx / group_width;
+    uint32_t g = idx % group_width;
+    uint32_t q = queries[qi];
+    out_rows[(uint64_t)qi * total_cols + c0 + g] = group_cols[(uint64_t)g * block + q];
+}
+
+extern "C" __global__ void ligerito_fold_rows_kernel(
+    const Gf128* __restrict__ poly,
+    const Gf128* __restrict__ eq_row,
+    Gf128* __restrict__ out_u,
+    uint32_t m0,
+    uint32_t n0,
+    uint32_t row_mask
+) {
+    __shared__ Gf128 s_w[8];
+    uint32_t col = blockIdx.y;
+    if (col >= n0) return;
+
+    uint32_t tid = threadIdx.x;
+    uint64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+    for (uint32_t r = blockIdx.x * blockDim.x + tid; r < m0; r += gridDim.x * blockDim.x) {
+        uint32_t phys = r ^ row_mask;
+        Gf128 p = poly[(uint64_t)phys * n0 + col];
+        Gf128 w = eq_row[r];
+        Gf256 prod = gf128_mul_wide_ni(p, w);
+        acc0 ^= prod.p0; acc1 ^= prod.p1; acc2 ^= prod.p2; acc3 ^= prod.p3;
+    }
+    Gf128 sum = warp_reduce_gf128(gf128_reduce256(acc0, acc1, acc2, acc3));
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    if (lane == 0u) s_w[wid] = sum;
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        Gf128 b = (lane < nw) ? s_w[lane] : Gf128{0ULL, 0ULL};
+        b = warp_reduce_gf128(b);
+        if (lane == 0u) {
+            atomicXor((unsigned long long*)&out_u[col].lo, (unsigned long long)b.lo);
+            atomicXor((unsigned long long*)&out_u[col].hi, (unsigned long long)b.hi);
+        }
+    }
+}
+
+extern "C" __global__ void ligerito_fold_cols_kernel(
+    const Gf128* __restrict__ poly,
+    const Gf128* __restrict__ eq_col,
+    Gf128* __restrict__ out_v,
+    uint32_t m0,
+    uint32_t n0,
+    uint32_t row_mask
+) {
+    __shared__ Gf128 s_eq[256];
+    for (uint32_t c = threadIdx.x; c < n0; c += blockDim.x) {
+        s_eq[c] = eq_col[c];
+    }
+    __syncthreads();
+
+    uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= m0) return;
+    uint32_t phys = r ^ row_mask;
+    const Gf128* row_ptr = poly + (uint64_t)phys * n0;
+    uint64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+    for (uint32_t c = 0; c < n0; ++c) {
+        Gf256 prod = gf128_mul_wide_ni(row_ptr[c], s_eq[c]);
+        acc0 ^= prod.p0; acc1 ^= prod.p1; acc2 ^= prod.p2; acc3 ^= prod.p3;
+    }
+    out_v[r] = gf128_reduce256(acc0, acc1, acc2, acc3);
+}
+
+// 8 KiB shared-memory F_2-linear map LUT (`32` nibbles x `16` entries x `16` B).
+typedef struct {
+    Gf128 tbl[32][16];
+} NibLut128;
+
+__device__ __forceinline__ void build_nib_lut128_coop(
+    const Gf128* __restrict__ weights128,
+    NibLut128 &s_lut,
+    uint32_t tid
+) {
+    for (uint32_t idx = tid; idx < 512u; idx += blockDim.x) {
+        uint32_t nib = idx >> 4;
+        uint32_t mask = idx & 15u;
+        const Gf128* w = weights128 + nib * 4u;
+        Gf128 acc = {0ULL, 0ULL};
+        if (mask & 1u) acc = gf128_add(acc, w[0]);
+        if (mask & 2u) acc = gf128_add(acc, w[1]);
+        if (mask & 4u) acc = gf128_add(acc, w[2]);
+        if (mask & 8u) acc = gf128_add(acc, w[3]);
+        s_lut.tbl[nib][mask] = acc;
+    }
+}
+
+__device__ __forceinline__ Gf128 eval_nib_lut128(const NibLut128 &s_lut, Gf128 x) {
+    Gf128 acc = {0ULL, 0ULL};
+    uint64_t lo = x.lo;
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        Gf128 v = s_lut.tbl[n][(uint32_t)(lo & 15ULL)];
+        acc.lo ^= v.lo;
+        acc.hi ^= v.hi;
+        lo >>= 4;
+    }
+    uint64_t hi = x.hi;
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        Gf128 v = s_lut.tbl[16 + n][(uint32_t)(hi & 15ULL)];
+        acc.lo ^= v.lo;
+        acc.hi ^= v.hi;
+        hi >>= 4;
+    }
+    return acc;
+}
+
+extern "C" __global__ void axpy_offset_kernel(
+    Gf128* __restrict__ dst_w,
+    const Gf128* __restrict__ eq_src,
+    Gf128 scale,
+    uint64_t offset,
+    uint64_t len
+) {
+    __shared__ ByteLut256SoA s_lut;
+    build_byte_lut256_soa_coop(scale, s_lut, threadIdx.x);
+    __syncthreads();
+
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) return;
+    Gf128 cur = dst_w[offset + i];
+    Gf128 add = gf128_mul_lut256_soa(s_lut, eq_src[i]);
+    dst_w[offset + i] = gf128_add(cur, add);
+}
+
+extern "C" __global__ void mosaic_p1b_round7_kernel(
+    const Gf128* __restrict__ d_poly,
+    const Gf128* __restrict__ d_w,
+    const Gf128* __restrict__ weights_g128,
+    Gf128* __restrict__ out_c0,
+    Gf128* __restrict__ out_c2,
+    uint64_t half_len
+) {
+    __shared__ NibLut128 s_glut;
+    __shared__ Gf128 s_w0[8];
+    __shared__ Gf128 s_w2[8];
+    uint32_t tid = threadIdx.x;
+    build_nib_lut128_coop(weights_g128, s_glut, tid);
+    __syncthreads();
+
+    uint64_t a0_0 = 0, a0_1 = 0, a0_2 = 0, a0_3 = 0;
+    uint64_t a2_0 = 0, a2_1 = 0, a2_2 = 0, a2_3 = 0;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + tid; i < half_len; i += stride) {
+        Gf128 w0 = d_w[2 * i];
+        Gf128 w1 = d_w[2 * i + 1];
+        if (((w0.lo | w0.hi | w1.lo | w1.hi) == 0ULL)) continue;
+        Gf128 p0 = d_poly[2 * i];
+        Gf128 p1 = d_poly[2 * i + 1];
+        Gf128 g0 = eval_nib_lut128(s_glut, p0);
+        Gf128 dg = eval_nib_lut128(s_glut, gf128_add(p0, p1));
+        Gf256 m0 = gf128_mul_wide_ni(g0, w0);
+        a0_0 ^= m0.p0; a0_1 ^= m0.p1; a0_2 ^= m0.p2; a0_3 ^= m0.p3;
+        Gf256 m2 = gf128_mul_wide_ni(dg, gf128_add(w0, w1));
+        a2_0 ^= m2.p0; a2_1 ^= m2.p1; a2_2 ^= m2.p2; a2_3 ^= m2.p3;
+    }
+
+    Gf128 c0 = warp_reduce_gf128(gf128_reduce256(a0_0, a0_1, a0_2, a0_3));
+    Gf128 c2 = warp_reduce_gf128(gf128_reduce256(a2_0, a2_1, a2_2, a2_3));
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    if (lane == 0u) { s_w0[wid] = c0; s_w2[wid] = c2; }
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        Gf128 b0 = warp_reduce_gf128((lane < nw) ? s_w0[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b2 = warp_reduce_gf128((lane < nw) ? s_w2[lane] : Gf128{0ULL, 0ULL});
+        if (lane == 0u) { out_c0[blockIdx.x] = b0; out_c2[blockIdx.x] = b2; }
+    }
+}
+
+extern "C" __global__ void mosaic_p1b_round8_kernel(
+    const Gf128* __restrict__ d_poly,
+    const Gf128* __restrict__ d_w,
+    const Gf128* __restrict__ weights_g128,
+    Gf128 r7,
+    Gf128* __restrict__ out_c0,
+    Gf128* __restrict__ out_c2,
+    uint64_t quarter_len
+) {
+    __shared__ NibLut128 s_glut;
+    __shared__ ByteLut256SoA s_r7lut;
+    __shared__ Gf128 s_w0[8];
+    __shared__ Gf128 s_w2[8];
+    uint32_t tid = threadIdx.x;
+    build_nib_lut128_coop(weights_g128, s_glut, tid);
+    build_byte_lut256_soa_coop(r7, s_r7lut, tid);
+    __syncthreads();
+
+    uint64_t a0_0 = 0, a0_1 = 0, a0_2 = 0, a0_3 = 0;
+    uint64_t a2_0 = 0, a2_1 = 0, a2_2 = 0, a2_3 = 0;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t q = (uint64_t)blockIdx.x * blockDim.x + tid; q < quarter_len; q += stride) {
+        uint64_t base = q * 4ULL;
+        Gf128 w0 = d_w[base], w1 = d_w[base + 1], w2 = d_w[base + 2], w3 = d_w[base + 3];
+        if (((w0.lo | w0.hi | w1.lo | w1.hi | w2.lo | w2.hi | w3.lo | w3.hi) == 0ULL)) continue;
+        Gf128 p0 = d_poly[base], p1 = d_poly[base + 1], p2 = d_poly[base + 2], p3 = d_poly[base + 3];
+        Gf128 lg0  = eval_nib_lut128(s_glut, p0);
+        Gf128 lg01 = eval_nib_lut128(s_glut, gf128_add(p0, p1));
+        Gf128 lg2  = eval_nib_lut128(s_glut, p2);
+        Gf128 lg23 = eval_nib_lut128(s_glut, gf128_add(p2, p3));
+
+        Gf128 gf0  = gf128_add(lg0, gf128_mul_lut256_soa(s_r7lut, lg01));
+        Gf128 dgf  = gf128_add(gf128_add(lg0, lg2), gf128_mul_lut256_soa(s_r7lut, gf128_add(lg01, lg23)));
+        Gf128 dw01 = gf128_add(w0, w1);
+        Gf128 dw23 = gf128_add(w2, w3);
+        Gf128 wf0  = gf128_add(w0, gf128_mul_lut256_soa(s_r7lut, dw01));
+        Gf128 dwf  = gf128_add(gf128_add(w0, w2), gf128_mul_lut256_soa(s_r7lut, gf128_add(dw01, dw23)));
+
+        Gf256 m0 = gf128_mul_wide_ni(gf0, wf0);
+        a0_0 ^= m0.p0; a0_1 ^= m0.p1; a0_2 ^= m0.p2; a0_3 ^= m0.p3;
+        Gf256 m2 = gf128_mul_wide_ni(dgf, dwf);
+        a2_0 ^= m2.p0; a2_1 ^= m2.p1; a2_2 ^= m2.p2; a2_3 ^= m2.p3;
+    }
+
+    Gf128 c0 = warp_reduce_gf128(gf128_reduce256(a0_0, a0_1, a0_2, a0_3));
+    Gf128 c2 = warp_reduce_gf128(gf128_reduce256(a2_0, a2_1, a2_2, a2_3));
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    if (lane == 0u) { s_w0[wid] = c0; s_w2[wid] = c2; }
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        Gf128 b0 = warp_reduce_gf128((lane < nw) ? s_w0[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b2 = warp_reduce_gf128((lane < nw) ? s_w2[lane] : Gf128{0ULL, 0ULL});
+        if (lane == 0u) { out_c0[blockIdx.x] = b0; out_c2[blockIdx.x] = b2; }
+    }
+}
+
+extern "C" __global__ void mosaic_p1b_build_quarter_kernel(
+    const Gf128* __restrict__ d_poly,
+    const Gf128* __restrict__ d_w,
+    Gf128* __restrict__ out_g_q,
+    Gf128* __restrict__ out_w_q,
+    const Gf128* __restrict__ weights_g128,
+    Gf128 r7,
+    Gf128 r8,
+    uint64_t quarter_len
+) {
+    __shared__ NibLut128 s_glut;
+    __shared__ ByteLut256SoA s_r7lut;
+    __shared__ ByteLut256SoA s_r8lut;
+    uint32_t tid = threadIdx.x;
+    build_nib_lut128_coop(weights_g128, s_glut, tid);
+    build_byte_lut256_soa_coop(r7, s_r7lut, tid);
+    build_byte_lut256_soa_coop(r8, s_r8lut, tid);
+    __syncthreads();
+
+    uint64_t q = (uint64_t)blockIdx.x * blockDim.x + tid;
+    if (q >= quarter_len) return;
+    uint64_t base = q * 4ULL;
+
+    Gf128 p0 = d_poly[base], p1 = d_poly[base + 1], p2 = d_poly[base + 2], p3 = d_poly[base + 3];
+    Gf128 lg0  = eval_nib_lut128(s_glut, p0);
+    Gf128 lg01 = eval_nib_lut128(s_glut, gf128_add(p0, p1));
+    Gf128 lg2  = eval_nib_lut128(s_glut, p2);
+    Gf128 lg23 = eval_nib_lut128(s_glut, gf128_add(p2, p3));
+    Gf128 gf0  = gf128_add(lg0, gf128_mul_lut256_soa(s_r7lut, lg01));
+    Gf128 dgf  = gf128_add(gf128_add(lg0, lg2), gf128_mul_lut256_soa(s_r7lut, gf128_add(lg01, lg23)));
+    out_g_q[q] = gf128_add(gf0, gf128_mul_lut256_soa(s_r8lut, dgf));
+
+    Gf128 w0 = d_w[base], w1 = d_w[base + 1], w2 = d_w[base + 2], w3 = d_w[base + 3];
+    if (((w0.lo | w0.hi | w1.lo | w1.hi | w2.lo | w2.hi | w3.lo | w3.hi) == 0ULL)) {
+        out_w_q[q] = Gf128{0ULL, 0ULL};
+    } else {
+        Gf128 dw01 = gf128_add(w0, w1);
+        Gf128 dw23 = gf128_add(w2, w3);
+        Gf128 wf0  = gf128_add(w0, gf128_mul_lut256_soa(s_r7lut, dw01));
+        Gf128 dwf  = gf128_add(gf128_add(w0, w2), gf128_mul_lut256_soa(s_r7lut, gf128_add(dw01, dw23)));
+        out_w_q[q] = gf128_add(wf0, gf128_mul_lut256_soa(s_r8lut, dwf));
+    }
+}
+
+// Zero-multiply warp-ballot Ring-Switching 128-bit partial sum kernel!
+extern "C" __global__ void mosaic_rs_partials_quad_kernel(
+    const Gf128* __restrict__ d_poly,
+    const Gf128* __restrict__ d_eq_q,
+    Gf128 f0,
+    Gf128 f1,
+    Gf128 f2,
+    Gf128 f3,
+    Gf128* __restrict__ out_partials128,
+    uint64_t quarter_len
+) {
+    __shared__ Gf128 s_eq[8][32];
+    uint32_t tid = threadIdx.x;
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    Gf128 f_arr[4] = { f0, f1, f2, f3 };
+
+    // Thread `lane` (0..31) owns 4 bit positions: `lane`, `32 + lane`, `64 + lane`, `96 + lane`.
+    Gf128 total_b0 = {0ULL, 0ULL};
+    Gf128 total_b1 = {0ULL, 0ULL};
+    Gf128 total_b2 = {0ULL, 0ULL};
+    Gf128 total_b3 = {0ULL, 0ULL};
+
+    // Per-lane accumulators across quads BEFORE scaling by `f_arr[c]` at the end!
+    Gf128 c_acc[4][4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            c_acc[c][g] = Gf128{0ULL, 0ULL};
+        }
+    }
+
+    uint64_t total_warps = ((uint64_t)gridDim.x * blockDim.x) >> 5;
+    uint64_t warp_global = ((uint64_t)blockIdx.x * (blockDim.x >> 5)) + wid;
+
+    for (uint64_t w_tile = warp_global; w_tile * 32ULL < quarter_len; w_tile += total_warps) {
+        uint64_t q_idx = w_tile * 32ULL + lane;
+        bool valid = (q_idx < quarter_len);
+        s_eq[wid][lane] = valid ? d_eq_q[q_idx] : Gf128{0ULL, 0ULL};
+        __syncwarp();
+
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            Gf128 p = valid ? d_poly[q_idx * 4ULL + (uint64_t)c] : Gf128{0ULL, 0ULL};
+            uint32_t limbs[4] = {
+                (uint32_t)p.lo,
+                (uint32_t)(p.lo >> 32),
+                (uint32_t)p.hi,
+                (uint32_t)(p.hi >> 32)
+            };
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                uint32_t word32 = limbs[g];
+                uint32_t my_mask = 0u;
+                #pragma unroll
+                for (int bit = 0; bit < 32; ++bit) {
+                    uint32_t m = __ballot_sync(0xFFFFFFFFu, (word32 >> bit) & 1u);
+                    if (lane == (uint32_t)bit) my_mask = m;
+                }
+                Gf128 acc = c_acc[c][g];
+                while (my_mask != 0u) {
+                    int j = __ffs(my_mask) - 1;
+                    Gf128 e = s_eq[wid][j];
+                    acc.lo ^= e.lo;
+                    acc.hi ^= e.hi;
+                    my_mask &= (my_mask - 1u);
+                }
+                c_acc[c][g] = acc;
+            }
+        }
+        __syncwarp();
+    }
+
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        Gf128 fc = f_arr[c];
+        total_b0 = gf128_add(total_b0, gf128_mul_ni(fc, c_acc[c][0]));
+        total_b1 = gf128_add(total_b1, gf128_mul_ni(fc, c_acc[c][1]));
+        total_b2 = gf128_add(total_b2, gf128_mul_ni(fc, c_acc[c][2]));
+        total_b3 = gf128_add(total_b3, gf128_mul_ni(fc, c_acc[c][3]));
+    }
+
+    atomicXor((unsigned long long*)&out_partials128[lane].lo, (unsigned long long)total_b0.lo);
+    atomicXor((unsigned long long*)&out_partials128[lane].hi, (unsigned long long)total_b0.hi);
+    atomicXor((unsigned long long*)&out_partials128[32u + lane].lo, (unsigned long long)total_b1.lo);
+    atomicXor((unsigned long long*)&out_partials128[32u + lane].hi, (unsigned long long)total_b1.hi);
+    atomicXor((unsigned long long*)&out_partials128[64u + lane].lo, (unsigned long long)total_b2.lo);
+    atomicXor((unsigned long long*)&out_partials128[64u + lane].hi, (unsigned long long)total_b2.hi);
+    atomicXor((unsigned long long*)&out_partials128[96u + lane].lo, (unsigned long long)total_b3.lo);
+    atomicXor((unsigned long long*)&out_partials128[96u + lane].hi, (unsigned long long)total_b3.hi);
+}
+
+extern "C" __global__ void mosaic_rs_round0_quad_kernel(
+    const Gf128* __restrict__ d_poly,
+    const Gf128* __restrict__ d_eq_q,
+    const Gf128* __restrict__ weights_4x128,
+    Gf128* __restrict__ out_c0,
+    Gf128* __restrict__ out_c2,
+    uint64_t quarter_len
+) {
+    __shared__ NibLut128 s_luts[4]; // 32 KiB: t0, t2, t01, t23
+    __shared__ Gf128 s_w0[8];
+    __shared__ Gf128 s_w2[8];
+    uint32_t tid = threadIdx.x;
+    for (int k = 0; k < 4; ++k) {
+        build_nib_lut128_coop(weights_4x128 + k * 128, s_luts[k], tid);
+    }
+    __syncthreads();
+
+    uint64_t a0_0 = 0, a0_1 = 0, a0_2 = 0, a0_3 = 0;
+    uint64_t a2_0 = 0, a2_1 = 0, a2_2 = 0, a2_3 = 0;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t q = (uint64_t)blockIdx.x * blockDim.x + tid; q < quarter_len; q += stride) {
+        Gf128 eq = d_eq_q[q];
+        Gf128 a0  = eval_nib_lut128(s_luts[0], eq);
+        Gf128 a2  = eval_nib_lut128(s_luts[1], eq);
+        Gf128 a01 = eval_nib_lut128(s_luts[2], eq);
+        Gf128 a23 = eval_nib_lut128(s_luts[3], eq);
+
+        uint64_t base = q * 4ULL;
+        Gf128 p0 = d_poly[base], p1 = d_poly[base + 1], p2 = d_poly[base + 2], p3 = d_poly[base + 3];
+        Gf256 m00 = gf128_mul_wide_ni(p0, a0);
+        Gf256 m02 = gf128_mul_wide_ni(p2, a2);
+        a0_0 ^= m00.p0 ^ m02.p0; a0_1 ^= m00.p1 ^ m02.p1;
+        a0_2 ^= m00.p2 ^ m02.p2; a0_3 ^= m00.p3 ^ m02.p3;
+
+        Gf256 m20 = gf128_mul_wide_ni(gf128_add(p0, p1), a01);
+        Gf256 m22 = gf128_mul_wide_ni(gf128_add(p2, p3), a23);
+        a2_0 ^= m20.p0 ^ m22.p0; a2_1 ^= m20.p1 ^ m22.p1;
+        a2_2 ^= m20.p2 ^ m22.p2; a2_3 ^= m20.p3 ^ m22.p3;
+    }
+
+    Gf128 c0 = warp_reduce_gf128(gf128_reduce256(a0_0, a0_1, a0_2, a0_3));
+    Gf128 c2 = warp_reduce_gf128(gf128_reduce256(a2_0, a2_1, a2_2, a2_3));
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    if (lane == 0u) { s_w0[wid] = c0; s_w2[wid] = c2; }
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        Gf128 b0 = warp_reduce_gf128((lane < nw) ? s_w0[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b2 = warp_reduce_gf128((lane < nw) ? s_w2[lane] : Gf128{0ULL, 0ULL});
+        if (lane == 0u) { out_c0[blockIdx.x] = b0; out_c2[blockIdx.x] = b2; }
+    }
+}
+
+extern "C" __global__ void mosaic_rs_round1_quad_kernel(
+    const Gf128* __restrict__ d_poly,
+    const Gf128* __restrict__ d_eq_q,
+    const Gf128* __restrict__ weights_2x128,
+    Gf128 rs_r0,
+    Gf128* __restrict__ out_c0,
+    Gf128* __restrict__ out_c2,
+    uint64_t quarter_len
+) {
+    __shared__ NibLut128 s_af0;
+    __shared__ NibLut128 s_af01;
+    __shared__ ByteLut256SoA s_r0lut;
+    __shared__ Gf128 s_w0[8];
+    __shared__ Gf128 s_w2[8];
+    uint32_t tid = threadIdx.x;
+    build_nib_lut128_coop(weights_2x128, s_af0, tid);
+    build_nib_lut128_coop(weights_2x128 + 128, s_af01, tid);
+    build_byte_lut256_soa_coop(rs_r0, s_r0lut, tid);
+    __syncthreads();
+
+    uint64_t a0_0 = 0, a0_1 = 0, a0_2 = 0, a0_3 = 0;
+    uint64_t a2_0 = 0, a2_1 = 0, a2_2 = 0, a2_3 = 0;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t q = (uint64_t)blockIdx.x * blockDim.x + tid; q < quarter_len; q += stride) {
+        Gf128 eq = d_eq_q[q];
+        Gf128 af0  = eval_nib_lut128(s_af0, eq);
+        Gf128 af01 = eval_nib_lut128(s_af01, eq);
+
+        uint64_t base = q * 4ULL;
+        Gf128 p0 = d_poly[base], p1 = d_poly[base + 1], p2 = d_poly[base + 2], p3 = d_poly[base + 3];
+        Gf128 dp01 = gf128_add(p0, p1);
+        Gf128 dp23 = gf128_add(p2, p3);
+        Gf128 pf0  = gf128_add(p0, gf128_mul_lut256_soa(s_r0lut, dp01));
+        Gf128 pf01 = gf128_add(gf128_add(p0, p2), gf128_mul_lut256_soa(s_r0lut, gf128_add(dp01, dp23)));
+
+        Gf256 m0 = gf128_mul_wide_ni(pf0, af0);
+        a0_0 ^= m0.p0; a0_1 ^= m0.p1; a0_2 ^= m0.p2; a0_3 ^= m0.p3;
+        Gf256 m2 = gf128_mul_wide_ni(pf01, af01);
+        a2_0 ^= m2.p0; a2_1 ^= m2.p1; a2_2 ^= m2.p2; a2_3 ^= m2.p3;
+    }
+
+    Gf128 c0 = warp_reduce_gf128(gf128_reduce256(a0_0, a0_1, a0_2, a0_3));
+    Gf128 c2 = warp_reduce_gf128(gf128_reduce256(a2_0, a2_1, a2_2, a2_3));
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    if (lane == 0u) { s_w0[wid] = c0; s_w2[wid] = c2; }
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        Gf128 b0 = warp_reduce_gf128((lane < nw) ? s_w0[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b2 = warp_reduce_gf128((lane < nw) ? s_w2[lane] : Gf128{0ULL, 0ULL});
+        if (lane == 0u) { out_c0[blockIdx.x] = b0; out_c2[blockIdx.x] = b2; }
+    }
+}
+
+extern "C" __global__ void mosaic_rs_fold_quad_kernel(
+    const Gf128* __restrict__ d_poly,
+    const Gf128* __restrict__ d_eq_q,
+    Gf128* __restrict__ out_p_q,
+    Gf128* __restrict__ out_a_q,
+    const Gf128* __restrict__ weights_128,
+    Gf128 rs_r0,
+    Gf128 rs_r1,
+    uint64_t quarter_len
+) {
+    __shared__ NibLut128 s_flut;
+    __shared__ ByteLut256SoA s_r0lut;
+    __shared__ ByteLut256SoA s_r1lut;
+    uint32_t tid = threadIdx.x;
+    build_nib_lut128_coop(weights_128, s_flut, tid);
+    build_byte_lut256_soa_coop(rs_r0, s_r0lut, tid);
+    build_byte_lut256_soa_coop(rs_r1, s_r1lut, tid);
+    __syncthreads();
+
+    uint64_t q = (uint64_t)blockIdx.x * blockDim.x + tid;
+    if (q >= quarter_len) return;
+    Gf128 eq = d_eq_q[q];
+    out_a_q[q] = eval_nib_lut128(s_flut, eq);
+
+    uint64_t base = q * 4ULL;
+    Gf128 p0 = d_poly[base], p1 = d_poly[base + 1], p2 = d_poly[base + 2], p3 = d_poly[base + 3];
+    Gf128 dp01 = gf128_add(p0, p1);
+    Gf128 dp23 = gf128_add(p2, p3);
+    Gf128 pf0  = gf128_add(p0, gf128_mul_lut256_soa(s_r0lut, dp01));
+    Gf128 dpf  = gf128_add(gf128_add(p0, p2), gf128_mul_lut256_soa(s_r0lut, gf128_add(dp01, dp23)));
+    out_p_q[q] = gf128_add(pf0, gf128_mul_lut256_soa(s_r1lut, dpf));
+}
+
+// ===========================================================================
+// Kernel Group 11: GPU GKR Grand-Product / BusLeaf & Coprocessor S1 Bitmask
+// ===========================================================================
+
+extern "C" __global__ void gkr_tree_layer_mul_kernel(
+    const Gf128* __restrict__ child,
+    Gf128* __restrict__ parent,
+    uint32_t half
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= half) return;
+    parent[i] = gf128_mul_ni(child[2u * i], child[2u * i + 1u]);
+}
+
+extern "C" __global__ void gkr_deinterleave_kernel(
+    const Gf128* __restrict__ child,
+    Gf128* __restrict__ left,
+    Gf128* __restrict__ right,
+    uint32_t num_pairs
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_pairs) return;
+    left[i]  = child[2u * i];
+    right[i] = child[2u * i + 1u];
+}
+
+template <bool NEED_Q1>
+__device__ void eq_prod2_gruen_reduce_device(
+    const Gf128* __restrict__ a,
+    const Gf128* __restrict__ b,
+    const Gf128* __restrict__ eq_lo,
+    const Gf128* __restrict__ eq_hi,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint64_t half,
+    uint32_t lo_bits
+) {
+    __shared__ Gf128 s_eq_lo[1024];
+    __shared__ Gf128 s_w0[8];
+    __shared__ Gf128 s_w1[8];
+    __shared__ Gf128 s_w2[8];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lo_len = 1u << lo_bits;
+    uint64_t hi_len = (half + lo_len - 1u) >> lo_bits;
+    bool use_smem_eq = (lo_len <= 1024u);
+    if (use_smem_eq) {
+        for (uint32_t idx = tid; idx < lo_len; idx += blockDim.x) {
+            s_eq_lo[idx] = eq_lo[idx];
+        }
+    }
+    __syncthreads();
+
+    uint64_t acc0_0 = 0, acc0_1 = 0, acc0_2 = 0, acc0_3 = 0;
+    uint64_t acc1_0 = 0, acc1_1 = 0, acc1_2 = 0, acc1_3 = 0;
+    uint64_t acc2_0 = 0, acc2_1 = 0, acc2_2 = 0, acc2_3 = 0;
+
+    uint32_t hi_per_blk = (lo_len < blockDim.x) ? (blockDim.x >> lo_bits) : 1u;
+    uint32_t sub_hi = (lo_len < blockDim.x) ? (tid >> lo_bits) : 0u;
+    uint32_t sub_tid = (lo_len < blockDim.x) ? (tid & (lo_len - 1u)) : tid;
+    uint32_t inner_step = (lo_len < blockDim.x) ? lo_len : blockDim.x;
+    uint64_t hi_start = (uint64_t)blockIdx.x * hi_per_blk + sub_hi;
+    uint64_t hi_stride = (uint64_t)gridDim.x * hi_per_blk;
+
+    for (uint64_t hi_idx = hi_start; hi_idx < hi_len; hi_idx += hi_stride) {
+        uint64_t h0_0 = 0, h0_1 = 0, h0_2 = 0, h0_3 = 0;
+        uint64_t h1_0 = 0, h1_1 = 0, h1_2 = 0, h1_3 = 0;
+        uint64_t h2_0 = 0, h2_1 = 0, h2_2 = 0, h2_3 = 0;
+        uint64_t base = hi_idx << lo_bits;
+        uint32_t lim = (base + lo_len <= half) ? lo_len : (uint32_t)(half - base);
+        for (uint32_t lo_idx = sub_tid; lo_idx < lim; lo_idx += inner_step) {
+            uint64_t i = base + lo_idx;
+            Gf128 a0 = a[2 * i], a1 = a[2 * i + 1];
+            if (((a0.lo | a0.hi | a1.lo | a1.hi) == 0ULL)) continue;
+            Gf128 b0 = b[2 * i], b1 = b[2 * i + 1];
+            if (((b0.lo | b0.hi | b1.lo | b1.hi) == 0ULL)) continue;
+            Gf128 wl = use_smem_eq ? s_eq_lo[lo_idx] : eq_lo[lo_idx];
+            Gf128 da = gf128_add(a0, a1);
+            Gf128 db = gf128_add(b0, b1);
+
+            Gf256 w0 = gf128_mul_wide_ni(wl, gf128_mul_ni(a0, b0));
+            h0_0 ^= w0.p0; h0_1 ^= w0.p1; h0_2 ^= w0.p2; h0_3 ^= w0.p3;
+            Gf256 w2 = gf128_mul_wide_ni(wl, gf128_mul_ni(da, db));
+            h2_0 ^= w2.p0; h2_1 ^= w2.p1; h2_2 ^= w2.p2; h2_3 ^= w2.p3;
+            if (NEED_Q1) {
+                Gf128 t1 = gf128_add(gf128_mul_ni(a0, db), gf128_mul_ni(da, b0));
+                Gf256 w1 = gf128_mul_wide_ni(wl, t1);
+                h1_0 ^= w1.p0; h1_1 ^= w1.p1; h1_2 ^= w1.p2; h1_3 ^= w1.p3;
+            }
+        }
+        Gf128 wh = eq_hi[hi_idx];
+        Gf256 g0 = gf128_mul_wide_ni(wh, gf128_reduce256(h0_0, h0_1, h0_2, h0_3));
+        acc0_0 ^= g0.p0; acc0_1 ^= g0.p1; acc0_2 ^= g0.p2; acc0_3 ^= g0.p3;
+        Gf256 g2 = gf128_mul_wide_ni(wh, gf128_reduce256(h2_0, h2_1, h2_2, h2_3));
+        acc2_0 ^= g2.p0; acc2_1 ^= g2.p1; acc2_2 ^= g2.p2; acc2_3 ^= g2.p3;
+        if (NEED_Q1) {
+            Gf256 g1 = gf128_mul_wide_ni(wh, gf128_reduce256(h1_0, h1_1, h1_2, h1_3));
+            acc1_0 ^= g1.p0; acc1_1 ^= g1.p1; acc1_2 ^= g1.p2; acc1_3 ^= g1.p3;
+        }
+    }
+
+    Gf128 q0 = warp_reduce_gf128(gf128_reduce256(acc0_0, acc0_1, acc0_2, acc0_3));
+    Gf128 q2 = warp_reduce_gf128(gf128_reduce256(acc2_0, acc2_1, acc2_2, acc2_3));
+    Gf128 q1 = NEED_Q1 ? warp_reduce_gf128(gf128_reduce256(acc1_0, acc1_1, acc1_2, acc1_3)) : Gf128{0ULL, 0ULL};
+
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    if (lane == 0u) {
+        s_w0[wid] = q0;
+        s_w2[wid] = q2;
+        if (NEED_Q1) s_w1[wid] = q1;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        Gf128 b0 = warp_reduce_gf128((lane < nw) ? s_w0[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b2 = warp_reduce_gf128((lane < nw) ? s_w2[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b1 = NEED_Q1 ? warp_reduce_gf128((lane < nw) ? s_w1[lane] : Gf128{0ULL, 0ULL}) : Gf128{0ULL, 0ULL};
+        if (lane == 0u) {
+            out_q0[blockIdx.x] = b0;
+            out_q1[blockIdx.x] = b1;
+            out_q2[blockIdx.x] = b2;
+        }
+    }
+}
+
+extern "C" __global__ void eq_prod2_gruen_reduce_noq1_kernel(
+    const Gf128* __restrict__ a,
+    const Gf128* __restrict__ b,
+    const Gf128* __restrict__ eq_lo,
+    const Gf128* __restrict__ eq_hi,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint64_t half,
+    uint32_t lo_bits
+) {
+    eq_prod2_gruen_reduce_device<false>(a, b, eq_lo, eq_hi, out_q0, out_q1, out_q2, half, lo_bits);
+}
+
+extern "C" __global__ void eq_prod2_gruen_reduce_q1_kernel(
+    const Gf128* __restrict__ a,
+    const Gf128* __restrict__ b,
+    const Gf128* __restrict__ eq_lo,
+    const Gf128* __restrict__ eq_hi,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint64_t half,
+    uint32_t lo_bits
+) {
+    eq_prod2_gruen_reduce_device<true>(a, b, eq_lo, eq_hi, out_q0, out_q1, out_q2, half, lo_bits);
+}
+
+// Coprocessor S1 bitmask Gruen reduction for rounds 0..=5 (`stride <= 4` bytes => `16 KiB` smem LUT!).
+// Parallelizes cleanly across `(j, byte_tile)` so both `t_m = 512` (Keccak) and `t_m = 8192` (Uint256)
+// saturate all GPU SMs with coalesced byte reads and deferred 256-bit reduction!
+template <bool NEED_Q1>
+__device__ void coproc_s1_bitmask_round_device(
+    const uint8_t* __restrict__ a_masks,
+    const uint8_t* __restrict__ b_masks,
+    const Gf128* __restrict__ eq_cyc,
+    const Gf128* __restrict__ eq_hi,
+    const Gf128* __restrict__ eq_r,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint32_t t_m,
+    uint32_t s1_bytes,
+    uint32_t round
+) {
+    __shared__ Gf128 s_byte_luts[4][256]; // 16 KiB: used for round in {1, 2, 3, 4, 5}
+    __shared__ Gf128 s_w0[8];
+    __shared__ Gf128 s_w1[8];
+    __shared__ Gf128 s_w2[8];
+
+    uint32_t tid = threadIdx.x;
+    if (round == 1u) {
+        // Build 256-entry nibble-pair product tables in `s_byte_luts[0..3]` (`p0, p2, p1`).
+        Gf128 er0 = eq_r[0], er1 = eq_r[1];
+        for (uint32_t idx = tid; idx < 256u; idx += blockDim.x) {
+            uint32_t an = idx >> 4;
+            uint32_t bn = idx & 15u;
+            Gf128 a0 = gf128_add((an & 1u) ? er0 : Gf128{0ULL, 0ULL}, (an & 2u) ? er1 : Gf128{0ULL, 0ULL});
+            Gf128 a1 = gf128_add((an & 4u) ? er0 : Gf128{0ULL, 0ULL}, (an & 8u) ? er1 : Gf128{0ULL, 0ULL});
+            Gf128 da = gf128_add(a0, a1);
+            Gf128 b0 = gf128_add((bn & 1u) ? er0 : Gf128{0ULL, 0ULL}, (bn & 2u) ? er1 : Gf128{0ULL, 0ULL});
+            Gf128 b1 = gf128_add((bn & 4u) ? er0 : Gf128{0ULL, 0ULL}, (bn & 8u) ? er1 : Gf128{0ULL, 0ULL});
+            Gf128 db = gf128_add(b0, b1);
+            s_byte_luts[0][idx] = gf128_mul_ni(a0, b0);
+            s_byte_luts[2][idx] = gf128_mul_ni(da, db);
+            if (NEED_Q1) {
+                s_byte_luts[1][idx] = gf128_add(gf128_mul_ni(a0, db), gf128_mul_ni(da, b0));
+            }
+        }
+    } else if (round == 2u) {
+        if (tid < 16u) {
+            Gf128 acc = {0ULL, 0ULL};
+            for (int b = 0; b < 4; ++b) {
+                if ((tid >> b) & 1u) acc = gf128_add(acc, eq_r[b]);
+            }
+            s_byte_luts[0][tid] = acc;
+        }
+    } else if (round >= 3u) {
+        uint32_t stride = 1u << (round - 3u); // 1, 2, or 4
+        for (uint32_t s_off = 0; s_off < stride; ++s_off) {
+            Gf128 acc = {0ULL, 0ULL};
+            for (uint32_t b = 0; b < 8u; ++b) {
+                if ((tid >> b) & 1u) acc = gf128_add(acc, eq_r[(s_off << 3) + b]);
+            }
+            if (tid < 256u) s_byte_luts[s_off][tid] = acc;
+        }
+    }
+    __syncthreads();
+
+    uint64_t tot0_0 = 0, tot0_1 = 0, tot0_2 = 0, tot0_3 = 0;
+    uint64_t tot1_0 = 0, tot1_1 = 0, tot1_2 = 0, tot1_3 = 0;
+    uint64_t tot2_0 = 0, tot2_1 = 0, tot2_2 = 0, tot2_3 = 0;
+
+    if (round < 3u) {
+        uint64_t total_bytes = (uint64_t)t_m * (uint64_t)s1_bytes;
+        uint64_t g_stride = (uint64_t)gridDim.x * blockDim.x;
+        for (uint64_t g_bi = (uint64_t)blockIdx.x * blockDim.x + tid; g_bi < total_bytes; g_bi += g_stride) {
+            uint8_t a_byte = a_masks[g_bi];
+            uint8_t b_byte = b_masks[g_bi];
+            if (a_byte == 0u || b_byte == 0u) continue;
+            uint32_t j = (uint32_t)(g_bi / s1_bytes);
+            uint32_t bi = (uint32_t)(g_bi % s1_bytes);
+            Gf128 wc = eq_cyc[j];
+
+            Gf128 loc0 = {0ULL, 0ULL}, loc1 = {0ULL, 0ULL}, loc2 = {0ULL, 0ULL};
+            if (round == 0u) {
+                uint8_t ea = a_byte & 0x55u, oa = (a_byte >> 1) & 0x55u;
+                uint8_t eb = b_byte & 0x55u, ob = (b_byte >> 1) & 0x55u;
+                uint8_t da = ea ^ oa, db = eb ^ ob;
+                uint8_t p0b = ea & eb, p2b = da & db;
+                uint8_t p1b = NEED_Q1 ? ((ea & db) ^ (da & eb)) : 0u;
+                if ((p0b | p2b | p1b) == 0u) continue;
+                uint32_t base = bi * 4u;
+                if (p0b & 0x01u) loc0 = gf128_add(loc0, eq_hi[base]);
+                if (p0b & 0x04u) loc0 = gf128_add(loc0, eq_hi[base + 1u]);
+                if (p0b & 0x10u) loc0 = gf128_add(loc0, eq_hi[base + 2u]);
+                if (p0b & 0x40u) loc0 = gf128_add(loc0, eq_hi[base + 3u]);
+                if (p2b & 0x01u) loc2 = gf128_add(loc2, eq_hi[base]);
+                if (p2b & 0x04u) loc2 = gf128_add(loc2, eq_hi[base + 1u]);
+                if (p2b & 0x10u) loc2 = gf128_add(loc2, eq_hi[base + 2u]);
+                if (p2b & 0x40u) loc2 = gf128_add(loc2, eq_hi[base + 3u]);
+                if (NEED_Q1 && p1b != 0u) {
+                    if (p1b & 0x01u) loc1 = gf128_add(loc1, eq_hi[base]);
+                    if (p1b & 0x04u) loc1 = gf128_add(loc1, eq_hi[base + 1u]);
+                    if (p1b & 0x10u) loc1 = gf128_add(loc1, eq_hi[base + 2u]);
+                    if (p1b & 0x40u) loc1 = gf128_add(loc1, eq_hi[base + 3u]);
+                }
+            } else if (round == 1u) {
+                uint32_t an0 = a_byte & 15u, bn0 = b_byte & 15u;
+                if (an0 != 0u && bn0 != 0u) {
+                    uint32_t idx = (an0 << 4) | bn0;
+                    Gf128 wp = eq_hi[2u * bi];
+                    loc0 = gf128_mul_ni(wp, s_byte_luts[0][idx]);
+                    loc2 = gf128_mul_ni(wp, s_byte_luts[2][idx]);
+                    if (NEED_Q1) loc1 = gf128_mul_ni(wp, s_byte_luts[1][idx]);
+                }
+                uint32_t an1 = a_byte >> 4, bn1 = b_byte >> 4;
+                if (an1 != 0u && bn1 != 0u) {
+                    uint32_t idx = (an1 << 4) | bn1;
+                    Gf128 wp = eq_hi[2u * bi + 1u];
+                    loc0 = gf128_add(loc0, gf128_mul_ni(wp, s_byte_luts[0][idx]));
+                    loc2 = gf128_add(loc2, gf128_mul_ni(wp, s_byte_luts[2][idx]));
+                    if (NEED_Q1) loc1 = gf128_add(loc1, gf128_mul_ni(wp, s_byte_luts[1][idx]));
+                }
+            } else {
+                Gf128 a0 = s_byte_luts[0][a_byte & 15u];
+                Gf128 a1 = s_byte_luts[0][a_byte >> 4];
+                Gf128 b0 = s_byte_luts[0][b_byte & 15u];
+                Gf128 b1 = s_byte_luts[0][b_byte >> 4];
+                Gf128 wp = eq_hi[bi];
+                Gf128 da = gf128_add(a0, a1);
+                Gf128 db = gf128_add(b0, b1);
+                loc0 = gf128_mul_ni(wp, gf128_mul_ni(a0, b0));
+                loc2 = gf128_mul_ni(wp, gf128_mul_ni(da, db));
+                if (NEED_Q1) {
+                    loc1 = gf128_mul_ni(wp, gf128_add(gf128_mul_ni(a0, db), gf128_mul_ni(da, b0)));
+                }
+            }
+
+            Gf256 g0 = gf128_mul_wide_ni(wc, loc0);
+            tot0_0 ^= g0.p0; tot0_1 ^= g0.p1; tot0_2 ^= g0.p2; tot0_3 ^= g0.p3;
+            Gf256 g2 = gf128_mul_wide_ni(wc, loc2);
+            tot2_0 ^= g2.p0; tot2_1 ^= g2.p1; tot2_2 ^= g2.p2; tot2_3 ^= g2.p3;
+            if (NEED_Q1) {
+                Gf256 g1 = gf128_mul_wide_ni(wc, loc1);
+                tot1_0 ^= g1.p0; tot1_1 ^= g1.p1; tot1_2 ^= g1.p2; tot1_3 ^= g1.p3;
+            }
+        }
+    } else {
+        uint32_t stride = 1u << (round - 3u); // 1, 2, or 4
+        uint32_t num_pairs = s1_bytes / (2u * stride);
+        uint64_t total_work = (uint64_t)t_m * (uint64_t)num_pairs;
+        uint64_t g_stride = (uint64_t)gridDim.x * blockDim.x;
+        for (uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + tid; idx < total_work; idx += g_stride) {
+            uint32_t j = (uint32_t)(idx / num_pairs);
+            uint32_t p = (uint32_t)(idx % num_pairs);
+            uint64_t off0 = (uint64_t)j * s1_bytes + (uint64_t)(2u * p) * stride;
+            uint64_t off1 = off0 + stride;
+
+            Gf128 a0 = {0ULL, 0ULL}, a1 = {0ULL, 0ULL};
+            for (uint32_t s = 0; s < stride; ++s) {
+                uint8_t b0_byte = a_masks[off0 + s];
+                uint8_t b1_byte = a_masks[off1 + s];
+                if (b0_byte) a0 = gf128_add(a0, s_byte_luts[s][b0_byte]);
+                if (b1_byte) a1 = gf128_add(a1, s_byte_luts[s][b1_byte]);
+            }
+            if (((a0.lo | a0.hi | a1.lo | a1.hi) == 0ULL)) continue;
+
+            Gf128 b0 = {0ULL, 0ULL}, b1 = {0ULL, 0ULL};
+            for (uint32_t s = 0; s < stride; ++s) {
+                uint8_t b0_byte = b_masks[off0 + s];
+                uint8_t b1_byte = b_masks[off1 + s];
+                if (b0_byte) b0 = gf128_add(b0, s_byte_luts[s][b0_byte]);
+                if (b1_byte) b1 = gf128_add(b1, s_byte_luts[s][b1_byte]);
+            }
+            if (((b0.lo | b0.hi | b1.lo | b1.hi) == 0ULL)) continue;
+
+            Gf128 w = gf128_mul_ni(eq_cyc[j], eq_hi[p]);
+            Gf128 da = gf128_add(a0, a1);
+            Gf128 db = gf128_add(b0, b1);
+
+            Gf256 g0 = gf128_mul_wide_ni(w, gf128_mul_ni(a0, b0));
+            tot0_0 ^= g0.p0; tot0_1 ^= g0.p1; tot0_2 ^= g0.p2; tot0_3 ^= g0.p3;
+            Gf256 g2 = gf128_mul_wide_ni(w, gf128_mul_ni(da, db));
+            tot2_0 ^= g2.p0; tot2_1 ^= g2.p1; tot2_2 ^= g2.p2; tot2_3 ^= g2.p3;
+            if (NEED_Q1) {
+                Gf128 t1 = gf128_add(gf128_mul_ni(a0, db), gf128_mul_ni(da, b0));
+                Gf256 g1 = gf128_mul_wide_ni(w, t1);
+                tot1_0 ^= g1.p0; tot1_1 ^= g1.p1; tot1_2 ^= g1.p2; tot1_3 ^= g1.p3;
+            }
+        }
+    }
+
+    Gf128 q0 = warp_reduce_gf128(gf128_reduce256(tot0_0, tot0_1, tot0_2, tot0_3));
+    Gf128 q2 = warp_reduce_gf128(gf128_reduce256(tot2_0, tot2_1, tot2_2, tot2_3));
+    Gf128 q1 = NEED_Q1 ? warp_reduce_gf128(gf128_reduce256(tot1_0, tot1_1, tot1_2, tot1_3)) : Gf128{0ULL, 0ULL};
+
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    if (lane == 0u) {
+        s_w0[wid] = q0;
+        s_w2[wid] = q2;
+        if (NEED_Q1) s_w1[wid] = q1;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        Gf128 b0 = warp_reduce_gf128((lane < nw) ? s_w0[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b2 = warp_reduce_gf128((lane < nw) ? s_w2[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b1 = NEED_Q1 ? warp_reduce_gf128((lane < nw) ? s_w1[lane] : Gf128{0ULL, 0ULL}) : Gf128{0ULL, 0ULL};
+        if (lane == 0u) {
+            out_q0[blockIdx.x] = b0;
+            out_q1[blockIdx.x] = b1;
+            out_q2[blockIdx.x] = b2;
+        }
+    }
+}
+
+extern "C" __global__ void coproc_s1_bitmask_round_noq1_kernel(
+    const uint8_t* __restrict__ a_masks,
+    const uint8_t* __restrict__ b_masks,
+    const Gf128* __restrict__ eq_cyc,
+    const Gf128* __restrict__ eq_hi,
+    const Gf128* __restrict__ eq_r,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint32_t t_m,
+    uint32_t s1_bytes,
+    uint32_t round
+) {
+    coproc_s1_bitmask_round_device<false>(
+        a_masks, b_masks, eq_cyc, eq_hi, eq_r, out_q0, out_q1, out_q2, t_m, s1_bytes, round
+    );
+}
+
+extern "C" __global__ void coproc_s1_bitmask_round_q1_kernel(
+    const uint8_t* __restrict__ a_masks,
+    const uint8_t* __restrict__ b_masks,
+    const Gf128* __restrict__ eq_cyc,
+    const Gf128* __restrict__ eq_hi,
+    const Gf128* __restrict__ eq_r,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint32_t t_m,
+    uint32_t s1_bytes,
+    uint32_t round
+) {
+    coproc_s1_bitmask_round_device<true>(
+        a_masks, b_masks, eq_cyc, eq_hi, eq_r, out_q0, out_q1, out_q2, t_m, s1_bytes, round
+    );
+}
+
+extern "C" __global__ void coproc_s1_materialize_fold_kernel(
+    const uint8_t* __restrict__ a_masks,
+    const uint8_t* __restrict__ b_masks,
+    const Gf128* __restrict__ eq_r,
+    Gf128* __restrict__ out_a,
+    Gf128* __restrict__ out_b,
+    uint32_t t_m,
+    uint32_t s1_bytes,
+    uint32_t out_len,
+    uint32_t stride
+) {
+    __shared__ Gf128 s_byte_luts[4][256];
+    uint32_t tid = threadIdx.x;
+    for (uint32_t s_off = 0; s_off < stride; ++s_off) {
+        Gf128 acc = {0ULL, 0ULL};
+        for (uint32_t b = 0; b < 8u; ++b) {
+            if ((tid >> b) & 1u) acc = gf128_add(acc, eq_r[(s_off << 3) + b]);
+        }
+        if (tid < 256u) s_byte_luts[s_off][tid] = acc;
+    }
+    __syncthreads();
+
+    uint64_t total = (uint64_t)t_m * (uint64_t)out_len;
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + tid;
+    if (idx >= total) return;
+    uint32_t j = (uint32_t)(idx / out_len);
+    uint32_t i = (uint32_t)(idx % out_len);
+    uint64_t off = (uint64_t)j * s1_bytes + (uint64_t)i * stride;
+
+    Gf128 a_acc = {0ULL, 0ULL}, b_acc = {0ULL, 0ULL};
+    for (uint32_t s = 0; s < stride; ++s) {
+        uint8_t ab = a_masks[off + s];
+        uint8_t bb = b_masks[off + s];
+        if (ab) a_acc = gf128_add(a_acc, s_byte_luts[s][ab]);
+        if (bb) b_acc = gf128_add(b_acc, s_byte_luts[s][bb]);
+    }
+    out_a[idx] = a_acc;
+    out_b[idx] = b_acc;
+}
+
+template <bool NEED_Q1>
+__device__ void coproc_s1_folded_round_device(
+    const Gf128* __restrict__ a_flat,
+    const Gf128* __restrict__ b_flat,
+    const Gf128* __restrict__ eq_cyc,
+    const Gf128* __restrict__ eq_hi,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint32_t t_m,
+    uint32_t num_pairs
+) {
+    __shared__ Gf128 s_eq_hi[1024];
+    __shared__ Gf128 s_w0[8];
+    __shared__ Gf128 s_w1[8];
+    __shared__ Gf128 s_w2[8];
+    uint32_t tid = threadIdx.x;
+    bool use_smem = (num_pairs <= 1024u);
+    if (use_smem) {
+        for (uint32_t i = tid; i < num_pairs; i += blockDim.x) {
+            s_eq_hi[i] = eq_hi[i];
+        }
+    }
+    __syncthreads();
+
+    uint64_t tot0_0 = 0, tot0_1 = 0, tot0_2 = 0, tot0_3 = 0;
+    uint64_t tot1_0 = 0, tot1_1 = 0, tot1_2 = 0, tot1_3 = 0;
+    uint64_t tot2_0 = 0, tot2_1 = 0, tot2_2 = 0, tot2_3 = 0;
+
+    uint64_t total_work = (uint64_t)t_m * (uint64_t)num_pairs;
+    uint64_t g_stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + tid; idx < total_work; idx += g_stride) {
+        Gf128 a0 = a_flat[2ULL * idx], a1 = a_flat[2ULL * idx + 1ULL];
+        if (((a0.lo | a0.hi | a1.lo | a1.hi) == 0ULL)) continue;
+        Gf128 b0 = b_flat[2ULL * idx], b1 = b_flat[2ULL * idx + 1ULL];
+        if (((b0.lo | b0.hi | b1.lo | b1.hi) == 0ULL)) continue;
+
+        uint32_t j = (uint32_t)(idx / num_pairs);
+        uint32_t p = (uint32_t)(idx % num_pairs);
+        Gf128 wp = use_smem ? s_eq_hi[p] : eq_hi[p];
+        Gf128 w = gf128_mul_ni(eq_cyc[j], wp);
+        Gf128 da = gf128_add(a0, a1);
+        Gf128 db = gf128_add(b0, b1);
+
+        Gf256 g0 = gf128_mul_wide_ni(w, gf128_mul_ni(a0, b0));
+        tot0_0 ^= g0.p0; tot0_1 ^= g0.p1; tot0_2 ^= g0.p2; tot0_3 ^= g0.p3;
+        Gf256 g2 = gf128_mul_wide_ni(w, gf128_mul_ni(da, db));
+        tot2_0 ^= g2.p0; tot2_1 ^= g2.p1; tot2_2 ^= g2.p2; tot2_3 ^= g2.p3;
+        if (NEED_Q1) {
+            Gf128 t1 = gf128_add(gf128_mul_ni(a0, db), gf128_mul_ni(da, b0));
+            Gf256 g1 = gf128_mul_wide_ni(w, t1);
+            tot1_0 ^= g1.p0; tot1_1 ^= g1.p1; tot1_2 ^= g1.p2; tot1_3 ^= g1.p3;
+        }
+    }
+
+    Gf128 q0 = warp_reduce_gf128(gf128_reduce256(tot0_0, tot0_1, tot0_2, tot0_3));
+    Gf128 q2 = warp_reduce_gf128(gf128_reduce256(tot2_0, tot2_1, tot2_2, tot2_3));
+    Gf128 q1 = NEED_Q1 ? warp_reduce_gf128(gf128_reduce256(tot1_0, tot1_1, tot1_2, tot1_3)) : Gf128{0ULL, 0ULL};
+
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    if (lane == 0u) {
+        s_w0[wid] = q0;
+        s_w2[wid] = q2;
+        if (NEED_Q1) s_w1[wid] = q1;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        Gf128 b0 = warp_reduce_gf128((lane < nw) ? s_w0[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b2 = warp_reduce_gf128((lane < nw) ? s_w2[lane] : Gf128{0ULL, 0ULL});
+        Gf128 b1 = NEED_Q1 ? warp_reduce_gf128((lane < nw) ? s_w1[lane] : Gf128{0ULL, 0ULL}) : Gf128{0ULL, 0ULL};
+        if (lane == 0u) {
+            out_q0[blockIdx.x] = b0;
+            out_q1[blockIdx.x] = b1;
+            out_q2[blockIdx.x] = b2;
+        }
+    }
+}
+
+extern "C" __global__ void coproc_s1_folded_round_noq1_kernel(
+    const Gf128* __restrict__ a_flat,
+    const Gf128* __restrict__ b_flat,
+    const Gf128* __restrict__ eq_cyc,
+    const Gf128* __restrict__ eq_hi,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint32_t t_m,
+    uint32_t num_pairs
+) {
+    coproc_s1_folded_round_device<false>(a_flat, b_flat, eq_cyc, eq_hi, out_q0, out_q1, out_q2, t_m, num_pairs);
+}
+
+extern "C" __global__ void coproc_s1_folded_round_q1_kernel(
+    const Gf128* __restrict__ a_flat,
+    const Gf128* __restrict__ b_flat,
+    const Gf128* __restrict__ eq_cyc,
+    const Gf128* __restrict__ eq_hi,
+    Gf128* __restrict__ out_q0,
+    Gf128* __restrict__ out_q1,
+    Gf128* __restrict__ out_q2,
+    uint32_t t_m,
+    uint32_t num_pairs
+) {
+    coproc_s1_folded_round_device<true>(a_flat, b_flat, eq_cyc, eq_hi, out_q0, out_q1, out_q2, t_m, num_pairs);
+}
+
+// GPU BinaryShout histogram scatter (`H[mpc[j]] ^= eq_g[j]` in Ada 32 MiB L2 cache!)
+extern "C" __global__ void shout_histogram_xor_kernel(
+    const uint32_t* __restrict__ mpc,
+    const Gf128* __restrict__ eq_g,
+    Gf128* __restrict__ out_h,
+    uint32_t t_len
+) {
+    uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= t_len) return;
+    uint32_t k = mpc[j];
+    Gf128 w = eq_g[j];
+    atomicXor((unsigned long long*)&out_h[k].lo, (unsigned long long)w.lo);
+    atomicXor((unsigned long long*)&out_h[k].hi, (unsigned long long)w.hi);
+}
+

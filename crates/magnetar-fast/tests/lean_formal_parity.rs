@@ -646,4 +646,63 @@ fn layer8_revm_memops_and_stateless_mpt_hp_parity_with_lean4() {
     assert_eq!(parse_u64(&lean, "REVM_HP_EVEN_EXT_B0"), 0x00);
     assert_eq!(parse_u64(&lean, "REVM_HP_EVEN_EXT_B1"), 0xc0);
     assert_eq!(parse_u64(&lean, "REVM_HP_EVEN_EXT_B2"), 0xde);
+
+    // 3. Canonical Yellow Paper Appendix B RLP u64 & >55-byte long-string framing parity
+    assert_eq!(parse_u64(&lean, "REVM_RLP_U0_B0"), 0x80);
+    assert_eq!(parse_u64(&lean, "REVM_RLP_U127_B0"), 127);
+    assert_eq!(parse_u64(&lean, "REVM_RLP_U128_B0"), 0x81);
+    assert_eq!(parse_u64(&lean, "REVM_RLP_U128_B1"), 128);
+    assert_eq!(parse_u64(&lean, "REVM_RLP_U1024_B0"), 0x82);
+    assert_eq!(parse_u64(&lean, "REVM_RLP_U1024_B1"), 0x04);
+    assert_eq!(parse_u64(&lean, "REVM_RLP_U1024_B2"), 0x00);
+    assert_eq!(parse_u64(&lean, "REVM_RLP_LONG56_B0"), 0xb8);
+    assert_eq!(parse_u64(&lean, "REVM_RLP_LONG56_B1"), 56);
+
+    // 4. Canonical 2048-bit `logs_bloom` coordinate extraction (`[0xdd, 0xf2]` from ERC-20 Transfer topic0)
+    let bit_pos = (((0xddu64) << 8) | 0xf2u64) & 2047;
+    let byte_idx = 255 - (bit_pos >> 3);
+    let bit_idx = bit_pos & 7;
+    assert_eq!(bit_pos, parse_u64(&lean, "REVM_BLOOM_DDF2_POS"));
+    assert_eq!(byte_idx, parse_u64(&lean, "REVM_BLOOM_DDF2_BYTE"));
+    assert_eq!(bit_idx, parse_u64(&lean, "REVM_BLOOM_DDF2_BIT"));
+
+    // 5. 16-ary `SparseMpt` `SSTORE -> 0` branch collapse & `Uint256EvalStream` `U256WireId` packing
+    assert_eq!(parse_u64(&lean, "REVM_MPT_COLLAPSE_DEL"), 999);
+    assert_eq!(parse_u64(&lean, "REVM_MPT_COLLAPSE_SIB"), 1_000_000);
+    let packed_wire = (145_123u32 << 8) | 11u32;
+    assert_eq!(packed_wire as u64, parse_u64(&lean, "REVM_U256_WIRE_PACK"));
+    assert_eq!(packed_wire >> 8, 145_123u32);
+    assert_eq!(packed_wire & 0xff, 11u32);
+
+    // 6. Streamed `keccak_c_const` `38,400 -> 75` dyadic `eq_table` collapse (`keccak_c_const_dyadic_collapse`)
+    let r_row_1: Vec<Gf128> = (0..16)
+        .map(|i| Gf128::new(0x1357_9bdf_2468_ace1u128.wrapping_mul(i as u128 + 3)))
+        .collect();
+    let alpha0 = Gf128::new(0xfeed_face_cafe_babe_0102_0304_0506_0708);
+    let eq_full = magnetar_fast::field::eq_table(&r_row_1);
+    let dense_sum = eq_full[..38_400]
+        .iter()
+        .fold(Gf128::ZERO, |acc, &e| acc + e);
+    let eq_hi = magnetar_fast::field::eq_table(&r_row_1[9..]);
+    let collapsed_sum = eq_hi[..75].iter().fold(Gf128::ZERO, |acc, &e| acc + e);
+    assert_eq!(alpha0 * dense_sum, alpha0 * collapsed_sum);
+
+    // 7. ZK Continuation multiplicative Grand-Product salt-ring telescoping (`zkTelescopingGpRing_telescopes_exact`)
+    let prods = [
+        Gf128::new(0x1111_2222_3333_4444),
+        Gf128::new(0x5555_6666_7777_8888),
+        Gf128::new(0x9999_aaaa_bbbb_cccc),
+    ];
+    let salts = [
+        Gf128::new(0xdead_beef_0001),
+        Gf128::new(0xcafe_babe_0002),
+        Gf128::new(0xfeed_face_0003),
+        Gf128::new(0xdead_beef_0001), // ring closure `salt[S] == salt[0]`
+    ];
+    let unblinded_total = prods.iter().fold(Gf128::ONE, |acc, &p| acc * p);
+    let blinded_total = (0..3).fold(Gf128::ONE, |acc, s| {
+        let blinded_s = (prods[s] * salts[s]) * salts[s + 1].inv().unwrap();
+        acc * blinded_s
+    });
+    assert_eq!(blinded_total, unblinded_total);
 }

@@ -81,22 +81,25 @@ pub(crate) fn prove_grand_product_inner(
 
     // Build all GKR tree layers `[layer_0 (len 1), layer_1 (len 2), ..., layer_n (leaves)]`.
     let mut tree: Vec<Vec<Gf128>> = Vec::with_capacity(n + 1);
-    tree.resize_with(n + 1, Vec::new);
-    tree[n] = leaves;
-    for k in (0..n).rev() {
-        let child = &tree[k + 1];
-        let half = child.len() / 2;
-        let parent = if half >= 4096 {
-            (0..half)
-                .into_par_iter()
-                .map(|i| child[2 * i] * child[2 * i + 1])
-                .collect()
-        } else {
-            (0..half)
-                .map(|i| child[2 * i] * child[2 * i + 1])
-                .collect()
-        };
-        tree[k] = parent;
+    if let Some(mut upper) = crate::gpu::gkr_build_upper_tree_cuda(&leaves) {
+        upper.push(leaves);
+        tree = upper;
+    } else {
+        tree.resize_with(n + 1, Vec::new);
+        tree[n] = leaves;
+        for k in (0..n).rev() {
+            let child = &tree[k + 1];
+            let half = child.len() / 2;
+            let parent = if half >= 4096 {
+                (0..half)
+                    .into_par_iter()
+                    .map(|i| child[2 * i] * child[2 * i + 1])
+                    .collect()
+            } else {
+                (0..half).map(|i| child[2 * i] * child[2 * i + 1]).collect()
+            };
+            tree[k] = parent;
+        }
     }
 
     let root_prod = tree[0][0];
@@ -164,12 +167,57 @@ pub(crate) fn prove_grand_product_inner(
         let mut eq_prefix = Gf128::ONE;
         let mut rounds = Vec::with_capacity(k);
         let mut r_prime = Vec::with_capacity(k);
-        let mut masker = zk.as_deref_mut().map(|z| {
-            z.begin_sumcheck(k, 3, claim, v_k_lin.as_ref().unwrap(), transcript)
-        });
+        let mut masker = zk
+            .as_deref_mut()
+            .map(|z| z.begin_sumcheck(k, 3, claim, v_k_lin.as_ref().unwrap(), transcript));
+
+        let mut start_round = 0usize;
+        if num_pairs >= (1usize << 15) {
+            let init_state = (
+                transcript.clone(),
+                masker.clone(),
+                claim,
+                eq_prefix,
+                Vec::with_capacity(k),
+                Vec::with_capacity(k),
+            );
+            if let Some(((t_after, m_after, c_after, eq_after, r_vec, c_vec), l_rem, r_rem, done)) =
+                crate::gpu::prove_eq_prod2_gruen_with_cb_cuda(
+                    &left,
+                    &right,
+                    &r_k,
+                    init_state,
+                    |(t_loc, m_loc, c_loc, eq_loc, rv, cv), round_idx, q0, q1, q2| {
+                        let tau_i = r_k[round_idx];
+                        let rp = gruen_deg3_round(tau_i, *c_loc, *eq_loc, q0, q2, q1);
+                        let (sent_rp, rc) = ZkRoundMasker::opt_mask_round(
+                            m_loc.as_mut(),
+                            round_idx,
+                            rp.clone(),
+                            t_loc,
+                        );
+                        *c_loc = rp.eval_at(*c_loc, rc);
+                        *eq_loc *= Gf128::ONE + tau_i + rc;
+                        rv.push(sent_rp);
+                        cv.push(rc);
+                        rc
+                    },
+                )
+            {
+                *transcript = t_after;
+                masker = m_after;
+                claim = c_after;
+                eq_prefix = eq_after;
+                rounds = r_vec;
+                r_prime = c_vec;
+                left = l_rem;
+                right = r_rem;
+                start_round = done;
+            }
+        }
 
         // Build suffix `eq(r_k[1..], x)` via split tables for O(1) lookup without huge alloc
-        for round in 0..k {
+        for round in start_round..k {
             let tau_i = r_k[round];
             let rem = &r_k[round + 1..];
             let half = left.len() / 2;
@@ -478,8 +526,7 @@ pub(crate) fn prove_bus_leaf_inner(
         );
 
     let rp0 = gruen_deg3_round(tau_0, claim, eq_prefix, q0_0, q2_0, q1_0);
-    let (sent_rp0, r0) =
-        ZkRoundMasker::opt_mask_round(masker.as_mut(), 0, rp0.clone(), transcript);
+    let (sent_rp0, r0) = ZkRoundMasker::opt_mask_round(masker.as_mut(), 0, rp0.clone(), transcript);
     let r0_1 = Gf128::ONE + r0;
     claim = rp0.eval_at(claim, r0);
     eq_prefix *= Gf128::ONE + tau_0 + r0;
@@ -509,7 +556,49 @@ pub(crate) fn prove_bus_leaf_inner(
             }
         });
 
-    for round in 1..n {
+    let mut start_leaf_round = 1usize;
+    if half0 >= (1usize << 15) && n > 1 {
+        let init_state = (
+            transcript.clone(),
+            masker.clone(),
+            claim,
+            eq_prefix,
+            rounds.clone(),
+            r_prime.clone(),
+        );
+        if let Some(((t_after, m_after, c_after, eq_after, r_vec, c_vec), e_rem, h_rem, done)) =
+            crate::gpu::prove_eq_prod2_gruen_with_cb_cuda(
+                &en_arr,
+                &h1_arr,
+                &r_leaf[1..],
+                init_state,
+                |(t_loc, m_loc, c_loc, eq_loc, rv, cv), rel_idx, q0, q1, q2| {
+                    let round_idx = 1 + rel_idx;
+                    let tau_i = r_leaf[round_idx];
+                    let rp = gruen_deg3_round(tau_i, *c_loc, *eq_loc, q0, q2, q1);
+                    let (sent_rp, rc) =
+                        ZkRoundMasker::opt_mask_round(m_loc.as_mut(), round_idx, rp.clone(), t_loc);
+                    *c_loc = rp.eval_at(*c_loc, rc);
+                    *eq_loc *= Gf128::ONE + tau_i + rc;
+                    rv.push(sent_rp);
+                    cv.push(rc);
+                    rc
+                },
+            )
+        {
+            *transcript = t_after;
+            masker = m_after;
+            claim = c_after;
+            eq_prefix = eq_after;
+            rounds = r_vec;
+            r_prime = c_vec;
+            en_arr = e_rem;
+            h1_arr = h_rem;
+            start_leaf_round = 1 + done;
+        }
+    }
+
+    for round in start_leaf_round..n {
         let tau_i = r_leaf[round];
         let rem = &r_leaf[round + 1..];
         let half = en_arr.len() / 2;
@@ -572,13 +661,16 @@ pub(crate) fn prove_bus_leaf_inner(
     let h_eval = h1_arr[0] + Gf128::ONE;
     let eq_rl_rp = eq_eval(r_leaf, &r_prime);
     let final_zv = masker.map(|m_sk| {
-        zk.as_deref_mut()
-            .unwrap()
-            .finish_sumcheck(m_sk, &r_prime, eq_rl_rp * en_eval * (h_eval + Gf128::ONE))
+        zk.as_deref_mut().unwrap().finish_sumcheck(
+            m_sk,
+            &r_prime,
+            eq_rl_rp * en_eval * (h_eval + Gf128::ONE),
+        )
     });
 
     let (sent_en, sent_h, zk_out) = if let Some(z) = zk.as_deref_mut() {
-        let (sent_evals, eval_zvs) = z.blind_wires(&[en_eval, h_eval], b"bus-leaf-evals", transcript);
+        let (sent_evals, eval_zvs) =
+            z.blind_wires(&[en_eval, h_eval], b"bus-leaf-evals", transcript);
         let h_plus_1_zv = ZkVal {
             val: h_eval + Gf128::ONE,
             lin: eval_zvs[1].lin.add(&ZkLinear::public(Gf128::ONE)),
@@ -638,17 +730,18 @@ pub(crate) fn verify_bus_leaf_inner(
             .verify_sumcheck(&proof.sumcheck, &init_lin, n, 3, transcript)
             .map_err(BusError::Verify)?;
         let eval_lins = z
-            .unblind_wires(&[proof.en_eval, proof.h_eval], b"bus-leaf-evals", transcript)
+            .unblind_wires(
+                &[proof.en_eval, proof.h_eval],
+                b"bus-leaf-evals",
+                transcript,
+            )
             .map_err(BusError::Verify)?;
         let h1_lin = eval_lins[1].add(&ZkLinear::public(Gf128::ONE));
         let prod_lin = z
             .verify_product(&eval_lins[0], &h1_lin, transcript)
             .map_err(BusError::Verify)?;
         z.assert_eq(&final_lin, &prod_lin.scale(eq_eval(r_leaf, &r_prime)));
-        return Ok((
-            r_prime,
-            Some((eval_lins[0].clone(), eval_lins[1].clone())),
-        ));
+        return Ok((r_prime, Some((eval_lins[0].clone(), eval_lins[1].clone()))));
     }
 
     let (r_prime, final_val) =
@@ -678,25 +771,13 @@ mod tests {
         let en_s = [1u8, 0, 1, 1, 0, 0, 1, 0];
         let h_s = [a, c, a, b, b, a, c, a];
         let l_s: Vec<Gf128> = (0..8)
-            .map(|j| {
-                if en_s[j] != 0 {
-                    h_s[j]
-                } else {
-                    Gf128::ONE
-                }
-            })
+            .map(|j| if en_s[j] != 0 { h_s[j] } else { Gf128::ONE })
             .collect();
 
         let en_r = [0u8, 1, 1, 1, 0, 1, 0, 0];
         let h_r = [b, c, b, a, c, a, b, a];
         let l_r: Vec<Gf128> = (0..8)
-            .map(|j| {
-                if en_r[j] != 0 {
-                    h_r[j]
-                } else {
-                    Gf128::ONE
-                }
-            })
+            .map(|j| if en_r[j] != 0 { h_r[j] } else { Gf128::ONE })
             .collect();
 
         let mut pt1 = Transcript::new(b"bus-s");
@@ -728,7 +809,16 @@ mod tests {
         assert_eq!(lp_r.h_eval, mle_eval(&h_r, &vrr_p));
 
         // Adversarial: cancelling duplicate `a` on receiver (`en_r_bad = [0,1,1,0,0,0,0,0]`) -> MUST differ!
-        let l_bad: Vec<Gf128> = vec![Gf128::ONE, c, b, Gf128::ONE, Gf128::ONE, Gf128::ONE, Gf128::ONE, Gf128::ONE];
+        let l_bad: Vec<Gf128> = vec![
+            Gf128::ONE,
+            c,
+            b,
+            Gf128::ONE,
+            Gf128::ONE,
+            Gf128::ONE,
+            Gf128::ONE,
+            Gf128::ONE,
+        ];
         let mut pt_bad = Transcript::new(b"bus-bad");
         let (gp_bad, _, _) = prove_grand_product(l_bad, &mut pt_bad);
         assert_ne!(gp_bad.root_prod, gp_s.root_prod);
@@ -769,14 +859,28 @@ mod tests {
         pt.absorb_hash(b"zk-aux-cm", &cm_zk);
         let (gp_s, rs, vs, zk_s) = prove_grand_product_inner(l_s, Some(&mut ctx), &mut pt);
         let (v_leaf_s_zv, root_s_zv) = zk_s.unwrap();
-        let (lp_s, rp_s, leaf_s_zv) =
-            prove_bus_leaf_inner(&en_s, &h_s, &rs, vs, Some(&v_leaf_s_zv.lin), Some(&mut ctx), &mut pt);
+        let (lp_s, rp_s, leaf_s_zv) = prove_bus_leaf_inner(
+            &en_s,
+            &h_s,
+            &rs,
+            vs,
+            Some(&v_leaf_s_zv.lin),
+            Some(&mut ctx),
+            &mut pt,
+        );
         let (en_s_zv, h_s_zv) = leaf_s_zv.unwrap();
 
         let (gp_r, rr, vr, zk_r) = prove_grand_product_inner(l_r, Some(&mut ctx), &mut pt);
         let (v_leaf_r_zv, root_r_zv) = zk_r.unwrap();
-        let (lp_r, rp_r, leaf_r_zv) =
-            prove_bus_leaf_inner(&en_r, &h_r, &rr, vr, Some(&v_leaf_r_zv.lin), Some(&mut ctx), &mut pt);
+        let (lp_r, rp_r, leaf_r_zv) = prove_bus_leaf_inner(
+            &en_r,
+            &h_r,
+            &rr,
+            vr,
+            Some(&v_leaf_r_zv.lin),
+            Some(&mut ctx),
+            &mut pt,
+        );
         let (en_r_zv, h_r_zv) = leaf_r_zv.unwrap();
 
         // Bind root equality in ZK without revealing the root!
@@ -811,9 +915,8 @@ mod tests {
             if flip_l1 {
                 bad_gps.l1_0 += Gf128::ONE;
             }
-            let (vrs, _, v_zks) =
-                verify_grand_product_inner(3, &bad_gps, Some(&mut vctx), &mut vt)
-                    .map_err(|e| e.to_string())?;
+            let (vrs, _, v_zks) = verify_grand_product_inner(3, &bad_gps, Some(&mut vctx), &mut vt)
+                .map_err(|e| e.to_string())?;
             let (vleaf_s_lin, vroot_s_lin) = v_zks.unwrap();
             let (vrp_s, vl_s) = verify_bus_leaf_inner(
                 &vrs,

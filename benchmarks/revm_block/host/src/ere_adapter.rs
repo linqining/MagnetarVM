@@ -218,8 +218,7 @@ impl MagnetarEreProver {
         let loaded = load_elf64_riscv(elf_bytes, ram_addr_bits).map_err(SdkError::Elf)?;
         let client = ProverClient::new();
         let (pk, sdk_vk) = client.setup_elf_with_ram_bits(elf_bytes, ram_addr_bits)?;
-        let committed_rom =
-            CommittedRom::from_rom(pk.rom()).map_err(SdkError::Magnetar)?;
+        let committed_rom = CommittedRom::from_rom(pk.rom()).map_err(SdkError::Magnetar)?;
         let app_rom_digest = committed_rom_digest(&committed_rom.header);
         let app_ram_digest = sdk_vk.initial_ram_digest();
         let evm_vk_root = universal_evm_circuit().vk_root();
@@ -247,13 +246,20 @@ impl MagnetarEreProver {
         ) {
             let lift_elf = std::fs::read(lp).expect("read cont-lift-zk ELF");
             let join_elf = std::fs::read(jp).expect("read cont-join-zk ELF");
-            let rec_client = client.setup_continuation_recursive_elfs(&lift_elf, &join_elf, 1 << 27)?;
+            let rec_client =
+                client.setup_continuation_recursive_elfs(&lift_elf, &join_elf, 1 << 27)?;
             let cvk = rec_client.verifying_key();
             Some((rec_client, cvk))
         } else {
             None
         };
 
+        let resource = match resource {
+            ProverResourceType::Gpu if magnetar_fast::gpu::device_name().is_none() => {
+                ProverResourceType::Cpu
+            }
+            other => other,
+        };
         Ok(Self {
             client,
             pk,
@@ -528,11 +534,15 @@ impl MagnetarEreProver {
             )
         })?;
         if seg_proof_bytes.first().copied() != Some(PROOF_TAG_BUNDLE_BINCODE) {
-            return Err(EreError::Verify("expected SegmentedZkTree bundle".to_string()));
+            return Err(EreError::Verify(
+                "expected SegmentedZkTree bundle".to_string(),
+            ));
         }
         let bundle = ProofBundle::from_bytes(&seg_proof_bytes[1..])?;
         let ProofKind::SegmentedZkTree(ref seg_zk) = bundle.kind else {
-            return Err(EreError::Verify("expected SegmentedZkTree kind".to_string()));
+            return Err(EreError::Verify(
+                "expected SegmentedZkTree kind".to_string(),
+            ));
         };
         let s_count = seg_zk.segments.len();
         let leaf_cms: Vec<[u8; 32]> = seg_zk
@@ -583,23 +593,30 @@ impl MagnetarEreProver {
         // Verify ZK telescoping salt-ring closure & `cm_root` folding across all segments!
         for i in 0..s_count {
             if (stmts[i].start_mpc, stmts[i].final_mpc, stmts[i].next_mpc) != (0, 0, 0) {
-                return Err(EreError::Verify("ZK statement must zero intermediate MPCs".into()));
+                return Err(EreError::Verify(
+                    "ZK statement must zero intermediate MPCs".into(),
+                ));
             }
             if i + 1 < s_count && stmts[i].end_regs_digest != stmts[i + 1].start_regs_digest {
-                return Err(EreError::Verify("adjacent segment register digest mismatch".into()));
+                return Err(EreError::Verify(
+                    "adjacent segment register digest mismatch".into(),
+                ));
             }
         }
         if stmts[0].start_regs_digest != stmts[s_count - 1].end_regs_digest {
-            return Err(EreError::Verify("telescoping salt ring did not close".into()));
+            return Err(EreError::Verify(
+                "telescoping salt ring did not close".into(),
+            ));
         }
-        let folded = fold_continuation_cm_tree(
-            &stmts.iter().map(|st| st.cm_root).collect::<Vec<_>>(),
-        );
+        let folded =
+            fold_continuation_cm_tree(&stmts.iter().map(|st| st.cm_root).collect::<Vec<_>>());
         if folded != cm_root {
             return Err(EreError::Verify("folded cm_root mismatch".into()));
         }
         if stmts[s_count - 1].pub_io_digest != *bundle.public_outputs.as_bytes() {
-            return Err(EreError::Verify("final segment pub_io_digest mismatch".into()));
+            return Err(EreError::Verify(
+                "final segment pub_io_digest mismatch".into(),
+            ));
         }
 
         // Negative tamper check: corrupting segment 0's commitment root MUST trap in bare-metal RV64!
@@ -718,8 +735,11 @@ impl zkVMVerifier for MagnetarEreVerifier {
         match proof[0] {
             PROOF_TAG_BUNDLE_BINCODE => {
                 let bundle = ProofBundle::from_bytes(&proof[1..])?;
-                self.client
-                    .verify_committed_rom(&self.vk.rom_header, &self.vk.initial_ram, &bundle)?;
+                self.client.verify_committed_rom(
+                    &self.vk.rom_header,
+                    &self.vk.initial_ram,
+                    &bundle,
+                )?;
                 Ok(PublicValues(bundle.public_outputs.as_bytes().to_vec()))
             }
             PROOF_TAG_PQ_EVM_CALLDATA => {
@@ -745,7 +765,9 @@ impl zkVMVerifier for MagnetarEreVerifier {
                 .map_err(|e| EreError::Verify(format!("PQ EVM proof rejected: {e:?}")))?;
                 Ok(PublicValues(pub_digest.to_vec()))
             }
-            tag => Err(EreError::Verify(format!("unknown proof wire tag 0x{tag:02x}"))),
+            tag => Err(EreError::Verify(format!(
+                "unknown proof wire tag 0x{tag:02x}"
+            ))),
         }
     }
 }

@@ -276,7 +276,7 @@ pub struct LigeritoProverState {
     flip_rows: bool,
     tree: Option<MerkleTree>,
     #[cfg(feature = "cuda")]
-    gpu_commit: Option<std::sync::Arc<crate::gpu::GpuCommit>>,
+    pub(crate) gpu_commit: Option<std::sync::Arc<crate::gpu::GpuCommit>>,
 }
 
 impl LigeritoProverState {
@@ -314,7 +314,7 @@ impl LigeritoProverState {
     fn extract_rows(&self, poly: &[Gf128], queries: &[usize]) -> Vec<Vec<Gf128>> {
         #[cfg(feature = "cuda")]
         if let Some(ref gpu) = self.gpu_commit {
-            return gpu.extract_rows(queries);
+            return gpu.extract_rows(&self.rs0, queries);
         }
         if let Some(ref cols) = self.cols {
             return queries
@@ -685,7 +685,7 @@ impl CommittedLevel {
     #[inline]
     fn commit(poly: &[Gf128], m: usize, n: usize, rs: &BinaryRsCode) -> Self {
         #[cfg(feature = "cuda")]
-        if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m, n, rs, false) {
+        if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m, n, rs, false, false) {
             return Self::Gpu(gpu);
         }
         let (cols, rows, tree) = commit_matrix(poly, m, n, rs);
@@ -710,10 +710,15 @@ impl CommittedLevel {
         }
     }
 
-    fn extract_rows(&self, n_cols: usize, queries: &[usize]) -> Vec<Vec<Gf128>> {
+    fn extract_rows(
+        &self,
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] rs: &BinaryRsCode,
+        n_cols: usize,
+        queries: &[usize],
+    ) -> Vec<Vec<Gf128>> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Gpu(g) => g.extract_rows(queries),
+            Self::Gpu(g) => g.extract_rows(rs, queries),
             Self::Cpu { cols, rows, .. } => queries
                 .iter()
                 .map(|&q| (0..n_cols).map(|c| cols[c * (*rows) + q]).collect())
@@ -873,7 +878,7 @@ fn commit_with_config_and_threshold(
     );
     let block0 = rs0.block_len();
     #[cfg(feature = "cuda")]
-    if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m0, n0, &rs0, false) {
+    if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m0, n0, &rs0, false, true) {
         return Ok(LigeritoProverState {
             config,
             rs0,
@@ -1048,7 +1053,16 @@ fn open_multilinear_inner(
     // Step 1: Compute `u[col] = sum_row poly[row * n0 + col] * eq(r_row, row)`
     // in parallel across rows (O(m0 * n0), zero extra full-size buffers!).
     let eq_r_row = eq_table(r_row);
-    let u = compute_row_folded_cols(poly, &eq_r_row, m0, n0);
+    let u = {
+        #[cfg(feature = "cuda")]
+        let gpu_u = state_ref
+            .gpu_commit
+            .as_deref()
+            .and_then(|g| g.fold_rows(&eq_r_row));
+        #[cfg(not(feature = "cuda"))]
+        let gpu_u: Option<Vec<Gf128>> = None;
+        gpu_u.unwrap_or_else(|| compute_row_folded_cols(poly, &eq_r_row, m0, n0))
+    };
 
     // Run `initial_k` product sumcheck rounds on `<u, eq(r_col)> = value`.
     let eq_r_col = eq_table(r_col);
@@ -1057,23 +1071,38 @@ fn open_multilinear_inner(
 
     // Step 2: Compute `v_1[row] = sum_col poly[row * n0 + col] * eq(rho_0, col)`.
     let eq_rho0 = eq_table(&rho_0);
-    let mut v: Vec<Gf128> = Vec::with_capacity(m0);
-    unsafe {
-        v.set_len(m0);
-    }
-    if m0 >= 2048 {
-        v.par_chunks_mut(1024)
-            .zip(poly.par_chunks(1024 * n0))
-            .for_each(|(vc, pc)| {
-                for (dst, row) in vc.iter_mut().zip(pc.chunks_exact(n0)) {
+    let mut v: Vec<Gf128> = {
+        #[cfg(feature = "cuda")]
+        let gpu_v = state_ref
+            .gpu_commit
+            .as_deref()
+            .and_then(|g| g.fold_cols(&eq_rho0));
+        #[cfg(not(feature = "cuda"))]
+        let gpu_v: Option<Vec<Gf128>> = None;
+        if let Some(gv) = gpu_v {
+            gv
+        } else {
+            let mut v_cpu: Vec<Gf128> = Vec::with_capacity(m0);
+            unsafe {
+                v_cpu.set_len(m0);
+            }
+            if m0 >= 2048 {
+                v_cpu
+                    .par_chunks_mut(1024)
+                    .zip(poly.par_chunks(1024 * n0))
+                    .for_each(|(vc, pc)| {
+                        for (dst, row) in vc.iter_mut().zip(pc.chunks_exact(n0)) {
+                            *dst = Gf128::dot(row, &eq_rho0);
+                        }
+                    });
+            } else {
+                for (dst, row) in v_cpu.iter_mut().zip(poly.chunks_exact(n0)) {
                     *dst = Gf128::dot(row, &eq_rho0);
                 }
-            });
-    } else {
-        for (dst, row) in v.iter_mut().zip(poly.chunks_exact(n0)) {
-            *dst = Gf128::dot(row, &eq_rho0);
+            }
+            v_cpu
         }
-    }
+    };
 
     // Commit `v_1` as Level 1 (`dims[0]`).
     let mut rs_prev = BinaryRsCode::new(cfg.log_dims[0], cfg.log_dims[0] + LIGERITO_LOG_INV_RATE);
@@ -1126,7 +1155,7 @@ fn open_multilinear_inner(
             let queries =
                 transcript.challenge_distinct_queries(level_prev.num_rows(), cfg.num_queries);
             let n_cur = 1usize << cfg.ks[step];
-            let opened_rows = level_prev.extract_rows(n_cur, &queries);
+            let opened_rows = level_prev.extract_rows(&rs_prev, n_cur, &queries);
             let merkle_proof = level_prev.prove_merkle(&queries);
             drop(level_prev);
             let final_proof = LevelProof {
@@ -1165,7 +1194,7 @@ fn open_multilinear_inner(
         let queries = transcript.challenge_distinct_queries(level_prev.num_rows(), cfg.num_queries);
         let alphas = transcript.challenge_vec(queries.len());
         let n_cur = 1usize << cfg.ks[step];
-        let opened_rows = level_prev.extract_rows(n_cur, &queries);
+        let opened_rows = level_prev.extract_rows(&rs_prev, n_cur, &queries);
         let merkle_proof = level_prev.prove_merkle(&queries);
         let (b_step, s_step) =
             induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, &alphas);
@@ -1581,7 +1610,7 @@ fn commit_zk_with_threshold(
     let block0 = rs0.block_len();
     // Flip rows so tail random rows `m0 - 256 .. m0` sit at low-degree basis rows `0 .. 256`!
     #[cfg(feature = "cuda")]
-    if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m0, n0, &rs0, true) {
+    if let Some(gpu) = crate::gpu::commit_matrix_resident_cuda(poly, m0, n0, &rs0, true, true) {
         return Ok(LigeritoProverState {
             config,
             rs0,
@@ -1788,7 +1817,16 @@ pub fn open_multilinear_zk_with_ctx(
     // (`col_eval_sc.mask_eval = u0_blind = u(rho_0) + m_u0`) so even structured `point`s with zero
     // high row coordinates leak zero witness evaluations!
     let eq_r_row = eq_table(&r_row_flip);
-    let mut u = compute_row_folded_cols_flipped(poly, &eq_r_row, m0, n0);
+    let mut u = {
+        #[cfg(feature = "cuda")]
+        let gpu_u = state
+            .gpu_commit
+            .as_deref()
+            .and_then(|g| g.fold_rows(&eq_r_row));
+        #[cfg(not(feature = "cuda"))]
+        let gpu_u: Option<Vec<Gf128>> = None;
+        gpu_u.unwrap_or_else(|| compute_row_folded_cols_flipped(poly, &eq_r_row, m0, n0))
+    };
     let mut eq_r_col = eq_table(r_col);
     let col_mask_sum = col_mask.total_sum();
     transcript.absorb_gf128(b"zk-sc-mask-sum", col_mask_sum);
@@ -1842,7 +1880,16 @@ pub fn open_multilinear_zk_with_ctx(
     let mut v = rng.next_gf128_vec(m0);
     v.resize(2 * m0, Gf128::ZERO);
     let v1_dst = &mut v[m0..2 * m0];
-    if m0 >= 2048 {
+    #[cfg(feature = "cuda")]
+    let gpu_v1 = state
+        .gpu_commit
+        .as_deref()
+        .and_then(|g| g.fold_cols(&eq_rho0));
+    #[cfg(not(feature = "cuda"))]
+    let gpu_v1: Option<Vec<Gf128>> = None;
+    if let Some(gv1) = gpu_v1 {
+        v1_dst.copy_from_slice(&gv1);
+    } else if m0 >= 2048 {
         v1_dst
             .par_chunks_mut(1024)
             .enumerate()
@@ -1984,7 +2031,7 @@ pub fn open_multilinear_zk_with_ctx(
             let queries =
                 transcript.challenge_distinct_queries(level_prev.num_rows(), cfg.num_queries);
             let n_cur = 1usize << k;
-            let opened_rows = level_prev.extract_rows(n_cur, &queries);
+            let opened_rows = level_prev.extract_rows(&rs_prev, n_cur, &queries);
             let merkle_proof = level_prev.prove_merkle(&queries);
             drop(level_prev);
             let final_proof = LevelProof {
@@ -2045,7 +2092,7 @@ pub fn open_multilinear_zk_with_ctx(
         let queries = transcript.challenge_distinct_queries(level_prev.num_rows(), cfg.num_queries);
         let alphas = transcript.challenge_vec(queries.len());
         let n_cur = 1usize << k;
-        let opened_rows = level_prev.extract_rows(n_cur, &queries);
+        let opened_rows = level_prev.extract_rows(&rs_prev, n_cur, &queries);
         let merkle_proof = level_prev.prove_merkle(&queries);
         let (b_step, s_step) =
             induce_sumcheck_poly(&rs_prev, &opened_rows, &rs_chal, &queries, &alphas);

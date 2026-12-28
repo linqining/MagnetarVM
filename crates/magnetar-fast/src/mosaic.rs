@@ -1494,6 +1494,151 @@ fn eval_ring_switch_eq_indicator(r_pp: &[Gf128], r_g_hi: &[Gf128], r_star: &[Gf1
     total
 }
 
+/// Compute 128-entry bit-bucketed sums `s_vecs` across all claims, using GPU-resident `d_poly`
+/// (`mosaic_p1a_bit_sums_resident_cuda`) when available to avoid `256 MiB` CPU `eq_hi` caching
+/// and `1 GiB` CPU `committed.packed` scans!
+fn compute_mosaic_p1a_s_vecs(
+    committed: &MosaicCommitted,
+    unique_hi_pts: &[&[Gf128]],
+    hi_groups: &[Vec<usize>],
+    claim_cids: &[usize],
+) -> (Vec<Option<Vec<Gf128>>>, Vec<Vec<Gf128>>) {
+    let layout = &committed.layout;
+    let num_claims = claim_cids.len();
+
+    #[cfg(feature = "cuda")]
+    let gpu_opt = committed
+        .ligerito
+        .gpu_commit
+        .as_deref()
+        .filter(|g| g.has_resident_poly() && layout.packed_len() >= 65_536);
+    #[cfg(not(feature = "cuda"))]
+    let gpu_opt: Option<()> = None;
+
+    let mut cached_eq_hi: Vec<Option<Vec<Gf128>>> = vec![None; unique_hi_pts.len()];
+    if gpu_opt.is_none() {
+        let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
+        order.sort_by_key(|&idx| unique_hi_pts[idx].len());
+        let mut budget_elems: usize = 1usize << 25;
+        let mut to_cache: Vec<usize> = Vec::new();
+        for idx in order {
+            let sz = 1usize << unique_hi_pts[idx].len();
+            if sz <= budget_elems {
+                budget_elems -= sz;
+                to_cache.push(idx);
+            }
+        }
+        let built: Vec<(usize, Vec<Gf128>)> = to_cache
+            .into_par_iter()
+            .map(|idx| (idx, eq_table(unique_hi_pts[idx])))
+            .collect();
+        for (idx, tbl) in built {
+            cached_eq_hi[idx] = Some(tbl);
+        }
+    }
+
+    let mut s_vecs: Vec<Vec<Gf128>> = vec![Vec::new(); num_claims];
+    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
+        let mut unique_comps: Vec<usize> = Vec::new();
+        for &ci in group_claims {
+            let cid = claim_cids[ci];
+            if !unique_comps.contains(&cid) {
+                unique_comps.push(cid);
+            }
+        }
+
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = gpu_opt {
+            if hi_pt.len() >= 12
+                && unique_comps
+                    .iter()
+                    .all(|&cid| (layout.components[cid].word_offset & 3) == 0)
+            {
+                let word_offsets: Vec<usize> = unique_comps
+                    .iter()
+                    .map(|&cid| layout.components[cid].word_offset)
+                    .collect();
+                if let Some(gpu_sums) =
+                    crate::gpu::mosaic_p1a_bit_sums_resident_cuda(gpu, hi_pt, &word_offsets)
+                {
+                    for &ci in group_claims {
+                        let cid = claim_cids[ci];
+                        let pos = unique_comps.iter().position(|&c| c == cid).unwrap();
+                        s_vecs[ci] = gpu_sums[pos].to_vec();
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let owned_eq;
+        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
+            Some(tbl) => tbl.as_slice(),
+            None => {
+                owned_eq = eq_table(hi_pt);
+                &owned_eq
+            }
+        };
+        let use_inner_par = unique_comps.len() <= 2
+            || unique_comps
+                .iter()
+                .any(|&cid| layout.components[cid].word_len() >= 131_072);
+        let comp_sums: Vec<(usize, [Gf128; 128])> = if use_inner_par {
+            unique_comps
+                .iter()
+                .map(|&cid| {
+                    let spec = &layout.components[cid];
+                    let slice =
+                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                    (cid, accumulate_128_bit_sums(slice, eq_hi, true))
+                })
+                .collect()
+        } else {
+            unique_comps
+                .par_iter()
+                .map(|&cid| {
+                    let spec = &layout.components[cid];
+                    let slice =
+                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
+                    (cid, accumulate_128_bit_sums(slice, eq_hi, false))
+                })
+                .collect()
+        };
+        for &ci in group_claims {
+            let cid = claim_cids[ci];
+            let (_, sums) = comp_sums.iter().find(|&&(c, _)| c == cid).unwrap();
+            s_vecs[ci] = sums.to_vec();
+        }
+    }
+
+    (cached_eq_hi, s_vecs)
+}
+
+#[cfg(feature = "cuda")]
+fn build_mosaic_p1b_hi_tasks<'a>(
+    layout: &MosaicLayout,
+    unique_hi_pts: &[&'a [Gf128]],
+    hi_groups: &[Vec<usize>],
+    claim_cids: &[usize],
+    claim_lo_scales: &[Gf128],
+) -> Vec<(&'a [Gf128], Vec<(usize, usize, Gf128)>)> {
+    unique_hi_pts
+        .iter()
+        .zip(hi_groups.iter())
+        .map(|(&hi_pt, group_claims)| {
+            let comp_scales = group_comp_scales(group_claims, claim_cids, claim_lo_scales);
+            let mut comps = Vec::new();
+            for (cid, scale) in comp_scales {
+                if !scale.is_zero() {
+                    let spec = &layout.components[cid];
+                    comps.push((spec.word_offset, spec.word_len(), scale));
+                }
+            }
+            (hi_pt, comps)
+        })
+        .collect()
+}
+
 /// Open all component claims simultaneously with ONE batching sum-check, ONE
 /// ring-switching reduction, and ONE Ligerito opening proof!
 pub fn open_mosaic(
@@ -1571,79 +1716,9 @@ fn open_mosaic_inner(
         }
     }
 
-    // Cache `eq_hi` tables in parallel within a 256 MiB memory budget (dropped BEFORE `g_full`
-    // is allocated, so zero peak RAM increase while caching ALL unique `hi_pt`s up to 2^22!).
-    let mut cached_eq_hi: Vec<Option<Vec<Gf128>>> = vec![None; unique_hi_pts.len()];
-    {
-        let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
-        order.sort_by_key(|&idx| unique_hi_pts[idx].len());
-        let mut budget_elems: usize = 1usize << 25; // 256 MiB max total
-        let mut to_cache: Vec<usize> = Vec::new();
-        for idx in order {
-            let sz = 1usize << unique_hi_pts[idx].len();
-            if sz <= budget_elems {
-                budget_elems -= sz;
-                to_cache.push(idx);
-            }
-        }
-        let built: Vec<(usize, Vec<Gf128>)> = to_cache
-            .into_par_iter()
-            .map(|idx| (idx, eq_table(unique_hi_pts[idx])))
-            .collect();
-        for (idx, tbl) in built {
-            cached_eq_hi[idx] = Some(tbl);
-        }
-    }
-
-    let mut s_vecs: Vec<Vec<Gf128>> = vec![Vec::new(); claims.len()];
-    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
-        let owned_eq;
-        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
-            Some(tbl) => tbl.as_slice(),
-            None => {
-                owned_eq = eq_table(hi_pt);
-                &owned_eq
-            }
-        };
-        // Deduplicate `comp_id` within this `hi_pt` group!
-        let mut unique_comps: Vec<usize> = Vec::new();
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            if !unique_comps.contains(&cid) {
-                unique_comps.push(cid);
-            }
-        }
-        let use_inner_par = unique_comps.len() <= 2
-            || unique_comps
-                .iter()
-                .any(|&cid| layout.components[cid].word_len() >= 131_072);
-        let comp_sums: Vec<(usize, [Gf128; 128])> = if use_inner_par {
-            unique_comps
-                .iter()
-                .map(|&cid| {
-                    let spec = &layout.components[cid];
-                    let slice =
-                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
-                    (cid, accumulate_128_bit_sums(slice, eq_hi, true))
-                })
-                .collect()
-        } else {
-            unique_comps
-                .par_iter()
-                .map(|&cid| {
-                    let spec = &layout.components[cid];
-                    let slice =
-                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
-                    (cid, accumulate_128_bit_sums(slice, eq_hi, false))
-                })
-                .collect()
-        };
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            let (_, sums) = comp_sums.iter().find(|&&(c, _)| c == cid).unwrap();
-            s_vecs[ci] = sums.to_vec();
-        }
-    }
+    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
+    let (mut cached_eq_hi, mut s_vecs) =
+        compute_mosaic_p1a_s_vecs(committed, &unique_hi_pts, &hi_groups, &claim_cids);
 
     let mut e_vecs: Vec<Vec<Gf128>> = claims
         .iter()
@@ -1694,106 +1769,169 @@ fn open_mosaic_inner(
     let eq_r_g_lo = eq_table(&r_g[..7]);
     let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
     let quarter_words = packed_len / 4;
-    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
     let use_quarter_fusion = packed_len > MOSAIC_QUARTER_FUSION_LEN;
+
+    #[cfg(feature = "cuda")]
+    let gpu_p1b = committed
+        .ligerito
+        .gpu_commit
+        .as_deref()
+        .filter(|g| g.has_resident_poly() && packed_len >= 65_536)
+        .and_then(|gpu| {
+            let hi_tasks = build_mosaic_p1b_hi_tasks(
+                layout,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            let init_state = (
+                transcript.clone(),
+                Vec::with_capacity(packed_log_len),
+                Vec::with_capacity(packed_log_len),
+            );
+            crate::gpu::mosaic_p1b_resident_cuda(
+                gpu,
+                &eq_r_g_lo,
+                &hi_tasks,
+                init_state,
+                |(t_loc, r_vec, c_vec), _rel_idx, c0, c2| {
+                    let rp = RoundPoly {
+                        coeffs: vec![c0, c2],
+                    };
+                    t_loc.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                    let r = t_loc.challenge_gf128();
+                    r_vec.push(rp);
+                    c_vec.push(r);
+                    r
+                },
+            )
+        });
+    #[cfg(not(feature = "cuda"))]
+    let gpu_p1b: Option<(
+        (Transcript, Vec<RoundPoly>, Vec<Gf128>),
+        Vec<Gf128>,
+        Vec<Gf128>,
+        usize,
+    )> = None;
 
     let tm1_w;
     let tm1_g;
-    let (v_g, mut p_work_buf, mut w_work_buf) = if !use_quarter_fusion {
-        let (mut g_full, mut w_full, c0_7, c2_7) = mosaic_p1b_build_full_and_round7(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            &unique_hi_pts,
-            &hi_groups,
-            &cached_eq_hi,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        cached_eq_hi.clear();
-        drop(cached_eq_hi);
-        tm1_w = std::time::Instant::now();
-        tm1_g = tm1_w;
+    let (v_g, mut p_work_buf, mut w_work_buf) =
+        if let Some(((t_after, r_vec, c_vec), mut g_rem, mut w_rem, done)) = gpu_p1b {
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
+            *transcript = t_after;
+            batch_rounds.extend(r_vec);
+            r_g.extend(c_vec);
+            tm1_w = std::time::Instant::now();
+            tm1_g = tm1_w;
+            if done < packed_log_len {
+                let (tail_r, tail_c) = prove_product2_rounds(
+                    &mut g_rem,
+                    &mut w_rem,
+                    packed_log_len - done,
+                    transcript,
+                );
+                batch_rounds.extend(tail_r);
+                r_g.extend(tail_c);
+            }
+            (g_rem[0], g_rem, w_rem)
+        } else if !use_quarter_fusion {
+            let (mut g_full, mut w_full, c0_7, c2_7) = mosaic_p1b_build_full_and_round7(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                &unique_hi_pts,
+                &hi_groups,
+                &cached_eq_hi,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
+            tm1_w = std::time::Instant::now();
+            tm1_g = tm1_w;
 
-        let rp7 = RoundPoly {
-            coeffs: vec![c0_7, c2_7],
+            let rp7 = RoundPoly {
+                coeffs: vec![c0_7, c2_7],
+            };
+            transcript.absorb_gf128_slice(b"sc-round", &rp7.coeffs);
+            let r7 = transcript.challenge_gf128();
+            batch_rounds.push(rp7);
+            r_g.push(r7);
+            fold_lsb_many_in_place(&mut [&mut g_full, &mut w_full], r7);
+
+            let (rest_rounds, rest_chal) =
+                prove_product2_rounds(&mut g_full, &mut w_full, packed_log_len - 1, transcript);
+            let v_g = g_full[0];
+            batch_rounds.extend(rest_rounds);
+            r_g.extend(rest_chal);
+            (v_g, g_full, w_full)
+        } else {
+            // Huge trace (> 2^22 packed words): fuse Rounds 7 & 8 on the fly -> peak extra RAM = 0.5 * packed!
+            let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                &unique_hi_pts,
+                &hi_groups,
+                &cached_eq_hi,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
+            let rp7 = RoundPoly {
+                coeffs: vec![c0_7, c2_7],
+            };
+            transcript.absorb_gf128_slice(b"sc-round", &rp7.coeffs);
+            let r7 = transcript.challenge_gf128();
+            batch_rounds.push(rp7);
+            r_g.push(r7);
+
+            let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                r7,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            let rp8 = RoundPoly {
+                coeffs: vec![c0_8, c2_8],
+            };
+            transcript.absorb_gf128_slice(b"sc-round", &rp8.coeffs);
+            let r8 = transcript.challenge_gf128();
+            batch_rounds.push(rp8);
+            r_g.push(r8);
+            tm1_w = std::time::Instant::now();
+
+            let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                r7,
+                r8,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            tm1_g = std::time::Instant::now();
+            let (rest_rounds, rest_chal) = prove_product2_rounds(
+                &mut g_quarter,
+                &mut w_quarter,
+                packed_log_len - 2,
+                transcript,
+            );
+            let v_g = g_quarter[0];
+            batch_rounds.extend(rest_rounds);
+            r_g.extend(rest_chal);
+            (v_g, g_quarter, w_quarter)
         };
-        transcript.absorb_gf128_slice(b"sc-round", &rp7.coeffs);
-        let r7 = transcript.challenge_gf128();
-        batch_rounds.push(rp7);
-        r_g.push(r7);
-        fold_lsb_many_in_place(&mut [&mut g_full, &mut w_full], r7);
-
-        let (rest_rounds, rest_chal) =
-            prove_product2_rounds(&mut g_full, &mut w_full, packed_log_len - 1, transcript);
-        let v_g = g_full[0];
-        batch_rounds.extend(rest_rounds);
-        r_g.extend(rest_chal);
-        (v_g, g_full, w_full)
-    } else {
-        // Huge trace (> 2^22 packed words): fuse Rounds 7 & 8 on the fly -> peak extra RAM = 0.5 * packed!
-        let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            &unique_hi_pts,
-            &hi_groups,
-            &cached_eq_hi,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        cached_eq_hi.clear();
-        drop(cached_eq_hi);
-        let rp7 = RoundPoly {
-            coeffs: vec![c0_7, c2_7],
-        };
-        transcript.absorb_gf128_slice(b"sc-round", &rp7.coeffs);
-        let r7 = transcript.challenge_gf128();
-        batch_rounds.push(rp7);
-        r_g.push(r7);
-
-        let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            r7,
-            &unique_hi_pts,
-            &hi_groups,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        let rp8 = RoundPoly {
-            coeffs: vec![c0_8, c2_8],
-        };
-        transcript.absorb_gf128_slice(b"sc-round", &rp8.coeffs);
-        let r8 = transcript.challenge_gf128();
-        batch_rounds.push(rp8);
-        r_g.push(r8);
-        tm1_w = std::time::Instant::now();
-
-        let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            r7,
-            r8,
-            &unique_hi_pts,
-            &hi_groups,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        tm1_g = std::time::Instant::now();
-        let (rest_rounds, rest_chal) = prove_product2_rounds(
-            &mut g_quarter,
-            &mut w_quarter,
-            packed_log_len - 2,
-            transcript,
-        );
-        let v_g = g_quarter[0];
-        batch_rounds.extend(rest_rounds);
-        r_g.extend(rest_chal);
-        (v_g, g_quarter, w_quarter)
-    };
 
     let batch_sumcheck = SumcheckProof {
         rounds: batch_rounds,
@@ -1807,72 +1945,168 @@ fn open_mosaic_inner(
     // =========================================================================
     let r_g_hi = &r_g[7..];
     let (rs_partials, rs_sumcheck, v_star, r_star) = {
-        w_work_buf.clear();
-        if w_work_buf.capacity() < quarter_words {
-            w_work_buf.reserve_exact(quarter_words);
-        }
-        let mut eq_q = w_work_buf;
-        eq_table_into(&mut eq_q, &r_g_hi[2..]);
         let f_vec = eq_table(&r_g_hi[..2]);
         let f: [Gf128; 4] = [f_vec[0], f_vec[1], f_vec[2], f_vec[3]];
 
-        let rs_partials = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+        #[cfg(feature = "cuda")]
+        let gpu_rs_opt = committed
+            .ligerito
+            .gpu_commit
+            .as_deref()
+            .filter(|g| g.has_resident_poly() && packed_len >= 65_536);
+
+        let mut eq_q_opt: Option<Vec<Gf128>> = None;
+        let rs_partials = {
+            #[cfg(feature = "cuda")]
+            let gp = gpu_rs_opt.and_then(|gpu| {
+                crate::gpu::mosaic_p1a_bit_sums_resident_cuda(gpu, r_g_hi, &[0])
+                    .map(|mut v| v.pop().unwrap().to_vec())
+            });
+            #[cfg(not(feature = "cuda"))]
+            let gp: Option<Vec<Gf128>> = None;
+            if let Some(p) = gp {
+                p
+            } else {
+                w_work_buf.clear();
+                if w_work_buf.capacity() < quarter_words {
+                    w_work_buf.reserve_exact(quarter_words);
+                }
+                let mut eq_q = std::mem::take(&mut w_work_buf);
+                eq_table_into(&mut eq_q, &r_g_hi[2..]);
+                let p = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+                eq_q_opt = Some(eq_q);
+                p
+            }
+        };
         transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
         let r_pp = transcript.challenge_vec(7);
 
         let eq_r_pp = eq_table(&r_pp);
         let lut_l = ByteBitLut::from_weights(&eq_r_pp);
 
-        let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
-        let rs_rp0 = RoundPoly {
-            coeffs: vec![rs_c0_0, rs_c2_0],
-        };
-        transcript.absorb_gf128_slice(b"sc-round", &rs_rp0.coeffs);
-        let rs_r0 = transcript.challenge_gf128();
+        #[cfg(feature = "cuda")]
+        let gpu_rs_sc = gpu_rs_opt.and_then(|gpu| {
+            let w_4x128 = [
+                rs_lane_basis_weights(&lut_l, f[0]),
+                rs_lane_basis_weights(&lut_l, f[2]),
+                rs_lane_basis_weights(&lut_l, f[0] + f[1]),
+                rs_lane_basis_weights(&lut_l, f[2] + f[3]),
+            ];
+            let init_state = (
+                transcript.clone(),
+                Vec::with_capacity(packed_log_len),
+                Vec::with_capacity(packed_log_len),
+            );
+            crate::gpu::mosaic_rs_resident_cuda(
+                gpu,
+                r_g_hi,
+                &w_4x128,
+                init_state,
+                |(t_loc, rv, cv), _rel_idx, c0, c2| {
+                    let rp = RoundPoly {
+                        coeffs: vec![c0, c2],
+                    };
+                    t_loc.absorb_gf128_slice(b"sc-round", &rp.coeffs);
+                    let r = t_loc.challenge_gf128();
+                    rv.push(rp);
+                    cv.push(r);
+                    r
+                },
+            )
+        });
+        #[cfg(not(feature = "cuda"))]
+        let gpu_rs_sc: Option<(
+            (Transcript, Vec<RoundPoly>, Vec<Gf128>),
+            Vec<Gf128>,
+            Vec<Gf128>,
+            usize,
+        )> = None;
 
-        let (rs_c0_1, rs_c2_1) = mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
-        let rs_rp1 = RoundPoly {
-            coeffs: vec![rs_c0_1, rs_c2_1],
-        };
-        transcript.absorb_gf128_slice(b"sc-round", &rs_rp1.coeffs);
-        let rs_r1 = transcript.challenge_gf128();
+        if let Some(((t_after, mut rs_rounds, mut r_star), mut p_rem, mut a_rem, done)) = gpu_rs_sc
+        {
+            *transcript = t_after;
+            drop(p_work_buf);
+            drop(w_work_buf);
+            drop(eq_q_opt);
+            if done < packed_log_len {
+                let (tr, tc) = prove_product2_rounds(
+                    &mut p_rem,
+                    &mut a_rem,
+                    packed_log_len - done,
+                    transcript,
+                );
+                rs_rounds.extend(tr);
+                r_star.extend(tc);
+            }
+            let v_star = p_rem[0];
+            (
+                rs_partials,
+                SumcheckProof { rounds: rs_rounds },
+                v_star,
+                r_star,
+            )
+        } else {
+            let mut eq_q = eq_q_opt.unwrap_or_else(|| {
+                w_work_buf.clear();
+                if w_work_buf.capacity() < quarter_words {
+                    w_work_buf.reserve_exact(quarter_words);
+                }
+                let mut eq_q = w_work_buf;
+                eq_table_into(&mut eq_q, &r_g_hi[2..]);
+                eq_q
+            });
+            let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
+            let rs_rp0 = RoundPoly {
+                coeffs: vec![rs_c0_0, rs_c2_0],
+            };
+            transcript.absorb_gf128_slice(b"sc-round", &rs_rp0.coeffs);
+            let rs_r0 = transcript.challenge_gf128();
 
-        p_work_buf.clear();
-        if p_work_buf.capacity() < quarter_words {
-            p_work_buf.reserve_exact(quarter_words);
+            let (rs_c0_1, rs_c2_1) =
+                mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+            let rs_rp1 = RoundPoly {
+                coeffs: vec![rs_c0_1, rs_c2_1],
+            };
+            transcript.absorb_gf128_slice(b"sc-round", &rs_rp1.coeffs);
+            let rs_r1 = transcript.challenge_gf128();
+
+            p_work_buf.clear();
+            if p_work_buf.capacity() < quarter_words {
+                p_work_buf.reserve_exact(quarter_words);
+            }
+            unsafe {
+                p_work_buf.set_len(quarter_words);
+            }
+            mosaic_rs_fold_quad(
+                &committed.packed,
+                &mut eq_q,
+                &mut p_work_buf,
+                f,
+                &lut_l,
+                rs_r0,
+                rs_r1,
+            );
+            let (rs_rest_rounds, rs_rest_chal) =
+                prove_product2_rounds(&mut p_work_buf, &mut eq_q, packed_log_len - 2, transcript);
+            let v_star = p_work_buf[0];
+            drop(p_work_buf);
+            drop(eq_q);
+
+            let mut rs_rounds = Vec::with_capacity(packed_log_len);
+            rs_rounds.push(rs_rp0);
+            rs_rounds.push(rs_rp1);
+            rs_rounds.extend(rs_rest_rounds);
+            let mut r_star = Vec::with_capacity(packed_log_len);
+            r_star.push(rs_r0);
+            r_star.push(rs_r1);
+            r_star.extend(rs_rest_chal);
+            (
+                rs_partials,
+                SumcheckProof { rounds: rs_rounds },
+                v_star,
+                r_star,
+            )
         }
-        unsafe {
-            p_work_buf.set_len(quarter_words);
-        }
-        mosaic_rs_fold_quad(
-            &committed.packed,
-            &mut eq_q,
-            &mut p_work_buf,
-            f,
-            &lut_l,
-            rs_r0,
-            rs_r1,
-        );
-        let (rs_rest_rounds, rs_rest_chal) =
-            prove_product2_rounds(&mut p_work_buf, &mut eq_q, packed_log_len - 2, transcript);
-        let v_star = p_work_buf[0];
-        drop(p_work_buf);
-        drop(eq_q);
-
-        let mut rs_rounds = Vec::with_capacity(packed_log_len);
-        rs_rounds.push(rs_rp0);
-        rs_rounds.push(rs_rp1);
-        rs_rounds.extend(rs_rest_rounds);
-        let mut r_star = Vec::with_capacity(packed_log_len);
-        r_star.push(rs_r0);
-        r_star.push(rs_r1);
-        r_star.extend(rs_rest_chal);
-        (
-            rs_partials,
-            SumcheckProof { rounds: rs_rounds },
-            v_star,
-            r_star,
-        )
     };
     transcript.absorb_gf128(b"rs-vstar", v_star);
 
@@ -2152,76 +2386,9 @@ pub fn open_mosaic_zk(
         }
     }
 
-    let mut cached_eq_hi: Vec<Option<Vec<Gf128>>> = vec![None; unique_hi_pts.len()];
-    {
-        let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
-        order.sort_by_key(|&idx| unique_hi_pts[idx].len());
-        let mut budget_elems: usize = 1usize << 25;
-        let mut to_cache: Vec<usize> = Vec::new();
-        for idx in order {
-            let sz = 1usize << unique_hi_pts[idx].len();
-            if sz <= budget_elems {
-                budget_elems -= sz;
-                to_cache.push(idx);
-            }
-        }
-        let built: Vec<(usize, Vec<Gf128>)> = to_cache
-            .into_par_iter()
-            .map(|idx| (idx, eq_table(unique_hi_pts[idx])))
-            .collect();
-        for (idx, tbl) in built {
-            cached_eq_hi[idx] = Some(tbl);
-        }
-    }
-
-    let mut s_vecs: Vec<Vec<Gf128>> = vec![Vec::new(); claims.len()];
-    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
-        let owned_eq;
-        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
-            Some(tbl) => tbl.as_slice(),
-            None => {
-                owned_eq = eq_table(hi_pt);
-                &owned_eq
-            }
-        };
-        let mut unique_comps: Vec<usize> = Vec::new();
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            if !unique_comps.contains(&cid) {
-                unique_comps.push(cid);
-            }
-        }
-        let use_inner_par = unique_comps.len() <= 2
-            || unique_comps
-                .iter()
-                .any(|&cid| layout.components[cid].word_len() >= 131_072);
-        let comp_sums: Vec<(usize, [Gf128; 128])> = if use_inner_par {
-            unique_comps
-                .iter()
-                .map(|&cid| {
-                    let spec = &layout.components[cid];
-                    let slice =
-                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
-                    (cid, accumulate_128_bit_sums(slice, eq_hi, true))
-                })
-                .collect()
-        } else {
-            unique_comps
-                .par_iter()
-                .map(|&cid| {
-                    let spec = &layout.components[cid];
-                    let slice =
-                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
-                    (cid, accumulate_128_bit_sums(slice, eq_hi, false))
-                })
-                .collect()
-        };
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            let (_, sums) = comp_sums.iter().find(|&&(c, _)| c == cid).unwrap();
-            s_vecs[ci] = sums.to_vec();
-        }
-    }
+    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
+    let (mut cached_eq_hi, mut s_vecs) =
+        compute_mosaic_p1a_s_vecs(&committed, &unique_hi_pts, &hi_groups, &claim_cids);
 
     let mut e_vecs: Vec<Vec<Gf128>> = claims
         .iter()
@@ -2279,119 +2446,189 @@ pub fn open_mosaic_zk(
     let eq_r_g_lo = eq_table(&r_g[..7]);
     let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
     let quarter_words = packed_len / 4;
-    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
     let use_quarter_fusion = packed_len > MOSAIC_QUARTER_FUSION_LEN;
 
-    let (v_g, mut p_work_buf, mut w_work_buf) = if !use_quarter_fusion {
-        let (mut g_full, mut w_full, c0_7, c2_7) = mosaic_p1b_build_full_and_round7(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            &unique_hi_pts,
-            &hi_groups,
-            &cached_eq_hi,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        cached_eq_hi.clear();
-        drop(cached_eq_hi);
+    #[cfg(feature = "cuda")]
+    let gpu_p1b_zk = committed
+        .ligerito
+        .gpu_commit
+        .as_deref()
+        .filter(|g| g.has_resident_poly() && packed_len >= 65_536)
+        .and_then(|gpu| {
+            let hi_tasks = build_mosaic_p1b_hi_tasks(
+                layout,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            let init_state = (
+                transcript.clone(),
+                acc_batch_mask,
+                Vec::with_capacity(packed_log_len),
+                Vec::with_capacity(packed_log_len),
+            );
+            crate::gpu::mosaic_p1b_resident_cuda(
+                gpu,
+                &eq_r_g_lo,
+                &hi_tasks,
+                init_state,
+                |(t_loc, acc_loc, rv, cv), rel_idx, c0, c2| {
+                    push_masked_product2_round(
+                        c0,
+                        c2,
+                        7 + rel_idx,
+                        &batch_mask,
+                        rho_batch,
+                        acc_loc,
+                        rv,
+                        cv,
+                        t_loc,
+                    )
+                },
+            )
+        });
+    #[cfg(not(feature = "cuda"))]
+    let gpu_p1b_zk: Option<(
+        (Transcript, Gf128, Vec<RoundPoly>, Vec<Gf128>),
+        Vec<Gf128>,
+        Vec<Gf128>,
+        usize,
+    )> = None;
 
-        let r7 = push_masked_product2_round(
-            c0_7,
-            c2_7,
-            7,
-            &batch_mask,
-            rho_batch,
-            &mut acc_batch_mask,
-            &mut batch_rounds,
-            &mut r_g,
-            transcript,
-        );
-        fold_lsb_many_in_place(&mut [&mut g_full, &mut w_full], r7);
+    let (v_g, mut p_work_buf, mut w_work_buf) =
+        if let Some(((t_after, acc_after, rv, cv), mut g_rem, mut w_rem, done)) = gpu_p1b_zk {
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
+            *transcript = t_after;
+            acc_batch_mask = acc_after;
+            batch_rounds.extend(rv);
+            r_g.extend(cv);
+            if done < packed_log_len {
+                prove_masked_product2_with_state(
+                    &mut g_rem,
+                    &mut w_rem,
+                    7 + done,
+                    total_log_bits,
+                    &batch_mask,
+                    rho_batch,
+                    &mut acc_batch_mask,
+                    &mut batch_rounds,
+                    &mut r_g,
+                    transcript,
+                );
+            }
+            (g_rem[0], g_rem, w_rem)
+        } else if !use_quarter_fusion {
+            let (mut g_full, mut w_full, c0_7, c2_7) = mosaic_p1b_build_full_and_round7(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                &unique_hi_pts,
+                &hi_groups,
+                &cached_eq_hi,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
 
-        prove_masked_product2_with_state(
-            &mut g_full,
-            &mut w_full,
-            8,
-            total_log_bits,
-            &batch_mask,
-            rho_batch,
-            &mut acc_batch_mask,
-            &mut batch_rounds,
-            &mut r_g,
-            transcript,
-        );
-        (g_full[0], g_full, w_full)
-    } else {
-        let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            &unique_hi_pts,
-            &hi_groups,
-            &cached_eq_hi,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        cached_eq_hi.clear();
-        drop(cached_eq_hi);
-        let r7 = push_masked_product2_round(
-            c0_7,
-            c2_7,
-            7,
-            &batch_mask,
-            rho_batch,
-            &mut acc_batch_mask,
-            &mut batch_rounds,
-            &mut r_g,
-            transcript,
-        );
-        let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            r7,
-            &unique_hi_pts,
-            &hi_groups,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        let r8 = push_masked_product2_round(
-            c0_8,
-            c2_8,
-            8,
-            &batch_mask,
-            rho_batch,
-            &mut acc_batch_mask,
-            &mut batch_rounds,
-            &mut r_g,
-            transcript,
-        );
-        let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            r7,
-            r8,
-            &unique_hi_pts,
-            &hi_groups,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        prove_masked_product2_with_state(
-            &mut g_quarter,
-            &mut w_quarter,
-            9,
-            total_log_bits,
-            &batch_mask,
-            rho_batch,
-            &mut acc_batch_mask,
-            &mut batch_rounds,
-            &mut r_g,
-            transcript,
-        );
-        (g_quarter[0], g_quarter, w_quarter)
-    };
+            let r7 = push_masked_product2_round(
+                c0_7,
+                c2_7,
+                7,
+                &batch_mask,
+                rho_batch,
+                &mut acc_batch_mask,
+                &mut batch_rounds,
+                &mut r_g,
+                transcript,
+            );
+            fold_lsb_many_in_place(&mut [&mut g_full, &mut w_full], r7);
+
+            prove_masked_product2_with_state(
+                &mut g_full,
+                &mut w_full,
+                8,
+                total_log_bits,
+                &batch_mask,
+                rho_batch,
+                &mut acc_batch_mask,
+                &mut batch_rounds,
+                &mut r_g,
+                transcript,
+            );
+            (g_full[0], g_full, w_full)
+        } else {
+            let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                &unique_hi_pts,
+                &hi_groups,
+                &cached_eq_hi,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
+            let r7 = push_masked_product2_round(
+                c0_7,
+                c2_7,
+                7,
+                &batch_mask,
+                rho_batch,
+                &mut acc_batch_mask,
+                &mut batch_rounds,
+                &mut r_g,
+                transcript,
+            );
+            let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                r7,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            let r8 = push_masked_product2_round(
+                c0_8,
+                c2_8,
+                8,
+                &batch_mask,
+                rho_batch,
+                &mut acc_batch_mask,
+                &mut batch_rounds,
+                &mut r_g,
+                transcript,
+            );
+            let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                r7,
+                r8,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            prove_masked_product2_with_state(
+                &mut g_quarter,
+                &mut w_quarter,
+                9,
+                total_log_bits,
+                &batch_mask,
+                rho_batch,
+                &mut acc_batch_mask,
+                &mut batch_rounds,
+                &mut r_g,
+                transcript,
+            );
+            (g_quarter[0], g_quarter, w_quarter)
+        };
 
     let batch_mask_eval = acc_batch_mask;
     transcript.absorb_gf128(b"zk-sc-mask-eval", batch_mask_eval);
@@ -2410,16 +2647,39 @@ pub fn open_mosaic_zk(
     let mut r_star = Vec::with_capacity(packed_log_len);
     let mut acc_rs_mask = Gf128::ZERO;
     let (rs_partials, rs_mask_sum, v_star) = {
-        w_work_buf.clear();
-        if w_work_buf.capacity() < quarter_words {
-            w_work_buf.reserve_exact(quarter_words);
-        }
-        let mut eq_q = w_work_buf;
-        eq_table_into(&mut eq_q, &r_g_hi[2..]);
         let f_vec = eq_table(&r_g_hi[..2]);
         let f: [Gf128; 4] = [f_vec[0], f_vec[1], f_vec[2], f_vec[3]];
 
-        let rs_partials = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+        #[cfg(feature = "cuda")]
+        let gpu_rs_opt = committed
+            .ligerito
+            .gpu_commit
+            .as_deref()
+            .filter(|g| g.has_resident_poly() && packed_len >= 65_536);
+
+        let mut eq_q_opt: Option<Vec<Gf128>> = None;
+        let rs_partials = {
+            #[cfg(feature = "cuda")]
+            let gp = gpu_rs_opt.and_then(|gpu| {
+                crate::gpu::mosaic_p1a_bit_sums_resident_cuda(gpu, r_g_hi, &[0])
+                    .map(|mut v| v.pop().unwrap().to_vec())
+            });
+            #[cfg(not(feature = "cuda"))]
+            let gp: Option<Vec<Gf128>> = None;
+            if let Some(p) = gp {
+                p
+            } else {
+                w_work_buf.clear();
+                if w_work_buf.capacity() < quarter_words {
+                    w_work_buf.reserve_exact(quarter_words);
+                }
+                let mut eq_q = std::mem::take(&mut w_work_buf);
+                eq_table_into(&mut eq_q, &r_g_hi[2..]);
+                let p = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+                eq_q_opt = Some(eq_q);
+                p
+            }
+        };
         transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
         let r_pp = transcript.challenge_vec(7);
 
@@ -2430,62 +2690,131 @@ pub fn open_mosaic_zk(
         transcript.absorb_gf128(b"zk-sc-mask-sum", rs_mask_sum);
         let rho_rs = transcript.challenge_nonzero();
 
-        let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
-        let rs_r0 = push_masked_product2_round(
-            rs_c0_0,
-            rs_c2_0,
-            0,
-            &rs_mask,
-            rho_rs,
-            &mut acc_rs_mask,
-            &mut rs_rounds,
-            &mut r_star,
-            transcript,
-        );
-        let (rs_c0_1, rs_c2_1) = mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
-        let rs_r1 = push_masked_product2_round(
-            rs_c0_1,
-            rs_c2_1,
-            1,
-            &rs_mask,
-            rho_rs,
-            &mut acc_rs_mask,
-            &mut rs_rounds,
-            &mut r_star,
-            transcript,
-        );
-        p_work_buf.clear();
-        if p_work_buf.capacity() < quarter_words {
-            p_work_buf.reserve_exact(quarter_words);
+        #[cfg(feature = "cuda")]
+        let gpu_rs_sc = gpu_rs_opt.and_then(|gpu| {
+            let w_4x128 = [
+                rs_lane_basis_weights(&lut_l, f[0]),
+                rs_lane_basis_weights(&lut_l, f[2]),
+                rs_lane_basis_weights(&lut_l, f[0] + f[1]),
+                rs_lane_basis_weights(&lut_l, f[2] + f[3]),
+            ];
+            let init_state = (
+                transcript.clone(),
+                acc_rs_mask,
+                Vec::with_capacity(packed_log_len),
+                Vec::with_capacity(packed_log_len),
+            );
+            crate::gpu::mosaic_rs_resident_cuda(
+                gpu,
+                r_g_hi,
+                &w_4x128,
+                init_state,
+                |(t_loc, acc_loc, rv, cv), rel_idx, c0, c2| {
+                    push_masked_product2_round(
+                        c0, c2, rel_idx, &rs_mask, rho_rs, acc_loc, rv, cv, t_loc,
+                    )
+                },
+            )
+        });
+        #[cfg(not(feature = "cuda"))]
+        let gpu_rs_sc: Option<(
+            (Transcript, Gf128, Vec<RoundPoly>, Vec<Gf128>),
+            Vec<Gf128>,
+            Vec<Gf128>,
+            usize,
+        )> = None;
+
+        if let Some(((t_after, acc_after, rv, cv), mut p_rem, mut a_rem, done)) = gpu_rs_sc {
+            *transcript = t_after;
+            acc_rs_mask = acc_after;
+            rs_rounds = rv;
+            r_star = cv;
+            drop(p_work_buf);
+            drop(w_work_buf);
+            drop(eq_q_opt);
+            if done < packed_log_len {
+                prove_masked_product2_with_state(
+                    &mut p_rem,
+                    &mut a_rem,
+                    done,
+                    packed_log_len,
+                    &rs_mask,
+                    rho_rs,
+                    &mut acc_rs_mask,
+                    &mut rs_rounds,
+                    &mut r_star,
+                    transcript,
+                );
+            }
+            (rs_partials, rs_mask_sum, p_rem[0])
+        } else {
+            let mut eq_q = eq_q_opt.unwrap_or_else(|| {
+                w_work_buf.clear();
+                if w_work_buf.capacity() < quarter_words {
+                    w_work_buf.reserve_exact(quarter_words);
+                }
+                let mut eq_q = w_work_buf;
+                eq_table_into(&mut eq_q, &r_g_hi[2..]);
+                eq_q
+            });
+            let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
+            let rs_r0 = push_masked_product2_round(
+                rs_c0_0,
+                rs_c2_0,
+                0,
+                &rs_mask,
+                rho_rs,
+                &mut acc_rs_mask,
+                &mut rs_rounds,
+                &mut r_star,
+                transcript,
+            );
+            let (rs_c0_1, rs_c2_1) =
+                mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+            let rs_r1 = push_masked_product2_round(
+                rs_c0_1,
+                rs_c2_1,
+                1,
+                &rs_mask,
+                rho_rs,
+                &mut acc_rs_mask,
+                &mut rs_rounds,
+                &mut r_star,
+                transcript,
+            );
+            p_work_buf.clear();
+            if p_work_buf.capacity() < quarter_words {
+                p_work_buf.reserve_exact(quarter_words);
+            }
+            unsafe {
+                p_work_buf.set_len(quarter_words);
+            }
+            mosaic_rs_fold_quad(
+                &committed.packed,
+                &mut eq_q,
+                &mut p_work_buf,
+                f,
+                &lut_l,
+                rs_r0,
+                rs_r1,
+            );
+            prove_masked_product2_with_state(
+                &mut p_work_buf,
+                &mut eq_q,
+                2,
+                packed_log_len,
+                &rs_mask,
+                rho_rs,
+                &mut acc_rs_mask,
+                &mut rs_rounds,
+                &mut r_star,
+                transcript,
+            );
+            let v_star = p_work_buf[0];
+            drop(p_work_buf);
+            drop(eq_q);
+            (rs_partials, rs_mask_sum, v_star)
         }
-        unsafe {
-            p_work_buf.set_len(quarter_words);
-        }
-        mosaic_rs_fold_quad(
-            &committed.packed,
-            &mut eq_q,
-            &mut p_work_buf,
-            f,
-            &lut_l,
-            rs_r0,
-            rs_r1,
-        );
-        prove_masked_product2_with_state(
-            &mut p_work_buf,
-            &mut eq_q,
-            2,
-            packed_log_len,
-            &rs_mask,
-            rho_rs,
-            &mut acc_rs_mask,
-            &mut rs_rounds,
-            &mut r_star,
-            transcript,
-        );
-        let v_star = p_work_buf[0];
-        drop(p_work_buf);
-        drop(eq_q);
-        (rs_partials, rs_mask_sum, v_star)
     };
 
     let rs_mask_eval = acc_rs_mask;
@@ -2814,76 +3143,11 @@ pub fn open_mosaic_zk_with_ctx(
         }
     }
 
-    let mut cached_eq_hi: Vec<Option<Vec<Gf128>>> = vec![None; unique_hi_pts.len()];
-    {
-        let mut order: Vec<usize> = (0..unique_hi_pts.len()).collect();
-        order.sort_by_key(|&idx| unique_hi_pts[idx].len());
-        let mut budget_elems: usize = 1usize << 25;
-        let mut to_cache: Vec<usize> = Vec::new();
-        for idx in order {
-            let sz = 1usize << unique_hi_pts[idx].len();
-            if sz <= budget_elems {
-                budget_elems -= sz;
-                to_cache.push(idx);
-            }
-        }
-        let built: Vec<(usize, Vec<Gf128>)> = to_cache
-            .into_par_iter()
-            .map(|idx| (idx, eq_table(unique_hi_pts[idx])))
-            .collect();
-        for (idx, tbl) in built {
-            cached_eq_hi[idx] = Some(tbl);
-        }
-    }
-
-    let mut s_vecs: Vec<Vec<Gf128>> = vec![Vec::new(); claims.len()];
-    for (g_idx, (hi_pt, group_claims)) in unique_hi_pts.iter().zip(hi_groups.iter()).enumerate() {
-        let owned_eq;
-        let eq_hi: &[Gf128] = match &cached_eq_hi[g_idx] {
-            Some(tbl) => tbl.as_slice(),
-            None => {
-                owned_eq = eq_table(hi_pt);
-                &owned_eq
-            }
-        };
-        let mut unique_comps: Vec<usize> = Vec::new();
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            if !unique_comps.contains(&cid) {
-                unique_comps.push(cid);
-            }
-        }
-        let use_inner_par = unique_comps.len() <= 2
-            || unique_comps
-                .iter()
-                .any(|&cid| layout.components[cid].word_len() >= 131_072);
-        let comp_sums: Vec<(usize, [Gf128; 128])> = if use_inner_par {
-            unique_comps
-                .iter()
-                .map(|&cid| {
-                    let spec = &layout.components[cid];
-                    let slice =
-                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
-                    (cid, accumulate_128_bit_sums(slice, eq_hi, true))
-                })
-                .collect()
-        } else {
-            unique_comps
-                .par_iter()
-                .map(|&cid| {
-                    let spec = &layout.components[cid];
-                    let slice =
-                        &committed.packed[spec.word_offset..spec.word_offset + spec.word_len()];
-                    (cid, accumulate_128_bit_sums(slice, eq_hi, false))
-                })
-                .collect()
-        };
-        for &ci in group_claims {
-            let cid = claims[ci].comp_id;
-            let (_, sums) = comp_sums.iter().find(|&&(c, _)| c == cid).unwrap();
-            s_vecs[ci] = sums.to_vec();
-        }
-    }
+    let prof = std::env::var_os("MAGNETAR_PROFILE_ALL").is_some();
+    let tm_all = std::time::Instant::now();
+    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
+    let (mut cached_eq_hi, mut s_vecs) =
+        compute_mosaic_p1a_s_vecs(&committed, &unique_hi_pts, &hi_groups, &claim_cids);
 
     let mut e_vecs: Vec<Vec<Gf128>> = claims
         .iter()
@@ -2933,126 +3197,215 @@ pub fn open_mosaic_zk_with_ctx(
 
     let claim_lo_scales: Vec<Gf128> = e_vecs.into_iter().map(|v| v[0]).collect();
     drop(s_vecs);
+    let tm_p1a = tm_all.elapsed().as_secs_f64() * 1e3;
 
     let eq_r_g_lo = eq_table(&r_g[..7]);
     let lut_g_lo = ByteBitLut::from_weights(&eq_r_g_lo);
     let quarter_words = packed_len / 4;
-    let claim_cids: Vec<usize> = claims.iter().map(|c| c.comp_id).collect();
     let use_quarter_fusion = packed_len > MOSAIC_QUARTER_FUSION_LEN;
 
-    let (v_g, w_at_rg, mut p_work_buf, mut w_work_buf) = if !use_quarter_fusion {
-        let (mut g_full, mut w_full, c0_7, c2_7) = mosaic_p1b_build_full_and_round7(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            &unique_hi_pts,
-            &hi_groups,
-            &cached_eq_hi,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        cached_eq_hi.clear();
-        drop(cached_eq_hi);
+    #[cfg(feature = "cuda")]
+    let gpu_p1b_ctx = committed
+        .ligerito
+        .gpu_commit
+        .as_deref()
+        .filter(|g| g.has_resident_poly() && packed_len >= 65_536)
+        .and_then(|gpu| {
+            let hi_tasks = build_mosaic_p1b_hi_tasks(
+                layout,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            let init_state = (
+                transcript.clone(),
+                batch_masker.clone(),
+                Vec::with_capacity(packed_log_len),
+                Vec::with_capacity(packed_log_len),
+            );
+            crate::gpu::mosaic_p1b_resident_cuda(
+                gpu,
+                &eq_r_g_lo,
+                &hi_tasks,
+                init_state,
+                |(t_loc, m_loc, rv, cv), rel_idx, c0, c2| {
+                    let plain_rp = RoundPoly {
+                        coeffs: vec![c0, c2],
+                    };
+                    let (sent_rp, r) = m_loc.mask_and_absorb_round(7 + rel_idx, &plain_rp, t_loc);
+                    rv.push(sent_rp);
+                    cv.push(r);
+                    r
+                },
+            )
+        });
+    #[cfg(not(feature = "cuda"))]
+    let gpu_p1b_ctx: Option<(
+        (Transcript, ZkRoundMasker, Vec<RoundPoly>, Vec<Gf128>),
+        Vec<Gf128>,
+        Vec<Gf128>,
+        usize,
+    )> = None;
 
-        let plain_rp7 = RoundPoly {
-            coeffs: vec![c0_7, c2_7],
+    let (v_g, w_at_rg, mut p_work_buf, mut w_work_buf) =
+        if let Some(((t_after, m_after, rv, cv), mut g_rem, mut w_rem, done)) = gpu_p1b_ctx {
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
+            *transcript = t_after;
+            batch_masker = m_after;
+            batch_rounds.extend(rv);
+            r_g.extend(cv);
+            if done < packed_log_len {
+                prove_product2_with_masker(
+                    &mut g_rem,
+                    &mut w_rem,
+                    7 + done,
+                    total_log_bits,
+                    &mut batch_masker,
+                    &mut batch_rounds,
+                    &mut r_g,
+                    transcript,
+                );
+            }
+            (g_rem[0], w_rem[0], g_rem, w_rem)
+        } else if !use_quarter_fusion {
+            let (mut g_full, mut w_full, c0_7, c2_7) = mosaic_p1b_build_full_and_round7(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                &unique_hi_pts,
+                &hi_groups,
+                &cached_eq_hi,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
+
+            let plain_rp7 = RoundPoly {
+                coeffs: vec![c0_7, c2_7],
+            };
+            let (sent_rp7, r7) = batch_masker.mask_and_absorb_round(7, &plain_rp7, transcript);
+            batch_rounds.push(sent_rp7);
+            r_g.push(r7);
+            fold_lsb_many_in_place(&mut [&mut g_full, &mut w_full], r7);
+
+            prove_product2_with_masker(
+                &mut g_full,
+                &mut w_full,
+                8,
+                total_log_bits,
+                &mut batch_masker,
+                &mut batch_rounds,
+                &mut r_g,
+                transcript,
+            );
+            (g_full[0], w_full[0], g_full, w_full)
+        } else {
+            let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                &unique_hi_pts,
+                &hi_groups,
+                &cached_eq_hi,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            cached_eq_hi.clear();
+            drop(cached_eq_hi);
+            let plain_rp7 = RoundPoly {
+                coeffs: vec![c0_7, c2_7],
+            };
+            let (sent_rp7, r7) = batch_masker.mask_and_absorb_round(7, &plain_rp7, transcript);
+            batch_rounds.push(sent_rp7);
+            r_g.push(r7);
+
+            let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                r7,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            let plain_rp8 = RoundPoly {
+                coeffs: vec![c0_8, c2_8],
+            };
+            let (sent_rp8, r8) = batch_masker.mask_and_absorb_round(8, &plain_rp8, transcript);
+            batch_rounds.push(sent_rp8);
+            r_g.push(r8);
+
+            let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
+                layout,
+                &committed.packed,
+                &lut_g_lo,
+                r7,
+                r8,
+                &unique_hi_pts,
+                &hi_groups,
+                &claim_cids,
+                &claim_lo_scales,
+            );
+            prove_product2_with_masker(
+                &mut g_quarter,
+                &mut w_quarter,
+                9,
+                total_log_bits,
+                &mut batch_masker,
+                &mut batch_rounds,
+                &mut r_g,
+                transcript,
+            );
+            (g_quarter[0], w_quarter[0], g_quarter, w_quarter)
         };
-        let (sent_rp7, r7) = batch_masker.mask_and_absorb_round(7, &plain_rp7, transcript);
-        batch_rounds.push(sent_rp7);
-        r_g.push(r7);
-        fold_lsb_many_in_place(&mut [&mut g_full, &mut w_full], r7);
-
-        prove_product2_with_masker(
-            &mut g_full,
-            &mut w_full,
-            8,
-            total_log_bits,
-            &mut batch_masker,
-            &mut batch_rounds,
-            &mut r_g,
-            transcript,
-        );
-        (g_full[0], w_full[0], g_full, w_full)
-    } else {
-        let (c0_7, c2_7) = mosaic_p1b_round7_c0_c2(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            &unique_hi_pts,
-            &hi_groups,
-            &cached_eq_hi,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        cached_eq_hi.clear();
-        drop(cached_eq_hi);
-        let plain_rp7 = RoundPoly {
-            coeffs: vec![c0_7, c2_7],
-        };
-        let (sent_rp7, r7) = batch_masker.mask_and_absorb_round(7, &plain_rp7, transcript);
-        batch_rounds.push(sent_rp7);
-        r_g.push(r7);
-
-        let (c0_8, c2_8) = mosaic_p1b_round8_c0_c2(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            r7,
-            &unique_hi_pts,
-            &hi_groups,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        let plain_rp8 = RoundPoly {
-            coeffs: vec![c0_8, c2_8],
-        };
-        let (sent_rp8, r8) = batch_masker.mask_and_absorb_round(8, &plain_rp8, transcript);
-        batch_rounds.push(sent_rp8);
-        r_g.push(r8);
-
-        let (mut g_quarter, mut w_quarter) = mosaic_p1b_build_quarter(
-            layout,
-            &committed.packed,
-            &lut_g_lo,
-            r7,
-            r8,
-            &unique_hi_pts,
-            &hi_groups,
-            &claim_cids,
-            &claim_lo_scales,
-        );
-        prove_product2_with_masker(
-            &mut g_quarter,
-            &mut w_quarter,
-            9,
-            total_log_bits,
-            &mut batch_masker,
-            &mut batch_rounds,
-            &mut r_g,
-            transcript,
-        );
-        (g_quarter[0], w_quarter[0], g_quarter, w_quarter)
-    };
 
     let batch_final_zv = zk.finish_sumcheck(batch_masker, &r_g, v_g * w_at_rg);
     zk.assert_eq(&batch_final_zv.lin, &ZkLinear::public(v_g * w_at_rg));
     transcript.absorb_gf128(b"mosaic-vg", v_g);
+    let tm_p1b = tm_all.elapsed().as_secs_f64() * 1e3;
 
     // Phase 2: Ring Switching (quarter-size `F_2`-linear composite `ByteBitLut`)
     let r_g_hi = &r_g[7..];
     let mut rs_rounds = Vec::with_capacity(packed_log_len);
     let mut r_star = Vec::with_capacity(packed_log_len);
     let (rs_partials, v_star, a_star, rs_masker) = {
-        w_work_buf.clear();
-        if w_work_buf.capacity() < quarter_words {
-            w_work_buf.reserve_exact(quarter_words);
-        }
-        let mut eq_q = w_work_buf;
-        eq_table_into(&mut eq_q, &r_g_hi[2..]);
         let f_vec = eq_table(&r_g_hi[..2]);
         let f: [Gf128; 4] = [f_vec[0], f_vec[1], f_vec[2], f_vec[3]];
 
-        let rs_partials = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+        #[cfg(feature = "cuda")]
+        let gpu_rs_opt = committed
+            .ligerito
+            .gpu_commit
+            .as_deref()
+            .filter(|g| g.has_resident_poly() && packed_len >= 65_536);
+
+        let mut eq_q_opt: Option<Vec<Gf128>> = None;
+        let rs_partials = {
+            #[cfg(feature = "cuda")]
+            let gp = gpu_rs_opt.and_then(|gpu| {
+                crate::gpu::mosaic_p1a_bit_sums_resident_cuda(gpu, r_g_hi, &[0])
+                    .map(|mut v| v.pop().unwrap().to_vec())
+            });
+            #[cfg(not(feature = "cuda"))]
+            let gp: Option<Vec<Gf128>> = None;
+            if let Some(p) = gp {
+                p
+            } else {
+                w_work_buf.clear();
+                if w_work_buf.capacity() < quarter_words {
+                    w_work_buf.reserve_exact(quarter_words);
+                }
+                let mut eq_q = std::mem::take(&mut w_work_buf);
+                eq_table_into(&mut eq_q, &r_g_hi[2..]);
+                let p = accumulate_128_bit_sums_quad(&committed.packed, &eq_q, f).to_vec();
+                eq_q_opt = Some(eq_q);
+                p
+            }
+        };
         transcript.absorb_gf128_slice(b"rs-partials", &rs_partials);
         let r_pp = transcript.challenge_vec(7);
 
@@ -3078,58 +3431,131 @@ pub fn open_mosaic_zk_with_ctx(
             &ZkLinear::public(rs_target),
             transcript,
         );
-        let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
-        let plain_rs0 = RoundPoly {
-            coeffs: vec![rs_c0_0, rs_c2_0],
-        };
-        let (sent_rs0, rs_r0) = rs_masker.mask_and_absorb_round(0, &plain_rs0, transcript);
-        rs_rounds.push(sent_rs0);
-        r_star.push(rs_r0);
 
-        let (rs_c0_1, rs_c2_1) = mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
-        let plain_rs1 = RoundPoly {
-            coeffs: vec![rs_c0_1, rs_c2_1],
-        };
-        let (sent_rs1, rs_r1) = rs_masker.mask_and_absorb_round(1, &plain_rs1, transcript);
-        rs_rounds.push(sent_rs1);
-        r_star.push(rs_r1);
+        #[cfg(feature = "cuda")]
+        let gpu_rs_sc = gpu_rs_opt.and_then(|gpu| {
+            let w_4x128 = [
+                rs_lane_basis_weights(&lut_l, f[0]),
+                rs_lane_basis_weights(&lut_l, f[2]),
+                rs_lane_basis_weights(&lut_l, f[0] + f[1]),
+                rs_lane_basis_weights(&lut_l, f[2] + f[3]),
+            ];
+            let init_state = (
+                transcript.clone(),
+                rs_masker.clone(),
+                Vec::with_capacity(packed_log_len),
+                Vec::with_capacity(packed_log_len),
+            );
+            crate::gpu::mosaic_rs_resident_cuda(
+                gpu,
+                r_g_hi,
+                &w_4x128,
+                init_state,
+                |(t_loc, m_loc, rv, cv), rel_idx, c0, c2| {
+                    let plain_rp = RoundPoly {
+                        coeffs: vec![c0, c2],
+                    };
+                    let (sent_rp, r) = m_loc.mask_and_absorb_round(rel_idx, &plain_rp, t_loc);
+                    rv.push(sent_rp);
+                    cv.push(r);
+                    r
+                },
+            )
+        });
+        #[cfg(not(feature = "cuda"))]
+        let gpu_rs_sc: Option<(
+            (Transcript, ZkRoundMasker, Vec<RoundPoly>, Vec<Gf128>),
+            Vec<Gf128>,
+            Vec<Gf128>,
+            usize,
+        )> = None;
 
-        p_work_buf.clear();
-        if p_work_buf.capacity() < quarter_words {
-            p_work_buf.reserve_exact(quarter_words);
+        if let Some(((t_after, m_after, rv, cv), mut p_rem, mut a_rem, done)) = gpu_rs_sc {
+            *transcript = t_after;
+            rs_masker = m_after;
+            rs_rounds = rv;
+            r_star = cv;
+            drop(p_work_buf);
+            drop(w_work_buf);
+            drop(eq_q_opt);
+            if done < packed_log_len {
+                prove_product2_with_masker(
+                    &mut p_rem,
+                    &mut a_rem,
+                    done,
+                    packed_log_len,
+                    &mut rs_masker,
+                    &mut rs_rounds,
+                    &mut r_star,
+                    transcript,
+                );
+            }
+            (rs_partials, p_rem[0], a_rem[0], rs_masker)
+        } else {
+            let mut eq_q = eq_q_opt.unwrap_or_else(|| {
+                w_work_buf.clear();
+                if w_work_buf.capacity() < quarter_words {
+                    w_work_buf.reserve_exact(quarter_words);
+                }
+                let mut eq_q = w_work_buf;
+                eq_table_into(&mut eq_q, &r_g_hi[2..]);
+                eq_q
+            });
+            let (rs_c0_0, rs_c2_0) = mosaic_rs_round0_quad(&committed.packed, &eq_q, f, &lut_l);
+            let plain_rs0 = RoundPoly {
+                coeffs: vec![rs_c0_0, rs_c2_0],
+            };
+            let (sent_rs0, rs_r0) = rs_masker.mask_and_absorb_round(0, &plain_rs0, transcript);
+            rs_rounds.push(sent_rs0);
+            r_star.push(rs_r0);
+
+            let (rs_c0_1, rs_c2_1) =
+                mosaic_rs_round1_quad(&committed.packed, &eq_q, f, &lut_l, rs_r0);
+            let plain_rs1 = RoundPoly {
+                coeffs: vec![rs_c0_1, rs_c2_1],
+            };
+            let (sent_rs1, rs_r1) = rs_masker.mask_and_absorb_round(1, &plain_rs1, transcript);
+            rs_rounds.push(sent_rs1);
+            r_star.push(rs_r1);
+
+            p_work_buf.clear();
+            if p_work_buf.capacity() < quarter_words {
+                p_work_buf.reserve_exact(quarter_words);
+            }
+            unsafe {
+                p_work_buf.set_len(quarter_words);
+            }
+            mosaic_rs_fold_quad(
+                &committed.packed,
+                &mut eq_q,
+                &mut p_work_buf,
+                f,
+                &lut_l,
+                rs_r0,
+                rs_r1,
+            );
+            prove_product2_with_masker(
+                &mut p_work_buf,
+                &mut eq_q,
+                2,
+                packed_log_len,
+                &mut rs_masker,
+                &mut rs_rounds,
+                &mut r_star,
+                transcript,
+            );
+            let v_star = p_work_buf[0];
+            let a_star = eq_q[0];
+            drop(p_work_buf);
+            drop(eq_q);
+            (rs_partials, v_star, a_star, rs_masker)
         }
-        unsafe {
-            p_work_buf.set_len(quarter_words);
-        }
-        mosaic_rs_fold_quad(
-            &committed.packed,
-            &mut eq_q,
-            &mut p_work_buf,
-            f,
-            &lut_l,
-            rs_r0,
-            rs_r1,
-        );
-        prove_product2_with_masker(
-            &mut p_work_buf,
-            &mut eq_q,
-            2,
-            packed_log_len,
-            &mut rs_masker,
-            &mut rs_rounds,
-            &mut r_star,
-            transcript,
-        );
-        let v_star = p_work_buf[0];
-        let a_star = eq_q[0];
-        drop(p_work_buf);
-        drop(eq_q);
-        (rs_partials, v_star, a_star, rs_masker)
     };
 
     let rs_final_zv = zk.finish_sumcheck(rs_masker, &r_star, v_star * a_star);
     zk.assert_eq(&rs_final_zv.lin, &ZkLinear::public(v_star * a_star));
     transcript.absorb_gf128(b"rs-vstar", v_star);
+    let tm_rs = tm_all.elapsed().as_secs_f64() * 1e3;
 
     let ligerito_proof = open_multilinear_zk_with_ctx(
         committed.ligerito,
@@ -3140,6 +3566,17 @@ pub fn open_mosaic_zk_with_ctx(
         rng,
         transcript,
     )?;
+    if prof {
+        let tm_end = tm_all.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "    [mosaic_open_zk {} claims log={}] p1a={tm_p1a:.1}ms p1b={:.1}ms rs={:.1}ms ligerito={:.1}ms total={tm_end:.1}ms",
+            claims.len(),
+            packed_log_len,
+            tm_p1b - tm_p1a,
+            tm_rs - tm_p1b,
+            tm_end - tm_rs,
+        );
+    }
 
     Ok(MosaicZkSharedProof {
         batch_sumcheck: SumcheckProof {

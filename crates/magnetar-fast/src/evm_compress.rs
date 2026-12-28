@@ -125,8 +125,8 @@ impl QuarticRoundGf256 {
     /// Interpolate `(c0, c2, c3, c4)` from evaluations at `{0, 1, Y, Y + 1, X}` (`X = Gf128(2)`).
     pub fn from_5_evals(p0: Gf256, p1: Gf256, py: Gf256, py1: Gf256, px: Gf256) -> Self {
         let s = p0 + p1; // c1 + c2 + c3 + c4
-        // For any `t`: `q(t) := (p(t) + p(0)) / t + s = (t + 1)*c2 + (t^2 + 1)*c3 + (t^3 + 1)*c4`!
-        // Better yet: solve the tiny fixed 3x3 Vandermonde system over `{Y, Y+1, X}` using precomputed inverse!
+                         // For any `t`: `q(t) := (p(t) + p(0)) / t + s = (t + 1)*c2 + (t^2 + 1)*c3 + (t^3 + 1)*c4`!
+                         // Better yet: solve the tiny fixed 3x3 Vandermonde system over `{Y, Y+1, X}` using precomputed inverse!
         let inv = quartic_interp_inv();
         let rhs0 = (py + p0) * inv.inv_t[0] + s;
         let rhs1 = (py1 + p0) * inv.inv_t[1] + s;
@@ -153,11 +153,7 @@ struct QuarticInterpPrecomp {
 fn quartic_interp_inv() -> &'static QuarticInterpPrecomp {
     static CACHE: OnceLock<QuarticInterpPrecomp> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let pts = [
-            Gf256::Y,
-            Gf256::ONE + Gf256::Y,
-            Gf256::from_gf128(Gf128(2)),
-        ];
+        let pts = [Gf256::Y, Gf256::ONE + Gf256::Y, Gf256::from_gf128(Gf128(2))];
         let inv_t = [
             pts[0].inv().unwrap(),
             pts[1].inv().unwrap(),
@@ -424,7 +420,14 @@ impl CircuitBuilder {
         if val == Gf128::ONE {
             return self.one_wire;
         }
-        self.alg_gate(Gf128::ZERO, val, Gf128::ZERO, self.one_wire, self.zero_wire, self.zero_wire)
+        self.alg_gate(
+            Gf128::ZERO,
+            val,
+            Gf128::ZERO,
+            self.one_wire,
+            self.zero_wire,
+            self.zero_wire,
+        )
     }
 
     fn const_u32(&mut self, val: u32) -> WireId {
@@ -523,14 +526,7 @@ impl CircuitBuilder {
 
     /// SHA-256 `Ch(e, f, g) = g ^ (e & (f ^ g))` (`1` algebraic XOR row + `1` `BitChMaj` row!).
     fn sha256_ch(&mut self, e: WireId, f: WireId, g: WireId) -> WireId {
-        let f_xor_g = self.alg_gate(
-            Gf128::ZERO,
-            Gf128::ONE,
-            Gf128::ONE,
-            f,
-            g,
-            self.zero_wire,
-        );
+        let f_xor_g = self.alg_gate(Gf128::ZERO, Gf128::ONE, Gf128::ONE, f, g, self.zero_wire);
         self.bit_ch_maj(false, e, f_xor_g, g)
     }
 
@@ -563,7 +559,13 @@ impl CircuitBuilder {
         self.alg_gate(Gf128::ZERO, Gf128::ONE, Gf128::ONE, x, y, c_in)
     }
 
-    fn extract_and_shift(&mut self, src: WireId, lo_bit: u32, width: u32, shift_left: u32) -> (WireId, WireId) {
+    fn extract_and_shift(
+        &mut self,
+        src: WireId,
+        lo_bit: u32,
+        width: u32,
+        shift_left: u32,
+    ) -> (WireId, WireId) {
         let row = self.ops.len();
         let z = self.zero_wire;
         let s = self.new_wire(0, row);
@@ -686,11 +688,8 @@ impl CircuitBuilder {
 
         for i in 0..64 {
             // Sigma1(e) = ROTR(6) ^ ROTR(11) ^ ROTR(25) -> splits [6, 11, 25]
-            let big_s1 = self.sha256_linear_rot_xor(
-                e,
-                [6, 11, 25],
-                [(6, false), (11, false), (25, false)],
-            );
+            let big_s1 =
+                self.sha256_linear_rot_xor(e, [6, 11, 25], [(6, false), (11, false), (25, false)]);
             let ch = self.sha256_ch(e, f, g);
             let kw = self.add32_mod(k_wires[i], w[i]);
             let h_s1 = self.add32_mod(h, big_s1);
@@ -698,11 +697,8 @@ impl CircuitBuilder {
             let t1 = self.add32_mod(t1_a, kw);
 
             // Sigma0(a) = ROTR(2) ^ ROTR(13) ^ ROTR(22) -> splits [2, 13, 22]
-            let big_s0 = self.sha256_linear_rot_xor(
-                a,
-                [2, 13, 22],
-                [(2, false), (13, false), (22, false)],
-            );
+            let big_s0 =
+                self.sha256_linear_rot_xor(a, [2, 13, 22], [(2, false), (13, false), (22, false)]);
             let maj = self.sha256_maj(a, b, c);
             let t2 = self.add32_mod(big_s0, maj);
 
@@ -869,8 +865,10 @@ fn build_universal_evm_circuit() -> PrecompiledEvmCircuit {
     let stmt_state = b.sha256_compress(mid_state, blk1, &k_wires);
 
     // Bind `stmt_state[0..4]` == `pub_in_0` and `stmt_state[4..8]` == `pub_in_1`!
-    let calc_pub0 = b.pack_4_be_u32_to_gf128([stmt_state[0], stmt_state[1], stmt_state[2], stmt_state[3]]);
-    let calc_pub1 = b.pack_4_be_u32_to_gf128([stmt_state[4], stmt_state[5], stmt_state[6], stmt_state[7]]);
+    let calc_pub0 =
+        b.pack_4_be_u32_to_gf128([stmt_state[0], stmt_state[1], stmt_state[2], stmt_state[3]]);
+    let calc_pub1 =
+        b.pack_4_be_u32_to_gf128([stmt_state[4], stmt_state[5], stmt_state[6], stmt_state[7]]);
     b.assert_eq(calc_pub0, b.pub_in_0_wire);
     b.assert_eq(calc_pub1, b.pub_in_1_wire);
 
@@ -899,12 +897,8 @@ fn build_universal_evm_circuit() -> PrecompiledEvmCircuit {
     inner_blk[14] = b.zero_wire;
     inner_blk[15] = b.const_u32(52 * 8);
     let inner_hash = b.sha256_compress(iv, inner_blk, &k_wires);
-    let inner_seed_hi = b.pack_4_be_u32_to_gf128([
-        inner_hash[0],
-        inner_hash[1],
-        inner_hash[2],
-        inner_hash[3],
-    ]);
+    let inner_seed_hi =
+        b.pack_4_be_u32_to_gf128([inner_hash[0], inner_hash[1], inner_hash[2], inner_hash[3]]);
     let (inner_seed_hi_row, expected_seed_hi) = b.alloc_free_gf128();
     b.assert_eq(inner_seed_hi, expected_seed_hi);
 
@@ -919,7 +913,15 @@ fn build_universal_evm_circuit() -> PrecompiledEvmCircuit {
         mw[i] = w;
     }
     // `mw = [v_g, w_at_rg, mask_eval, batch_final, v_star, a_at_rstar, rs_final]`
-    b.assert_alg_gate_eq(Gf128::ONE, Gf128::ZERO, Gf128::ZERO, mw[0], mw[1], mw[2], mw[3]);
+    b.assert_alg_gate_eq(
+        Gf128::ONE,
+        Gf128::ZERO,
+        Gf128::ZERO,
+        mw[0],
+        mw[1],
+        mw[2],
+        mw[3],
+    );
     b.assert_alg_gate_eq(
         Gf128::ONE,
         Gf128::ZERO,
@@ -1038,14 +1040,26 @@ impl PrecompiledEvmCircuit {
             }
         };
         set_be_u32s(&mut free_row_vals, &self.rom_u32_rows, &inputs.rom_digest);
-        set_be_u32s(&mut free_row_vals, &self.ram_u32_rows, &inputs.initial_ram_digest);
+        set_be_u32s(
+            &mut free_row_vals,
+            &self.ram_u32_rows,
+            &inputs.initial_ram_digest,
+        );
         set_be_u32s(
             &mut free_row_vals,
             &self.pub_out_u32_rows,
             &inputs.public_outputs_digest,
         );
-        set_be_u32s(&mut free_row_vals, &self.cm_u32_rows, &inputs.inner_cm_root[0..28]);
-        set_be_u32s(&mut free_row_vals, &self.mask_u32_rows, &inputs.inner_mask_root[0..24]);
+        set_be_u32s(
+            &mut free_row_vals,
+            &self.cm_u32_rows,
+            &inputs.inner_cm_root[0..28],
+        );
+        set_be_u32s(
+            &mut free_row_vals,
+            &self.mask_u32_rows,
+            &inputs.inner_mask_root[0..24],
+        );
         free_row_vals[self.inner_seed_hi_row] = Some(inner_seed_hi);
         for i in 0..7 {
             free_row_vals[self.mosaic_gf128_rows[i]] = Some(inputs.inner_mosaic_tuple[i]);
@@ -1394,7 +1408,9 @@ fn verify_dual_gkr_gf256(
     transcript: &mut KeccakTranscript,
 ) -> Result<(Vec<Gf256>, Gf256, Gf256), EvmCompressError> {
     if log_len < 2 || proof.layers.len() != log_len - 1 {
-        return Err(EvmCompressError::InvalidFormat("invalid Dual-GKR layer count"));
+        return Err(EvmCompressError::InvalidFormat(
+            "invalid Dual-GKR layer count",
+        ));
     }
     if proof.root_prod.is_zero() {
         return Err(EvmCompressError::Verify("Dual-GKR root product is zero"));
@@ -1402,7 +1418,9 @@ fn verify_dual_gkr_gf256(
     if proof.l1_num_0 * proof.l1_num_1 != proof.root_prod
         || proof.l1_den_0 * proof.l1_den_1 != proof.root_prod
     {
-        return Err(EvmCompressError::Verify("Dual-GKR layer-1 product mismatch"));
+        return Err(EvmCompressError::Verify(
+            "Dual-GKR layer-1 product mismatch",
+        ));
     }
 
     transcript.absorb_gf256(proof.root_prod);
@@ -1419,7 +1437,9 @@ fn verify_dual_gkr_gf256(
     for (idx, layer) in proof.layers.iter().enumerate() {
         let k = idx + 1;
         if layer.rounds.len() != k {
-            return Err(EvmCompressError::InvalidFormat("Dual-GKR round count mismatch"));
+            return Err(EvmCompressError::InvalidFormat(
+                "Dual-GKR round count mismatch",
+            ));
         }
         let rho = transcript.challenge_gf256();
         let mut claim = v_num + rho * v_den;
@@ -1436,7 +1456,9 @@ fn verify_dual_gkr_gf256(
         let expected =
             eq_val * (layer.u_num_0 * layer.u_num_1 + rho * (layer.u_den_0 * layer.u_den_1));
         if claim != expected {
-            return Err(EvmCompressError::Verify("Dual-GKR layer terminal check failed"));
+            return Err(EvmCompressError::Verify(
+                "Dual-GKR layer terminal check failed",
+            ));
         }
 
         transcript.absorb_gf256(layer.u_num_0);
@@ -1487,11 +1509,7 @@ pub fn compute_ring_switch_32_target(rs_partials: &[Gf256; 32], gamma: Gf256) ->
 
 /// Evaluate `A_gamma~(r_star) = sum_{k=0}^{127} gamma^k * eq(r_star, r_hi^(2^k))` in `O(128 * len)` ops
 /// with **zero lookup tables**!
-pub fn eval_ring_switch_frob128_indicator(
-    gamma: Gf256,
-    r_hi: &[Gf256],
-    r_star: &[Gf256],
-) -> Gf256 {
+pub fn eval_ring_switch_frob128_indicator(gamma: Gf256, r_hi: &[Gf256], r_star: &[Gf256]) -> Gf256 {
     debug_assert_eq!(r_hi.len(), r_star.len());
     let mut r_hi_frob = r_hi.to_vec();
     let mut acc = Gf256::ZERO;
@@ -1554,8 +1572,11 @@ pub fn prove_evm_from_witness_inputs(
     );
     let (pub_in_0, pub_in_1) = statement_hash_to_gf128_pair(&stmt_hash);
 
+    let prof = std::env::var_os("MAGNETAR_PROFILE_ALL").is_some();
+    let te0 = std::time::Instant::now();
     let w_evals = circuit.synthesize_witness(inputs);
     let wit_poly = BaseFoldCommittedPoly::commit(w_evals);
+    let te_commit = te0.elapsed().as_secs_f64() * 1e3;
     let wit_root = wit_poly.root();
     let vk_root = circuit.vk_root();
 
@@ -1662,7 +1683,15 @@ pub fn prove_evm_from_witness_inputs(
             )
             .reduce(
                 || [Gf256::ZERO; 5],
-                |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]],
+                |a, b| {
+                    [
+                        a[0] + b[0],
+                        a[1] + b[1],
+                        a[2] + b[2],
+                        a[3] + b[3],
+                        a[4] + b[4],
+                    ]
+                },
             );
 
         assert_eq!(
@@ -1733,10 +1762,9 @@ pub fn prove_evm_from_witness_inputs(
         }
     }
 
-    let eval_bit_pt =
-        |eq: Gf256, qm: Gf256, b0: Gf256, b1: Gf256, b2: Gf256, b3: Gf256| -> Gf256 {
-            eq * (b3 + b0 * b1 + qm * b2 * (b0 + b1) + (Gf256::ONE + qm) * b2)
-        };
+    let eval_bit_pt = |eq: Gf256, qm: Gf256, b0: Gf256, b1: Gf256, b2: Gf256, b3: Gf256| -> Gf256 {
+        eq * (b3 + b0 * b1 + qm * b2 * (b0 + b1) + (Gf256::ONE + qm) * b2)
+    };
 
     let mut bit_claim = Gf256::ZERO;
     let mut bit_rounds = Vec::with_capacity(bit_vars);
@@ -1765,7 +1793,15 @@ pub fn prove_evm_from_witness_inputs(
             )
             .reduce(
                 || [Gf256::ZERO; 5],
-                |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]],
+                |a, b| {
+                    [
+                        a[0] + b[0],
+                        a[1] + b[1],
+                        a[2] + b[2],
+                        a[3] + b[3],
+                        a[4] + b[4],
+                    ]
+                },
             );
 
         assert_eq!(
@@ -1914,9 +1950,15 @@ pub fn prove_evm_from_witness_inputs(
     pt_perm_17.push(Gf256::ZERO);
     let perm_sigma_eval = mle_eval_gf128_at_gf256(vk_tbl, &pt_perm_17);
     let perm_w_eval = mle_eval_gf128_at_gf256(w_tbl, &pt_perm_17);
-    let id_eval = eval_canonical_wire_id_mle(&r_perm[..EVM_CIRCUIT_LOG_ROWS], &r_perm[EVM_CIRCUIT_LOG_ROWS..]);
+    let id_eval = eval_canonical_wire_id_mle(
+        &r_perm[..EVM_CIRCUIT_LOG_ROWS],
+        &r_perm[EVM_CIRCUIT_LOG_ROWS..],
+    );
     debug_assert_eq!(v_num_leaf, id_eval + beta_perm * perm_w_eval + gamma_perm);
-    debug_assert_eq!(v_den_leaf, perm_sigma_eval + beta_perm * perm_w_eval + gamma_perm);
+    debug_assert_eq!(
+        v_den_leaf,
+        perm_sigma_eval + beta_perm * perm_w_eval + gamma_perm
+    );
 
     transcript.absorb_gf256(perm_sigma_eval);
     transcript.absorb_gf256(perm_w_eval);
@@ -2047,6 +2089,7 @@ pub fn prove_evm_from_witness_inputs(
     // ------------------------------------------------------------------------
     // Step 6: Single Correlated-Coset `DualBaseFoldProof` Opening `(P_vk, W)` at `r_open`
     // ------------------------------------------------------------------------
+    let te_pre_bf = te0.elapsed().as_secs_f64() * 1e3;
     let basefold = prove_dual_basefold(
         &circuit.vk_poly,
         &wit_poly,
@@ -2057,6 +2100,14 @@ pub fn prove_evm_from_witness_inputs(
         pow_bits,
         &mut transcript,
     );
+    if prof {
+        let te_end = te0.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "    [evm_compress] wit_commit={te_commit:.1}ms sumchecks+gkr={:.1}ms basefold={:.1}ms total={te_end:.1}ms",
+            te_pre_bf - te_commit,
+            te_end - te_pre_bf,
+        );
+    }
 
     MagnetarEvmProof {
         wit_root,
@@ -2118,10 +2169,13 @@ pub fn verify_evm_proof(
         || proof.rs_rounds.len() != EVM_CIRCUIT_LOG_ROWS + 2
         || proof.batch_rounds.len() != EVM_CIRCUIT_LOG_VARS
     {
-        return Err(EvmCompressError::InvalidFormat("sumcheck round length mismatch"));
+        return Err(EvmCompressError::InvalidFormat(
+            "sumcheck round length mismatch",
+        ));
     }
 
-    let stmt_hash = compute_evm_statement_hash(rom_digest, initial_ram_digest, public_outputs_digest);
+    let stmt_hash =
+        compute_evm_statement_hash(rom_digest, initial_ram_digest, public_outputs_digest);
     let (pub_in_0, pub_in_1) = statement_hash_to_gf128_pair(&stmt_hash);
 
     let mut transcript = KeccakTranscript::new(EVM_PQ_DOMAIN_TAG);
@@ -2170,7 +2224,9 @@ pub fn verify_evm_proof(
     let eq0 = qm * w0 * w1 + (Gf256::ONE + qb) * (ql * w0 + w2 + w3) + qr * w1 + pub_eval;
     let br = qb * ((w0 + b0) + eta * (w1 + b1) + eta2 * (w2 + b2) + eta3 * (w3 + b3));
     if alg_claim != eq_alg_eval * (eq0 + eta4 * br) {
-        return Err(EvmCompressError::Verify("Constraint A terminal evaluation mismatch"));
+        return Err(EvmCompressError::Verify(
+            "Constraint A terminal evaluation mismatch",
+        ));
     }
     transcript.absorb_gf256_slice(&proof.alg_vk_evals);
     transcript.absorb_gf256_slice(&proof.alg_wit_evals);
@@ -2197,7 +2253,9 @@ pub fn verify_evm_proof(
     let expected_bit =
         eq_bit_eval * (bb3 + bb0 * bb1 + qmaj * bb2 * (bb0 + bb1) + (Gf256::ONE + qmaj) * bb2);
     if bit_claim != expected_bit {
-        return Err(EvmCompressError::Verify("Constraint B terminal evaluation mismatch"));
+        return Err(EvmCompressError::Verify(
+            "Constraint B terminal evaluation mismatch",
+        ));
     }
     transcript.absorb_gf256(proof.bit_q_maj_eval);
     transcript.absorb_gf256_slice(&proof.bit_b_evals);
@@ -2216,7 +2274,9 @@ pub fn verify_evm_proof(
         .zip(eq_ru.iter())
         .fold(Gf256::ZERO, |a, (&s, &e)| a + s * e);
     if recomposed_vb != v_b_combined {
-        return Err(EvmCompressError::Verify("Ring-Switching partial sum != v_B"));
+        return Err(EvmCompressError::Verify(
+            "Ring-Switching partial sum != v_B",
+        ));
     }
     transcript.absorb_gf256_slice(&proof.rs_partials);
     let gamma_rs = transcript.challenge_gf256();
@@ -2245,10 +2305,14 @@ pub fn verify_evm_proof(
     let gamma_perm = transcript.challenge_gf256();
     let (r_perm, v_num_leaf, v_den_leaf) =
         verify_dual_gkr_gf256(EVM_CIRCUIT_LOG_ROWS + 2, &proof.perm_gkr, &mut transcript)?;
-    let id_eval =
-        eval_canonical_wire_id_mle(&r_perm[..EVM_CIRCUIT_LOG_ROWS], &r_perm[EVM_CIRCUIT_LOG_ROWS..]);
+    let id_eval = eval_canonical_wire_id_mle(
+        &r_perm[..EVM_CIRCUIT_LOG_ROWS],
+        &r_perm[EVM_CIRCUIT_LOG_ROWS..],
+    );
     if v_num_leaf != id_eval + beta_perm * proof.perm_w_eval + gamma_perm {
-        return Err(EvmCompressError::Verify("Dual-GKR numerator leaf evaluation mismatch"));
+        return Err(EvmCompressError::Verify(
+            "Dual-GKR numerator leaf evaluation mismatch",
+        ));
     }
     if v_den_leaf != proof.perm_sigma_eval + beta_perm * proof.perm_w_eval + gamma_perm {
         return Err(EvmCompressError::Verify(
@@ -2433,7 +2497,9 @@ impl MagnetarEvmProof {
         let mut cur = 0usize;
         let take32 = |c: &mut usize| -> Result<[u8; 32], EvmCompressError> {
             if *c + 32 > bytes.len() {
-                return Err(EvmCompressError::InvalidFormat("unexpected EOF in EVM proof"));
+                return Err(EvmCompressError::InvalidFormat(
+                    "unexpected EOF in EVM proof",
+                ));
             }
             let w: [u8; 32] = bytes[*c..*c + 32].try_into().unwrap();
             *c += 32;
@@ -2445,7 +2511,9 @@ impl MagnetarEvmProof {
 
         let ver = take32(&mut cur)?;
         if ver != u64_to_evm_word(2) {
-            return Err(EvmCompressError::InvalidFormat("unsupported EVM proof version"));
+            return Err(EvmCompressError::InvalidFormat(
+                "unsupported EVM proof version",
+            ));
         }
         let wit_root = take32(&mut cur)?;
 
@@ -2545,7 +2613,9 @@ impl MagnetarEvmProof {
         let basefold =
             DualBaseFoldProof::decode_from(bytes, &mut cur, EVM_CIRCUIT_LOG_VARS, num_queries)?;
         if cur != bytes.len() {
-            return Err(EvmCompressError::InvalidFormat("trailing bytes after EVM proof"));
+            return Err(EvmCompressError::InvalidFormat(
+                "trailing bytes after EVM proof",
+            ));
         }
 
         Ok(Self {

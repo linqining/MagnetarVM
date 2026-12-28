@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Ergonomic host-side proving, verification, and profiling SDK for MagnetarVM"
 
+[features]
+default = []
+cuda = ["magnetar-fast/cuda"]
+
 [dependencies]
 bincode.workspace = true
 magnetar-fast = { path = "../magnetar-fast" }

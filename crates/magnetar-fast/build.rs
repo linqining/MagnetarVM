@@ -94,7 +94,7 @@ fn find_msvc_bin() -> Option<PathBuf> {
     None
 }
 
-fn detect_gpu_compute_arch() -> Option<String> {
+fn detect_gpu_sm_pair() -> Option<(String, String)> {
     let out = Command::new("nvidia-smi")
         .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
         .output()
@@ -108,9 +108,20 @@ fn detect_gpu_compute_arch() -> Option<String> {
     let maj: u32 = maj_s.parse().ok()?;
     let min: u32 = min_s.parse().ok()?;
     if (maj, min) >= (7, 5) {
-        Some(format!("compute_{maj}{min}"))
+        Some((format!("compute_{maj}{min}"), format!("sm_{maj}{min}")))
     } else {
         None
+    }
+}
+
+fn parse_arch_pair(raw: &str) -> (String, String) {
+    let s = raw.trim();
+    if let Some(digits) = s.strip_prefix("compute_") {
+        (format!("compute_{digits}"), format!("sm_{digits}"))
+    } else if let Some(digits) = s.strip_prefix("sm_") {
+        (format!("compute_{digits}"), format!("sm_{digits}"))
+    } else {
+        ("compute_75".to_string(), "sm_75".to_string())
     }
 }
 
@@ -127,21 +138,27 @@ fn main() {
     let nvcc = find_nvcc();
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let cu_path = PathBuf::from("cuda/magnetar_kernels.cu");
-    let ptx_path = out_dir.join("magnetar_kernels.ptx");
+    let fatbin_path = out_dir.join("magnetar_kernels.fatbin");
 
-    let arch = env::var("MAGNETAR_CUDA_ARCH")
+    let (virt_arch, real_sm) = env::var("MAGNETAR_CUDA_ARCH")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(detect_gpu_compute_arch)
-        .unwrap_or_else(|| "compute_75".to_string());
+        .map(|s| parse_arch_pair(&s))
+        .or_else(detect_gpu_sm_pair)
+        .unwrap_or_else(|| ("compute_75".to_string(), "sm_75".to_string()));
 
+    // Emit a fatbin containing BOTH native SASS (`sm_XY`) for zero-latency module load
+    // (~0 ms vs ~3.5 s PTX JIT!) AND virtual PTX (`compute_XY`) for forward compatibility.
     let mut cmd = Command::new(&nvcc);
     cmd.arg("-O3")
-        .arg("--ptx")
-        .arg(format!("-arch={arch}"))
+        .arg("--fatbin")
+        .arg("-gencode")
+        .arg(format!("arch={virt_arch},code={real_sm}"))
+        .arg("-gencode")
+        .arg(format!("arch={virt_arch},code={virt_arch}"))
         .arg(&cu_path)
         .arg("-o")
-        .arg(&ptx_path);
+        .arg(&fatbin_path);
 
     // Allow MSVC 2022 Build Tools compatibility and auto-locate cl.exe if not in PATH.
     #[cfg(windows)]

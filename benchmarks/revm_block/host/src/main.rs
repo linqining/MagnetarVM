@@ -190,10 +190,9 @@ struct DeterministicSigner {
 
 impl DeterministicSigner {
     fn from_index(idx: u64) -> Self {
-        let seed_hash: [u8; 32] = keccak256(
-            [b"magnetar-revm-bench-key-v1".as_slice(), &idx.to_le_bytes()].concat(),
-        )
-        .into();
+        let seed_hash: [u8; 32] =
+            keccak256([b"magnetar-revm-bench-key-v1".as_slice(), &idx.to_le_bytes()].concat())
+                .into();
         let priv_key = reduce_mod(from_be_bytes(&seed_hash), secp256k1::N);
         let pubkey = secp256k1::scalar_mul(&secp256k1::generator(), priv_key);
         let mut uncomp = [0u8; 64];
@@ -245,7 +244,11 @@ impl DeterministicSigner {
         sig64[32..64].copy_from_slice(&s_be);
         let recovered =
             magnetar_secp256k1_ecrecover(&sig64, recid, msg_hash).expect("ecrecover ok");
-        assert_eq!(&recovered[12..32], &self.address, "ecrecover address parity");
+        assert_eq!(
+            &recovered[12..32],
+            &self.address,
+            "ecrecover address parity"
+        );
 
         (
             TxSignatureWitness {
@@ -444,7 +447,8 @@ fn build_erc20_and_precompiles_block() -> (BlockWitness, Vec<u64>) {
     for i in 0..6 {
         let from_idx = i % 6;
         let to_idx = (i + 1) % 6;
-        let calldata = encode_erc20_transfer_calldata(&signers[to_idx].address, 12_500 + i as u128 * 100);
+        let calldata =
+            encode_erc20_transfer_calldata(&signers[to_idx].address, 12_500 + i as u128 * 100);
         txs.push(WitnessTx {
             caller: signers[from_idx].address,
             to: Some(ERC20_ADDRESS),
@@ -655,10 +659,8 @@ fn print_top_symbol_hotspots(
     if symbols.is_empty() || active_cycles == 0 {
         return;
     }
-    let mut sorted_syms: Vec<&ElfSymbol> = symbols
-        .iter()
-        .filter(|s| s.end_pc > s.start_pc)
-        .collect();
+    let mut sorted_syms: Vec<&ElfSymbol> =
+        symbols.iter().filter(|s| s.end_pc > s.start_pc).collect();
     sorted_syms.sort_unstable_by_key(|s| s.start_pc);
 
     let mut counts = vec![0usize; sorted_syms.len()];
@@ -800,14 +802,24 @@ fn run_stateless_l1_ere_benchmarks(
     // production L1 stateless block provers (`reth-stateless` / `eth-act/ere`).
     let ram_addr_bits = 24usize;
     let max_cycles = 1usize << 24;
+    let ere_resource = if magnetar_fast::gpu::device_name().is_some() {
+        ProverResourceType::Gpu
+    } else {
+        ProverResourceType::Cpu
+    };
     let ere_prover = MagnetarEreProver::new(
         elf_bytes,
         ram_addr_bits,
         max_cycles,
         MagnetarProofMode::EthproofsOnChainPqEvm,
-        ProverResourceType::Cpu,
+        ere_resource,
     )
     .expect("initialize MagnetarEreProver (128 MiB sparse RAM)");
+    println!(
+        "ere Prover Resource: {:?} ({})",
+        ere_prover.resource(),
+        magnetar_fast::gpu::device_name().unwrap_or_else(|| "CPU multi-core".to_string())
+    );
     let ere_verifier = MagnetarEreVerifier::new(ere_prover.program_vk());
 
     let l1_fixtures = [
@@ -833,9 +845,13 @@ fn run_stateless_l1_ere_benchmarks(
     );
 
     for (fix_idx, fix) in l1_fixtures.iter().enumerate() {
-        println!("--------------------------------------------------------------------------------");
+        println!(
+            "--------------------------------------------------------------------------------"
+        );
         println!("Workload {}", fix.label);
-        println!("--------------------------------------------------------------------------------");
+        println!(
+            "--------------------------------------------------------------------------------"
+        );
 
         // 1. Host native full stateless L1 validation cross-check
         let t_host = Instant::now();
@@ -924,7 +940,9 @@ fn run_stateless_l1_ere_benchmarks(
         let single_view = ere_prover.with_mode(MagnetarProofMode::SingleShotZk);
         let (pub1, proof1, rep1) = single_view.prove(&ere_input).expect("ere SingleShotZk");
         let t_v1 = Instant::now();
-        let ver_pub1 = ere_verifier.verify(&proof1).expect("ere verify SingleShotZk");
+        let ver_pub1 = ere_verifier
+            .verify(&proof1)
+            .expect("ere verify SingleShotZk");
         let v1_ms = t_v1.elapsed().as_secs_f64() * 1e3;
         assert_eq!(pub1, ver_pub1);
         println!(
@@ -996,11 +1014,10 @@ fn run_stateless_l1_ere_benchmarks(
                 rv64_rep.max_active_ram_kib
             );
             if full_rv64_tree_prove {
-                let rec_view = ere_prover.with_mode(
-                    MagnetarProofMode::EthproofsContinuationRecursivePqEvm {
+                let rec_view =
+                    ere_prover.with_mode(MagnetarProofMode::EthproofsContinuationRecursivePqEvm {
                         window_log_cycles: window_log,
-                    },
-                );
+                    });
                 let (pub4, proof4, rep4) = rec_view
                     .prove(&ere_input)
                     .expect("ere EthproofsContinuationRecursivePqEvm");
@@ -1056,8 +1073,13 @@ fn main() {
 
     let t_crom = Instant::now();
     let committed_rom = CommittedRom::from_rom(pk.rom()).expect("CommittedRom::from_rom");
+    let _evm_vk_root = universal_evm_circuit().vk_root();
     let crom_ms = t_crom.elapsed().as_secs_f64() * 1e3;
 
+    let accel_label = magnetar_fast::gpu::device_name()
+        .map(|name| format!("CUDA GPU ({name})"))
+        .unwrap_or_else(|| "CPU (Rayon multi-core)".to_string());
+    println!("Compute Backend:    {accel_label}");
     println!(
         "Guest ELF:          {} ({:.2} KiB raw ELF)",
         elf_path.display(),
@@ -1115,9 +1137,13 @@ fn main() {
     for (idx, wl) in workloads.iter().enumerate() {
         let label = wl.label;
         let witness = &wl.witness;
-        println!("--------------------------------------------------------------------------------");
+        println!(
+            "--------------------------------------------------------------------------------"
+        );
         println!("Workload {label}");
-        println!("--------------------------------------------------------------------------------");
+        println!(
+            "--------------------------------------------------------------------------------"
+        );
 
         // 1. Native host REVM execution cross-check
         let mut host_slope_iter = wl.host_tx_slopes.iter().copied();
@@ -1252,13 +1278,7 @@ fn main() {
             evm_single_bytes.len() as f64 / 1024.0
         );
 
-        print_top_symbol_hotspots(
-            &seg.trace.mpc,
-            cyc,
-            &mpc_to_pc,
-            &loaded_elf.symbols,
-            6,
-        );
+        print_top_symbol_hotspots(&seg.trace.mpc, cyc, &mpc_to_pc, &loaded_elf.symbols, 6);
 
         // 4. On Workload 2 (8x ERC-20 contract block), run Multi-Segment Continuations +
         //    Bare-Metal RV64 Recursive Segment Lift (`cont-lift-zk-guest`) + PQ Binary-Field EVM Compression!
@@ -1431,115 +1451,121 @@ fn main() {
                 // gated behind `--full-rv64-tree-prove` (same >= 64 GiB RAM requirement as `recursion_e2e`).
                 if full_rv64_tree_prove {
                     let cvk = cont_rec_client.verifying_key();
-                let mut rec_rng = ZkRng::from_seed([0x88; 32]);
-                let prover = cont_rec_client.prover();
-                let t_tree = Instant::now();
+                    let mut rec_rng = ZkRng::from_seed([0x88; 32]);
+                    let prover = cont_rec_client.prover();
+                    let t_tree = Instant::now();
 
-                let mut layer = Vec::with_capacity(s_count);
-                for (seg_idx, seg_p) in seg_zk_proof.segments.iter().enumerate() {
-                    let t_leaf = Instant::now();
-                    let (st, pr, lcyc) = prover
-                        .wrap_cont_seg_zk_committed_rom(
-                            &committed_rom.header,
-                            app_ram_digest,
-                            seg_zk_proof.window_log_cycles as u64,
-                            s_count as u64,
-                            &global_ch,
-                            seg_p,
-                            &mut rec_rng,
-                        )
-                        .expect("bare-metal RV64 wrap_cont_seg_zk_committed_rom");
-                    println!(
+                    let mut layer = Vec::with_capacity(s_count);
+                    for (seg_idx, seg_p) in seg_zk_proof.segments.iter().enumerate() {
+                        let t_leaf = Instant::now();
+                        let (st, pr, lcyc) = prover
+                            .wrap_cont_seg_zk_committed_rom(
+                                &committed_rom.header,
+                                app_ram_digest,
+                                seg_zk_proof.window_log_cycles as u64,
+                                s_count as u64,
+                                &global_ch,
+                                seg_p,
+                                &mut rec_rng,
+                            )
+                            .expect("bare-metal RV64 wrap_cont_seg_zk_committed_rom");
+                        println!(
                         "    [RV64 Lift-ZK seg {seg_idx}/{s_count}] {lcyc} cyc -> proved in {:.2} s",
                         t_leaf.elapsed().as_secs_f64()
                     );
-                    layer.push((st, pr));
-                }
-                while layer.len() > 1 {
-                    let mut next = Vec::with_capacity((layer.len() + 1) / 2);
-                    let mut it = layer.into_iter();
-                    while let Some(left) = it.next() {
-                        if let Some(right) = it.next() {
-                            let t_m = Instant::now();
-                            let (mst, mpr, mcyc) = prover
-                                .merge_cont_zk(&left.0, &left.1, &right.0, &right.1, &mut rec_rng)
-                                .expect("bare-metal RV64 merge_cont_zk");
-                            println!(
-                                "    [RV64 Merge-ZK] {mcyc} cyc -> proved in {:.2} s",
-                                t_m.elapsed().as_secs_f64()
-                            );
-                            next.push((mst, mpr));
-                        } else {
-                            next.push(left);
-                        }
+                        layer.push((st, pr));
                     }
-                    layer = next;
-                }
-                let (acc_stmt, acc_proof) = layer.into_iter().next().unwrap();
-                let t_fin = Instant::now();
-                let (root_stmt, root_zk_proof, fcyc) = prover
-                    .finalize_cont_zk(
-                        &acc_stmt,
-                        &acc_proof,
-                        pk.initial_ram(),
-                        committed_rom.header.ram_addr_bits,
-                        &seg_zk_proof.mem_scrub,
-                        &mut rec_rng,
-                    )
-                    .expect("bare-metal RV64 finalize_cont_zk");
-                println!(
-                    "    [RV64 Finalize-ZK + MemScrub] {fcyc} cyc -> proved in {:.2} s",
-                    t_fin.elapsed().as_secs_f64()
-                );
-                let tree_ms = t_tree.elapsed().as_secs_f64() * 1e3;
-                let rec_kib = encode_committed_zk_proof(&root_zk_proof).len() as f64 / 1024.0;
+                    while layer.len() > 1 {
+                        let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+                        let mut it = layer.into_iter();
+                        while let Some(left) = it.next() {
+                            if let Some(right) = it.next() {
+                                let t_m = Instant::now();
+                                let (mst, mpr, mcyc) = prover
+                                    .merge_cont_zk(
+                                        &left.0,
+                                        &left.1,
+                                        &right.0,
+                                        &right.1,
+                                        &mut rec_rng,
+                                    )
+                                    .expect("bare-metal RV64 merge_cont_zk");
+                                println!(
+                                    "    [RV64 Merge-ZK] {mcyc} cyc -> proved in {:.2} s",
+                                    t_m.elapsed().as_secs_f64()
+                                );
+                                next.push((mst, mpr));
+                            } else {
+                                next.push(left);
+                            }
+                        }
+                        layer = next;
+                    }
+                    let (acc_stmt, acc_proof) = layer.into_iter().next().unwrap();
+                    let t_fin = Instant::now();
+                    let (root_stmt, root_zk_proof, fcyc) = prover
+                        .finalize_cont_zk(
+                            &acc_stmt,
+                            &acc_proof,
+                            pk.initial_ram(),
+                            committed_rom.header.ram_addr_bits,
+                            &seg_zk_proof.mem_scrub,
+                            &mut rec_rng,
+                        )
+                        .expect("bare-metal RV64 finalize_cont_zk");
+                    println!(
+                        "    [RV64 Finalize-ZK + MemScrub] {fcyc} cyc -> proved in {:.2} s",
+                        t_fin.elapsed().as_secs_f64()
+                    );
+                    let tree_ms = t_tree.elapsed().as_secs_f64() * 1e3;
+                    let rec_kib = encode_committed_zk_proof(&root_zk_proof).len() as f64 / 1024.0;
 
-                let cont_root_bundle = ProofBundle {
-                    public_outputs: PublicOutputs::from_digest(root_stmt.pub_io_digest),
-                    kind: ProofKind::ContinuationRecursiveZk {
-                        statement: root_stmt,
-                        proof: Box::new(root_zk_proof),
-                    },
-                    executed_cycles: seg_bundle.executed_cycles,
-                };
-                let t_rver = Instant::now();
-                client
-                    .verify_continuation_recursive(
-                        &cvk,
-                        &app_rom_digest,
-                        &app_ram_digest,
-                        &cont_root_bundle,
-                    )
-                    .expect("O(1) verify ContinuationRecursiveZk root");
-                let rver_ms = t_rver.elapsed().as_secs_f64() * 1e3;
-                println!(
+                    let cont_root_bundle = ProofBundle {
+                        public_outputs: PublicOutputs::from_digest(root_stmt.pub_io_digest),
+                        kind: ProofKind::ContinuationRecursiveZk {
+                            statement: root_stmt,
+                            proof: Box::new(root_zk_proof),
+                        },
+                        executed_cycles: seg_bundle.executed_cycles,
+                    };
+                    let t_rver = Instant::now();
+                    client
+                        .verify_continuation_recursive(
+                            &cvk,
+                            &app_rom_digest,
+                            &app_ram_digest,
+                            &cont_root_bundle,
+                        )
+                        .expect("O(1) verify ContinuationRecursiveZk root");
+                    let rver_ms = t_rver.elapsed().as_secs_f64() * 1e3;
+                    println!(
                     "  RV64 Full-Tree Fold ({} segs + MemScrub): prove = {:.1} ms | O(1) verify = {:.2} ms | root = {:.2} KiB",
                     s_count, tree_ms, rver_ms, rec_kib
                 );
 
-                let t_evm = Instant::now();
-                let settlement = EvmSettlementBundle::prove_continuation_recursive_zk(
-                    &client,
-                    &cvk,
-                    app_rom_digest,
-                    app_ram_digest,
-                    &cont_root_bundle,
-                )
-                .expect("compress ContinuationRecursiveZk root to PQ EVM");
-                let evm_ms = t_evm.elapsed().as_secs_f64() * 1e3;
+                    let t_evm = Instant::now();
+                    let settlement = EvmSettlementBundle::prove_continuation_recursive_zk(
+                        &client,
+                        &cvk,
+                        app_rom_digest,
+                        app_ram_digest,
+                        &cont_root_bundle,
+                    )
+                    .expect("compress ContinuationRecursiveZk root to PQ EVM");
+                    let evm_ms = t_evm.elapsed().as_secs_f64() * 1e3;
 
-                let t_evm_ver = Instant::now();
-                verify_evm_proof(
-                    &evm_vk_root,
-                    &app_rom_digest,
-                    &app_ram_digest,
-                    &pub_out_digest,
-                    BASEFOLD_PROFILE_A_QUERIES,
-                    BASEFOLD_DEFAULT_POW_BITS,
-                    &settlement.proof,
-                )
-                .expect("verify recursive PQ EVM proof");
-                let evm_ver_ms = t_evm_ver.elapsed().as_secs_f64() * 1e3;
+                    let t_evm_ver = Instant::now();
+                    verify_evm_proof(
+                        &evm_vk_root,
+                        &app_rom_digest,
+                        &app_ram_digest,
+                        &pub_out_digest,
+                        BASEFOLD_PROFILE_A_QUERIES,
+                        BASEFOLD_DEFAULT_POW_BITS,
+                        &settlement.proof,
+                    )
+                    .expect("verify recursive PQ EVM proof");
+                    let evm_ver_ms = t_evm_ver.elapsed().as_secs_f64() * 1e3;
 
                     println!(
                         "  RecRoot->PQ EVM:  prove = {:>7.1} ms | verify = {:>5.2} ms | calldata = {:.2} KiB",

@@ -699,6 +699,33 @@ pub fn build_muldiv_row_words(ev: MulDivEvent, en: bool) -> [u64; MULDIV_ROW_U64
 pub struct MulDivR1cs {
     pub s1_rows: Vec<SparseRow>,
     pub s2_rows: Vec<SparseRow>,
+    pub(crate) flat_s1: std::sync::Arc<std::sync::OnceLock<crate::precompile::FlatF2Csr>>,
+    pub(crate) flat_s2: std::sync::Arc<std::sync::OnceLock<crate::precompile::FlatGf128Csr>>,
+}
+
+impl MulDivR1cs {
+    #[inline]
+    pub(crate) fn flat_s1(&self) -> &crate::precompile::FlatF2Csr {
+        self.flat_s1
+            .get_or_init(|| crate::precompile::FlatF2Csr::from_sparse_rows(&self.s1_rows))
+    }
+
+    #[inline]
+    pub(crate) fn flat_s2(&self) -> &crate::precompile::FlatGf128Csr {
+        self.flat_s2
+            .get_or_init(|| crate::precompile::FlatGf128Csr::from_sparse_rows(&self.s2_rows))
+    }
+}
+
+/// Process-wide cached `MulDivR1cs` (with pre-initialized `FlatF2Csr` and `FlatGf128Csr`).
+pub fn universal_muldiv_r1cs() -> &'static MulDivR1cs {
+    static CACHE: std::sync::OnceLock<MulDivR1cs> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let r = build_muldiv_r1cs();
+        let _ = r.flat_s1();
+        let _ = r.flat_s2();
+        r
+    })
 }
 
 /// Build the complete `MulDivR1cs` matrices (`S1_M` and `S2_M`).
@@ -1570,6 +1597,8 @@ pub fn build_muldiv_r1cs() -> MulDivR1cs {
     MulDivR1cs {
         s1_rows: s1,
         s2_rows: s2,
+        flat_s1: std::sync::Arc::new(std::sync::OnceLock::new()),
+        flat_s2: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 
@@ -1596,23 +1625,6 @@ pub fn eval_muldiv_sparse_row(
             }
         }
         acc
-    };
-    (eval_side(&row.a), eval_side(&row.b), eval_side(&row.c))
-}
-
-/// Evaluate a single sparse `F_2` (`s1`) row returning `(a_bit, b_bit, c_bit) in {0, 1}`.
-#[inline]
-fn eval_s1_bit_row(row: &SparseRow, w: &[u64; MULDIV_ROW_U64_WORDS]) -> (u8, u8, u8) {
-    let eval_side = |terms: &[(u16, Gf128)]| -> u8 {
-        let mut acc = 0u64;
-        for &(col_idx, _) in terms {
-            acc ^= if (col_idx as usize) == MULDIV_COL_CONST_ONE {
-                1
-            } else {
-                get_bit(w, col_idx as usize)
-            };
-        }
-        acc as u8
     };
     (eval_side(&row.a), eval_side(&row.b), eval_side(&row.c))
 }
@@ -1892,52 +1904,32 @@ pub(crate) fn prove_muldiv_inner(
     let tau_row_2 = transcript.challenge_vec(MULDIV_S2_LOG_ROWS);
     let eq_cyc = eq_table(&tau_cyc);
 
-    // 1A: Exact per-cycle S1 row rounds (`14` Gruen deg-3 rounds over `16,384` F_2 rows, ZERO cross-cycle averaging!)
-    const S1_BYTES: usize = MULDIV_S1_ROWS / 8;
-    let s1_masks: Vec<(Vec<u8>, Vec<u8>)> = (0..t_m)
-        .into_par_iter()
-        .map(|j| {
-            let w = &rows[j];
-            let mut ab = vec![0u8; S1_BYTES];
-            let mut bb = vec![0u8; S1_BYTES];
-            for (r, row) in r1cs.s1_rows.iter().enumerate() {
-                let (a_bit, b_bit, _) = eval_s1_bit_row(row, w);
-                if a_bit != 0 {
-                    ab[r >> 3] |= 1u8 << (r & 7);
-                }
-                if b_bit != 0 {
-                    bb[r >> 3] |= 1u8 << (r & 7);
-                }
-            }
-            (ab, bb)
-        })
-        .collect();
+    let flat_rows: &[u64] = bytemuck::cast_slice(rows);
+    let w_folded = crate::precompile::fold_bits_weighted(flat_rows, MULDIV_ROW_U64_WORDS, &eq_cyc);
+    let s1 = r1cs.flat_s1();
+    let s2 = r1cs.flat_s2();
 
-    let mut c1_folded = (0..t_m)
-        .into_par_iter()
-        .fold(
-            || vec![Gf128::ZERO; MULDIV_S1_ROWS],
-            |mut cc, j| {
-                let w_cyc = eq_cyc[j];
-                let w = &rows[j];
-                for (r, row) in r1cs.s1_rows.iter().enumerate() {
-                    let (_, _, cbit) = eval_s1_bit_row(row, w);
-                    if cbit != 0 {
-                        cc[r] += w_cyc;
-                    }
-                }
-                cc
-            },
-        )
-        .reduce(
-            || vec![Gf128::ZERO; MULDIV_S1_ROWS],
-            |mut l, r| {
-                for i in 0..MULDIV_S1_ROWS {
-                    l[i] += r[i];
-                }
-                l
-            },
-        );
+    // 1A: 64-call bit-sliced `s1` evaluation + GPU/deferred-fold 14-round Gruen deg-3 sumcheck!
+    const S1_BYTES: usize = MULDIV_S1_ROWS / 8;
+    let (mut a_masks_flat, mut b_masks_flat) = crate::precompile::build_s1_masks_bitsliced(
+        s1,
+        S1_BYTES,
+        flat_rows,
+        MULDIV_ROW_U64_WORDS,
+        MULDIV_COL_CONST_ONE,
+        t_m,
+    );
+    let mut c1_folded = vec![Gf128::ZERO; MULDIV_S1_ROWS];
+    c1_folded[..s1.num_rows]
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(r, dst)| {
+            let mut acc = Gf128::ZERO;
+            for &col_idx in s1.c_row(r) {
+                acc += w_folded[col_idx as usize];
+            }
+            *dst = acc;
+        });
 
     let mut s1_masker = zk.as_deref_mut().map(|z| {
         z.begin_sumcheck(
@@ -1952,150 +1944,296 @@ pub(crate) fn prove_muldiv_inner(
     let mut r_row_1 = Vec::with_capacity(MULDIV_S1_LOG_ROWS);
     let mut claim_1 = Gf128::ZERO;
     let mut eq_prefix_1 = Gf128::ONE;
-    for round in 0..MULDIV_S1_LOG_ROWS {
-        let tau_i = tau_row_1[round];
-        let need_q1 = tau_i.is_zero();
-        let eq_hi = eq_table(&tau_row_1[round + 1..]);
-        let num_pairs = eq_hi.len();
-        let eq_r = eq_table(&r_row_1);
 
-        let (ab_q0, ab_q1, ab_q2) = if round < 3 {
-            let grp_size = 1usize << round;
-            let pairs_per_byte = 4 >> round;
-            let mask = (1u8 << grp_size) - 1;
-            let mut val_lut = vec![Gf128::ZERO; 1 << grp_size];
-            for bits in 0..(1usize << grp_size) {
-                let mut acc = Gf128::ZERO;
-                for b in 0..grp_size {
-                    if ((bits >> b) & 1) != 0 {
-                        acc += eq_r[b];
-                    }
-                }
-                val_lut[bits] = acc;
-            }
-            (0..t_m)
-                .into_par_iter()
-                .map(|j| {
-                    let w_cyc = eq_cyc[j];
-                    let (ref ab, ref bb) = s1_masks[j];
-                    let mut t0 = Gf128::ZERO;
-                    let mut t1 = Gf128::ZERO;
-                    let mut t2 = Gf128::ZERO;
-                    for bi in 0..S1_BYTES {
-                        let a_byte = ab[bi];
-                        let b_byte = bb[bi];
-                        if a_byte == 0 || b_byte == 0 {
-                            continue;
-                        }
-                        for lp in 0..pairs_per_byte {
-                            let p = bi * pairs_per_byte + lp;
-                            let sh0 = (lp * 2) * grp_size;
-                            let sh1 = sh0 + grp_size;
-                            let a0 = val_lut[((a_byte >> sh0) & mask) as usize];
-                            let a1 = val_lut[((a_byte >> sh1) & mask) as usize];
-                            let b0 = val_lut[((b_byte >> sh0) & mask) as usize];
-                            let b1 = val_lut[((b_byte >> sh1) & mask) as usize];
-                            if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero()) {
-                                continue;
-                            }
-                            let wp = eq_hi[p];
-                            let da = a0 + a1;
-                            let db = b0 + b1;
-                            t0 += wp * (a0 * b0);
-                            t2 += wp * (da * db);
-                            if need_q1 {
-                                t1 += wp * (a0 * db + da * b0);
-                            }
-                        }
-                    }
-                    (w_cyc * t0, w_cyc * t1, w_cyc * t2)
-                })
-                .reduce(
-                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                    |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                )
-        } else {
-            let b_lut = ByteBitLut::from_weights(&eq_r);
-            let bytes_per_grp = 1usize << (round - 3);
-            (0..t_m)
-                .into_par_iter()
-                .map(|j| {
-                    let w_cyc = eq_cyc[j];
-                    let (ref ab, ref bb) = s1_masks[j];
-                    let mut t0 = Gf128::ZERO;
-                    let mut t1 = Gf128::ZERO;
-                    let mut t2 = Gf128::ZERO;
-                    for p in 0..num_pairs {
-                        let base0 = (2 * p) * bytes_per_grp;
-                        let base1 = base0 + bytes_per_grp;
-                        let mut a0 = Gf128::ZERO;
-                        let mut a1 = Gf128::ZERO;
-                        let mut b0 = Gf128::ZERO;
-                        let mut b1 = Gf128::ZERO;
-                        for bi in 0..bytes_per_grp {
-                            let bt = &b_lut.tables[bi];
-                            let x0 = ab[base0 + bi];
-                            let x1 = ab[base1 + bi];
-                            let y0 = bb[base0 + bi];
-                            let y1 = bb[base1 + bi];
-                            if x0 != 0 {
-                                a0 += bt[x0 as usize];
-                            }
-                            if x1 != 0 {
-                                a1 += bt[x1 as usize];
-                            }
-                            if y0 != 0 {
-                                b0 += bt[y0 as usize];
-                            }
-                            if y1 != 0 {
-                                b1 += bt[y1 as usize];
-                            }
-                        }
-                        if (a0.is_zero() && a1.is_zero()) || (b0.is_zero() && b1.is_zero()) {
-                            continue;
-                        }
-                        let wp = eq_hi[p];
-                        let da = a0 + a1;
-                        let db = b0 + b1;
-                        t0 += wp * (a0 * b0);
-                        t2 += wp * (da * db);
-                        if need_q1 {
-                            t1 += wp * (a0 * db + da * b0);
-                        }
-                    }
-                    (w_cyc * t0, w_cyc * t1, w_cyc * t2)
-                })
-                .reduce(
-                    || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
-                    |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
-                )
-        };
-
-        let mut c_q0 = Gf128::ZERO;
-        let mut c_q1 = Gf128::ZERO;
-        for p in 0..num_pairs {
-            c_q0 += eq_hi[p] * c1_folded[2 * p];
-            if need_q1 {
-                c_q1 += eq_hi[p] * (c1_folded[2 * p] + c1_folded[2 * p + 1]);
-            }
-        }
-        let rp = gruen_deg3_round(
-            tau_i,
+    let gpu_s1 = if t_m.saturating_mul(S1_BYTES) >= 131_072 {
+        let init_state = (
+            transcript.clone(),
+            s1_masker.clone(),
             claim_1,
             eq_prefix_1,
-            ab_q0 + c_q0,
-            ab_q2,
-            ab_q1 + c_q1,
+            Vec::with_capacity(MULDIV_S1_LOG_ROWS),
+            Vec::with_capacity(MULDIV_S1_LOG_ROWS),
         );
-        let (sent_rp, r) =
-            ZkRoundMasker::opt_mask_round(s1_masker.as_mut(), round, rp.clone(), transcript);
-        claim_1 = rp.eval_at(claim_1, r);
-        eq_prefix_1 *= Gf128::ONE + tau_i + r;
-        s1_rounds.push(sent_rp);
-        r_row_1.push(r);
-        fold_lsb_in_place(&mut c1_folded, r);
-    }
-    drop(s1_masks);
+        crate::gpu::prove_coproc_s1_bitmask_with_cb_cuda(
+            &a_masks_flat,
+            &b_masks_flat,
+            &c1_folded,
+            &eq_cyc,
+            &tau_row_1,
+            t_m,
+            MULDIV_S1_LOG_ROWS,
+            init_state,
+            |(t_loc, m_loc, c_loc, eq_loc, rv, cv), round_idx, q0, q1, q2| {
+                let tau_i = tau_row_1[round_idx];
+                let rp = gruen_deg3_round(tau_i, *c_loc, *eq_loc, q0, q2, q1);
+                let (sent_rp, rc) =
+                    ZkRoundMasker::opt_mask_round(m_loc.as_mut(), round_idx, rp.clone(), t_loc);
+                *c_loc = rp.eval_at(*c_loc, rc);
+                *eq_loc *= Gf128::ONE + tau_i + rc;
+                rv.push(sent_rp);
+                cv.push(rc);
+                rc
+            },
+        )
+    } else {
+        None
+    };
+
+    let (mut ca1, mut cb1) =
+        if let Some(((t_after, m_after, c_after, eq_after, r_vec, c_vec), va1, vb1)) = gpu_s1 {
+            *transcript = t_after;
+            s1_masker = m_after;
+            claim_1 = c_after;
+            eq_prefix_1 = eq_after;
+            s1_rounds = r_vec;
+            r_row_1 = c_vec;
+            a_masks_flat.clear();
+            a_masks_flat.shrink_to_fit();
+            b_masks_flat.clear();
+            b_masks_flat.shrink_to_fit();
+            (va1, vb1)
+        } else {
+            const FOLD_ROUND: usize = 4;
+            let mut s1_folded: Option<(Vec<Gf128>, Vec<Gf128>, usize)> = None;
+            for round in 0..MULDIV_S1_LOG_ROWS {
+                let tau_i = tau_row_1[round];
+                let need_q1 = tau_i.is_zero();
+                let eq_hi = eq_table(&tau_row_1[round + 1..]);
+                let num_pairs = eq_hi.len();
+
+                let (ab_q0, ab_q1, ab_q2) =
+                    if let Some((ref a_flat, ref b_flat, cur_stride)) = s1_folded {
+                        (0..t_m)
+                            .into_par_iter()
+                            .map(|j| {
+                                let w_cyc = eq_cyc[j];
+                                let aa = &a_flat[j * cur_stride..(j + 1) * cur_stride];
+                                let bb = &b_flat[j * cur_stride..(j + 1) * cur_stride];
+                                let mut t0 = Gf128::ZERO;
+                                let mut t1 = Gf128::ZERO;
+                                let mut t2 = Gf128::ZERO;
+                                for p in 0..num_pairs {
+                                    let a0 = aa[2 * p];
+                                    let a1 = aa[2 * p + 1];
+                                    if a0.is_zero() && a1.is_zero() {
+                                        continue;
+                                    }
+                                    let b0 = bb[2 * p];
+                                    let b1 = bb[2 * p + 1];
+                                    if b0.is_zero() && b1.is_zero() {
+                                        continue;
+                                    }
+                                    let wp = eq_hi[p];
+                                    let da = a0 + a1;
+                                    let db = b0 + b1;
+                                    t0 += wp * (a0 * b0);
+                                    t2 += wp * (da * db);
+                                    if need_q1 {
+                                        t1 += wp * (a0 * db + da * b0);
+                                    }
+                                }
+                                (w_cyc * t0, w_cyc * t1, w_cyc * t2)
+                            })
+                            .reduce(
+                                || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                                |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                            )
+                    } else if round < 3 {
+                        let eq_r = eq_table(&r_row_1);
+                        let grp_size = 1usize << round;
+                        let pairs_per_byte = 4 >> round;
+                        let mask = (1u8 << grp_size) - 1;
+                        let mut val_lut = vec![Gf128::ZERO; 1 << grp_size];
+                        for bits in 0..(1usize << grp_size) {
+                            let mut acc = Gf128::ZERO;
+                            for b in 0..grp_size {
+                                if ((bits >> b) & 1) != 0 {
+                                    acc += eq_r[b];
+                                }
+                            }
+                            val_lut[bits] = acc;
+                        }
+                        (0..t_m)
+                            .into_par_iter()
+                            .map(|j| {
+                                let w_cyc = eq_cyc[j];
+                                let ab = &a_masks_flat[j * S1_BYTES..(j + 1) * S1_BYTES];
+                                let bb = &b_masks_flat[j * S1_BYTES..(j + 1) * S1_BYTES];
+                                let mut t0 = Gf128::ZERO;
+                                let mut t1 = Gf128::ZERO;
+                                let mut t2 = Gf128::ZERO;
+                                for bi in 0..S1_BYTES {
+                                    let a_byte = ab[bi];
+                                    let b_byte = bb[bi];
+                                    if a_byte == 0 || b_byte == 0 {
+                                        continue;
+                                    }
+                                    for lp in 0..pairs_per_byte {
+                                        let p = bi * pairs_per_byte + lp;
+                                        let sh0 = (lp * 2) * grp_size;
+                                        let sh1 = sh0 + grp_size;
+                                        let a0 = val_lut[((a_byte >> sh0) & mask) as usize];
+                                        let a1 = val_lut[((a_byte >> sh1) & mask) as usize];
+                                        let b0 = val_lut[((b_byte >> sh0) & mask) as usize];
+                                        let b1 = val_lut[((b_byte >> sh1) & mask) as usize];
+                                        if (a0.is_zero() && a1.is_zero())
+                                            || (b0.is_zero() && b1.is_zero())
+                                        {
+                                            continue;
+                                        }
+                                        let wp = eq_hi[p];
+                                        let da = a0 + a1;
+                                        let db = b0 + b1;
+                                        t0 += wp * (a0 * b0);
+                                        t2 += wp * (da * db);
+                                        if need_q1 {
+                                            t1 += wp * (a0 * db + da * b0);
+                                        }
+                                    }
+                                }
+                                (w_cyc * t0, w_cyc * t1, w_cyc * t2)
+                            })
+                            .reduce(
+                                || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                                |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                            )
+                    } else {
+                        // `round == 3`: 1 byte per group (`stride = 1`)
+                        let eq_r = eq_table(&r_row_1);
+                        let mut byte_lut = [Gf128::ZERO; 256];
+                        for b in 0..8usize {
+                            let w = eq_r[b];
+                            let bit = 1usize << b;
+                            for prev in 0..bit {
+                                byte_lut[prev | bit] = byte_lut[prev] + w;
+                            }
+                        }
+                        (0..t_m)
+                            .into_par_iter()
+                            .map(|j| {
+                                let w_cyc = eq_cyc[j];
+                                let ab = &a_masks_flat[j * S1_BYTES..(j + 1) * S1_BYTES];
+                                let bb = &b_masks_flat[j * S1_BYTES..(j + 1) * S1_BYTES];
+                                let mut t0 = Gf128::ZERO;
+                                let mut t1 = Gf128::ZERO;
+                                let mut t2 = Gf128::ZERO;
+                                for p in 0..num_pairs {
+                                    let x0 = ab[2 * p];
+                                    let x1 = ab[2 * p + 1];
+                                    if (x0 | x1) == 0 {
+                                        continue;
+                                    }
+                                    let y0 = bb[2 * p];
+                                    let y1 = bb[2 * p + 1];
+                                    if (y0 | y1) == 0 {
+                                        continue;
+                                    }
+                                    let a0 = byte_lut[x0 as usize];
+                                    let a1 = byte_lut[x1 as usize];
+                                    let b0 = byte_lut[y0 as usize];
+                                    let b1 = byte_lut[y1 as usize];
+                                    let wp = eq_hi[p];
+                                    let da = a0 + a1;
+                                    let db = b0 + b1;
+                                    t0 += wp * (a0 * b0);
+                                    t2 += wp * (da * db);
+                                    if need_q1 {
+                                        t1 += wp * (a0 * db + da * b0);
+                                    }
+                                }
+                                (w_cyc * t0, w_cyc * t1, w_cyc * t2)
+                            })
+                            .reduce(
+                                || (Gf128::ZERO, Gf128::ZERO, Gf128::ZERO),
+                                |(a0, a1, a2), (b0, b1, b2)| (a0 + b0, a1 + b1, a2 + b2),
+                            )
+                    };
+
+                let mut c_q0 = Gf128::ZERO;
+                let mut c_q1 = Gf128::ZERO;
+                for p in 0..num_pairs {
+                    c_q0 += eq_hi[p] * c1_folded[2 * p];
+                    if need_q1 {
+                        c_q1 += eq_hi[p] * (c1_folded[2 * p] + c1_folded[2 * p + 1]);
+                    }
+                }
+                let rp = gruen_deg3_round(
+                    tau_i,
+                    claim_1,
+                    eq_prefix_1,
+                    ab_q0 + c_q0,
+                    ab_q2,
+                    ab_q1 + c_q1,
+                );
+                let (sent_rp, r) = ZkRoundMasker::opt_mask_round(
+                    s1_masker.as_mut(),
+                    round,
+                    rp.clone(),
+                    transcript,
+                );
+                claim_1 = rp.eval_at(claim_1, r);
+                eq_prefix_1 *= Gf128::ONE + tau_i + r;
+                s1_rounds.push(sent_rp);
+                r_row_1.push(r);
+                fold_lsb_in_place(&mut c1_folded, r);
+
+                if let Some((ref mut a_flat, ref mut b_flat, ref mut cur_stride)) = s1_folded {
+                    fold_lsb_in_place(a_flat, r);
+                    fold_lsb_in_place(b_flat, r);
+                    *cur_stride /= 2;
+                } else if round + 1 == FOLD_ROUND {
+                    let eq_r = eq_table(&r_row_1);
+                    let out_len = MULDIV_S1_ROWS >> FOLD_ROUND;
+                    let stride = 1usize << (FOLD_ROUND - 3);
+                    let mut byte_luts = vec![Gf128::ZERO; stride * 256];
+                    for s_off in 0..stride {
+                        let lut = &mut byte_luts[s_off * 256..(s_off + 1) * 256];
+                        for b in 0..8usize {
+                            let w = eq_r[(s_off << 3) + b];
+                            let bit = 1usize << b;
+                            for prev in 0..bit {
+                                lut[prev | bit] = lut[prev] + w;
+                            }
+                        }
+                    }
+                    let mut a_flat = vec![Gf128::ZERO; t_m * out_len];
+                    let mut b_flat = vec![Gf128::ZERO; t_m * out_len];
+                    a_flat
+                        .par_chunks_mut(out_len)
+                        .zip(b_flat.par_chunks_mut(out_len))
+                        .enumerate()
+                        .for_each(|(j, (aa, bb_out))| {
+                            let ab = &a_masks_flat[j * S1_BYTES..(j + 1) * S1_BYTES];
+                            let bb = &b_masks_flat[j * S1_BYTES..(j + 1) * S1_BYTES];
+                            for i in 0..out_len {
+                                let off = i * stride;
+                                let mut a_acc = Gf128::ZERO;
+                                let mut b_acc = Gf128::ZERO;
+                                for s_off in 0..stride {
+                                    let abyte = ab[off + s_off];
+                                    if abyte != 0 {
+                                        a_acc += byte_luts[(s_off << 8) + abyte as usize];
+                                    }
+                                    let bbyte = bb[off + s_off];
+                                    if bbyte != 0 {
+                                        b_acc += byte_luts[(s_off << 8) + bbyte as usize];
+                                    }
+                                }
+                                aa[i] = a_acc;
+                                bb_out[i] = b_acc;
+                            }
+                        });
+                    a_masks_flat.clear();
+                    a_masks_flat.shrink_to_fit();
+                    b_masks_flat.clear();
+                    b_masks_flat.shrink_to_fit();
+                    s1_folded = Some((a_flat, b_flat, out_len));
+                }
+            }
+            let (af, bf, st) = s1_folded.unwrap();
+            debug_assert_eq!(st, 1);
+            (af, bf)
+        };
     drop(c1_folded);
     let eq1_inv = eq_prefix_1.inv().unwrap();
     let claim_1_cyc = claim_1 * eq1_inv;
@@ -2106,47 +2244,31 @@ pub(crate) fn prove_muldiv_inner(
     });
     let claim_1_lin = s1_final_zv.map(|z| z.lin.scale(eq1_inv));
 
-    // 1B: Exact per-cycle S2 row rounds (`7` Gruen deg-3 rounds over `128` rows)
-    let mut s2_per_cyc: Vec<(Vec<Gf128>, Vec<Gf128>)> = (0..t_m)
-        .into_par_iter()
-        .map(|j| {
+    // 1B: Exact per-cycle S2 row rounds (`7` Gruen deg-3 rounds over `128` rows, flat contiguous!)
+    let mut a2_flat = vec![Gf128::ZERO; t_m * MULDIV_S2_ROWS];
+    let mut b2_flat = vec![Gf128::ZERO; t_m * MULDIV_S2_ROWS];
+    a2_flat
+        .par_chunks_mut(MULDIV_S2_ROWS)
+        .zip(b2_flat.par_chunks_mut(MULDIV_S2_ROWS))
+        .enumerate()
+        .for_each(|(j, (aa, bb))| {
             let w = &rows[j];
-            let mut aa = vec![Gf128::ZERO; MULDIV_S2_ROWS];
-            let mut bb = vec![Gf128::ZERO; MULDIV_S2_ROWS];
-            for (r, row) in r1cs.s2_rows.iter().enumerate() {
-                let (sa, sb, _) = eval_muldiv_sparse_row(row, w);
+            for r in 0..s2.num_rows {
+                let (sa, sb) = crate::precompile::eval_flat_s2_ab(s2, r, w, MULDIV_COL_CONST_ONE);
                 aa[r] = sa;
                 bb[r] = sb;
             }
-            (aa, bb)
-        })
-        .collect();
-    let mut c2_folded = (0..t_m)
-        .into_par_iter()
-        .fold(
-            || vec![Gf128::ZERO; MULDIV_S2_ROWS],
-            |mut cc, j| {
-                let w_cyc = eq_cyc[j];
-                let w = &rows[j];
-                for (r, row) in r1cs.s2_rows.iter().enumerate() {
-                    let (_, _, sc) = eval_muldiv_sparse_row(row, w);
-                    cc[r] += w_cyc * sc;
-                }
-                cc
-            },
-        )
-        .reduce(
-            || vec![Gf128::ZERO; MULDIV_S2_ROWS],
-            |mut l, r| {
-                for i in 0..MULDIV_S2_ROWS {
-                    l[i] += r[i];
-                }
-                l
-            },
-        );
-    drop(eq_cyc);
+        });
+    let mut c2_folded = vec![Gf128::ZERO; MULDIV_S2_ROWS];
+    for r in 0..s2.num_rows {
+        let mut acc = Gf128::ZERO;
+        for &(col_idx, coeff) in s2.c_row(r) {
+            acc += w_folded[col_idx as usize] * coeff;
+        }
+        c2_folded[r] = acc;
+    }
+    drop(w_folded);
 
-    let eq_cyc_2 = eq_table(&tau_cyc);
     let mut s2_masker = zk.as_deref_mut().map(|z| {
         z.begin_sumcheck(
             MULDIV_S2_LOG_ROWS,
@@ -2160,16 +2282,18 @@ pub(crate) fn prove_muldiv_inner(
     let mut r_row_2 = Vec::with_capacity(MULDIV_S2_LOG_ROWS);
     let mut claim_2 = Gf128::ZERO;
     let mut eq_prefix_2 = Gf128::ONE;
+    let mut cur_s2_stride = MULDIV_S2_ROWS;
     for round in 0..MULDIV_S2_LOG_ROWS {
         let tau_i = tau_row_2[round];
         let need_q1 = tau_i.is_zero();
         let eq_hi = eq_table(&tau_row_2[round + 1..]);
         let num_pairs = eq_hi.len();
-        let (ab_q0, ab_q1, ab_q2) = s2_per_cyc
-            .par_iter()
-            .enumerate()
-            .map(|(j, (aa, bb))| {
-                let w_cyc = eq_cyc_2[j];
+        let (ab_q0, ab_q1, ab_q2) = (0..t_m)
+            .into_par_iter()
+            .map(|j| {
+                let w_cyc = eq_cyc[j];
+                let aa = &a2_flat[j * cur_s2_stride..(j + 1) * cur_s2_stride];
+                let bb = &b2_flat[j * cur_s2_stride..(j + 1) * cur_s2_stride];
                 let mut t0 = Gf128::ZERO;
                 let mut t1 = Gf128::ZERO;
                 let mut t2 = Gf128::ZERO;
@@ -2218,15 +2342,16 @@ pub(crate) fn prove_muldiv_inner(
         eq_prefix_2 *= Gf128::ONE + tau_i + r;
         s2_rounds.push(sent_rp);
         r_row_2.push(r);
-        s2_per_cyc.par_iter_mut().for_each(|(aa, bb)| {
-            fold_lsb_in_place(aa, r);
-            fold_lsb_in_place(bb, r);
-        });
+        fold_lsb_in_place(&mut a2_flat, r);
+        fold_lsb_in_place(&mut b2_flat, r);
+        cur_s2_stride /= 2;
         fold_lsb_in_place(&mut c2_folded, r);
     }
-    drop(s2_per_cyc);
+    debug_assert_eq!(cur_s2_stride, 1);
+    let mut ca2 = a2_flat;
+    let mut cb2 = b2_flat;
     drop(c2_folded);
-    drop(eq_cyc_2);
+    drop(eq_cyc);
     let eq2_inv = eq_prefix_2.inv().unwrap();
     let claim_2_cyc = claim_2 * eq2_inv;
     let s2_final_zv = s2_masker.map(|m_sk| {
@@ -2236,7 +2361,7 @@ pub(crate) fn prove_muldiv_inner(
     });
     let claim_2_lin = s2_final_zv.map(|z| z.lin.scale(eq2_inv));
 
-    // 2. Combined `log_rows` cycle sumcheck
+    // 2. Combined `log_rows` cycle sumcheck (zero 3rd matrix pass — reuse `ca1, cb1, ca2, cb2` + `O(nnz(C))` `col_w_c`!)
     let gamma_sc = transcript.challenge_gf128();
     let mut comb_claim = claim_1_cyc + gamma_sc * claim_2_cyc;
     let comb_lin = if zk.is_some() {
@@ -2249,67 +2374,37 @@ pub(crate) fn prove_muldiv_inner(
 
     let eq_r1 = eq_table(&r_row_1);
     let eq_r2 = eq_table(&r_row_2);
-
-    let (mut ca1, mut cb1, mut ca2, mut cb2, mut cc_comb): (
-        Vec<Gf128>,
-        Vec<Gf128>,
-        Vec<Gf128>,
-        Vec<Gf128>,
-        Vec<Gf128>,
-    ) = (0..t_m)
+    let mut col_w_c = vec![Gf128::ZERO; MULDIV_ROW_BITS + 1];
+    for r in 0..s1.num_rows {
+        let er = eq_r1[r];
+        for &col_idx in s1.c_row(r) {
+            col_w_c[col_idx as usize] += er;
+        }
+    }
+    for r in 0..s2.num_rows {
+        let er = gamma_sc * eq_r2[r];
+        for &(col_idx, coeff) in s2.c_row(r) {
+            col_w_c[col_idx as usize] += er * coeff;
+        }
+    }
+    let c_const_comb = col_w_c[MULDIV_COL_CONST_ONE];
+    let mut cc_comb: Vec<Gf128> = (0..t_m)
         .into_par_iter()
         .map(|j| {
             let w = &rows[j];
-            let mut va1 = Gf128::ZERO;
-            let mut vb1 = Gf128::ZERO;
-            let mut vc1 = Gf128::ZERO;
-            for (r, row) in r1cs.s1_rows.iter().enumerate() {
-                let er = eq_r1[r];
-                let (ab, bb, cb) = eval_s1_bit_row(row, w);
-                if ab != 0 {
-                    va1 += er;
-                }
-                if bb != 0 {
-                    vb1 += er;
-                }
-                if cb != 0 {
-                    vc1 += er;
+            let mut acc = c_const_comb;
+            for (wi, &word) in w.iter().enumerate() {
+                let mut x = word;
+                let base = wi * 64;
+                while x != 0 {
+                    let b = x.trailing_zeros() as usize;
+                    acc += col_w_c[base + b];
+                    x &= x - 1;
                 }
             }
-            let mut va2 = Gf128::ZERO;
-            let mut vb2 = Gf128::ZERO;
-            let mut vc2 = Gf128::ZERO;
-            for (r, row) in r1cs.s2_rows.iter().enumerate() {
-                let er = eq_r2[r];
-                let (sa, sb, sc) = eval_muldiv_sparse_row(row, w);
-                va2 += er * sa;
-                vb2 += er * sb;
-                vc2 += er * sc;
-            }
-            (va1, vb1, va2, vb2, vc1 + gamma_sc * vc2)
+            acc
         })
-        .fold(
-            || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-            |mut acc, item| {
-                acc.0.push(item.0);
-                acc.1.push(item.1);
-                acc.2.push(item.2);
-                acc.3.push(item.3);
-                acc.4.push(item.4);
-                acc
-            },
-        )
-        .reduce(
-            || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-            |mut l, r| {
-                l.0.extend(r.0);
-                l.1.extend(r.1);
-                l.2.extend(r.2);
-                l.3.extend(r.3);
-                l.4.extend(r.4);
-                l
-            },
-        );
+        .collect();
 
     let mut cyc_masker = zk.as_deref_mut().map(|z| {
         z.begin_sumcheck(

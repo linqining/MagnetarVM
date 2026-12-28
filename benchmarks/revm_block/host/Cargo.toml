@@ -3,6 +3,10 @@ name = "revm-block-bench-host"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+cuda = ["magnetar-fast/cuda", "magnetar-sdk/cuda"]
+
 [dependencies]
 magnetar-guest = { path = "../../../crates/magnetar-guest", default-features = false }
 magnetar-fast = { path = "../../../crates/magnetar-fast" }

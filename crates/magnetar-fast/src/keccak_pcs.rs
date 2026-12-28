@@ -242,6 +242,10 @@ impl KeccakTranscript {
             self.absorb_u64(0);
             return 0;
         }
+        if let Some(gpu_nonce) = crate::gpu::grind_keccak_pow_cuda(&self.state, bits) {
+            self.absorb_u64(gpu_nonce);
+            return gpu_nonce;
+        }
         let snap = self.state;
         const CHUNK: u64 = 65_536;
         let mut base = 0u64;
@@ -319,6 +323,14 @@ pub struct KeccakMerkleTree {
 }
 
 impl KeccakMerkleTree {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn root_only(log_leaves: usize, root: [u8; 32]) -> Self {
+        Self {
+            log_leaves,
+            nodes: vec![[0u8; 32], root],
+        }
+    }
+
     pub fn from_leaf_hashes(leaves: Vec<[u8; 32]>) -> Self {
         assert!(leaves.len().is_power_of_two() && !leaves.is_empty());
         let n = leaves.len();
@@ -395,10 +407,7 @@ pub fn verify_keccak_pruned(
     leaf_hashes: &[[u8; 32]],
     proof: &KeccakPrunedProof,
 ) -> bool {
-    if log_leaves >= 31
-        || sorted_queries.is_empty()
-        || sorted_queries.len() != leaf_hashes.len()
-    {
+    if log_leaves >= 31 || sorted_queries.is_empty() || sorted_queries.len() != leaf_hashes.len() {
         return false;
     }
     let num_leaves = 1usize << log_leaves;
@@ -590,13 +599,24 @@ impl CubicRoundGf256 {
     }
 }
 
-/// Pre-committed base-field `Gf128` polynomial oracle (`KeccakMerkleTree` over `8`-element Rate-`1/32` cosets).
-#[derive(Clone, Debug)]
+/// Pre-committed base-field `Gf128` polynomial oracle (`KeccakMerkleTree` over `8`-element Rate-`1/128` cosets).
+#[derive(Clone)]
 pub struct BaseFoldCommittedPoly {
     pub log_vars: usize,
     pub evals_lagrange: Vec<Gf128>,
     pub codeword: Vec<Gf128>,
     pub tree: KeccakMerkleTree,
+    #[cfg(feature = "cuda")]
+    pub(crate) gpu: Option<std::sync::Arc<crate::gpu::GpuBaseFoldPoly>>,
+}
+
+impl std::fmt::Debug for BaseFoldCommittedPoly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BaseFoldCommittedPoly")
+            .field("log_vars", &self.log_vars)
+            .field("root", &self.root())
+            .finish()
+    }
 }
 
 impl BaseFoldCommittedPoly {
@@ -616,6 +636,21 @@ impl BaseFoldCommittedPoly {
         let rs = BinaryRsCode::new(log_vars, log_block);
         let n = 1usize << log_block;
         let m = 1usize << log_vars;
+        let num_leaves = n >> BASEFOLD_LOG_COSET;
+
+        #[cfg(feature = "cuda")]
+        if let Some(gpu_poly) = crate::gpu::commit_basefold_gf128_cuda(&mono, log_vars, &rs) {
+            let root = gpu_poly.root();
+            let log_leaves = num_leaves.trailing_zeros() as usize;
+            return Self {
+                log_vars,
+                evals_lagrange,
+                codeword: Vec::new(),
+                tree: KeccakMerkleTree::root_only(log_leaves, root),
+                gpu: Some(std::sync::Arc::new(gpu_poly)),
+            };
+        }
+
         let num_cosets_rs = n / m;
         let mut codeword = vec![Gf128::ZERO; n];
         codeword
@@ -627,7 +662,6 @@ impl BaseFoldCommittedPoly {
             });
         let _ = num_cosets_rs;
 
-        let num_leaves = n >> BASEFOLD_LOG_COSET;
         let mut leaf_hashes = vec![[0u8; 32]; num_leaves];
         leaf_hashes
             .par_iter_mut()
@@ -643,11 +677,17 @@ impl BaseFoldCommittedPoly {
             evals_lagrange,
             codeword,
             tree,
+            #[cfg(feature = "cuda")]
+            gpu: None,
         }
     }
 
     #[inline]
     pub fn root(&self) -> [u8; 32] {
+        #[cfg(feature = "cuda")]
+        if let Some(ref g) = self.gpu {
+            return g.root();
+        }
         self.tree.root()
     }
 }
@@ -775,6 +815,13 @@ pub fn prove_dual_basefold(
 
     let mut cur_cw: Option<Vec<Gf256>> = None;
     let mut committed_trees: Vec<(Vec<Gf256>, KeccakMerkleTree)> = Vec::new();
+    #[cfg(feature = "cuda")]
+    let mut gpu_session = match (&vk_poly.gpu, &wit_poly.gpu) {
+        (Some(vk_g), Some(wit_g)) => {
+            crate::gpu::GpuBaseFoldSession::new(vk_g, wit_g, BASEFOLD_LOG_INV_RATE, gamma)
+        }
+        _ => None,
+    };
 
     for round in 0..fold_rounds {
         let half = f_evals.len() / 2;
@@ -823,7 +870,11 @@ pub fn prove_dual_basefold(
         let p0 = eq_prefix * one_plus_ri * s0;
         let p1 = eq_prefix * r_i * s1;
         let py = eq_prefix * eq_y * sy;
-        debug_assert_eq!(p0 + p1, claim, "BaseFold sumcheck round {round} claim mismatch");
+        debug_assert_eq!(
+            p0 + p1,
+            claim,
+            "BaseFold sumcheck round {round} claim mismatch"
+        );
 
         let rp = QuadraticRoundGf256::from_evals_0_1_x(p0, p1, py, x_pt, inv_x_x2);
         transcript.absorb_gf256(rp.c0);
@@ -837,7 +888,28 @@ pub fn prove_dual_basefold(
 
         fold_lsb_gf256_in_place(&mut f_evals, alpha);
 
-        // Fold RS codeword by 1 layer
+        #[cfg(feature = "cuda")]
+        if let Some(ref mut sess) = gpu_session {
+            if (round + 1) % BASEFOLD_LOG_COSET == 0 {
+                let base_r = round + 1 - BASEFOLD_LOG_COSET;
+                let a3 = [alphas[base_r], alphas[base_r + 1], alphas[base_r + 2]];
+                let commit_inter = (round + 1) < fold_rounds;
+                let res = sess
+                    .fold_3_layers(base_r, a3, commit_inter)
+                    .expect("GpuBaseFoldSession::fold_3_layers failed");
+                if let Some(inter_root) = res {
+                    transcript.absorb_word(&inter_root);
+                }
+            }
+            continue;
+        }
+
+        // CPU fallback: skip dead codeword folding in the final 3-round block (`c_final` comes from `f_evals`).
+        if round + BASEFOLD_LOG_COSET >= fold_rounds
+            && (round / BASEFOLD_LOG_COSET) * BASEFOLD_LOG_COSET + BASEFOLD_LOG_COSET == fold_rounds
+        {
+            continue;
+        }
         let next_cw = if round == 0 {
             fold_dual_base_codeword_layer0(&vk_poly.codeword, &wit_poly.codeword, gamma, alpha)
         } else {
@@ -871,6 +943,25 @@ pub fn prove_dual_basefold(
     let pow_nonce = transcript.grind_pow(pow_bits);
     let log_l0_cosets = m + BASEFOLD_LOG_INV_RATE - BASEFOLD_LOG_COSET;
     let l0_queries = transcript.challenge_distinct_sorted_queries(log_l0_cosets, num_queries);
+
+    #[cfg(feature = "cuda")]
+    if let (Some(sess), Some(vk_g), Some(wit_g)) = (gpu_session, &vk_poly.gpu, &wit_poly.gpu) {
+        let vk_opened_cosets = vk_g.extract_cosets(&l0_queries);
+        let vk_merkle = vk_g.open_pruned(&l0_queries);
+        let wit_opened_cosets = wit_g.extract_cosets(&l0_queries);
+        let wit_merkle = wit_g.open_pruned(&l0_queries);
+        let folded_layers = sess.open_intermediate_layers(&l0_queries);
+        return DualBaseFoldProof {
+            rounds,
+            vk_opened_cosets,
+            vk_merkle,
+            wit_opened_cosets,
+            wit_merkle,
+            folded_layers,
+            c_final,
+            pow_nonce,
+        };
+    }
 
     let mut vk_opened_cosets = Vec::with_capacity(l0_queries.len());
     let mut wit_opened_cosets = Vec::with_capacity(l0_queries.len());
@@ -960,14 +1051,18 @@ pub fn verify_dual_basefold(
     }
     let fold_rounds = log_vars - BASEFOLD_FINAL_LOG_MSG;
     if fold_rounds % BASEFOLD_LOG_COSET != 0 {
-        return Err(BaseFoldError::InvalidFormat("fold_rounds not divisible by 3"));
+        return Err(BaseFoldError::InvalidFormat(
+            "fold_rounds not divisible by 3",
+        ));
     }
     let expected_inter_layers = (fold_rounds / BASEFOLD_LOG_COSET) - 1;
     if proof.rounds.len() != fold_rounds
         || proof.folded_layers.len() != expected_inter_layers
         || proof.c_final.len() != (1usize << BASEFOLD_FINAL_LOG_MSG)
     {
-        return Err(BaseFoldError::InvalidFormat("BaseFold proof length mismatch"));
+        return Err(BaseFoldError::InvalidFormat(
+            "BaseFold proof length mismatch",
+        ));
     }
 
     let gamma = transcript.challenge_gf256();
@@ -994,7 +1089,9 @@ pub fn verify_dual_basefold(
     // 1. Terminal sumcheck identity: `claim == eq_prefix * F_final(r[fold_rounds..])`
     let f_final_eval = eval_multilinear_monomial_gf256(&proof.c_final, &r[fold_rounds..]);
     if claim != eq_prefix * f_final_eval {
-        return Err(BaseFoldError::Verify("terminal sumcheck evaluation mismatch"));
+        return Err(BaseFoldError::Verify(
+            "terminal sumcheck evaluation mismatch",
+        ));
     }
 
     // 2. PoW + query derivation
@@ -1006,7 +1103,9 @@ pub fn verify_dual_basefold(
     if proof.vk_opened_cosets.len() != l0_queries.len()
         || proof.wit_opened_cosets.len() != l0_queries.len()
     {
-        return Err(BaseFoldError::InvalidFormat("Level-0 opened coset count mismatch"));
+        return Err(BaseFoldError::InvalidFormat(
+            "Level-0 opened coset count mismatch",
+        ));
     }
 
     // 3. Authenticate Level-0 `vk_root` and `wit_root` Merkle multi-proofs
@@ -1022,7 +1121,9 @@ pub fn verify_dual_basefold(
         &vk_leaf_hashes,
         &proof.vk_merkle,
     ) {
-        return Err(BaseFoldError::Verify("VK Level-0 Merkle multi-proof failed"));
+        return Err(BaseFoldError::Verify(
+            "VK Level-0 Merkle multi-proof failed",
+        ));
     }
 
     let wit_leaf_hashes: Vec<[u8; 32]> = proof
@@ -1037,7 +1138,9 @@ pub fn verify_dual_basefold(
         &wit_leaf_hashes,
         &proof.wit_merkle,
     ) {
-        return Err(BaseFoldError::Verify("Witness Level-0 Merkle multi-proof failed"));
+        return Err(BaseFoldError::Verify(
+            "Witness Level-0 Merkle multi-proof failed",
+        ));
     }
 
     // 4. Fold Level-0 cosets (`alphas[0..3]`)
@@ -1060,7 +1163,9 @@ pub fn verify_dual_basefold(
         let log_layer_cosets = log_l0_cosets - base_layer;
         let parent_queries = dedup_parent_queries(&cur_queries);
         if layer_open.coset_siblings.len() != parent_queries.len() {
-            return Err(BaseFoldError::InvalidFormat("folded layer coset count mismatch"));
+            return Err(BaseFoldError::InvalidFormat(
+                "folded layer coset count mismatch",
+            ));
         }
 
         let a_step: [Gf256; 3] = [
@@ -1102,7 +1207,12 @@ pub fn verify_dual_basefold(
             }
 
             leaf_hashes.push(hash_coset_gf256(&full_coset));
-            next_folded_vals.push(fold_coset_3layers(&full_coset, base_layer, p_coset, &a_step));
+            next_folded_vals.push(fold_coset_3layers(
+                &full_coset,
+                base_layer,
+                p_coset,
+                &a_step,
+            ));
         }
 
         if !verify_keccak_pruned(
@@ -1112,7 +1222,9 @@ pub fn verify_dual_basefold(
             &leaf_hashes,
             &layer_open.merkle,
         ) {
-            return Err(BaseFoldError::Verify("intermediate layer Merkle multi-proof failed"));
+            return Err(BaseFoldError::Verify(
+                "intermediate layer Merkle multi-proof failed",
+            ));
         }
 
         cur_queries = parent_queries;
@@ -1124,7 +1236,9 @@ pub fn verify_dual_basefold(
         let expected =
             eval_shifted_rs_at_query(&proof.c_final, fold_rounds, BASEFOLD_FINAL_LOG_MSG, q_final);
         if val != expected {
-            return Err(BaseFoldError::Verify("final RS codeword evaluation mismatch"));
+            return Err(BaseFoldError::Verify(
+                "final RS codeword evaluation mismatch",
+            ));
         }
     }
 
@@ -1192,7 +1306,9 @@ impl DualBaseFoldProof {
     ) -> Result<Self, BaseFoldError> {
         let take32 = |c: &mut usize| -> Result<[u8; 32], BaseFoldError> {
             if *c + 32 > bytes.len() {
-                return Err(BaseFoldError::InvalidFormat("unexpected EOF in BaseFold calldata"));
+                return Err(BaseFoldError::InvalidFormat(
+                    "unexpected EOF in BaseFold calldata",
+                ));
             }
             let w: [u8; 32] = bytes[*c..*c + 32].try_into().unwrap();
             *c += 32;
@@ -1201,18 +1317,24 @@ impl DualBaseFoldProof {
         let take_u64_word = |c: &mut usize| -> Result<u64, BaseFoldError> {
             let w = take32(c)?;
             if w[0..24] != [0u8; 24] {
-                return Err(BaseFoldError::InvalidFormat("non-canonical u64 word in calldata"));
+                return Err(BaseFoldError::InvalidFormat(
+                    "non-canonical u64 word in calldata",
+                ));
             }
             Ok(u64::from_be_bytes(w[24..32].try_into().unwrap()))
         };
         let take_coset128 = |c: &mut usize| -> Result<[Gf128; BASEFOLD_COSET_SIZE], BaseFoldError> {
             if *c + 128 > bytes.len() {
-                return Err(BaseFoldError::InvalidFormat("unexpected EOF reading Gf128 coset"));
+                return Err(BaseFoldError::InvalidFormat(
+                    "unexpected EOF reading Gf128 coset",
+                ));
             }
             let mut arr = [Gf128::ZERO; BASEFOLD_COSET_SIZE];
             for s in 0..BASEFOLD_COSET_SIZE {
                 let off = *c + s * 16;
-                arr[s] = Gf128(u128::from_be_bytes(bytes[off..off + 16].try_into().unwrap()));
+                arr[s] = Gf128(u128::from_be_bytes(
+                    bytes[off..off + 16].try_into().unwrap(),
+                ));
             }
             *c += 128;
             Ok(arr)
@@ -1223,7 +1345,9 @@ impl DualBaseFoldProof {
         }
         let fold_rounds = log_vars - BASEFOLD_FINAL_LOG_MSG;
         if fold_rounds % BASEFOLD_LOG_COSET != 0 {
-            return Err(BaseFoldError::InvalidFormat("fold_rounds not divisible by 3"));
+            return Err(BaseFoldError::InvalidFormat(
+                "fold_rounds not divisible by 3",
+            ));
         }
         let inter_layers = (fold_rounds / BASEFOLD_LOG_COSET) - 1;
 
@@ -1266,7 +1390,9 @@ impl DualBaseFoldProof {
         }
         let wit_sib_len = take_u64_word(cursor)? as usize;
         if wit_sib_len > q_cnt * log_l0_cosets {
-            return Err(BaseFoldError::InvalidFormat("excessive wit Merkle siblings"));
+            return Err(BaseFoldError::InvalidFormat(
+                "excessive wit Merkle siblings",
+            ));
         }
         let mut wit_sibs = Vec::with_capacity(wit_sib_len);
         for _ in 0..wit_sib_len {
@@ -1289,7 +1415,9 @@ impl DualBaseFoldProof {
             }
             let msib_len = take_u64_word(cursor)? as usize;
             if msib_len > p_cnt * log_l0_cosets {
-                return Err(BaseFoldError::InvalidFormat("excessive folded Merkle siblings"));
+                return Err(BaseFoldError::InvalidFormat(
+                    "excessive folded Merkle siblings",
+                ));
             }
             let mut msibs = Vec::with_capacity(msib_len);
             for _ in 0..msib_len {
@@ -1359,7 +1487,9 @@ mod tests {
                 .map(|i| Gf128(((i as u128).wrapping_mul(0x517c_c1b7_2722_0a95)) ^ 0xdead_beef))
                 .collect();
             let wit_vals: Vec<Gf128> = (0..n)
-                .map(|i| Gf128(((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ ((i as u128) << 71)))
+                .map(|i| {
+                    Gf128(((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ ((i as u128) << 71))
+                })
                 .collect();
 
             let vk_poly = BaseFoldCommittedPoly::commit(vk_vals);
@@ -1389,9 +1519,13 @@ mod tests {
             let mut wire = Vec::new();
             proof.encode_into(&mut wire);
             let mut cursor = 0usize;
-            let decoded =
-                DualBaseFoldProof::decode_from(&wire, &mut cursor, log_vars, BASEFOLD_PROFILE_A_QUERIES)
-                    .unwrap();
+            let decoded = DualBaseFoldProof::decode_from(
+                &wire,
+                &mut cursor,
+                log_vars,
+                BASEFOLD_PROFILE_A_QUERIES,
+            )
+            .unwrap();
             assert_eq!(cursor, wire.len());
             assert_eq!(decoded, proof);
 
