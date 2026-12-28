@@ -18,8 +18,9 @@ End-to-end **Ethereum L1 stateless block validation & post-quantum EVM proving b
   3. Authenticates `ExecutionWitness.state_nodes` by `keccak256(node_rlp)` against `parent.state_root` (account & storage MPT inclusion/non-inclusion proofs + `keccak256(code) == code_hash`) inside a witness-omission-proof `CacheDB<VerifiedWitnessExtDb>`.
   4. Executes the full block in `revm v43.0.3` (`SpecId::PRAGUE`), credits EIP-4895 validator withdrawals, and verifies `gas_used`, 2048-bit `logs_bloom`, `withdrawals_root`, and `receipts_root`.
   5. Applies post-execution account & storage updates (including `SSTORE → 0` MPT branch collapse and EIP-161 empty-account clearing) into the Sparse MPT and asserts `computed_state_root == header.state_root`.
-- **Post-Quantum Binary-Field On-Chain Settlement (`MagnetarVerifier.sol`, Zero BN254)**:
+- **Post-Quantum Binary-Field On-Chain Settlement (`MagnetarVerifier.sol`, Zero BN254) & `128 MiB` Bare-Metal RV64 Continuation Recursion**:
   - Compresses 120-bit HVZK proofs into Profile A (`>130.4-bit` Grover post-quantum, `GF(2^128) → GF(2^256)` + `Keccak-256` BaseFold) EVM calldata (`~116–119 KiB`, well below Ethproofs M2 `≤ 300 KiB`).
+  - Verifies multi-coprocessor (`Keccak + Uint256 + Sha256 + MulDiv + MemCont`) continuation segments inside the bare-metal pure-RV64I (`128 MiB` `2^{24}` sparse RAM) `cont-lift-zk-guest` / `cont-join-zk-guest` ELFs (`~66.3M–70.5M` cycles/segment, `~6.8–6.9 MiB` active RAM), with full `WrapContSegZk → MergeContZk → FinalizeContZk → PQ EVM` proving available via `--full-rv64-tree-prove` (on `>= 64 GiB` RAM / GPU hosts).
 
 ## Workloads
 
@@ -41,4 +42,7 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path benchmarks/
 
 # Run only Phase 2 Stateless L1 Mainnet Block + eth-act/ere benchmarks:
 RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path benchmarks/revm_block/host/Cargo.toml -- --l1-only
+
+# Run full `2^26`/`2^27` RV64 tree proving (`WrapContSegZk -> MergeContZk -> FinalizeContZk -> PQ EVM`, requires >= 64 GiB RAM):
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path benchmarks/revm_block/host/Cargo.toml -- --full-rv64-tree-prove
 ```

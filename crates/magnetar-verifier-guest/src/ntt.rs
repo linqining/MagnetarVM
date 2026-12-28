@@ -179,15 +179,17 @@ impl GuestBinaryRsCode {
         debug_assert_eq!(msg.len(), m);
         debug_assert_eq!(out.len(), n);
 
-        let num_cosets = n / m;
+        let num_cosets = 1usize << (self.log_block - self.log_msg);
         for c in 0..num_cosets {
-            out[c * m..(c + 1) * m].copy_from_slice(msg);
+            let off = c << self.log_msg;
+            out[off..off + m].copy_from_slice(msg);
         }
         if self.log_msg == 0 {
             return;
         }
         for c in 0..num_cosets {
-            self.ntt_coset_inner(&mut out[c * m..(c + 1) * m], c, None);
+            let off = c << self.log_msg;
+            self.ntt_coset_inner(&mut out[off..off + m], c, None);
         }
     }
 

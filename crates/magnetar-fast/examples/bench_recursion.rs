@@ -1080,7 +1080,11 @@ fn main() {
         // 1. Non-ZK ELF: wrap_leaf, step_ivc, merge_two
         println!("\n=== Non-ZK Verifier ELF Hotspots ===");
         let elf_bytes = recursion_elf_bytes();
-        let loaded = load_elf64_riscv(&elf_bytes, 20).expect("ELF load failed");
+        let loaded = load_elf64_riscv(
+            &elf_bytes,
+            magnetar_fast::tree_recursion::RECURSION_ELF_RAM_ADDR_BITS,
+        )
+        .expect("ELF load failed");
         let prover = RecursiveProver::from_elf_bytes(&elf_bytes, 1 << 26).unwrap();
         let (leaf0, _, _) = prove_base_leaf(&app_rom, &app_init_ram, &app_r1cs, 0xdead_0001);
         let (leaf1, _, _) = prove_base_leaf(&app_rom, &app_init_ram, &app_r1cs, 0xdead_0002);
@@ -1128,7 +1132,11 @@ fn main() {
         // 2. ZK ELF: wrap_leaf_zk_committed, step_ivc_zk, merge_two_zk
         println!("\n=== 120-bit ZK Verifier ELF Hotspots ===");
         let zk_elf_bytes = recursion_zk_elf_bytes();
-        let zk_loaded = load_elf64_riscv(&zk_elf_bytes, 20).expect("ZK ELF load failed");
+        let zk_loaded = load_elf64_riscv(
+            &zk_elf_bytes,
+            magnetar_fast::tree_recursion::RECURSION_ELF_RAM_ADDR_BITS,
+        )
+        .expect("ZK ELF load failed");
         let zk_prover = RecursiveProver::from_elf_bytes(&zk_elf_bytes, 1 << 27).unwrap();
         let mut rng = ZkRng::from_seed([0xB7u8; 32]);
         let (zk_leaf0, _, _) = prove_base_zk_leaf(&app_rom, &app_init_ram, &app_r1cs, 0x1111_0001, &mut rng);
@@ -1194,7 +1202,11 @@ fn main() {
     // Part 2: Load & profile real bare-metal recursion verifier ELF
     println!("\n=== Part 2: Bare-Metal RV64I Verifier ELF Profile (magnetar-recursion-guest) ===");
     let elf_bytes = recursion_elf_bytes();
-    let loaded = load_elf64_riscv(&elf_bytes, 20).expect("ELF load failed");
+    let loaded = load_elf64_riscv(
+        &elf_bytes,
+        magnetar_fast::tree_recursion::RECURSION_ELF_RAM_ADDR_BITS,
+    )
+    .expect("ELF load failed");
     let prover = RecursiveProver::from_elf_bytes(&elf_bytes, 1 << 25).expect("RecursiveProver init");
     println!(
         "  ELF size={} B | ROM entries={} (2^{}) | init_ram_words={} | symbols={}",

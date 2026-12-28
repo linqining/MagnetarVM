@@ -28,7 +28,7 @@ use crate::r1cs::{
     MULDIV_ROW_LOG_BITS, MULDIV_S1_LOG_ROWS, MULDIV_S2_LOG_ROWS, REG_ADDR_BITS, W_COPROC_CID,
 };
 #[cfg(not(feature = "verifier_core_only"))]
-use crate::r1cs::{eval_blake3_at, eval_uint256_at};
+use crate::r1cs::{eval_blake3_at, eval_keccak_at, eval_uint256_at};
 use crate::proof_types::{
     GuestAddrBitsProof, GuestAddrVirtProof, GuestBinaryShoutProof, GuestBinaryTwistProof,
     GuestCommittedRomHeader, GuestCommittedZkProof, GuestCoprocBusHalfProof, GuestCoprocProof,
@@ -2909,6 +2909,8 @@ fn verify_coproc_bus_zk(
     let c_const = match &eval_mode {
         CoprocMatrixEval::Sha256 { c_const } => *c_const,
         #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Keccak { c_const } => *c_const,
+        #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Blake3 { c_const } => *c_const,
         #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Uint256 { c_const, .. } => *c_const,
@@ -2928,6 +2930,8 @@ fn verify_coproc_bus_zk(
         CoprocMatrixEval::Sha256 { .. } => {
             eval_sha256_at(&outer.r_row_1, &outer.r_row_2, &r_col, &outer.alpha)
         }
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Keccak { .. } => eval_keccak_at(&outer.r_row_1, &r_col, &outer.alpha),
         #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Blake3 { .. } => {
             eval_blake3_at(&outer.r_row_1, &outer.r_row_2, &r_col, &outer.alpha)

@@ -119,7 +119,11 @@ fn committed_proof_roundtrip_and_tamper() {
 
     // ELF preprocessing sanity check (all instructions decode cleanly and fit <= 2^16 uops).
     let elf_bytes = recursion_elf_bytes();
-    let loaded = load_elf64_riscv(&elf_bytes, 20).expect("ELF must load cleanly as RV64IM");
+    let loaded = load_elf64_riscv(
+        &elf_bytes,
+        magnetar_fast::tree_recursion::RECURSION_ELF_RAM_ADDR_BITS,
+    )
+    .expect("ELF must load cleanly as RV64IM");
     let v_rom = loaded.preprocess().expect("ELF ROM must preprocess cleanly");
     let v_ram = loaded.to_sparse_initial_ram().unwrap();
     assert!(
@@ -435,7 +439,11 @@ fn real_riscv_zk_elf_wrap_leaf_exec_and_tamper() {
     use magnetar_fast::rng::ZkRng;
 
     let zk_elf = recursion_zk_elf_bytes();
-    let loaded = load_elf64_riscv(&zk_elf, 20).expect("ZK ELF must load cleanly as RV64IM");
+    let loaded = load_elf64_riscv(
+        &zk_elf,
+        magnetar_fast::tree_recursion::RECURSION_ELF_RAM_ADDR_BITS,
+    )
+    .expect("ZK ELF must load cleanly as RV64IM");
     let v_rom = loaded.preprocess().expect("ZK ELF ROM must preprocess cleanly");
     assert!(
         v_rom.rom_addr_bits <= 24,

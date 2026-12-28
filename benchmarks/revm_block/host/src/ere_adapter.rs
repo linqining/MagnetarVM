@@ -16,6 +16,9 @@
 #![allow(non_camel_case_types, dead_code)]
 
 use magnetar_fast::{
+    continuation::{
+        derive_mem_cont_challenges_tree, fold_continuation_cm_tree, leaf_continuation_cm,
+    },
     elf::{load_elf64_riscv, ElfSymbol},
     evm_compress::{
         compress_committed_zk_for_evm, universal_evm_circuit, verify_evm_proof, MagnetarEvmProof,
@@ -23,11 +26,18 @@ use magnetar_fast::{
     guest_wire::encode_committed_zk_proof,
     keccak_pcs::{BASEFOLD_DEFAULT_POW_BITS, BASEFOLD_PROFILE_A_QUERIES},
     magnetar::{committed_rom_digest, CommittedRom, CommittedRomHeader},
+    rng::ZkRng,
     rv64i::{execute_to_halt_auto_pad, PreprocessedRom},
     sparse_ram::SparseInitialRam,
 };
-use magnetar_sdk::{ProofBundle, ProofKind, ProverClient, ProvingKey, SdkError, StdinBuilder};
-use std::time::{Duration, Instant};
+use magnetar_sdk::{
+    evm::EvmSettlementBundle, ContinuationRecursiveClient, ContinuationVerifyingKey, ProofBundle,
+    ProofKind, ProverClient, ProvingKey, PublicOutputs, SdkError, StdinBuilder,
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProverResourceType {
@@ -151,6 +161,10 @@ pub enum MagnetarProofMode {
     /// End-to-end 120-bit HVZK + Profile A (`>131.5-bit` Grover PQ, zero BN254) binary-field
     /// EVM calldata compression (`~116 KiB <= 300 KiB` Ethproofs M2 target).
     EthproofsOnChainPqEvm,
+    /// Multi-segment 120-bit HVZK continuations -> Bare-Metal RV64 (`128 MiB` sparse RAM)
+    /// `Lift-ZK` + `Merge/Finalize-ZK` (`MemScrubZk`) full-tree recursion -> Profile A
+    /// Post-Quantum Binary-Field EVM calldata (`~116–119 KiB <= 300 KiB`, zero BN254).
+    EthproofsContinuationRecursivePqEvm { window_log_cycles: usize },
 }
 
 impl MagnetarProofMode {
@@ -159,6 +173,9 @@ impl MagnetarProofMode {
             Self::SingleShotZk => "SingleShotZk (120b HVZK)",
             Self::SegmentedContinuationsZk { .. } => "SegmentedContinuationsZk (120b HVZK)",
             Self::EthproofsOnChainPqEvm => "EthproofsOnChainPqEvm (>131.5b Grover PQ, 0 BN254)",
+            Self::EthproofsContinuationRecursivePqEvm { .. } => {
+                "EthproofsContinuationRecursivePqEvm (Seg->RV64 Tree->PQ EVM)"
+            }
         }
     }
 }
@@ -180,6 +197,7 @@ pub struct MagnetarEreProver {
     client: ProverClient,
     pk: ProvingKey,
     committed_rom: CommittedRom,
+    cont_rec: Option<(ContinuationRecursiveClient, ContinuationVerifyingKey)>,
     vk: MagnetarProgramVk,
     ram_addr_bits: usize,
     max_cycles: usize,
@@ -215,10 +233,32 @@ impl MagnetarEreProver {
             initial_ram: pk.initial_ram().clone(),
         };
 
+        let lift_candidates = [
+            "crates/magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-lift-zk-guest",
+            "../../../crates/magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-lift-zk-guest",
+        ];
+        let join_candidates = [
+            "crates/magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-join-zk-guest",
+            "../../../crates/magnetar-recursion-guest/target/riscv64i-unknown-none-elf/release/magnetar-recursion-cont-join-zk-guest",
+        ];
+        let cont_rec = if let (Some(lp), Some(jp)) = (
+            lift_candidates.iter().map(Path::new).find(|p| p.exists()),
+            join_candidates.iter().map(Path::new).find(|p| p.exists()),
+        ) {
+            let lift_elf = std::fs::read(lp).expect("read cont-lift-zk ELF");
+            let join_elf = std::fs::read(jp).expect("read cont-join-zk ELF");
+            let rec_client = client.setup_continuation_recursive_elfs(&lift_elf, &join_elf, 1 << 27)?;
+            let cvk = rec_client.verifying_key();
+            Some((rec_client, cvk))
+        } else {
+            None
+        };
+
         Ok(Self {
             client,
             pk,
             committed_rom,
+            cont_rec,
             vk,
             ram_addr_bits,
             max_cycles,
@@ -385,7 +425,210 @@ impl MagnetarEreProver {
                     },
                 ))
             }
+            MagnetarProofMode::EthproofsContinuationRecursivePqEvm { window_log_cycles } => {
+                let (rec_client, cvk) = self.cont_rec.as_ref().ok_or_else(|| {
+                    EreError::Verify(
+                        "bare-metal continuation recursion ELFs not built; run build-elf.sh"
+                            .to_string(),
+                    )
+                })?;
+
+                // 1. Multi-segment parallel 120-bit ZK continuation proving (`SegmentedZkTree`)
+                let seg_bundle = self
+                    .client
+                    .prove(&self.pk, input.stdin())
+                    .max_cycles(self.max_cycles)
+                    .committed_rom(&self.committed_rom)
+                    .segment_log_cycles(window_log_cycles)
+                    .zk()
+                    .seed([0xA4; 32])
+                    .run()?;
+                let num_segments = seg_bundle.num_segments();
+                let ProofKind::SegmentedZkTree(ref seg_zk_proof) = seg_bundle.kind else {
+                    unreachable!("expected SegmentedZkTree");
+                };
+
+                // 2. Full bare-metal RV64 (`128 MiB` sparse RAM) continuation tree folding:
+                //    `WrapContSegZk` (parallel across segments) -> `MergeContZk` -> `FinalizeContZk` + `MemScrubZk`
+                let mut rec_rng = ZkRng::from_seed([0xA5; 32]);
+                let (root_stmt, root_zk_proof) = rec_client
+                    .prover()
+                    .compress_continuation_zk_committed_rom(
+                        &self.committed_rom.header,
+                        self.pk.initial_ram(),
+                        seg_zk_proof,
+                        &mut rec_rng,
+                        1,
+                        1,
+                    )
+                    .map_err(SdkError::Recursion)?;
+                let cont_root_bundle = ProofBundle {
+                    public_outputs: PublicOutputs::from_digest(root_stmt.pub_io_digest),
+                    kind: ProofKind::ContinuationRecursiveZk {
+                        statement: root_stmt,
+                        proof: Box::new(root_zk_proof),
+                    },
+                    executed_cycles: seg_bundle.executed_cycles,
+                };
+
+                // 3. Verify `ContinuationRecursiveZk` root against `cvk` & compress to `< 120 KiB`
+                //    Profile A Post-Quantum Binary-Field EVM proof under the SAME universal `vk_root`!
+                let settlement = EvmSettlementBundle::prove_continuation_recursive_zk(
+                    &self.client,
+                    cvk,
+                    self.vk.app_rom_digest,
+                    self.vk.app_ram_digest,
+                    &cont_root_bundle,
+                )?;
+                let proving_time = t0.elapsed();
+                let pub_digest = settlement.statement.public_outputs_digest;
+                let calldata_len = settlement.calldata_proof.len();
+
+                let mut proof_bytes = Vec::with_capacity(1 + 32 + calldata_len);
+                proof_bytes.push(PROOF_TAG_PQ_EVM_CALLDATA);
+                proof_bytes.extend_from_slice(&pub_digest);
+                proof_bytes.extend_from_slice(&settlement.calldata_proof);
+
+                Ok((
+                    PublicValues(pub_digest.to_vec()),
+                    proof_bytes,
+                    ProgramProvingReport {
+                        proving_time,
+                        proof_size_bytes: calldata_len,
+                        num_segments,
+                        mode_label: mode.label(),
+                    },
+                ))
+            }
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BareMetalContLiftReport {
+    pub num_segments: usize,
+    pub segment_cycles: Vec<usize>,
+    pub segment_log_cycles: Vec<usize>,
+    pub max_active_ram_kib: f64,
+    pub elapsed: Duration,
+}
+
+impl MagnetarEreProver {
+    /// Execute and cryptographically verify every 120-bit ZK continuation segment of `seg_proof_bytes`
+    /// inside the real bare-metal pure-RV64I (`128 MiB` sparse RAM, `ram_addr_bits = 24`)
+    /// `magnetar-recursion-cont-lift-zk-guest` ELF, asserting the telescoping salt ring,
+    /// `cm_root` Merkle fold, and tamper rejection.
+    pub fn verify_segmented_in_bare_metal_rv64(
+        &self,
+        seg_proof_bytes: &[u8],
+    ) -> Result<BareMetalContLiftReport, EreError> {
+        let (rec_client, _) = self.cont_rec.as_ref().ok_or_else(|| {
+            EreError::Verify(
+                "bare-metal continuation recursion ELFs not built; run build-elf.sh".to_string(),
+            )
+        })?;
+        if seg_proof_bytes.first().copied() != Some(PROOF_TAG_BUNDLE_BINCODE) {
+            return Err(EreError::Verify("expected SegmentedZkTree bundle".to_string()));
+        }
+        let bundle = ProofBundle::from_bytes(&seg_proof_bytes[1..])?;
+        let ProofKind::SegmentedZkTree(ref seg_zk) = bundle.kind else {
+            return Err(EreError::Verify("expected SegmentedZkTree kind".to_string()));
+        };
+        let s_count = seg_zk.segments.len();
+        let leaf_cms: Vec<[u8; 32]> = seg_zk
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(s, sp)| {
+                leaf_continuation_cm(
+                    s as u64,
+                    &sp.boundary_commitment.digest,
+                    &sp.proof.commitment.root,
+                )
+            })
+            .collect();
+        let cm_root = fold_continuation_cm_tree(&leaf_cms);
+        let global_ch = derive_mem_cont_challenges_tree(
+            &self.vk.app_rom_digest,
+            &self.vk.app_ram_digest,
+            s_count as u64,
+            &cm_root,
+            &seg_zk.mem_scrub.commitment.root,
+        );
+
+        let t0 = Instant::now();
+        let mut stmts = Vec::with_capacity(s_count);
+        let mut segment_cycles = Vec::with_capacity(s_count);
+        let mut segment_log_cycles = Vec::with_capacity(s_count);
+        let mut max_words = 0usize;
+
+        for seg in &seg_zk.segments {
+            let (st, exec) = rec_client
+                .prover()
+                .execute_wrap_cont_seg_zk_committed_rom(
+                    &self.committed_rom.header,
+                    self.vk.app_ram_digest,
+                    seg_zk.window_log_cycles as u64,
+                    s_count as u64,
+                    &global_ch,
+                    seg,
+                )
+                .map_err(SdkError::Recursion)?;
+            segment_cycles.push(exec.trace.executed_cycles);
+            segment_log_cycles.push(exec.trace.log_cycles);
+            max_words = max_words.max(exec.touched_addrs.len());
+            stmts.push(st);
+        }
+
+        // Verify ZK telescoping salt-ring closure & `cm_root` folding across all segments!
+        for i in 0..s_count {
+            if (stmts[i].start_mpc, stmts[i].final_mpc, stmts[i].next_mpc) != (0, 0, 0) {
+                return Err(EreError::Verify("ZK statement must zero intermediate MPCs".into()));
+            }
+            if i + 1 < s_count && stmts[i].end_regs_digest != stmts[i + 1].start_regs_digest {
+                return Err(EreError::Verify("adjacent segment register digest mismatch".into()));
+            }
+        }
+        if stmts[0].start_regs_digest != stmts[s_count - 1].end_regs_digest {
+            return Err(EreError::Verify("telescoping salt ring did not close".into()));
+        }
+        let folded = fold_continuation_cm_tree(
+            &stmts.iter().map(|st| st.cm_root).collect::<Vec<_>>(),
+        );
+        if folded != cm_root {
+            return Err(EreError::Verify("folded cm_root mismatch".into()));
+        }
+        if stmts[s_count - 1].pub_io_digest != *bundle.public_outputs.as_bytes() {
+            return Err(EreError::Verify("final segment pub_io_digest mismatch".into()));
+        }
+
+        // Negative tamper check: corrupting segment 0's commitment root MUST trap in bare-metal RV64!
+        let mut bad_seg0 = seg_zk.segments[0].clone();
+        bad_seg0.proof.commitment.root[0] ^= 0x01;
+        if rec_client
+            .prover()
+            .execute_wrap_cont_seg_zk_committed_rom(
+                &self.committed_rom.header,
+                self.vk.app_ram_digest,
+                seg_zk.window_log_cycles as u64,
+                s_count as u64,
+                &global_ch,
+                &bad_seg0,
+            )
+            .is_ok()
+        {
+            return Err(EreError::Verify(
+                "tampered L1 segment proof must trap inside bare-metal RV64 verifier!".into(),
+            ));
+        }
+
+        Ok(BareMetalContLiftReport {
+            num_segments: s_count,
+            segment_cycles,
+            segment_log_cycles,
+            max_active_ram_kib: (max_words * 8) as f64 / 1024.0,
+            elapsed: t0.elapsed(),
+        })
     }
 }
 

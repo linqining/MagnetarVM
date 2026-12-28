@@ -824,11 +824,26 @@ pub struct RecursiveProver {
     pub max_cycles: usize,
 }
 
+/// Default sparse RAM address width for bare-metal RV64I recursion verifier ELFs
+/// (`2^24` 64-bit words = `128 MiB` sparse virtual RAM: `126 MiB` heap + `2 MiB` stack),
+/// accommodating multi-coprocessor (`Keccak + SHA256 + BLAKE3 + Uint256 + MulDiv`) segment proofs.
+pub const RECURSION_ELF_RAM_ADDR_BITS: usize = 24;
+
 impl RecursiveProver {
     /// Load and preprocess the bare-metal RV64IM recursion verifier ELF
-    /// (`ram_addr_bits = 20` -> 8 MiB guest RAM).
+    /// (`RECURSION_ELF_RAM_ADDR_BITS = 24` -> `128 MiB` sparse guest RAM).
     pub fn from_elf_bytes(elf_bytes: &[u8], max_cycles: usize) -> Result<Self, RecursionError> {
-        let loaded = load_elf64_riscv(elf_bytes, 20)?;
+        Self::from_elf_bytes_with_ram_bits(elf_bytes, RECURSION_ELF_RAM_ADDR_BITS, max_cycles)
+    }
+
+    /// Load and preprocess the bare-metal RV64IM recursion verifier ELF with an explicit
+    /// `ram_addr_bits` width (`4..=28`, multiple of 4).
+    pub fn from_elf_bytes_with_ram_bits(
+        elf_bytes: &[u8],
+        ram_addr_bits: usize,
+        max_cycles: usize,
+    ) -> Result<Self, RecursionError> {
+        let loaded = load_elf64_riscv(elf_bytes, ram_addr_bits)?;
         let verifier_rom = loaded.preprocess()?;
         let verifier_committed_rom = CommittedRom::from_rom(&verifier_rom)?;
         let verifier_init_ram = loaded.to_sparse_initial_ram()?;

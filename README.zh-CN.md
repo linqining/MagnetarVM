@@ -114,7 +114,7 @@ MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（�
 ### 4. 预编译加速与 6-ELF 自指树状递归
 
 - **`SYS_GF128_DOT16` 对比标量 `SYS_GF128_MUL`**（128 × 16 元素 $\mathbb{F}_{2^{128}}$ 点积 = 2,048 次域乘）：标量调用需 `68,228` 周期（`510.4 ms`），批处理 `SYS_GF128_DOT16` 仅需 **`10,500` 周期**、证明耗时 **`66.9 ms`**（周期减少 **`6.50×`**，证明提速 **`7.63×`**）。
-- **6 个裸机纯 RV64I 递归验证器固件（`magnetar-recursion-guest`）**：完整支持 Non-ZK 与 120-bit ZK 树递归（`wrap_leaf`、`wrap_leaf_zk`、`merge_two`、`step_ivc`）以及多段续传树压缩（`WrapContSeg` / `MergeCont` / `FinalizeCont` 与零化中间 MPC、闭合盐环隐私保护的 `WrapContSegZk` / `MergeContZk` / `FinalizeContZk`）。
+- **6 个裸机纯 RV64I 递归验证器固件（`magnetar-recursion-guest`，`128 MiB` `2^{24}` 稀疏内存）**：完整支持 Non-ZK 与 120-bit ZK 树递归（`wrap_leaf`、`wrap_leaf_zk`、`merge_two`、`step_ivc`）以及多协处理器（`Keccak + Uint256 + Sha256 + MulDiv + MemCont`）多段续传树压缩（`WrapContSeg` / `MergeCont` / `FinalizeCont` 与集成 `SYS_GF128_DOT16` 流式 `eval_keccak_at`、无分支统一线池 `eval_uint256_at`、零化中间 MPC 及闭合盐环隐私保护的 `WrapContSegZk` / `MergeContZk` / `FinalizeContZk`）。
 
 ### 5. 跨系统 STARK & 通用 zkVM 横向对比（Apple M3 Pro，纯 CPU 12 线程）
 
@@ -141,14 +141,14 @@ MagnetarVM 在 [`formal/`](formal/) 目录下内置了一套零外部依赖（�
 | `eth_transfers_5tx` (5× EIP-1559 ETH 转账) | `105,000` | **`177,196` (`1.69`)** | `1.30 s` | **`117.25 KiB`** | `0.82 ms` |
 | `erc20_pure_8tx` (8× ERC-20 `SLOAD`/`SSTORE`/`LOG3`) | `268,524` | **`419,074` (`1.56`)** | `1.74–1.95 s` | **`116.94 KiB`** | `0.76 ms` |
 | `erc20_precompiles_8tx` (6× ERC-20 + `0x01`/`0x02` + ETH) | `292,694` | **`567,134` (`1.94`)** | `2.83–3.12 s` | **`116.19 KiB`** | `0.74 ms` |
-| **`stateless_l1_erc20_withdrawals_6tx` (`ere`，完整 RLP + 稀疏 MPT + 提款)** | `186,211` | **`1,939,711` (`10.42`)** | **`6.65 s`**（2 段续延 `6.83 s`） | **`116.47 KiB`** | **`0.79 ms`** |
-| **`stateless_l1_mixed_defi_precompiles_8tx` (`ere`，完整 RLP + 稀疏 MPT + `0x01`/`0x02`)** | `290,094` | **`2,718,207` (`9.37`)** | **2 段续延 `10.23 s`** / 单段 `12.82 s` | **`119.12 KiB`** | **`0.84 ms`** |
+| **`stateless_l1_erc20_withdrawals_6tx` (`ere`，完整 RLP + 稀疏 MPT + 提款)** | `186,211` | **`1,939,711` (`10.42`)** | **`5.16 s`**（2 段续延 `5.10 s`） | **`116.47 KiB`** | **`0.82 ms`** |
+| **`stateless_l1_mixed_defi_precompiles_8tx` (`ere`，完整 RLP + 稀疏 MPT + `0x01`/`0x02`)** | `290,094` | **`2,718,207` (`9.37`)** | **`10.06 s`**（2 段续延 `10.87 s`） | **`119.12 KiB`** | **`0.85 ms`** |
 
 ---
 
 ## 后续路线图（Roadmap）
 
-- **全尺寸 36M-Gas 主网 RPC 见证流水线与多 GPU `< 10 s` L1 实时证明**：对接主网在线 `debug_executionWitness` RPC 至裸机 `revm v43.0.3` + 稀疏 MPT `eth-act/ere` Guest，扩容裸机递归验证器 ELF 至 64–128 MiB 稀疏堆以折叠多协处理器续延分段，并结合多 GPU 集群编排冲击 `< 10 s` 以太坊主网实时区块证明。
+- **全尺寸 36M-Gas 主网 RPC 见证流水线与多 GPU `< 10 s` L1 实时证明**：对接主网在线 `debug_executionWitness` RPC 至裸机 `revm v43.0.3` + 稀疏 MPT `eth-act/ere` Guest，并结合多 GPU / 大内存节点（`>= 64 GiB` RAM / VRAM 承载 `2^{26}`–`2^{27}` `WrapContSegZk -> MergeContZk -> FinalizeContZk` 全树递归证明）集群编排冲击 `< 10 s` 以太坊主网实时区块证明。
 - **`soundcalc` 自动化 UDR 核算集成**：直接对接 `ethereum/soundcalc`，对各轨迹规模输出自动化唯一译码 / 列表译码安全位报告。
 - **原生素域哈希协处理器**：新增专用 `BN254 Fr` S-box / Poseidon2 协处理器，消除大输入代数哈希中的模拟 256-bit 模乘开销。
 - **更多硬件证明后端**：扩展 Apple Metal 计算着色器与 x86_64 AVX-512 `VPCLMULQDQ` / `GFNI` 算子。

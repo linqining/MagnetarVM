@@ -4,6 +4,7 @@
 //! Mirrors `magnetar_fast::{mem_cont, continuation}` statement-by-statement for both
 //! transparent (Non-ZK) and 120-bit Zero-Knowledge (`feature = "zk"`) continuations.
 
+#[cfg(feature = "nonzk")]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -39,7 +40,9 @@ use crate::transcript::GuestSumcheckProof;
 #[cfg(feature = "nonzk")]
 use crate::transcript::verify_sumcheck;
 #[cfg(feature = "cont_lift")]
-use crate::vm_verify::{eval_reg_array_mle, hash_end_regs, GuestVirtualSpartanBoundaries};
+use crate::vm_verify::{eval_reg_array_mle, GuestVirtualSpartanBoundaries};
+#[cfg(all(feature = "nonzk", feature = "cont_lift"))]
+use crate::vm_verify::hash_end_regs;
 #[cfg(feature = "cont_join")]
 use crate::vm_verify::{committed_rom_digest, eval_sparse_initial_ram_mle, sparse_initial_ram_digest};
 use crate::vm_verify::{GuestRomOracle, MEM_CONT_MIN_LOG_ROWS, MEM_CONT_ROW_LOG_BITS};

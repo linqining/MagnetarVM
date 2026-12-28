@@ -127,60 +127,74 @@ pub fn eq_eval_bool(r: &[GuestGf128], idx: usize) -> GuestGf128 {
     acc
 }
 
-/// Write the LSB-first `eq(r, x)` table of size `2^r.len()` into `out`.
+/// Write the LSB-first `eq(r, x)` table of size `2^r.len()` directly into raw `ptr`
+/// without requiring pre-zeroed memory (every output slot `0..(1 << r.len())` is written
+/// monotonically from `ptr[0] = ONE` outward before ever being read).
+///
+/// # Safety
+/// `ptr` must be valid for writes of `1usize << r.len()` `GuestGf128` elements.
 #[inline(never)]
+pub unsafe fn eq_table_raw_ptr(r: &[GuestGf128], ptr: *mut GuestGf128) {
+    ptr.write(GuestGf128::ONE);
+    let mut cur_len = 1usize;
+    for &ri in r {
+        #[cfg(feature = "zk")]
+        if cur_len >= 16 {
+            let r16 = [ri.0; 16];
+            let mut off = 0usize;
+            while off < cur_len {
+                let p_lo = ptr.add(off);
+                let p_hi = ptr.add(cur_len + off);
+                crate::sys_gf128_mul16_ptr(
+                    p_hi as *mut [u64; 2],
+                    p_lo as *const [u64; 2],
+                    r16.as_ptr(),
+                );
+                for j in 0..16 {
+                    let v = *p_lo.add(j);
+                    let v1 = *p_hi.add(j);
+                    p_lo.add(j).write(v + v1);
+                }
+                off += 16;
+            }
+            cur_len <<= 1;
+            continue;
+        }
+        let mut p_lo = ptr.add(cur_len);
+        let mut p_hi = ptr.add(cur_len * 2);
+        while p_lo > ptr {
+            p_lo = p_lo.sub(1);
+            p_hi = p_hi.sub(1);
+            let v = *p_lo;
+            let mut v1_limbs = v.0;
+            crate::sys_gf128_mul(&mut v1_limbs, &ri.0);
+            let v1 = GuestGf128(v1_limbs);
+            p_lo.write(v + v1);
+            p_hi.write(v1);
+        }
+        cur_len <<= 1;
+    }
+}
+
+/// Write the LSB-first `eq(r, x)` table of size `2^r.len()` into `out`.
+#[inline]
 pub fn eq_table_into(r: &[GuestGf128], out: &mut [GuestGf128]) {
     let total = 1usize << r.len();
     debug_assert_eq!(out.len(), total);
     unsafe {
-        let ptr = out.as_mut_ptr();
-        ptr.write(GuestGf128::ONE);
-        let mut cur_len = 1usize;
-        for &ri in r {
-            #[cfg(feature = "zk")]
-            if cur_len >= 16 {
-                let r16 = [ri.0; 16];
-                let mut off = 0usize;
-                while off < cur_len {
-                    let p_lo = ptr.add(off);
-                    let p_hi = ptr.add(cur_len + off);
-                    crate::sys_gf128_mul16_ptr(
-                        p_hi as *mut [u64; 2],
-                        p_lo as *const [u64; 2],
-                        r16.as_ptr(),
-                    );
-                    for j in 0..16 {
-                        let v = *p_lo.add(j);
-                        let v1 = *p_hi.add(j);
-                        p_lo.add(j).write(v + v1);
-                    }
-                    off += 16;
-                }
-                cur_len <<= 1;
-                continue;
-            }
-            let mut p_lo = ptr.add(cur_len);
-            let mut p_hi = ptr.add(cur_len * 2);
-            while p_lo > ptr {
-                p_lo = p_lo.sub(1);
-                p_hi = p_hi.sub(1);
-                let v = *p_lo;
-                let mut v1_limbs = v.0;
-                crate::sys_gf128_mul(&mut v1_limbs, &ri.0);
-                let v1 = GuestGf128(v1_limbs);
-                p_lo.write(v + v1);
-                p_hi.write(v1);
-            }
-            cur_len <<= 1;
-        }
+        eq_table_raw_ptr(r, out.as_mut_ptr());
     }
 }
 
-/// Build the LSB-first `eq(r, x)` table of size `2^r.len()`.
+/// Build the LSB-first `eq(r, x)` table of size `2^r.len()` without redundant pre-zeroing `memset`.
 #[inline(never)]
 pub fn eq_table(r: &[GuestGf128]) -> Vec<GuestGf128> {
-    let mut table = alloc::vec![GuestGf128::ZERO; 1usize << r.len()];
-    eq_table_into(r, &mut table);
+    let total = 1usize << r.len();
+    let mut table = Vec::with_capacity(total);
+    unsafe {
+        eq_table_raw_ptr(r, table.as_mut_ptr());
+        table.set_len(total);
+    }
     table
 }
 

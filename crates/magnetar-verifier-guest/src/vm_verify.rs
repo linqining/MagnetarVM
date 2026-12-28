@@ -41,7 +41,7 @@ use crate::r1cs::{
     W_COPROC_CID,
 };
 #[cfg(all(feature = "nonzk", not(feature = "verifier_core_only")))]
-use crate::r1cs::{eval_blake3_at, eval_uint256_at};
+use crate::r1cs::{eval_blake3_at, eval_keccak_at, eval_uint256_at};
 use crate::r1cs::{decode_dma_op, F_IS_JALR, F_RD_MULDIV};
 #[cfg(feature = "nonzk")]
 use crate::transcript::{
@@ -1813,6 +1813,8 @@ fn verify_coproc_bus(
     let c_const = match &eval_mode {
         CoprocMatrixEval::Sha256 { c_const } => *c_const,
         #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Keccak { c_const } => *c_const,
+        #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Blake3 { c_const } => *c_const,
         #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Uint256 { c_const, .. } => *c_const,
@@ -1828,6 +1830,8 @@ fn verify_coproc_bus(
             .ok_or("coproc inner col sumcheck failed")?;
     let m_eval = match eval_mode {
         CoprocMatrixEval::Sha256 { .. } => eval_sha256_at(&r_row_1, &r_row_2, &r_col, &alpha),
+        #[cfg(not(feature = "verifier_core_only"))]
+        CoprocMatrixEval::Keccak { .. } => eval_keccak_at(&r_row_1, &r_col, &alpha),
         #[cfg(not(feature = "verifier_core_only"))]
         CoprocMatrixEval::Blake3 { .. } => eval_blake3_at(&r_row_1, &r_row_2, &r_col, &alpha),
         #[cfg(not(feature = "verifier_core_only"))]

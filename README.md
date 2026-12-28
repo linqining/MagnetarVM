@@ -116,7 +116,7 @@ Enabling `--features cuda` dynamically loads `libcuda.so` / `nvcuda.dll` (fallin
 - **`SYS_GF128_DOT16` vs Scalar `SYS_GF128_MUL`** (128 × 16-elem $\mathbb{F}_{2^{128}}$ dot products = 2,048 muls):
   - Scalar `SYS_GF128_MUL`: `68,228` cyc ($2^{17}$), `2,048` calls, prove `510.4 ms`, proof `335.1 KiB`
   - Batched `SYS_GF128_DOT16`: **`10,500` cyc** ($2^{14}$), `128` calls, prove **`66.9 ms`**, proof **`246.8 KiB`** (**`6.50×`** fewer cycles, **`7.63×`** faster proving)
-- **6 Bare-Metal Pure-RV64I Verifier ELFs (`magnetar-recursion-guest`)**: Full Non-ZK & 120-bit ZK tree recursion (`wrap_leaf`, `wrap_leaf_zk`, `merge_two`, `step_ivc`) and multi-segment continuation compression (`WrapContSeg`, `MergeCont`, `FinalizeCont`, and `WrapContSegZk` / `MergeContZk` / `FinalizeContZk` with zeroed intermediate MPCs and telescoping salt-ring privacy).
+- **6 Bare-Metal Pure-RV64I Verifier ELFs (`magnetar-recursion-guest`, `128 MiB` `2^{24}` Sparse RAM)**: Full Non-ZK & 120-bit ZK tree recursion (`wrap_leaf`, `wrap_leaf_zk`, `merge_two`, `step_ivc`) and multi-coprocessor (`Keccak + Uint256 + Sha256 + MulDiv + MemCont`) multi-segment continuation compression (`WrapContSeg`, `MergeCont`, `FinalizeCont`, and `WrapContSegZk` / `MergeContZk` / `FinalizeContZk` with `SYS_GF128_DOT16`-streamed `eval_keccak_at` & branchless-arena `eval_uint256_at`, zeroed intermediate MPCs, and telescoping salt-ring privacy).
 
 ### 5. Cross-System STARK & zkVM Comparison (Apple M3 Pro, CPU-Only 12 Threads)
 
@@ -145,14 +145,14 @@ Measured with [`benchmarks/revm_block`](benchmarks/revm_block/README.md) on Appl
 | `eth_transfers_5tx` (5× EIP-1559 ETH) | `105,000` | **`177,196` (`1.69`)** | `1.30 s` | **`117.25 KiB`** | `0.82 ms` |
 | `erc20_pure_8tx` (8× ERC-20 `SLOAD`/`SSTORE`/`LOG3`) | `268,524` | **`419,074` (`1.56`)** | `1.74–1.95 s` | **`116.94 KiB`** | `0.76 ms` |
 | `erc20_precompiles_8tx` (6× ERC-20 + `0x01`/`0x02` + ETH) | `292,694` | **`567,134` (`1.94`)** | `2.83–3.12 s` | **`116.19 KiB`** | `0.74 ms` |
-| **`stateless_l1_erc20_withdrawals_6tx` (`ere`, Full RLP + Sparse MPT + Withdrawals)** | `186,211` | **`1,939,711` (`10.42`)** | **`6.65 s`** (`6.83 s` 2-seg cont.) | **`116.47 KiB`** | **`0.79 ms`** |
-| **`stateless_l1_mixed_defi_precompiles_8tx` (`ere`, Full RLP + Sparse MPT + `0x01`/`0x02`)** | `290,094` | **`2,718,207` (`9.37`)** | **`10.23 s` (2-seg cont.)** / `12.82 s` (1-seg) | **`119.12 KiB`** | **`0.84 ms`** |
+| **`stateless_l1_erc20_withdrawals_6tx` (`ere`, Full RLP + Sparse MPT + Withdrawals)** | `186,211` | **`1,939,711` (`10.42`)** | **`5.16 s`** (`5.10 s` 2-seg cont.) | **`116.47 KiB`** | **`0.82 ms`** |
+| **`stateless_l1_mixed_defi_precompiles_8tx` (`ere`, Full RLP + Sparse MPT + `0x01`/`0x02`)** | `290,094` | **`2,718,207` (`9.37`)** | **`10.06 s`** (`10.87 s` 2-seg cont.) | **`119.12 KiB`** | **`0.85 ms`** |
 
 ---
 
 ## Roadmap
 
-- **Full-Scale 36M-Gas Mainnet RPC Pipeline & Sub-10s Multi-GPU Real-Time L1 Proving**: Live `debug_executionWitness` RPC ingestion into the bare-metal `revm v43.0.3` + Sparse MPT `eth-act/ere` guest, 64–128 MiB bare-metal recursion ELF heap scaling for multi-coprocessor continuation folding, and multi-GPU cluster orchestration targeting `< 10 s` mainnet L1 block proving.
+- **Full-Scale 36M-Gas Mainnet RPC Pipeline & Sub-10s Multi-GPU Real-Time L1 Proving**: Live `debug_executionWitness` RPC ingestion into the bare-metal `revm v43.0.3` + Sparse MPT `eth-act/ere` guest and multi-GPU cluster orchestration (`>= 64 GiB` RAM / VRAM for `2^{26}`–`2^{27}` `WrapContSegZk -> MergeContZk -> FinalizeContZk` full-tree proving) targeting `< 10 s` mainnet L1 block proving.
 - **Automated `soundcalc` UDR Accounting**: Direct integration with `ethereum/soundcalc` for automated unique-decoding / list-decoding soundness reporting across all trace sizes.
 - **Native Prime-Field Hash Coprocessors**: Dedicated `BN254 Fr` S-box / Poseidon2 coprocessor to eliminate emulated 256-bit modular multiplications on large algebraic hash arities.
 - **Additional Prover Backends**: Apple Metal compute shaders and AVX-512 `VPCLMULQDQ` / `GFNI` x86_64 kernels.
