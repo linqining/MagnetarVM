@@ -35,9 +35,9 @@ use crate::mosaic::{
 use crate::precompile::{CoprocBusHalfProof, BIT_COPROC_EN, W_COPROC_CID, W_COPROC_CTRL};
 use crate::rng::ZkRng;
 use crate::rv64i::SparseRow;
-use crate::sumcheck::{
-    interpolate_monomial, verify_sumcheck, RoundPoly, SumcheckProof,
-};
+#[cfg(feature = "cuda")]
+use crate::sumcheck::gruen_deg3_round;
+use crate::sumcheck::{interpolate_monomial, verify_sumcheck, RoundPoly, SumcheckProof};
 use crate::transcript::Transcript;
 use crate::zk_sumcheck::{
     prove_product2_rounds_opt, BlindedProductProof, ZkLinear, ZkProverCtx, ZkRoundMasker,
@@ -356,66 +356,107 @@ impl DualCcsSpec {
     /// Canonical domain-separated SHA-256 digest binding the entire CCS schema.
     /// Matches `magnetar_verifier_guest::ccs::GuestCcsSpec::spec_digest` byte-for-byte.
     pub fn spec_digest(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
+        struct BufSha256 {
+            h: Sha256,
+            buf: [u8; 4096],
+            len: usize,
+        }
+        impl BufSha256 {
+            #[inline]
+            fn new() -> Self {
+                Self {
+                    h: Sha256::new(),
+                    buf: [0u8; 4096],
+                    len: 0,
+                }
+            }
+            #[inline]
+            fn update(&mut self, data: &[u8]) {
+                if self.len + data.len() <= self.buf.len() {
+                    self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+                    self.len += data.len();
+                } else {
+                    if self.len > 0 {
+                        self.h.update(&self.buf[..self.len]);
+                        self.len = 0;
+                    }
+                    if data.len() >= self.buf.len() {
+                        self.h.update(data);
+                    } else {
+                        self.buf[..data.len()].copy_from_slice(data);
+                        self.len = data.len();
+                    }
+                }
+            }
+            #[inline]
+            fn finalize(mut self) -> [u8; 32] {
+                if self.len > 0 {
+                    self.h.update(&self.buf[..self.len]);
+                }
+                self.h.finalize().into()
+            }
+        }
+
+        let mut h = BufSha256::new();
         h.update(b"magnetar-ccs-spec-v1");
-        h.update(self.tag.to_le_bytes());
-        h.update((self.row_log_bits as u32).to_le_bytes());
-        h.update((self.bus_col_log_bits as u32).to_le_bytes());
-        h.update((self.log_rows_per_call as u32).to_le_bytes());
+        h.update(&self.tag.to_le_bytes());
+        h.update(&(self.row_log_bits as u32).to_le_bytes());
+        h.update(&(self.bus_col_log_bits as u32).to_le_bytes());
+        h.update(&(self.log_rows_per_call as u32).to_le_bytes());
 
-        h.update((self.s1_log_rows as u32).to_le_bytes());
-        h.update((self.s1_matrices.len() as u32).to_le_bytes());
+        h.update(&(self.s1_log_rows as u32).to_le_bytes());
+        h.update(&(self.s1_matrices.len() as u32).to_le_bytes());
         for m in &self.s1_matrices {
-            h.update([m.access as u8]);
-            h.update((m.rows.len() as u32).to_le_bytes());
+            h.update(&[m.access as u8]);
+            h.update(&(m.rows.len() as u32).to_le_bytes());
             for row in &m.rows {
-                h.update((row.len() as u32).to_le_bytes());
+                h.update(&(row.len() as u32).to_le_bytes());
                 for &c in row {
-                    h.update(c.to_le_bytes());
+                    h.update(&c.to_le_bytes());
                 }
             }
         }
-        h.update((self.s1_terms.len() as u32).to_le_bytes());
+        h.update(&(self.s1_terms.len() as u32).to_le_bytes());
         for term in &self.s1_terms {
-            h.update((term.len() as u32).to_le_bytes());
+            h.update(&(term.len() as u32).to_le_bytes());
             for &mid in term {
-                h.update((mid as u32).to_le_bytes());
+                h.update(&(mid as u32).to_le_bytes());
             }
         }
 
-        h.update((self.s2_log_rows as u32).to_le_bytes());
-        h.update((self.s2_matrices.len() as u32).to_le_bytes());
+        h.update(&(self.s2_log_rows as u32).to_le_bytes());
+        h.update(&(self.s2_matrices.len() as u32).to_le_bytes());
         for m in &self.s2_matrices {
-            h.update([m.access as u8]);
-            h.update((m.rows.len() as u32).to_le_bytes());
+            h.update(&[m.access as u8]);
+            h.update(&(m.rows.len() as u32).to_le_bytes());
             for row in &m.rows {
-                h.update((row.len() as u32).to_le_bytes());
+                h.update(&(row.len() as u32).to_le_bytes());
                 for &(c, coeff) in row {
-                    h.update(c.to_le_bytes());
-                    h.update(coeff.0.to_le_bytes());
+                    h.update(&c.to_le_bytes());
+                    h.update(&coeff.0.to_le_bytes());
                 }
             }
         }
-        h.update((self.s2_terms.len() as u32).to_le_bytes());
+        h.update(&(self.s2_terms.len() as u32).to_le_bytes());
         for term in &self.s2_terms {
-            h.update(term.coeff.0.to_le_bytes());
-            h.update((term.matrices.len() as u32).to_le_bytes());
+            h.update(&term.coeff.0.to_le_bytes());
+            h.update(&(term.matrices.len() as u32).to_le_bytes());
             for &mid in &term.matrices {
-                h.update((mid as u32).to_le_bytes());
+                h.update(&(mid as u32).to_le_bytes());
             }
         }
 
-        h.update((self.in_log_beats as u32).to_le_bytes());
+        h.update(&(self.in_log_beats as u32).to_le_bytes());
         for (&v, &w) in self.in_beat_valid.iter().zip(&self.in_beat_word_cols) {
-            h.update([v]);
-            h.update((w.map(|x| x as u32).unwrap_or(u32::MAX)).to_le_bytes());
+            h.update(&[v]);
+            h.update(&(w.map(|x| x as u32).unwrap_or(u32::MAX)).to_le_bytes());
         }
-        h.update((self.out_log_beats as u32).to_le_bytes());
+        h.update(&(self.out_log_beats as u32).to_le_bytes());
         for (&v, &w) in self.out_beat_valid.iter().zip(&self.out_beat_word_cols) {
-            h.update([v]);
-            h.update((w.map(|x| x as u32).unwrap_or(u32::MAX)).to_le_bytes());
+            h.update(&[v]);
+            h.update(&(w.map(|x| x as u32).unwrap_or(u32::MAX)).to_le_bytes());
         }
-        h.finalize().into()
+        h.finalize()
     }
 
     /// Serialize this CCS specification to canonical binary bytes (`bincode`).
@@ -957,6 +998,71 @@ impl CcsBuilder {
 ///
 /// Exploits the free zero `p(1 + tau_i) = 0` in characteristic 2 whenever `1 + tau_i`
 /// is distinct from `{0, 1, 2, ..., d - 1}`.
+pub(crate) fn gruen_extra_points(tau_i: Gf128, q_deg: usize) -> (bool, Vec<Gf128>) {
+    if q_deg <= 1 {
+        return (false, Vec::new());
+    }
+    let need_extra = q_deg - 1;
+    let free_zero = Gf128::ONE + tau_i;
+    let use_free_zero = free_zero != Gf128::ZERO && free_zero != Gf128::ONE;
+    let need_eval = if use_free_zero {
+        need_extra.saturating_sub(1)
+    } else {
+        need_extra
+    };
+    let mut pts = Vec::with_capacity(need_eval);
+    let mut cand = 2u128;
+    while pts.len() < need_eval {
+        let pt = Gf128(cand);
+        cand += 1;
+        if pt == Gf128::ZERO || pt == Gf128::ONE || (use_free_zero && pt == free_zero) {
+            continue;
+        }
+        pts.push(pt);
+    }
+    (use_free_zero, pts)
+}
+
+pub(crate) fn gruen_deg_d_round_from_evals(
+    tau_i: Gf128,
+    claim: Gf128,
+    eq_prefix: Gf128,
+    q_deg: usize,
+    q0: Gf128,
+    use_free_zero: bool,
+    extra_pts: &[Gf128],
+    extra_q_evals: &[Gf128],
+    q_inf: Gf128,
+) -> RoundPoly {
+    let one_plus_tau = Gf128::ONE + tau_i;
+    if q_deg == 0 {
+        let p0 = eq_prefix * one_plus_tau * q_inf;
+        return RoundPoly { coeffs: vec![p0] };
+    }
+    let p0 = eq_prefix * one_plus_tau * q0;
+    let lead = eq_prefix * q_inf;
+    if q_deg == 1 {
+        return RoundPoly {
+            coeffs: vec![p0, lead],
+        };
+    }
+
+    let need_extra = q_deg - 1;
+    let mut xs = Vec::with_capacity(need_extra);
+    let mut ys = Vec::with_capacity(need_extra);
+    if use_free_zero {
+        xs.push(one_plus_tau);
+        ys.push(Gf128::ZERO);
+    }
+    for (&pt, &qv) in extra_pts.iter().zip(extra_q_evals.iter()) {
+        xs.push(pt);
+        ys.push(eq_prefix * (one_plus_tau + pt) * qv);
+    }
+
+    let _ = interpolate_monomial;
+    RoundPoly::from_claim_evals_and_inf(claim, p0, &xs, &ys, lead)
+}
+
 pub(crate) fn gruen_deg_d_round(
     tau_i: Gf128,
     claim: Gf128,
@@ -965,48 +1071,26 @@ pub(crate) fn gruen_deg_d_round(
     eval_q: impl Fn(Gf128) -> Gf128,
     q_inf: Gf128,
 ) -> RoundPoly {
-    let one_plus_tau = Gf128::ONE + tau_i;
     if q_deg == 0 {
-        // `p(X) = eq_prefix * ((1 + tau_i) + X) * q0` has degree 1.
-        let p0 = eq_prefix * one_plus_tau * q_inf;
-        return RoundPoly { coeffs: vec![p0] };
-    }
-    let p0 = eq_prefix * one_plus_tau * eval_q(Gf128::ZERO);
-    let lead = eq_prefix * q_inf;
-    if q_deg == 1 {
+        let one_plus_tau = Gf128::ONE + tau_i;
         return RoundPoly {
-            coeffs: vec![p0, lead],
+            coeffs: vec![eq_prefix * one_plus_tau * q_inf],
         };
     }
-
-    // Need `q_deg` distinct points in addition to `{0, 1}` (wait: `p_deg = q_deg + 1`,
-    // total `p_deg + 1` coeffs; fixed: `p(0)`, `p(0)+p(1)=claim`, leading `c_{p_deg}=lead`,
-    // so we need `p_deg - 2 = q_deg - 1` extra points not in `{0, 1}`).
-    let need_extra = q_deg - 1;
-    let mut xs = Vec::with_capacity(need_extra);
-    let mut ys = Vec::with_capacity(need_extra);
-
-    // Free zero at `X = 1 + tau_i` if distinct from `{0, 1}`!
-    let free_zero = one_plus_tau;
-    let use_free_zero = free_zero != Gf128::ZERO && free_zero != Gf128::ONE;
-    let mut cand = 2u128;
-    if use_free_zero {
-        xs.push(free_zero);
-        ys.push(Gf128::ZERO);
-    }
-    while xs.len() < need_extra {
-        let pt = Gf128(cand);
-        cand += 1;
-        if pt == Gf128::ZERO || pt == Gf128::ONE || (use_free_zero && pt == free_zero) {
-            continue;
-        }
-        let y = eq_prefix * (one_plus_tau + pt) * eval_q(pt);
-        xs.push(pt);
-        ys.push(y);
-    }
-
-    let _ = interpolate_monomial;
-    RoundPoly::from_claim_evals_and_inf(claim, p0, &xs, &ys, lead)
+    let q0 = eval_q(Gf128::ZERO);
+    let (use_free_zero, extra_pts) = gruen_extra_points(tau_i, q_deg);
+    let extra_vals: Vec<Gf128> = extra_pts.iter().map(|&pt| eval_q(pt)).collect();
+    gruen_deg_d_round_from_evals(
+        tau_i,
+        claim,
+        eq_prefix,
+        q_deg,
+        q0,
+        use_free_zero,
+        &extra_pts,
+        &extra_vals,
+        q_inf,
+    )
 }
 
 /// Evaluate the multilinear factor product polynomial `P(x)` at `t` using pairs `(a, b)` for
@@ -1377,6 +1461,8 @@ pub(crate) fn prove_ccs_relations_inner(
     comp_id: usize,
     flat_rows: &[u64],
     log_rows: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    gpu_commit: Option<&crate::gpu::GpuCommit>,
     mut zk: Option<&mut ZkProverCtx>,
     transcript: &mut Transcript,
 ) -> (CcsRelationProof, Vec<BitClaim>, Option<Vec<ZkBitClaim>>) {
@@ -1409,6 +1495,22 @@ pub(crate) fn prove_ccs_relations_inner(
     let tau_inst = transcript.challenge_vec(log_rows);
     let mut eq_inst = eq_table(&tau_inst);
 
+    let profile_ccs = std::env::var_os("MAGNETAR_PROFILE_CCS").is_some();
+    let t_rel_start = std::time::Instant::now();
+
+    // Upload/transpose `flat_rows` ONCE into a shared GPU `GpuFlatWitness` (zero PCIe H2D when
+    // reusing resident `gpu_commit.d_poly`!), shared across `s1`, `s2`, and Phase 3!
+    #[cfg(feature = "cuda")]
+    let gpu_flat = if crate::gpu::device_name().is_some()
+        && ((has_s1 && t.saturating_mul(n_r1 / 8) >= 8_192)
+            || (has_s2 && t2.saturating_mul(n_r2).saturating_mul(t) >= 16_384)
+            || t.saturating_mul(row_words) >= 2_048)
+    {
+        crate::gpu::GpuFlatWitness::from_commit_or_host(gpu_commit, flat_rows, t, row_words)
+    } else {
+        None
+    };
+
     let s1_terms_ref: Vec<(Gf128, &[usize])> = spec
         .s1_terms
         .iter()
@@ -1420,97 +1522,50 @@ pub(crate) fn prove_ccs_relations_inner(
         .map(|m| (m.coeff, m.matrices.as_slice()))
         .collect();
 
-    // Evaluate all matrices on every `(r, k)` upfront into matrix-major `Vec<Vec<Gf128>>`
-    // (small `n_r * T`, immediately folded during Phase 1 and Phase 2!).
-    // Note: for `s1`, values live in `{0, 1}`.
-    let mut s1_vals: Vec<Vec<Gf128>> = if has_s1 {
-        (0..t1)
-            .into_par_iter()
-            .map(|mid| {
-                let m = &spec.s1_matrices[mid];
-                let mut v = vec![Gf128::ZERO; n_r1 * t];
-                for r in 0..m.rows.len() {
-                    let cols = &m.rows[r];
-                    if cols.is_empty() {
-                        continue;
-                    }
-                    let base = r * t;
-                    for k in 0..t {
-                        let bit = match m.access {
-                            CcsRowAccess::Current => {
-                                let w = &flat_rows[k * row_words..(k + 1) * row_words];
-                                eval_f2_matrix_entry(cols, w, w_bits, k & block_mask, block_mask)
-                            }
-                            CcsRowAccess::Next => {
-                                if k + 1 < t {
-                                    let kn = k + 1;
-                                    let w = &flat_rows[kn * row_words..(kn + 1) * row_words];
-                                    eval_f2_matrix_entry(
-                                        cols,
-                                        w,
-                                        w_bits,
-                                        kn & block_mask,
-                                        block_mask,
-                                    )
-                                } else {
-                                    0
-                                }
-                            }
-                        };
-                        if bit != 0 {
-                            v[base + k] = Gf128::ONE;
-                        }
-                    }
+    #[cfg(feature = "cuda")]
+    let pack_s1_csr = |mats: &[CcsF2Matrix], n_r: usize| -> (Vec<u32>, Vec<u8>, Vec<u32>) {
+        let mut row_off = Vec::with_capacity(mats.len() * n_r + 1);
+        let mut mat_acc = Vec::with_capacity(mats.len());
+        let mut cols = Vec::new();
+        row_off.push(0u32);
+        for m in mats {
+            mat_acc.push(match m.access {
+                CcsRowAccess::Current => 0u8,
+                CcsRowAccess::Next => 1u8,
+            });
+            for r in 0..n_r {
+                if r < m.rows.len() {
+                    cols.extend_from_slice(&m.rows[r]);
                 }
-                v
-            })
-            .collect()
-    } else {
-        Vec::new()
+                row_off.push(cols.len() as u32);
+            }
+        }
+        (row_off, mat_acc, cols)
     };
 
-    let mut s2_vals: Vec<Vec<Gf128>> = if has_s2 {
-        (0..t2)
-            .into_par_iter()
-            .map(|mid| {
-                let m = &spec.s2_matrices[mid];
-                let mut v = vec![Gf128::ZERO; n_r2 * t];
-                for r in 0..m.rows.len() {
-                    let terms = &m.rows[r];
-                    if terms.is_empty() {
-                        continue;
-                    }
-                    let base = r * t;
-                    for k in 0..t {
-                        let val = match m.access {
-                            CcsRowAccess::Current => {
-                                let w = &flat_rows[k * row_words..(k + 1) * row_words];
-                                eval_gf_matrix_entry(terms, w, w_bits, k & block_mask, block_mask)
-                            }
-                            CcsRowAccess::Next => {
-                                if k + 1 < t {
-                                    let kn = k + 1;
-                                    let w = &flat_rows[kn * row_words..(kn + 1) * row_words];
-                                    eval_gf_matrix_entry(
-                                        terms,
-                                        w,
-                                        w_bits,
-                                        kn & block_mask,
-                                        block_mask,
-                                    )
-                                } else {
-                                    Gf128::ZERO
-                                }
-                            }
-                        };
-                        v[base + k] = val;
+    #[cfg(feature = "cuda")]
+    let pack_s2_csr = |mats: &[CcsGf128Matrix], n_r: usize| -> (Vec<u32>, Vec<u8>, Vec<u32>, Vec<Gf128>) {
+        let mut row_off = Vec::with_capacity(mats.len() * n_r + 1);
+        let mut mat_acc = Vec::with_capacity(mats.len());
+        let mut cols = Vec::new();
+        let mut coeffs = Vec::new();
+        row_off.push(0u32);
+        for m in mats {
+            mat_acc.push(match m.access {
+                CcsRowAccess::Current => 0u8,
+                CcsRowAccess::Next => 1u8,
+            });
+            for r in 0..n_r {
+                if r < m.rows.len() {
+                    for &(c, v) in &m.rows[r] {
+                        cols.push(c);
+                        coeffs.push(v);
                     }
                 }
-                v
-            })
-            .collect()
-    } else {
-        Vec::new()
+                row_off.push(cols.len() as u32);
+            }
+        }
+        (row_off, mat_acc, cols, coeffs)
     };
 
     // Helper: run `num_row_vars`-round Gruen deg-`(d + 1)` row sumcheck with `eq(tau_inst, k)` outside.
@@ -1620,35 +1675,456 @@ pub(crate) fn prove_ccs_relations_inner(
         (Some(SumcheckProof { rounds }), r_out, inner_claim, inner_zv)
     };
 
-    // Phase 1A: `s1` row sumcheck
-    let (s1_row_proof, r_row1, s1_claim, s1_zv) = if has_s1 {
-        run_row_sc(
-            &mut s1_vals,
-            &s1_terms_ref,
-            spec.s1_log_rows,
-            d1,
-            &tau_r1,
-            &mut zk,
-            transcript,
-        )
-    } else {
-        (None, Vec::new(), Gf128::ZERO, None)
-    };
+    // Phase 1A: `s1` row sumcheck (GPU-resident fast-path avoids 768 MiB CPU alloc!)
+    let mut s1_used_gpu = false;
+    let t_s1_start = std::time::Instant::now();
+    let (s1_row_proof, r_row1, s1_claim, s1_zv, mut s1_vals): (
+        Option<SumcheckProof>,
+        Vec<Gf128>,
+        Gf128,
+        Option<ZkVal>,
+        Vec<Vec<Gf128>>,
+    ) = if has_s1 {
+        #[cfg(feature = "cuda")]
+        let gpu_s1 = if spec.s1_log_rows > 0 && crate::gpu::device_name().is_some() {
+            let is_r1cs_cur = t1 == 3
+                && spec.s1_terms.len() == 2
+                && spec.s1_terms[0].as_slice() == [0, 1]
+                && spec.s1_terms[1].as_slice() == [2]
+                && spec
+                    .s1_matrices
+                    .iter()
+                    .all(|m| m.access == CcsRowAccess::Current);
+            let active_r1 = spec
+                .s1_matrices
+                .iter()
+                .map(|m| m.rows.len())
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let can_r1cs = is_r1cs_cur
+                && t.saturating_mul(n_r1 / 8) >= 8_192
+                && (3..=20).contains(&spec.s1_log_rows)
+                && t.is_power_of_two()
+                && t > 0;
+            let can_gen = !is_r1cs_cur
+                && d1 >= 1
+                && d1 <= 7
+                && s1_terms_ref.len() <= 64
+                && t1 <= 255
+                && t1.saturating_mul(active_r1).saturating_mul(t) >= 16_384
+                && n_r1 <= 65_535
+                && t.is_power_of_two()
+                && t > 0
+                && s1_terms_ref
+                    .iter()
+                    .all(|(_, ms)| ms.len() <= 8 && ms.iter().all(|&m| m < t1));
+            let res = if can_r1cs || can_gen {
+                let make_state = || {
+                    let mut t_clone = transcript.clone();
+                    let masker_opt = zk.as_deref_mut().map(|z| {
+                        let zero_lin = ZkLinear::zero();
+                        z.begin_sumcheck(
+                            spec.s1_log_rows,
+                            d1 + 1,
+                            Gf128::ZERO,
+                            &zero_lin,
+                            &mut t_clone,
+                        )
+                    });
+                    (
+                        t_clone,
+                        masker_opt,
+                        Gf128::ZERO,
+                        Gf128::ONE,
+                        Vec::with_capacity(spec.s1_log_rows),
+                        Vec::with_capacity(spec.s1_log_rows),
+                    )
+                };
+                let out = if can_r1cs {
+                    let (csr_off, _, csr_cols) = pack_s1_csr(&spec.s1_matrices, n_r1);
+                    crate::gpu::prove_ccs_s1_r1cs_gpu_cuda(
+                        gpu_flat.as_ref(),
+                        flat_rows,
+                        row_words,
+                        w_bits,
+                        block_mask,
+                        &csr_off,
+                        &csr_cols,
+                        &eq_inst,
+                        &tau_r1,
+                        t,
+                        spec.s1_log_rows,
+                        make_state,
+                        |(t_loc, m_loc, c_loc, eq_loc, rv, cv), round_idx, q0, q1, q2| {
+                            let tau_i = tau_r1[round_idx];
+                            let rp = gruen_deg3_round(tau_i, *c_loc, *eq_loc, q0, q2, q1);
+                            let (sent_rp, rc) = ZkRoundMasker::opt_mask_round(
+                                m_loc.as_mut(),
+                                round_idx,
+                                rp.clone(),
+                                t_loc,
+                            );
+                            *c_loc = rp.eval_at(*c_loc, rc);
+                            *eq_loc *= Gf128::ONE + tau_i + rc;
+                            rv.push(sent_rp);
+                            cv.push(rc);
+                            rc
+                        },
+                    )
+                    .map(|(st_out, [va, vb, vc])| (st_out, vec![va, vb, vc]))
+                } else {
+                    let (csr_off, csr_acc, csr_cols) = pack_s1_csr(&spec.s1_matrices, n_r1);
+                    crate::gpu::prove_ccs_general_row_sc_cuda(
+                        gpu_flat.as_ref(),
+                        flat_rows,
+                        row_words,
+                        w_bits,
+                        block_mask,
+                        false,
+                        &csr_off,
+                        &csr_acc,
+                        &csr_cols,
+                        None,
+                        &s1_terms_ref,
+                        t1,
+                        spec.s1_log_rows,
+                        active_r1,
+                        d1,
+                        &eq_inst,
+                        &tau_r1,
+                        t,
+                        make_state,
+                        |(t_loc, m_loc, c_loc, eq_loc, rv, cv),
+                         round_idx,
+                         q0,
+                         extra_pts,
+                         extra_evals,
+                         q_inf| {
+                            let tau_i = tau_r1[round_idx];
+                            let free_zero = Gf128::ONE + tau_i;
+                            let use_fz = free_zero != Gf128::ZERO && free_zero != Gf128::ONE;
+                            let rp = gruen_deg_d_round_from_evals(
+                                tau_i,
+                                *c_loc,
+                                *eq_loc,
+                                d1,
+                                q0,
+                                use_fz,
+                                extra_pts,
+                                extra_evals,
+                                q_inf,
+                            );
+                            let (sent_rp, rc) = ZkRoundMasker::opt_mask_round(
+                                m_loc.as_mut(),
+                                round_idx,
+                                rp.clone(),
+                                t_loc,
+                            );
+                            *c_loc = rp.eval_at(*c_loc, rc);
+                            *eq_loc *= Gf128::ONE + tau_i + rc;
+                            rv.push(sent_rp);
+                            cv.push(rc);
+                            rc
+                        },
+                    )
+                };
+                out.map(|(st_after, vals)| {
+                    let m_after = st_after.1.clone();
+                    (st_after, m_after, vals)
+                })
+            } else {
+                None
+            };
+            if let Some(((t_after, _, claim, _eq_p, rounds, r_out), masker_opt, vals)) = res {
+                *transcript = t_after;
+                let eq_row_final = eq_eval(&tau_r1, &r_out);
+                let eq_inv = eq_row_final.inv().expect("non-zero eq(tau_r1, r_out)");
+                let inner_claim = claim * eq_inv;
+                let inner_zv = masker_opt.map(|m_sk| {
+                    let zv = zk
+                        .as_deref_mut()
+                        .unwrap()
+                        .finish_sumcheck(m_sk, &r_out, claim);
+                    ZkVal {
+                        val: inner_claim,
+                        lin: zv.lin.scale(eq_inv),
+                    }
+                });
+                Some((Some(SumcheckProof { rounds }), r_out, inner_claim, inner_zv, vals))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let gpu_s1: Option<(
+            Option<SumcheckProof>,
+            Vec<Gf128>,
+            Gf128,
+            Option<ZkVal>,
+            Vec<Vec<Gf128>>,
+        )> = None;
 
-    // Phase 1B: `s2` row sumcheck
-    let (s2_row_proof, r_row2, s2_claim, s2_zv) = if has_s2 {
-        run_row_sc(
-            &mut s2_vals,
-            &s2_terms_ref,
-            spec.s2_log_rows,
-            d2,
-            &tau_r2,
-            &mut zk,
-            transcript,
-        )
+        if let Some(done) = gpu_s1 {
+            s1_used_gpu = true;
+            done
+        } else {
+            let mut vals: Vec<Vec<Gf128>> = (0..t1)
+                .into_par_iter()
+                .map(|mid| {
+                    let m = &spec.s1_matrices[mid];
+                    let mut v = vec![Gf128::ZERO; n_r1 * t];
+                    for r in 0..m.rows.len() {
+                        let cols = &m.rows[r];
+                        if cols.is_empty() {
+                            continue;
+                        }
+                        let base = r * t;
+                        for k in 0..t {
+                            let bit = match m.access {
+                                CcsRowAccess::Current => {
+                                    let w = &flat_rows[k * row_words..(k + 1) * row_words];
+                                    eval_f2_matrix_entry(cols, w, w_bits, k & block_mask, block_mask)
+                                }
+                                CcsRowAccess::Next => {
+                                    if k + 1 < t {
+                                        let kn = k + 1;
+                                        let w = &flat_rows[kn * row_words..(kn + 1) * row_words];
+                                        eval_f2_matrix_entry(
+                                            cols,
+                                            w,
+                                            w_bits,
+                                            kn & block_mask,
+                                            block_mask,
+                                        )
+                                    } else {
+                                        0
+                                    }
+                                }
+                            };
+                            if bit != 0 {
+                                v[base + k] = Gf128::ONE;
+                            }
+                        }
+                    }
+                    v
+                })
+                .collect();
+            let (p, r, c, z) = run_row_sc(
+                &mut vals,
+                &s1_terms_ref,
+                spec.s1_log_rows,
+                d1,
+                &tau_r1,
+                &mut zk,
+                transcript,
+            );
+            (p, r, c, z, vals)
+        }
     } else {
-        (None, Vec::new(), Gf128::ZERO, None)
+        (None, Vec::new(), Gf128::ZERO, None, Vec::new())
     };
+    let s1_ms = t_s1_start.elapsed().as_secs_f64() * 1e3;
+
+    // Phase 1B: `s2` row sumcheck (GPU-resident fast-path avoids 416 MiB CPU alloc!)
+    let mut s2_used_gpu = false;
+    let t_s2_start = std::time::Instant::now();
+    let (s2_row_proof, r_row2, s2_claim, s2_zv, mut s2_vals): (
+        Option<SumcheckProof>,
+        Vec<Gf128>,
+        Gf128,
+        Option<ZkVal>,
+        Vec<Vec<Gf128>>,
+    ) = if has_s2 {
+        #[cfg(feature = "cuda")]
+        let gpu_s2 = {
+            let active_r2 = spec
+                .s2_matrices
+                .iter()
+                .map(|m| m.rows.len())
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            if spec.s2_log_rows > 0
+                && crate::gpu::device_name().is_some()
+                && d2 >= 1
+                && d2 <= 7
+                && s2_terms_ref.len() <= 64
+                && t2 <= 255
+                && t2.saturating_mul(active_r2).saturating_mul(t) >= 16_384
+                && n_r2 <= 65_535
+                && s2_terms_ref
+                    .iter()
+                    .all(|(_, ms)| ms.len() <= 8 && ms.iter().all(|&m| m < t2))
+            {
+                let (csr_off, csr_acc, csr_cols, csr_coeffs) = pack_s2_csr(&spec.s2_matrices, n_r2);
+                let make_state = || {
+                    let mut t_clone = transcript.clone();
+                    let masker_opt = zk.as_deref_mut().map(|z| {
+                        let zero_lin = ZkLinear::zero();
+                        z.begin_sumcheck(
+                            spec.s2_log_rows,
+                            d2 + 1,
+                            Gf128::ZERO,
+                            &zero_lin,
+                            &mut t_clone,
+                        )
+                    });
+                    (
+                        t_clone,
+                        masker_opt,
+                        Gf128::ZERO,
+                        Gf128::ONE,
+                        Vec::with_capacity(spec.s2_log_rows),
+                        Vec::with_capacity(spec.s2_log_rows),
+                    )
+                };
+                let res = crate::gpu::prove_ccs_general_row_sc_cuda(
+                    gpu_flat.as_ref(),
+                    flat_rows,
+                    row_words,
+                    w_bits,
+                    block_mask,
+                    true,
+                    &csr_off,
+                    &csr_acc,
+                    &csr_cols,
+                    Some(&csr_coeffs),
+                    &s2_terms_ref,
+                    t2,
+                    spec.s2_log_rows,
+                    active_r2,
+                    d2,
+                    &eq_inst,
+                    &tau_r2,
+                    t,
+                    make_state,
+                    |(t_loc, m_loc, c_loc, eq_loc, rv, cv),
+                     round_idx,
+                     q0,
+                     extra_pts,
+                     extra_evals,
+                     q_inf| {
+                        let tau_i = tau_r2[round_idx];
+                        let free_zero = Gf128::ONE + tau_i;
+                        let use_fz = free_zero != Gf128::ZERO && free_zero != Gf128::ONE;
+                        let rp = gruen_deg_d_round_from_evals(
+                            tau_i,
+                            *c_loc,
+                            *eq_loc,
+                            d2,
+                            q0,
+                            use_fz,
+                            extra_pts,
+                            extra_evals,
+                            q_inf,
+                        );
+                        let (sent_rp, rc) = ZkRoundMasker::opt_mask_round(
+                            m_loc.as_mut(),
+                            round_idx,
+                            rp.clone(),
+                            t_loc,
+                        );
+                        *c_loc = rp.eval_at(*c_loc, rc);
+                        *eq_loc *= Gf128::ONE + tau_i + rc;
+                        rv.push(sent_rp);
+                        cv.push(rc);
+                        rc
+                    },
+                );
+                if let Some(((t_after, m_after, claim, _eq_p, rounds, r_out), vals)) = res {
+                    *transcript = t_after;
+                    let eq_row_final = eq_eval(&tau_r2, &r_out);
+                    let eq_inv = eq_row_final.inv().expect("non-zero eq(tau_r2, r_out)");
+                    let inner_claim = claim * eq_inv;
+                    let inner_zv = m_after.map(|m_sk| {
+                        let zv = zk
+                            .as_deref_mut()
+                            .unwrap()
+                            .finish_sumcheck(m_sk, &r_out, claim);
+                        ZkVal {
+                            val: inner_claim,
+                            lin: zv.lin.scale(eq_inv),
+                        }
+                    });
+                    Some((Some(SumcheckProof { rounds }), r_out, inner_claim, inner_zv, vals))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        #[cfg(not(feature = "cuda"))]
+        let gpu_s2: Option<(
+            Option<SumcheckProof>,
+            Vec<Gf128>,
+            Gf128,
+            Option<ZkVal>,
+            Vec<Vec<Gf128>>,
+        )> = None;
+
+        if let Some(done) = gpu_s2 {
+            s2_used_gpu = true;
+            done
+        } else {
+            let mut vals: Vec<Vec<Gf128>> = (0..t2)
+                .into_par_iter()
+                .map(|mid| {
+                    let m = &spec.s2_matrices[mid];
+                    let mut v = vec![Gf128::ZERO; n_r2 * t];
+                    for r in 0..m.rows.len() {
+                        let terms = &m.rows[r];
+                        if terms.is_empty() {
+                            continue;
+                        }
+                        let base = r * t;
+                        for k in 0..t {
+                            let val = match m.access {
+                                CcsRowAccess::Current => {
+                                    let w = &flat_rows[k * row_words..(k + 1) * row_words];
+                                    eval_gf_matrix_entry(terms, w, w_bits, k & block_mask, block_mask)
+                                }
+                                CcsRowAccess::Next => {
+                                    if k + 1 < t {
+                                        let kn = k + 1;
+                                        let w = &flat_rows[kn * row_words..(kn + 1) * row_words];
+                                        eval_gf_matrix_entry(
+                                            terms,
+                                            w,
+                                            w_bits,
+                                            kn & block_mask,
+                                            block_mask,
+                                        )
+                                    } else {
+                                        Gf128::ZERO
+                                    }
+                                }
+                            };
+                            v[base + k] = val;
+                        }
+                    }
+                    v
+                })
+                .collect();
+            let (p, r, c, z) = run_row_sc(
+                &mut vals,
+                &s2_terms_ref,
+                spec.s2_log_rows,
+                d2,
+                &tau_r2,
+                &mut zk,
+                transcript,
+            );
+            (p, r, c, z, vals)
+        }
+    } else {
+        (None, Vec::new(), Gf128::ZERO, None, Vec::new())
+    };
+    let s2_ms = t_s2_start.elapsed().as_secs_f64() * 1e3;
+    let t_p2_start = std::time::Instant::now();
 
     // Phase 2: Combined `log_rows`-round instance sumcheck (`s1 + gamma * s2`).
     let gamma = transcript.challenge_gf128();
@@ -1680,49 +2156,77 @@ pub(crate) fn prove_ccs_relations_inner(
         let tau_i = tau_inst[round];
         let rem_eq = eq_table(&tau_inst[round + 1..]);
 
-        let eval_q = |pt: Gf128, is_inf: bool| -> Gf128 {
-            let mut total = Gf128::ZERO;
-            let mut mv1 = vec![Gf128::ZERO; t1];
-            let mut md1 = vec![Gf128::ZERO; t1];
-            let mut mv2 = vec![Gf128::ZERO; t2];
-            let mut md2 = vec![Gf128::ZERO; t2];
-            for p in 0..half_t {
-                let ek = rem_eq[p];
-                if ek.is_zero() {
-                    continue;
-                }
-                let mut val = Gf128::ZERO;
-                if has_s1 {
-                    for m in 0..t1 {
-                        let a = s1_vals[m][2 * p];
-                        let b = s1_vals[m][2 * p + 1];
-                        mv1[m] = a;
-                        md1[m] = a + b;
-                    }
-                    val += eval_ccs_poly_at(&s1_terms_ref, &mv1, &md1, pt, is_inf, d_max);
-                }
-                if has_s2 {
-                    for m in 0..t2 {
-                        let a = s2_vals[m][2 * p];
-                        let b = s2_vals[m][2 * p + 1];
-                        mv2[m] = a;
-                        md2[m] = a + b;
-                    }
-                    val += gamma * eval_ccs_poly_at(&s2_terms_ref, &mv2, &md2, pt, is_inf, d_max);
-                }
-                total += ek * val;
-            }
-            total
-        };
+        let (use_fz, extra_pts) = gruen_extra_points(tau_i, d_max);
+        let num_extra = extra_pts.len();
+        let num_slots = 2 + num_extra; // 0: q(0), 1..=num_extra: q(extra), last: q_inf
 
-        let q_inf = eval_q(Gf128::ZERO, true);
-        let rp = gruen_deg_d_round(
+        // Parallel single-pass evaluation across all points
+        let chunk_sz = if half_t >= 512 { 128 } else { half_t.max(1) };
+        let num_chunks = half_t.div_ceil(chunk_sz);
+        let sums = (0..num_chunks)
+            .into_par_iter()
+            .fold(
+                || (vec![Gf128::ZERO; num_slots], vec![Gf128::ZERO; t1], vec![Gf128::ZERO; t1], vec![Gf128::ZERO; t2], vec![Gf128::ZERO; t2]),
+                |(mut acc, mut mv1, mut md1, mut mv2, mut md2), ci| {
+                    let start = ci * chunk_sz;
+                    let end = (start + chunk_sz).min(half_t);
+                    for p in start..end {
+                        let ek = rem_eq[p];
+                        if ek.is_zero() {
+                            continue;
+                        }
+                        if has_s1 {
+                            for m in 0..t1 {
+                                let a = s1_vals[m][2 * p];
+                                let b = s1_vals[m][2 * p + 1];
+                                mv1[m] = a;
+                                md1[m] = a + b;
+                            }
+                            acc[0] += ek * eval_ccs_poly_at(&s1_terms_ref, &mv1, &md1, Gf128::ZERO, false, d_max);
+                            for (ei, &pt) in extra_pts.iter().enumerate() {
+                                acc[1 + ei] += ek * eval_ccs_poly_at(&s1_terms_ref, &mv1, &md1, pt, false, d_max);
+                            }
+                            acc[1 + num_extra] += ek * eval_ccs_poly_at(&s1_terms_ref, &mv1, &md1, Gf128::ZERO, true, d_max);
+                        }
+                        if has_s2 {
+                            for m in 0..t2 {
+                                let a = s2_vals[m][2 * p];
+                                let b = s2_vals[m][2 * p + 1];
+                                mv2[m] = a;
+                                md2[m] = a + b;
+                            }
+                            let gek = gamma * ek;
+                            acc[0] += gek * eval_ccs_poly_at(&s2_terms_ref, &mv2, &md2, Gf128::ZERO, false, d_max);
+                            for (ei, &pt) in extra_pts.iter().enumerate() {
+                                acc[1 + ei] += gek * eval_ccs_poly_at(&s2_terms_ref, &mv2, &md2, pt, false, d_max);
+                            }
+                            acc[1 + num_extra] += gek * eval_ccs_poly_at(&s2_terms_ref, &mv2, &md2, Gf128::ZERO, true, d_max);
+                        }
+                    }
+                    (acc, mv1, md1, mv2, md2)
+                },
+            )
+            .map(|(acc, _, _, _, _)| acc)
+            .reduce(
+                || vec![Gf128::ZERO; num_slots],
+                |mut a, b| {
+                    for s in 0..num_slots {
+                        a[s] += b[s];
+                    }
+                    a
+                },
+            );
+
+        let rp = gruen_deg_d_round_from_evals(
             tau_i,
             inst_claim,
             eq_inst_prefix,
             d_max,
-            |pt| eval_q(pt, false),
-            q_inf,
+            sums[0],
+            use_fz,
+            &extra_pts,
+            &sums[1..1 + num_extra],
+            sums[1 + num_extra],
         );
         let (sent_rp, rc) =
             ZkRoundMasker::opt_mask_round(inst_masker.as_mut(), round, rp.clone(), transcript);
@@ -1731,14 +2235,21 @@ pub(crate) fn prove_ccs_relations_inner(
         inst_rounds.push(sent_rp);
         r_inst.push(rc);
 
-        for v in s1_vals.iter_mut() {
-            fold_lsb_in_place(v, rc);
-        }
-        for v in s2_vals.iter_mut() {
-            fold_lsb_in_place(v, rc);
+        if cur_t >= 4096 {
+            s1_vals.par_iter_mut().for_each(|v| fold_lsb_in_place(v, rc));
+            s2_vals.par_iter_mut().for_each(|v| fold_lsb_in_place(v, rc));
+        } else {
+            for v in s1_vals.iter_mut() {
+                fold_lsb_in_place(v, rc);
+            }
+            for v in s2_vals.iter_mut() {
+                fold_lsb_in_place(v, rc);
+            }
         }
         cur_t = half_t;
     }
+    let p2_ms = t_p2_start.elapsed().as_secs_f64() * 1e3;
+    let t_p3_start = std::time::Instant::now();
 
     let s1_evals: Vec<Gf128> = s1_vals.iter().map(|v| v[0]).collect();
     let s2_evals: Vec<Gf128> = s2_vals.iter().map(|v| v[0]).collect();
@@ -1844,7 +2355,15 @@ pub(crate) fn prove_ccs_relations_inner(
     let cur_col_lin = cur_comb_lin.map(|l| l.add_public(virt_cur_scalar));
 
     eq_inst = eq_table(&r_inst);
-    let mut cur_row_w = fold_bits_weighted(flat_rows, row_words, &eq_inst);
+    let mut cur_row_w = {
+        #[cfg(feature = "cuda")]
+        let gpu_w = gpu_flat
+            .as_ref()
+            .and_then(|gf| crate::gpu::ccs_fold_bits_weighted_cuda(gf, &eq_inst));
+        #[cfg(not(feature = "cuda"))]
+        let gpu_w: Option<Vec<Gf128>> = None;
+        gpu_w.unwrap_or_else(|| fold_bits_weighted(flat_rows, row_words, &eq_inst))
+    };
     let mut m_cur_bits = m_cur[..w_bits].to_vec();
     let (cur_col_rounds, r_col_cur, cur_col_final_zv) = prove_product2_rounds_opt(
         &mut m_cur_bits,
@@ -1886,27 +2405,52 @@ pub(crate) fn prove_ccs_relations_inner(
         for y in 1..t {
             inc_vec[y] = eq_inst[y - 1];
         }
-        let mut next_row_lin = vec![Gf128::ZERO; t];
-        for y in 0..t {
-            let w = &flat_rows[y * row_words..(y + 1) * row_words];
-            let sub = y & block_mask;
-            let mut acc = Gf128::ZERO;
-            for c in 0..w_bits {
-                if ((w[c >> 6] >> (c & 63)) & 1) != 0 {
-                    acc += m_next[c];
-                }
+        let mut nz_cols: Vec<u32> = Vec::new();
+        let mut nz_weights: Vec<Gf128> = Vec::new();
+        for (c, &wt) in m_next[..w_bits].iter().enumerate() {
+            if !wt.is_zero() {
+                nz_cols.push(c as u32);
+                nz_weights.push(wt);
             }
-            acc += m_next[w_bits + VIRT_OFF_ONE];
-            if sub == 0 {
-                acc += m_next[w_bits + VIRT_OFF_IS_FIRST];
-            }
-            if sub == block_mask {
-                acc += m_next[w_bits + VIRT_OFF_IS_LAST];
-            } else {
-                acc += m_next[w_bits + VIRT_OFF_IS_TRANS];
-            }
-            next_row_lin[y] = acc;
         }
+        let virt_w = [
+            m_next[w_bits + VIRT_OFF_ONE],
+            m_next[w_bits + VIRT_OFF_IS_FIRST],
+            m_next[w_bits + VIRT_OFF_IS_LAST],
+            m_next[w_bits + VIRT_OFF_IS_TRANS],
+        ];
+        let mut next_row_lin = {
+            #[cfg(feature = "cuda")]
+            let gpu_n = gpu_flat.as_ref().and_then(|gf| {
+                crate::gpu::ccs_next_row_lin_cuda(gf, &nz_cols, &nz_weights, virt_w, block_mask)
+            });
+            #[cfg(not(feature = "cuda"))]
+            let gpu_n: Option<Vec<Gf128>> = None;
+            gpu_n.unwrap_or_else(|| {
+                let mut out = vec![Gf128::ZERO; t];
+                out.par_iter_mut().enumerate().for_each(|(y, slot)| {
+                    let w = &flat_rows[y * row_words..(y + 1) * row_words];
+                    let sub = y & block_mask;
+                    let mut acc = virt_w[0];
+                    if sub == 0 {
+                        acc += virt_w[1];
+                    }
+                    if sub == block_mask {
+                        acc += virt_w[2];
+                    } else {
+                        acc += virt_w[3];
+                    }
+                    for (&c, &wt) in nz_cols.iter().zip(&nz_weights) {
+                        let cu = c as usize;
+                        if ((w[cu >> 6] >> (cu & 63)) & 1) != 0 {
+                            acc += wt;
+                        }
+                    }
+                    *slot = acc;
+                });
+                out
+            })
+        };
 
         let (inc_rounds, r_next, inc_final_zv) = prove_product2_rounds_opt(
             &mut inc_vec,
@@ -1937,7 +2481,15 @@ pub(crate) fn prove_ccs_relations_inner(
         let next_col_lin = next_at_rnext_lin.map(|l| l.add_public(virt_next_scalar));
 
         let eq_next = eq_table(&r_next);
-        let mut next_row_w = fold_bits_weighted(flat_rows, row_words, &eq_next);
+        let mut next_row_w = {
+            #[cfg(feature = "cuda")]
+            let gpu_w = gpu_flat
+                .as_ref()
+                .and_then(|gf| crate::gpu::ccs_fold_bits_weighted_cuda(gf, &eq_next));
+            #[cfg(not(feature = "cuda"))]
+            let gpu_w: Option<Vec<Gf128>> = None;
+            gpu_w.unwrap_or_else(|| fold_bits_weighted(flat_rows, row_words, &eq_next))
+        };
         let mut m_next_bits = m_next[..w_bits].to_vec();
         let (next_col_rounds, r_col_next, next_col_final_zv) = prove_product2_rounds_opt(
             &mut m_next_bits,
@@ -1987,6 +2539,14 @@ pub(crate) fn prove_ccs_relations_inner(
         None
     };
 
+    if profile_ccs {
+        let p3_ms = t_p3_start.elapsed().as_secs_f64() * 1e3;
+        let tot_ms = t_rel_start.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "  [CCS-REL {} log_rows={log_rows}] s1={s1_ms:.1}ms(gpu={s1_used_gpu}) s2={s2_ms:.1}ms(gpu={s2_used_gpu}) p2={p2_ms:.1}ms p3={p3_ms:.1}ms total={tot_ms:.1}ms",
+            spec.name
+        );
+    }
     let proof = CcsRelationProof {
         log_rows,
         s1_row_proof,
@@ -2850,7 +3410,7 @@ pub(crate) fn prove_ccs_coproc_bus_inner(
     transcript.absorb_u64(b"ccs-coproc-tag", spec.tag);
     transcript.absorb_u64(b"ccs-coproc-log-rows", log_rows as u64);
     let (ccs_proof, mut claims, mut zk_claims) =
-        prove_ccs_relations_inner(spec, comp_id, flat_rows, log_rows, zk.as_deref_mut(), transcript);
+        prove_ccs_relations_inner(spec, comp_id, flat_rows, log_rows, None, zk.as_deref_mut(), transcript);
     let out_en_bit = if spec.log_rows_per_call > 0 {
         BIT_COPROC_OUT_EN
     } else {
@@ -3076,13 +3636,36 @@ impl CcsPluginRegistry {
     }
 }
 
+/// Pack `flat_rows` (`u64` words) zero-copy into `Gf128` words for `MosaicPCS`, padded to `total_len`.
+pub fn pack_ccs_component_padded(flat_rows: &[u64], total_len: usize) -> Vec<Gf128> {
+    assert!(flat_rows.len().is_multiple_of(2));
+    let n = flat_rows.len() / 2;
+    assert!(total_len >= n);
+    let mut out = vec![Gf128::ZERO; total_len];
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `Gf128` is `#[repr(transparent)]` over `u128` (`16` bytes, little-endian),
+        // identical byte layout to `[u64; 2]`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                flat_rows.as_ptr() as *const u8,
+                out.as_mut_ptr() as *mut u8,
+                flat_rows.len() * 8,
+            );
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst, p) in out[..n].iter_mut().zip(flat_rows.chunks_exact(2)) {
+            *dst = Gf128((p[0] as u128) | ((p[1] as u128) << 64));
+        }
+    }
+    out
+}
+
 /// Pack `flat_rows` (`u64` words) zero-copy into `Gf128` words for `MosaicPCS`.
 pub fn pack_ccs_component(flat_rows: &[u64]) -> Vec<Gf128> {
-    assert!(flat_rows.len().is_multiple_of(2));
-    flat_rows
-        .chunks_exact(2)
-        .map(|p| Gf128((p[0] as u128) | ((p[1] as u128) << 64)))
-        .collect()
+    pack_ccs_component_padded(flat_rows, flat_rows.len() / 2)
 }
 
 // ============================================================================
@@ -3123,8 +3706,7 @@ pub fn prove_ccs_standalone(
     let spec_digest = spec.spec_digest();
     let log_bits = log_rows + spec.row_log_bits;
     let layout = MosaicLayout::from_log_bits(&[log_bits])?;
-    let mut packed = pack_ccs_component(flat_rows);
-    packed.resize(layout.packed_len(), Gf128::ZERO);
+    let packed = pack_ccs_component_padded(flat_rows, layout.packed_len());
     let committed = commit_mosaic(layout, packed)?;
     let commitment = committed.commitment();
 
@@ -3134,8 +3716,13 @@ pub fn prove_ccs_standalone(
     tr.absorb_hash(b"ccs-cm", &commitment.root);
     tr.absorb_u64(b"ccs-log-rows", log_rows as u64);
 
+    #[cfg(feature = "cuda")]
+    let gpu_cm = committed.ligerito.gpu_commit.as_deref();
+    #[cfg(not(feature = "cuda"))]
+    let gpu_cm: Option<&crate::gpu::GpuCommit> = None;
+
     let (ccs_proof, claims, _) =
-        prove_ccs_relations_inner(spec, 0, flat_rows, log_rows, None, &mut tr);
+        prove_ccs_relations_inner(spec, 0, flat_rows, log_rows, gpu_cm, None, &mut tr);
     let mosaic_proof = open_mosaic(committed, &claims, &mut tr)?;
     Ok(CcsStandaloneProof {
         spec_digest,
@@ -3182,9 +3769,11 @@ pub fn prove_ccs_standalone_zk(
     let spec_digest = spec.spec_digest();
     let log_bits = log_rows + spec.row_log_bits;
     let layout = MosaicLayout::from_log_bits_zk(&[log_bits])?;
-    let mut packed = pack_ccs_component(flat_rows);
-    packed.resize(layout.packed_len(), Gf128::ZERO);
+    let packed = pack_ccs_component_padded(flat_rows, layout.packed_len());
+    let profile_ccs = std::env::var_os("MAGNETAR_PROFILE_CCS").is_some();
+    let t0 = std::time::Instant::now();
     let committed = commit_mosaic_zk(layout.clone(), packed, rng)?;
+    let t_cm = t0.elapsed().as_secs_f64() * 1e3;
     let commitment = committed.commitment();
 
     let (rel_rand, rel_prods) = ccs_relation_zk_budget(spec, log_rows);
@@ -3200,8 +3789,16 @@ pub fn prove_ccs_standalone_zk(
     tr.absorb_hash(b"ccs-zk-cm", &zk_commitment);
     tr.absorb_u64(b"ccs-log-rows", log_rows as u64);
 
+    #[cfg(feature = "cuda")]
+    let gpu_cm = committed.ligerito.gpu_commit.as_deref();
+    #[cfg(not(feature = "cuda"))]
+    let gpu_cm: Option<&crate::gpu::GpuCommit> = None;
+
+    let t1 = std::time::Instant::now();
     let (ccs_proof, _, zk_claims) =
-        prove_ccs_relations_inner(spec, 0, flat_rows, log_rows, Some(&mut zk), &mut tr);
+        prove_ccs_relations_inner(spec, 0, flat_rows, log_rows, gpu_cm, Some(&mut zk), &mut tr);
+    let t_rel = t1.elapsed().as_secs_f64() * 1e3;
+    let t2 = std::time::Instant::now();
     let mosaic_proof = open_mosaic_zk_with_ctx(
         committed,
         &zk_claims.unwrap(),
@@ -3209,8 +3806,18 @@ pub fn prove_ccs_standalone_zk(
         rng,
         &mut tr,
     )?;
+    let t_open = t2.elapsed().as_secs_f64() * 1e3;
+    let t3 = std::time::Instant::now();
     let zk_log_m = zk.log_m();
     let (sc_masked_inits, zk_products, zk_aux_proof) = zk.finish(rng, &mut tr);
+    let t_fin = t3.elapsed().as_secs_f64() * 1e3;
+    if profile_ccs {
+        eprintln!(
+            "[CCS-ZK {} log_rows={log_rows}] commit={t_cm:.1}ms rel={t_rel:.1}ms open={t_open:.1}ms zk_fin={t_fin:.1}ms sum={:.1}ms",
+            spec.name,
+            t_cm + t_rel + t_open + t_fin
+        );
+    }
     Ok(CcsStandaloneZkProof {
         spec_digest,
         commitment,

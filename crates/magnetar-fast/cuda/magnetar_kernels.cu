@@ -2954,3 +2954,782 @@ extern "C" __global__ void shout_histogram_xor_kernel(
     atomicXor((unsigned long long*)&out_h[k].hi, (unsigned long long)w.hi);
 }
 
+// ===========================================================================
+// Group 12: Dual-Field CCS-AIR (`s1` R1CS Bitmask + General `s1`/`s2` CSR
+//           Evaluation, Fused Multi-Point Degree-d Row Sumcheck & Row Fold)
+// ===========================================================================
+
+// Transpose `flat_rows[t_len * row_words]` -> `flat_rows_t[row_words * t_len]`
+// using a 32x32 shared-memory tile so both reads and writes are coalesced.
+extern "C" __global__ void ccs_transpose_u64_kernel(
+    const uint64_t* __restrict__ flat_rows,
+    uint64_t* __restrict__ flat_rows_t,
+    uint32_t t_len,
+    uint32_t row_words
+) {
+    __shared__ uint64_t tile[32][33];
+    uint32_t w = blockIdx.x * 32u + threadIdx.x;
+    uint32_t k_base = blockIdx.y * 32u;
+    #pragma unroll
+    for (uint32_t i = 0; i < 32u; i += 8u) {
+        uint32_t k = k_base + threadIdx.y + i;
+        if (w < row_words && k < t_len) {
+            tile[threadIdx.y + i][threadIdx.x] = flat_rows[(uint64_t)k * row_words + w];
+        }
+    }
+    __syncthreads();
+    uint32_t k_out = blockIdx.y * 32u + threadIdx.x;
+    uint32_t w_base = blockIdx.x * 32u;
+    #pragma unroll
+    for (uint32_t i = 0; i < 32u; i += 8u) {
+        uint32_t w_out = w_base + threadIdx.y + i;
+        if (w_out < row_words && k_out < t_len) {
+            flat_rows_t[(uint64_t)w_out * t_len + k_out] = tile[threadIdx.x][threadIdx.y + i];
+        }
+    }
+}
+
+// Evaluate one `F_2` CSR matrix row on column `ke` using register-cached `u64` words
+// from transposed `flat_rows_t[w * t_len + ke]`.
+__device__ __forceinline__ uint32_t ccs_eval_f2_row_cached(
+    const uint32_t* __restrict__ cols,
+    uint32_t s,
+    uint32_t e,
+    const uint64_t* __restrict__ flat_rows_t,
+    uint32_t t_len,
+    uint32_t ke,
+    uint32_t w_bits,
+    uint32_t sub,
+    uint32_t block_mask
+) {
+    uint32_t acc = 0u;
+    uint32_t cached_w = 0xFFFFFFFFu;
+    uint64_t cached_val = 0ULL;
+    for (uint32_t idx = s; idx < e; ++idx) {
+        uint32_t c = cols[idx];
+        uint32_t bit;
+        if (c < w_bits) {
+            uint32_t w = c >> 6;
+            if (w != cached_w) {
+                cached_w = w;
+                cached_val = flat_rows_t[(uint64_t)w * t_len + ke];
+            }
+            bit = (uint32_t)((cached_val >> (c & 63u)) & 1ULL);
+        } else {
+            uint32_t v = c - w_bits;
+            if (v == 0u) bit = 1u;                 // VIRT_OFF_ONE
+            else if (v == 1u) bit = (sub == 0u);   // VIRT_OFF_IS_FIRST
+            else if (v == 2u) bit = (sub == block_mask); // VIRT_OFF_IS_LAST
+            else if (v == 3u) bit = (sub != block_mask); // VIRT_OFF_IS_TRANS
+            else bit = 0u;
+        }
+        acc ^= bit;
+    }
+    return acc;
+}
+
+// Fast-path R1CS `s1` bitmask evaluator for 3 `Current` `F_2` matrices (`A, B, C`).
+// Writes compact bitmasks `a_masks, b_masks, c_masks` of shape `[t_len, s1_bytes]`.
+extern "C" __global__ void ccs_eval_s1_r1cs_masks_kernel(
+    const uint64_t* __restrict__ flat_rows_t,
+    const uint32_t* __restrict__ row_off,
+    const uint32_t* __restrict__ cols,
+    uint8_t* __restrict__ a_masks,
+    uint8_t* __restrict__ b_masks,
+    uint8_t* __restrict__ c_masks,
+    uint32_t t_len,
+    uint32_t n_r1,
+    uint32_t s1_bytes,
+    uint32_t w_bits,
+    uint32_t block_mask
+) {
+    uint32_t m = blockIdx.y; // 0=A, 1=B, 2=C
+    uint32_t bi = blockIdx.z; // byte index 0..s1_bytes
+    uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= t_len || bi >= s1_bytes) return;
+
+    uint32_t sub = k & block_mask;
+    uint32_t r_base = bi * 8u;
+    uint8_t out_byte = 0u;
+    #pragma unroll
+    for (uint32_t bit = 0; bit < 8u; ++bit) {
+        uint32_t r = r_base + bit;
+        uint32_t mr = m * n_r1 + r;
+        uint32_t s = row_off[mr];
+        uint32_t e = row_off[mr + 1u];
+        if (s != e) {
+            uint32_t v = ccs_eval_f2_row_cached(
+                cols, s, e, flat_rows_t, t_len, k, w_bits, sub, block_mask
+            );
+            if (v) out_byte |= (uint8_t)(1u << bit);
+        }
+    }
+    uint8_t* dst = (m == 0u) ? a_masks : ((m == 1u) ? b_masks : c_masks);
+    dst[(uint64_t)k * s1_bytes + bi] = out_byte;
+}
+
+// Compute `c1_folded[r] = XOR_{k : bit(c_masks, k, r) == 1} eq_inst[k]` (one warp per row `r`).
+extern "C" __global__ void ccs_fold_c_masks_inst_kernel(
+    const uint8_t* __restrict__ c_masks,
+    const Gf128* __restrict__ eq_inst,
+    Gf128* __restrict__ c1_folded,
+    uint32_t t_len,
+    uint32_t n_r1,
+    uint32_t s1_bytes
+) {
+    uint32_t warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    if (warp_id >= n_r1) return;
+    uint32_t bi = warp_id >> 3;
+    uint8_t bit_mask = (uint8_t)(1u << (warp_id & 7u));
+    Gf128 acc = {0ULL, 0ULL};
+    for (uint32_t k = lane; k < t_len; k += 32u) {
+        if (c_masks[(uint64_t)k * s1_bytes + bi] & bit_mask) {
+            acc = gf128_add(acc, eq_inst[k]);
+        }
+    }
+    acc = warp_reduce_gf128(acc);
+    if (lane == 0u) {
+        c1_folded[warp_id] = acc;
+    }
+}
+
+// Compute `vc1[k] = XOR_{r : bit(c_masks, k, r) == 1} eq_r1[r]` (one warp per `k`, coalesced over `bi`).
+extern "C" __global__ void ccs_fold_bitmask_rows_kernel(
+    const uint8_t* __restrict__ masks,
+    const Gf128* __restrict__ eq_r1,
+    Gf128* __restrict__ out_v,
+    uint32_t t_len,
+    uint32_t s1_bytes
+) {
+    uint32_t k = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    if (k >= t_len) return;
+    const uint8_t* row = masks + (uint64_t)k * s1_bytes;
+    Gf128 acc = {0ULL, 0ULL};
+    for (uint32_t bi = lane; bi < s1_bytes; bi += 32u) {
+        uint8_t b = row[bi];
+        if (!b) continue;
+        uint32_t r_base = bi * 8u;
+        while (b) {
+            int bit = __ffs((int)b) - 1;
+            acc = gf128_add(acc, eq_r1[r_base + (uint32_t)bit]);
+            b &= (uint8_t)(b - 1u);
+        }
+    }
+    acc = warp_reduce_gf128(acc);
+    if (lane == 0u) {
+        out_v[k] = acc;
+    }
+}
+
+// General `s1` (`F_2`) CSR evaluator -> `out_vals[n_mat * eval_r * t_len]` (supports `Current` & `Next`).
+// Only evaluates rows `0..eval_r` (with `eval_r <= n_r`, rounded up to even), saving VRAM & bandwidth.
+extern "C" __global__ void ccs_eval_s1_csr_kernel(
+    const uint64_t* __restrict__ flat_rows_t,
+    const uint32_t* __restrict__ row_off,
+    const uint8_t* __restrict__ mat_access,
+    const uint32_t* __restrict__ cols,
+    Gf128* __restrict__ out_vals,
+    uint32_t t_len,
+    uint32_t n_r,
+    uint32_t eval_r,
+    uint32_t w_bits,
+    uint32_t block_mask
+) {
+    uint32_t r = blockIdx.y;
+    uint32_t m = blockIdx.z;
+    uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= t_len || r >= eval_r) return;
+
+    uint32_t mr_csr = m * n_r + r;
+    uint32_t s = row_off[mr_csr];
+    uint32_t e = row_off[mr_csr + 1u];
+    uint64_t out_idx = ((uint64_t)m * eval_r + r) * t_len + k;
+    if (s == e) {
+        out_vals[out_idx] = {0ULL, 0ULL};
+        return;
+    }
+    uint32_t ke = k;
+    if (mat_access[m] != 0u) {
+        ke = k + 1u;
+        if (ke >= t_len) {
+            out_vals[out_idx] = {0ULL, 0ULL};
+            return;
+        }
+    }
+    uint32_t sub = ke & block_mask;
+    uint32_t bit = ccs_eval_f2_row_cached(
+        cols, s, e, flat_rows_t, t_len, ke, w_bits, sub, block_mask
+    );
+    out_vals[out_idx] = bit ? Gf128{1ULL, 0ULL} : Gf128{0ULL, 0ULL};
+}
+
+// General `s2` (`GF(2^128)`) CSR evaluator -> `out_vals[n_mat * eval_r * t_len]` (supports `Current` & `Next`).
+extern "C" __global__ void ccs_eval_s2_csr_kernel(
+    const uint64_t* __restrict__ flat_rows_t,
+    const uint32_t* __restrict__ row_off,
+    const uint8_t* __restrict__ mat_access,
+    const uint32_t* __restrict__ term_col,
+    const Gf128* __restrict__ term_coeff,
+    Gf128* __restrict__ out_vals,
+    uint32_t t_len,
+    uint32_t n_r,
+    uint32_t eval_r,
+    uint32_t w_bits,
+    uint32_t block_mask
+) {
+    uint32_t r = blockIdx.y;
+    uint32_t m = blockIdx.z;
+    uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= t_len || r >= eval_r) return;
+
+    uint32_t mr_csr = m * n_r + r;
+    uint32_t s = row_off[mr_csr];
+    uint32_t e = row_off[mr_csr + 1u];
+    uint64_t out_idx = ((uint64_t)m * eval_r + r) * t_len + k;
+    if (s == e) {
+        out_vals[out_idx] = {0ULL, 0ULL};
+        return;
+    }
+    uint32_t ke = k;
+    if (mat_access[m] != 0u) {
+        ke = k + 1u;
+        if (ke >= t_len) {
+            out_vals[out_idx] = {0ULL, 0ULL};
+            return;
+        }
+    }
+    uint32_t sub = ke & block_mask;
+    Gf128 acc = {0ULL, 0ULL};
+    uint32_t cached_w = 0xFFFFFFFFu;
+    uint64_t cached_val = 0ULL;
+    for (uint32_t idx = s; idx < e; ++idx) {
+        uint32_t c = term_col[idx];
+        uint32_t bit;
+        if (c < w_bits) {
+            uint32_t w = c >> 6;
+            if (w != cached_w) {
+                cached_w = w;
+                cached_val = flat_rows_t[(uint64_t)w * t_len + ke];
+            }
+            bit = (uint32_t)((cached_val >> (c & 63u)) & 1ULL);
+        } else {
+            uint32_t v = c - w_bits;
+            if (v == 0u) bit = 1u;
+            else if (v == 1u) bit = (sub == 0u);
+            else if (v == 2u) bit = (sub == block_mask);
+            else if (v == 3u) bit = (sub != block_mask);
+            else bit = 0u;
+        }
+        if (bit) {
+            acc = gf128_add(acc, term_coeff[idx]);
+        }
+    }
+    out_vals[out_idx] = acc;
+}
+
+// Compact POD description of CCS polynomial terms with factored common prefix:
+// `P = (prod_{c in common_mats[0..common_len]} V_c) * sum_{ti} coeff[ti] * prod_{j in 0..lens[ti]} V_{mats[ti,j]}`.
+// Uploaded ONCE before the round loop (`extra_pts` passed directly via scalar kernel args).
+typedef struct __align__(16) {
+    uint32_t num_terms;
+    uint32_t target_deg;
+    uint32_t common_len;
+    uint32_t pad0;
+    Gf128 coeffs[64];
+    uint8_t common_mats[8];
+    uint8_t coeff_is_one[64];
+    uint8_t lens[64];
+    uint8_t mats[64 * 8];
+    uint64_t pad1;
+} CcsTermsDesc;
+
+// Fast GF(2^128) multiply by a small integer polynomial `pt` (0..255) mod `0x87`.
+__device__ __forceinline__ Gf128 gf128_mul_small_u8(Gf128 x, uint32_t pt) {
+    if ((x.lo | x.hi) == 0ULL) return {0ULL, 0ULL};
+    if (pt == 2u) {
+        uint64_t top = x.hi >> 63;
+        return {(x.lo << 1) ^ (top * 0x87ULL), (x.hi << 1) | (x.lo >> 63)};
+    }
+    if (pt == 3u) {
+        uint64_t top = x.hi >> 63;
+        return {
+            x.lo ^ (x.lo << 1) ^ (top * 0x87ULL),
+            x.hi ^ ((x.hi << 1) | (x.lo >> 63))
+        };
+    }
+    Gf128 acc = {0ULL, 0ULL};
+    Gf128 cur = x;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        if ((pt >> b) & 1u) {
+            acc = gf128_add(acc, cur);
+        }
+        if (b < 7) {
+            uint64_t top = cur.hi >> 63;
+            cur.hi = (cur.hi << 1) | (cur.lo >> 63);
+            cur.lo = (cur.lo << 1) ^ (top * 0x87ULL);
+        }
+    }
+    return acc;
+}
+
+// Fast GF(2^128) multiply skipping trivial `0` and `1` operands (`{0, 1}` selectors!).
+__device__ __forceinline__ Gf128 gf128_mul_fast(Gf128 x, Gf128 y) {
+    if (((x.lo | x.hi) == 0ULL) || ((y.lo | y.hi) == 0ULL)) return {0ULL, 0ULL};
+    if (x.lo == 1ULL && x.hi == 0ULL) return y;
+    if (y.lo == 1ULL && y.hi == 0ULL) return x;
+    return gf128_mul_ni(x, y);
+}
+
+// Fused multi-point degree-d CCS row sumcheck round kernel.
+// Evaluates `q(0)`, `q(extra_pts[0..num_extra])`, and `q_inf` in a SINGLE pass over `vals`,
+// factoring common leading matrices (e.g. `mt * ms` in ClearingAir v3) for early zero-skip!
+template <int MAX_SLOTS>
+__device__ void ccs_row_sc_round_device(
+    const Gf128* __restrict__ vals,
+    const Gf128* __restrict__ rem_eq,
+    const Gf128* __restrict__ eq_inst,
+    const CcsTermsDesc* __restrict__ desc,
+    Gf128* __restrict__ out_evals,
+    uint32_t active_half_r,
+    uint32_t log_t,
+    uint64_t mat_stride,
+    uint32_t num_extra,
+    uint64_t extra_pts_packed
+) {
+    __shared__ uint32_t s_num_terms;
+    __shared__ uint32_t s_target_deg;
+    __shared__ uint32_t s_common_len;
+    __shared__ uint8_t s_common_mats[8];
+    __shared__ uint8_t s_coeff_is_one[64];
+    __shared__ uint8_t s_lens[64];
+    __shared__ uint8_t s_mats[64 * 8];
+    __shared__ Gf128 s_coeffs[64];
+    __shared__ Gf128 s_warp[MAX_SLOTS][8];
+
+    uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        s_num_terms = desc->num_terms;
+        s_target_deg = desc->target_deg;
+        s_common_len = desc->common_len;
+    }
+    if (tid < 8u) s_common_mats[tid] = desc->common_mats[tid];
+    if (tid < 64u) {
+        s_coeff_is_one[tid] = desc->coeff_is_one[tid];
+        s_lens[tid] = desc->lens[tid];
+        s_coeffs[tid] = desc->coeffs[tid];
+    }
+    for (uint32_t i = tid; i < 64u * 8u; i += blockDim.x) {
+        s_mats[i] = desc->mats[i];
+    }
+    __syncthreads();
+
+    uint32_t num_terms = s_num_terms;
+    uint32_t target_deg = s_target_deg;
+    uint32_t common_len = s_common_len;
+    uint32_t num_slots = 2u + num_extra; // slot 0 = q(0), 1..=num_extra = extras, last = q_inf
+    uint32_t t_len = 1u << log_t;
+    uint32_t t_mask = t_len - 1u;
+
+    uint32_t extra_pts[6];
+    #pragma unroll
+    for (int e = 0; e < 6; ++e) {
+        extra_pts[e] = (uint32_t)((extra_pts_packed >> (e * 8)) & 0xFFu);
+    }
+
+    Gf128 acc[MAX_SLOTS];
+    #pragma unroll
+    for (int s = 0; s < MAX_SLOTS; ++s) acc[s] = {0ULL, 0ULL};
+
+    uint64_t total_work = (uint64_t)active_half_r << log_t;
+    uint64_t g_stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + tid; idx < total_work; idx += g_stride) {
+        uint32_t p = (uint32_t)(idx >> log_t);
+        uint32_t k = (uint32_t)(idx & t_mask);
+        Gf128 er = rem_eq[p];
+        Gf128 ek = eq_inst[k];
+        if (((er.lo | er.hi) == 0ULL) || ((ek.lo | ek.hi) == 0ULL)) continue;
+
+        uint64_t i0 = ((uint64_t)(2u * p) << log_t) + k;
+        uint64_t i1 = i0 + t_len;
+
+        // 1. Evaluate common leading prefix ONCE (skips 85-90% of pairs immediately when 0!).
+        Gf128 pref[MAX_SLOTS];
+        #pragma unroll
+        for (int s = 0; s < MAX_SLOTS; ++s) pref[s] = {1ULL, 0ULL};
+        bool pref_dead = false;
+        for (uint32_t cj = 0u; cj < common_len; ++cj) {
+            uint64_t m_off = (uint64_t)s_common_mats[cj] * mat_stride;
+            Gf128 a = vals[m_off + i0];
+            Gf128 b = vals[m_off + i1];
+            if ((a.lo | a.hi | b.lo | b.hi) == 0ULL) {
+                pref_dead = true;
+                break;
+            }
+            Gf128 d = gf128_add(a, b);
+            if ((d.lo | d.hi) == 0ULL) {
+                // Constant along row pair (`a == b`): `V(X) = a` for finite X, `V(inf) = 0`!
+                if ((pref[0].lo | pref[0].hi) != 0ULL) pref[0] = gf128_mul_fast(pref[0], a);
+                for (uint32_t e = 0u; e < num_extra; ++e) {
+                    uint32_t slot = 1u + e;
+                    if ((pref[slot].lo | pref[slot].hi) != 0ULL) {
+                        pref[slot] = gf128_mul_fast(pref[slot], a);
+                    }
+                }
+                pref[1u + num_extra] = {0ULL, 0ULL};
+            } else {
+                if ((pref[0].lo | pref[0].hi) != 0ULL) pref[0] = gf128_mul_fast(pref[0], a);
+                for (uint32_t e = 0u; e < num_extra; ++e) {
+                    uint32_t slot = 1u + e;
+                    if ((pref[slot].lo | pref[slot].hi) != 0ULL) {
+                        Gf128 ev = gf128_add(a, gf128_mul_small_u8(d, extra_pts[e]));
+                        pref[slot] = gf128_mul_fast(pref[slot], ev);
+                    }
+                }
+                if ((pref[1u + num_extra].lo | pref[1u + num_extra].hi) != 0ULL) {
+                    pref[1u + num_extra] = gf128_mul_fast(pref[1u + num_extra], d);
+                }
+            }
+        }
+        if (pref_dead) continue;
+
+        uint32_t live_mask = 0u;
+        for (uint32_t s = 0u; s < num_slots; ++s) {
+            if ((pref[s].lo | pref[s].hi) != 0ULL) live_mask |= (1u << s);
+        }
+        if (live_mask == 0u) continue;
+
+        Gf128 loc[MAX_SLOTS];
+        #pragma unroll
+        for (int s = 0; s < MAX_SLOTS; ++s) loc[s] = {0ULL, 0ULL};
+        bool any_nz = false;
+
+        for (uint32_t ti = 0u; ti < num_terms; ++ti) {
+            uint32_t len = s_lens[ti];
+            uint32_t mat_base = ti * 8u;
+            bool term_dead = false;
+            bool do_inf = ((common_len + len) == target_deg) && ((live_mask >> (1u + num_extra)) & 1u);
+
+            Gf128 prod[MAX_SLOTS];
+            Gf128 init_c = s_coeff_is_one[ti] ? Gf128{1ULL, 0ULL} : s_coeffs[ti];
+            #pragma unroll
+            for (int s = 0; s < MAX_SLOTS; ++s) {
+                prod[s] = ((live_mask >> s) & 1u) ? init_c : Gf128{0ULL, 0ULL};
+            }
+            if (!do_inf) prod[1u + num_extra] = {0ULL, 0ULL};
+
+            for (uint32_t j = 0u; j < len; ++j) {
+                uint64_t m_off = (uint64_t)s_mats[mat_base + j] * mat_stride;
+                Gf128 a = vals[m_off + i0];
+                Gf128 b = vals[m_off + i1];
+                if ((a.lo | a.hi | b.lo | b.hi) == 0ULL) {
+                    term_dead = true;
+                    break;
+                }
+                Gf128 d = gf128_add(a, b);
+                if ((d.lo | d.hi) == 0ULL) {
+                    if ((prod[0].lo | prod[0].hi) != 0ULL) prod[0] = gf128_mul_fast(prod[0], a);
+                    for (uint32_t e = 0u; e < num_extra; ++e) {
+                        uint32_t slot = 1u + e;
+                        if ((prod[slot].lo | prod[slot].hi) != 0ULL) {
+                            prod[slot] = gf128_mul_fast(prod[slot], a);
+                        }
+                    }
+                    prod[1u + num_extra] = {0ULL, 0ULL};
+                } else {
+                    if ((prod[0].lo | prod[0].hi) != 0ULL) {
+                        prod[0] = gf128_mul_fast(prod[0], a);
+                    }
+                    for (uint32_t e = 0u; e < num_extra; ++e) {
+                        uint32_t slot = 1u + e;
+                        if ((prod[slot].lo | prod[slot].hi) != 0ULL) {
+                            Gf128 ev = gf128_add(a, gf128_mul_small_u8(d, extra_pts[e]));
+                            prod[slot] = gf128_mul_fast(prod[slot], ev);
+                        }
+                    }
+                    if (do_inf && (prod[1u + num_extra].lo | prod[1u + num_extra].hi) != 0ULL) {
+                        prod[1u + num_extra] = gf128_mul_fast(prod[1u + num_extra], d);
+                    }
+                }
+            }
+            if (!term_dead) {
+                for (uint32_t s = 0u; s < num_slots; ++s) {
+                    if ((prod[s].lo | prod[s].hi) != 0ULL) {
+                        loc[s] = gf128_add(loc[s], prod[s]);
+                        any_nz = true;
+                    }
+                }
+            }
+        }
+
+        if (any_nz) {
+            Gf128 w = gf128_mul_ni(er, ek);
+            for (uint32_t s = 0u; s < num_slots; ++s) {
+                if ((loc[s].lo | loc[s].hi) != 0ULL) {
+                    Gf128 v = (common_len > 0u) ? gf128_mul_fast(loc[s], pref[s]) : loc[s];
+                    if ((v.lo | v.hi) != 0ULL) {
+                        acc[s] = gf128_add(acc[s], gf128_mul_ni(w, v));
+                    }
+                }
+            }
+        }
+    }
+
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    for (uint32_t s = 0u; s < num_slots; ++s) {
+        Gf128 v = warp_reduce_gf128(acc[s]);
+        if (lane == 0u) s_warp[s][wid] = v;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        uint32_t nw = blockDim.x >> 5;
+        for (uint32_t s = 0u; s < num_slots; ++s) {
+            Gf128 bv = warp_reduce_gf128((lane < nw) ? s_warp[s][lane] : Gf128{0ULL, 0ULL});
+            if (lane == 0u) {
+                out_evals[(uint64_t)blockIdx.x * num_slots + s] = bv;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void ccs_row_sc_round_s3_kernel(
+    const Gf128* __restrict__ vals,
+    const Gf128* __restrict__ rem_eq,
+    const Gf128* __restrict__ eq_inst,
+    const CcsTermsDesc* __restrict__ desc,
+    Gf128* __restrict__ out_evals,
+    uint32_t active_half_r,
+    uint32_t log_t,
+    uint64_t mat_stride,
+    uint32_t num_extra,
+    uint64_t extra_pts_packed
+) {
+    ccs_row_sc_round_device<3>(vals, rem_eq, eq_inst, desc, out_evals, active_half_r, log_t, mat_stride, num_extra, extra_pts_packed);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void ccs_row_sc_round_s6_kernel(
+    const Gf128* __restrict__ vals,
+    const Gf128* __restrict__ rem_eq,
+    const Gf128* __restrict__ eq_inst,
+    const CcsTermsDesc* __restrict__ desc,
+    Gf128* __restrict__ out_evals,
+    uint32_t active_half_r,
+    uint32_t log_t,
+    uint64_t mat_stride,
+    uint32_t num_extra,
+    uint64_t extra_pts_packed
+) {
+    ccs_row_sc_round_device<6>(vals, rem_eq, eq_inst, desc, out_evals, active_half_r, log_t, mat_stride, num_extra, extra_pts_packed);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void ccs_row_sc_round_s8_kernel(
+    const Gf128* __restrict__ vals,
+    const Gf128* __restrict__ rem_eq,
+    const Gf128* __restrict__ eq_inst,
+    const CcsTermsDesc* __restrict__ desc,
+    Gf128* __restrict__ out_evals,
+    uint32_t active_half_r,
+    uint32_t log_t,
+    uint64_t mat_stride,
+    uint32_t num_extra,
+    uint64_t extra_pts_packed
+) {
+    ccs_row_sc_round_device<8>(vals, rem_eq, eq_inst, desc, out_evals, active_half_r, log_t, mat_stride, num_extra, extra_pts_packed);
+}
+
+extern "C" __global__ void ccs_reduce_evals_final_kernel(
+    const Gf128* __restrict__ in_evals,
+    Gf128* __restrict__ final_evals,
+    uint32_t num_blocks,
+    uint32_t num_slots
+) {
+    __shared__ Gf128 s_warp[8];
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    uint32_t nw = blockDim.x >> 5;
+    for (uint32_t s = 0u; s < num_slots; ++s) {
+        Gf128 acc = {0ULL, 0ULL};
+        for (uint32_t b = tid; b < num_blocks; b += blockDim.x) {
+            acc = gf128_add(acc, in_evals[(uint64_t)b * num_slots + s]);
+        }
+        Gf128 v = warp_reduce_gf128(acc);
+        if (lane == 0u) s_warp[wid] = v;
+        __syncthreads();
+        if (wid == 0u) {
+            Gf128 bv = warp_reduce_gf128((lane < nw) ? s_warp[lane] : Gf128{0ULL, 0ULL});
+            if (lane == 0u) final_evals[s] = bv;
+        }
+        __syncthreads();
+    }
+}
+
+// Fold LSB row variable across all `n_mat` matrices using 3D grid `(k_blocks, next_eval_r, n_mat)`
+// (ZERO integer divisions!) and shared-memory 256-entry byte LUT for `rc`.
+extern "C" __global__ void ccs_fold_row_lsb_kernel(
+    const Gf128* __restrict__ src,
+    Gf128* __restrict__ dst,
+    Gf128 rc,
+    uint32_t active_half_r,
+    uint32_t next_eval_r,
+    uint32_t t_len,
+    uint64_t src_mat_stride,
+    uint64_t dst_mat_stride
+) {
+    __shared__ ByteLut256SoA s_lut;
+    uint32_t p = blockIdx.y;
+    uint32_t m = blockIdx.z;
+    uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= next_eval_r) return;
+
+    if (p >= active_half_r) {
+        if (k < t_len) {
+            dst[(uint64_t)m * dst_mat_stride + (uint64_t)p * t_len + k] = {0ULL, 0ULL};
+        }
+        return;
+    }
+
+    build_byte_lut256_soa_coop(rc, s_lut, threadIdx.x);
+    __syncthreads();
+
+    if (k >= t_len) return;
+    uint64_t s0 = (uint64_t)m * src_mat_stride + (uint64_t)(2u * p) * t_len + k;
+    uint64_t d0 = (uint64_t)m * dst_mat_stride + (uint64_t)p * t_len + k;
+    Gf128 a = src[s0];
+    Gf128 b = src[s0 + t_len];
+    if ((a.lo | a.hi | b.lo | b.hi) == 0ULL) {
+        dst[d0] = {0ULL, 0ULL};
+        return;
+    }
+    Gf128 d = gf128_add(a, b);
+    if ((d.lo | d.hi) == 0ULL) {
+        dst[d0] = a;
+    } else {
+        dst[d0] = gf128_add(a, gf128_mul_lut256_soa(s_lut, d));
+    }
+}
+
+// Phase 3A/3B: GPU weighted bit-column fold over transposed `flat_rows_t[row_words * t_len]`:
+// `out_w[w * 64 + bit] = XOR_{k=0..t_len-1 : ((flat_rows_t[w * t_len + k] >> bit) & 1)} weights[k]`.
+// 1 block per u64 word `w` (`grid = row_words`, `blockDim = 256`), 4 slices x 64 bits in shared memory.
+extern "C" __global__ void ccs_fold_bits_weighted_kernel(
+    const uint64_t* __restrict__ flat_rows_t,
+    const Gf128* __restrict__ weights,
+    Gf128* __restrict__ out_w,
+    uint32_t t_len,
+    uint32_t row_words
+) {
+    __shared__ uint64_t s_words[256];
+    __shared__ Gf128 s_weights[256];
+    __shared__ Gf128 s_red[4][64];
+
+    uint32_t w = blockIdx.x;
+    if (w >= row_words) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t bit = tid & 63u;
+    uint32_t slice = tid >> 6; // 0..3
+    const uint64_t* word_row = flat_rows_t + (uint64_t)w * t_len;
+
+    Gf128 acc = {0ULL, 0ULL};
+    for (uint32_t base = 0u; base < t_len; base += 256u) {
+        uint32_t k = base + tid;
+        if (k < t_len) {
+            s_words[tid] = word_row[k];
+            s_weights[tid] = weights[k];
+        } else {
+            s_words[tid] = 0ULL;
+            s_weights[tid] = {0ULL, 0ULL};
+        }
+        __syncthreads();
+
+        uint32_t tile_n = (t_len - base < 256u) ? (t_len - base) : 256u;
+        uint32_t i_start = slice * 64u;
+        uint32_t i_end = i_start + 64u;
+        if (i_end > tile_n) i_end = tile_n;
+        for (uint32_t i = i_start; i < i_end; ++i) {
+            if ((s_words[i] >> bit) & 1ULL) {
+                acc = gf128_add(acc, s_weights[i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    s_red[slice][bit] = acc;
+    __syncthreads();
+    if (slice == 0u) {
+        Gf128 sum = gf128_add(
+            gf128_add(s_red[0][bit], s_red[1][bit]),
+            gf128_add(s_red[2][bit], s_red[3][bit])
+        );
+        out_w[(uint64_t)w * 64u + bit] = sum;
+    }
+}
+
+// Phase 3B: Sparse weighted bit-row linear combination for `Next` shift sumcheck:
+// `out_lin[y] = XOR_{i : bit(flat_rows_t, nz_cols[i], y)} nz_weights[i] ^ virt_contrib(y)`.
+// `nz_cols` is sorted ascending, so consecutive bits in the same `u64` word reuse one coalesced load!
+extern "C" __global__ void ccs_next_row_lin_kernel(
+    const uint64_t* __restrict__ flat_rows_t,
+    const uint32_t* __restrict__ nz_cols,
+    const Gf128* __restrict__ nz_weights,
+    uint32_t num_nz,
+    Gf128 v_one,
+    Gf128 v_first,
+    Gf128 v_last,
+    Gf128 v_trans,
+    Gf128* __restrict__ out_lin,
+    uint32_t t_len,
+    uint32_t block_mask
+) {
+    __shared__ uint32_t s_cols[256];
+    __shared__ Gf128 s_weights[256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t y = blockIdx.x * blockDim.x + tid;
+    bool active = (y < t_len);
+
+    Gf128 acc = v_one;
+    if (active) {
+        uint32_t sub = y & block_mask;
+        if (sub == 0u) acc = gf128_add(acc, v_first);
+        if (sub == block_mask) acc = gf128_add(acc, v_last);
+        else acc = gf128_add(acc, v_trans);
+    }
+
+    uint32_t cached_w = 0xFFFFFFFFu;
+    uint64_t cached_val = 0ULL;
+    for (uint32_t base = 0u; base < num_nz; base += 256u) {
+        uint32_t idx = base + tid;
+        if (idx < num_nz) {
+            s_cols[tid] = nz_cols[idx];
+            s_weights[tid] = nz_weights[idx];
+        }
+        __syncthreads();
+
+        if (active) {
+            uint32_t tile_n = (num_nz - base < 256u) ? (num_nz - base) : 256u;
+            for (uint32_t i = 0u; i < tile_n; ++i) {
+                uint32_t c = s_cols[i];
+                uint32_t w = c >> 6;
+                if (w != cached_w) {
+                    cached_w = w;
+                    cached_val = flat_rows_t[(uint64_t)w * t_len + y];
+                }
+                if ((cached_val >> (c & 63u)) & 1ULL) {
+                    acc = gf128_add(acc, s_weights[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        out_lin[y] = acc;
+    }
+}
+
+
+
